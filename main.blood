@@ -180,9 +180,7 @@ fn draw_frame() needs { Gl } {
     Gl.end()
 }
 
-pub fn main() -> u8 {
-    provide { std.Unsafe } {
-    provide { Win32, Gdi, Wgl, Gl } {
+pub fn gl_triangle() -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
         let hwnd = open_window()
         if hwnd == 0 { return 1 }
         Win32.show_window(hwnd, 1)
@@ -239,6 +237,4 @@ pub fn main() -> u8 {
         let _ = Win32.release_dc(hwnd, hdc)
         Win32.destroy_window(hwnd)
         0
-    }
-    }
 }
