@@ -1,13 +1,24 @@
-/// M6: the unified engine entry. One game program selects a graphics backend; the per-backend
-/// implementations stay behind this dispatcher, so a game can run on Vulkan, D3D12, D3D11 or
-/// OpenGL from identical call sites.
+/// The unified engine entry. Game code is backend-agnostic: it writes `needs { Gpu }` and never
+/// names a driver. `main` selects a backend, builds that backend's stateful `Gpu` layer, and runs
+/// the same loop on it.
 namespace bgame
 
 /// The available direct-to-driver backends.
 enum Backend { Vulkan, D3d12, D3d11, OpenGl }
 
-/// Run the selected backend's triangle. The game stays backend-agnostic; only this dispatcher
-/// (and the per-backend `*_triangle` functions) know the details.
+/// A backend-agnostic game loop: it only knows `Gpu`, never Vulkan/D3D/GL.
+pub fn game_loop() -> u8 needs { Gpu } {
+    loop (frame: u64 = 0) {
+        if frame >= 120 { break }
+        Gpu.clear(ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+        Gpu.present()
+        continue(frame + 1)
+    }
+    0
+}
+
+/// Run the selected backend through the raw triangle demos (M2-M5) — the pre-`Gpu` spike. Kept so
+/// each backend's triangle stays reachable for smoke tests; `main` below uses the `Gpu` service.
 pub fn run(backend: Backend) -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl, Vk, VkShim, D3d12, D3d12Shim, D3d11, D3d11Shim } {
     match backend {
         .Vulkan => vk_triangle(),
@@ -17,12 +28,19 @@ pub fn run(backend: Backend) -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl, Vk, 
     }
 }
 
-/// The game's entry point. Change the backend here (or wire it to a setting) to select a
-/// different direct-to-driver renderer — no other game code changes.
+/// The game's entry point. Build a `VkState`, box it, provide the `Gpu.Vulkan` layer, run the
+/// backend-agnostic loop, then take the state back out and shut the device down. (D3D12/D3D11/GL
+/// get their own `Gpu.*` layers next; `main` will then select among them.)
 pub fn main() -> u8 {
     provide { std.Unsafe } {
-        provide { Win32, Gdi, Wgl, Gl, Vk, VkShim, D3d12, D3d12Shim, D3d11, D3d11Shim } {
-            run(.Vulkan)
+        provide { Win32, Vk, VkShim } {
+            let s = vk_init()
+            if s.err != 0 { return s.err }
+            let raw: u64 = std.hot.box_new<VkState>(s)
+            let code = provide { Gpu.Vulkan(raw) } { game_loop() }
+            let state = std.hot.box_take<VkState>(raw)
+            vk_shutdown(state)
+            code
         }
     }
 }
