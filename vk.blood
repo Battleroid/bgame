@@ -619,9 +619,7 @@ fn pick_queue_family(gipa: u64, instance: u64, pd: u64) -> u32 needs { std.Unsaf
     result
 }
 
-pub fn main() -> u8 {
-    provide { std.Unsafe } {
-    provide { Win32, Vk, VkShim } {
+pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         // --- load + instance ---
         let gipa = load_vk()
         if gipa == 0 { return 1 }
@@ -1158,6 +1156,4 @@ pub fn main() -> u8 {
         Vk.device_wait_idle(fp_wait, device)
         Win32.destroy_window(hwnd)
         0
-    }
-    }
 }
