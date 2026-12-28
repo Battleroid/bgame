@@ -1,0 +1,111 @@
+/// One player's input for one simulation step, in a fixed 16-word record. Small enough to snapshot
+/// every step (lockstep netcode + replays), deterministic, and defensive: out-of-range floats are
+/// clamped and NaN counts as 0, so nothing a peer sends can break a run. The layout matches the
+/// games' `core/input.blood` so roundup2/abyssal can share it unchanged.
+namespace bgame
+
+@derive(Copy, Eq)
+pub struct Input {
+    pub held: u32 = 0
+    pub pressed: u32 = 0
+    /// A number key, 1 to 9, pressed since the last step. 0 is none.
+    pub choice: u32 = 0
+    /// How far the head turned, and the hand controls, in radians. Left and up are positive.
+    pub look_x: f32 = 0.0
+    pub look_y: f32 = 0.0
+    pub hand_x: f32 = 0.0
+    pub hand_y: f32 = 0.0
+    /// -1 to 1. Right and forward are positive.
+    pub move_x: f32 = 0.0
+    pub move_y: f32 = 0.0
+    pub wheel: f32 = 0.0
+    pub point_x: f32 = 0.0
+    pub point_y: f32 = 0.0
+    /// Nobody plays this seat: its record had version 0.
+    pub gone: bool = false
+}
+
+// Word offsets in one player's input record. A step takes PLAYER_COUNT of them.
+pub const IN_VERSION: u32 = 0
+pub const IN_HELD: u32 = 1
+pub const IN_PRESSED: u32 = 2
+pub const IN_CHOICE: u32 = 3
+pub const IN_LOOKX: u32 = 4
+pub const IN_LOOKY: u32 = 5
+pub const IN_HANDX: u32 = 6
+pub const IN_HANDY: u32 = 7
+pub const IN_MOVEX: u32 = 8
+pub const IN_MOVEY: u32 = 9
+pub const IN_WHEEL: u32 = 10
+pub const IN_POINTX: u32 = 11
+pub const IN_POINTY: u32 = 12
+pub const IN_WORDS: u32 = 16
+pub const INPUT_ABI: u32 = 1
+
+/// Generic action bits. A game maps its own keys onto these (roundup2/abyssal reuse the same values).
+pub const BTN_USE: u32 = 0x1
+pub const BTN_ALT: u32 = 0x2
+pub const BTN_FIRE: u32 = 0x4
+pub const BTN_RELOAD: u32 = 0x8
+pub const BTN_SIGHT: u32 = 0x10
+pub const BTN_ZOOM: u32 = 0x20
+pub const BTN_LAMP: u32 = 0x40
+pub const BTN_MAP: u32 = 0x80
+pub const BTN_NIGHT: u32 = 0x100
+pub const BTN_MARK: u32 = 0x200
+
+pub fn Input.is_held(i: Input, button: u32) -> bool { i.held & button != 0 }
+pub fn Input.is_pressed(i: Input, button: u32) -> bool { i.pressed & button != 0 }
+/// He touches nothing.
+pub fn Input.is_idle(i: Input) -> bool { i == Input { gone: i.gone } }
+
+/// The record of `player` among all of them. A record of version 0 is a seat nobody plays, and does
+/// nothing. `.None` when the words are too few or from another version.
+pub fn Input.from_words(words: [u32], player: u32) -> Option<Input> {
+    let from = player * IN_WORDS
+    if words.len() < from + IN_WORDS { return .None }
+    let version = words[(from + IN_VERSION).to_u64()]
+    if version == 0 { return .Some(Input { gone: true }) }
+    if version != INPUT_ABI { return .None }
+    let choice = words[(from + IN_CHOICE).to_u64()]
+    .Some(Input {
+        held: words[(from + IN_HELD).to_u64()]
+        pressed: words[(from + IN_PRESSED).to_u64()]
+        choice: if choice > 9 { 0 } else { choice }
+        look_x: bounded(words, from + IN_LOOKX, 3.0)
+        look_y: bounded(words, from + IN_LOOKY, 3.0)
+        hand_x: bounded(words, from + IN_HANDX, 3.0)
+        hand_y: bounded(words, from + IN_HANDY, 3.0)
+        move_x: bounded(words, from + IN_MOVEX, 1.0)
+        move_y: bounded(words, from + IN_MOVEY, 1.0)
+        wheel: bounded(words, from + IN_WHEEL, 12.0)
+        point_x: bounded(words, from + IN_POINTX, 1.0)
+        point_y: bounded(words, from + IN_POINTY, 1.0)
+    })
+}
+
+priv fn bounded(words: [u32], at: u32, limit: f32) -> f32 {
+    let x = std.f32.from_bits(words[at.to_u64()])
+    if std.f32.is_nan(x) { 0.0 } else { clamp(x, -limit, limit) }
+}
+
+test "bad input is pulled into range or refused, and a missing player does nothing" {
+    let words: [u32; 48] = [0; 48]
+    let two = (2 * IN_WORDS).to_u64()
+    assert Input.from_words(words, 2) == Option.Some(Input { gone: true })
+    words[two] = INPUT_ABI + 1
+    assert Input.from_words(words, 2).is_none()
+    words[two] = INPUT_ABI
+    words[two + IN_MOVEX.to_u64()] = std.f32.to_bits(9.0)
+    words[two + IN_LOOKY.to_u64()] = std.f32.to_bits(std.f32.NAN)
+    words[two + IN_PRESSED.to_u64()] = BTN_SIGHT
+    words[two + IN_CHOICE.to_u64()] = 77
+    let .Some(i) = Input.from_words(words, 2) else {
+        assert false
+        return
+    }
+    assert i.move_x == 1.0 && i.look_y == 0.0 && i.choice == 0
+    assert i.is_pressed(BTN_SIGHT) && !i.is_pressed(BTN_USE)
+    assert Input.from_words(words, 1) == Option.Some(Input { gone: true })
+    assert Input.from_words(words, 3).is_none()
+}
