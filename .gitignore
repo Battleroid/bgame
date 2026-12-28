@@ -8,6 +8,7 @@
 # Intermediate shader bytecode (regenerated from shaders/*.hlsl by tools/build-shaders.ps1)
 shaders/*.spv
 shaders/*.dxil
+shaders/*.dxbc
 
 # Debug trace from the D3D12 backend's checkpoint helpers
 bgame_trace.txt

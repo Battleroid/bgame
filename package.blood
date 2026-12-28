@@ -18,6 +18,7 @@ Package {
             "glMatrixMode", "glLoadIdentity", "glOrtho", "glViewport",
             "bgame_vk_vert_spv", "bgame_vk_vert_spv_len", "bgame_vk_frag_spv", "bgame_vk_frag_spv_len",
             "bgame_dxil_vs_ptr", "bgame_dxil_vs_len", "bgame_dxil_ps_ptr", "bgame_dxil_ps_len",
+            "bgame_dxbc_vs_ptr", "bgame_dxbc_vs_len", "bgame_dxbc_ps_ptr", "bgame_dxbc_ps_len",
             "bgame_alloc", "bgame_free", "bgame_trace", "bgame_trace_str", "bgame_trace_hex",
         ]
         windows: Link {

@@ -852,10 +852,6 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn main() -> u8 {
-    provide { std.Unsafe } {
-        provide { Win32, D3d12, D3d12Shim, VkShim } {
-            d3d12_triangle()
-        }
-    }
+pub fn d3d12_main() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    d3d12_triangle()
 }
