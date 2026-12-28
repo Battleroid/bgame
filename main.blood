@@ -126,6 +126,16 @@ extern service Gl {
     fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
 }
 
+/// All the OpenGL handles that survive between frames. Boxed with `std.hot` and driven by the
+/// `Gpu.OpenGl` layer, so game code only ever sees `needs { Gpu }`.
+@derive(Copy, Eq)
+pub struct GlState {
+    pub err: u8 = 0
+    pub hwnd: u64 = 0
+    pub hdc: u64 = 0
+    pub hglrc: u64 = 0
+}
+
 // ---------------------------------------------------------------------------
 // Program
 // ---------------------------------------------------------------------------
@@ -162,8 +172,8 @@ fn pump_messages() needs { Win32 } {
     }
 }
 
-fn draw_frame() needs { Gl } {
-    Gl.clear_color(0.05, 0.06, 0.09, 1.0)
+fn draw_frame(color: ClearColor) needs { Gl } {
+    Gl.clear_color(color.r, color.g, color.b, color.a)
     Gl.clear(GL_COLOR_BUFFER_BIT)
     Gl.matrix_mode(GL_PROJECTION)
     Gl.load_identity()
@@ -180,61 +190,83 @@ fn draw_frame() needs { Gl } {
     Gl.end()
 }
 
+pub fn gl_init() -> GlState needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    let hwnd = open_window()
+    if hwnd == 0 { return GlState { err: 1 } }
+    Win32.show_window(hwnd, 1)
+    Win32.update_window(hwnd)
+
+    let hdc = Win32.get_dc(hwnd)
+    if hdc == 0 { return GlState { err: 2 } }
+    let pfd = PixelFormatDescriptor {
+        n_size: std.mem.size_of<PixelFormatDescriptor>().to_u16(),
+        n_version: 1,
+        dw_flags: PFD_FLAGS,
+        i_pixel_type: PFD_TYPE_RGBA,
+        c_color_bits: 32,
+        c_red_bits: 0,
+        c_red_shift: 0,
+        c_green_bits: 0,
+        c_green_shift: 0,
+        c_blue_bits: 0,
+        c_blue_shift: 0,
+        c_alpha_bits: 0,
+        c_alpha_shift: 0,
+        c_accum_bits: 0,
+        c_accum_red_bits: 0,
+        c_accum_green_bits: 0,
+        c_accum_blue_bits: 0,
+        c_accum_alpha_bits: 0,
+        c_depth_bits: 24,
+        c_stencil_bits: 0,
+        c_aux_buffers: 0,
+        i_layer_type: 0,
+        b_reserved: 0,
+        dw_layer_mask: 0,
+        dw_visible_mask: 0,
+        dw_damage_mask: 0,
+    }
+    let format = Gdi.choose_pixel_format(hdc, pfd)
+    if format == 0 { return GlState { err: 3 } }
+    let _ = Gdi.set_pixel_format(hdc, format, pfd)
+    let hglrc = Wgl.create_context(hdc)
+    if hglrc == 0 { return GlState { err: 4 } }
+    let _ = Wgl.make_current(hdc, hglrc)
+
+    GlState { err: 0, hwnd: hwnd, hdc: hdc, hglrc: hglrc }
+}
+
+pub fn gl_clear(mut s: GlState, color: ClearColor) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    draw_frame(color)
+}
+
+pub fn gl_present(mut s: GlState) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    let _ = Gdi.swap_buffers(s.hdc)
+    pump_messages()
+    Win32.sleep(16)
+}
+
+pub fn gl_shutdown(s: GlState) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    let _ = Wgl.make_current(0, 0)
+    let _ = Wgl.delete_context(s.hglrc)
+    let _ = Win32.release_dc(s.hwnd, s.hdc)
+    let _ = Win32.destroy_window(s.hwnd)
+}
+
+pub layer Gpu.OpenGl(move raw: u64): Gpu needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    fn clear(color: ClearColor) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_clear(mut s, color) } }
+    fn present() { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_present(mut s) } }
+}
+
 pub fn gl_triangle() -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
-        let hwnd = open_window()
-        if hwnd == 0 { return 1 }
-        Win32.show_window(hwnd, 1)
-        Win32.update_window(hwnd)
-
-        let hdc = Win32.get_dc(hwnd)
-        if hdc == 0 { return 2 }
-        let pfd = PixelFormatDescriptor {
-            n_size: std.mem.size_of<PixelFormatDescriptor>().to_u16(),
-            n_version: 1,
-            dw_flags: PFD_FLAGS,
-            i_pixel_type: PFD_TYPE_RGBA,
-            c_color_bits: 32,
-            c_red_bits: 0,
-            c_red_shift: 0,
-            c_green_bits: 0,
-            c_green_shift: 0,
-            c_blue_bits: 0,
-            c_blue_shift: 0,
-            c_alpha_bits: 0,
-            c_alpha_shift: 0,
-            c_accum_bits: 0,
-            c_accum_red_bits: 0,
-            c_accum_green_bits: 0,
-            c_accum_blue_bits: 0,
-            c_accum_alpha_bits: 0,
-            c_depth_bits: 24,
-            c_stencil_bits: 0,
-            c_aux_buffers: 0,
-            i_layer_type: 0,
-            b_reserved: 0,
-            dw_layer_mask: 0,
-            dw_visible_mask: 0,
-            dw_damage_mask: 0,
-        }
-        let format = Gdi.choose_pixel_format(hdc, pfd)
-        if format == 0 { return 3 }
-        let _ = Gdi.set_pixel_format(hdc, format, pfd)
-        let hglrc = Wgl.create_context(hdc)
-        if hglrc == 0 { return 4 }
-        let _ = Wgl.make_current(hdc, hglrc)
-
-        loop (i: u64 = 0) {
-            if i >= 120 { break }
-            draw_frame()
-            let _ = Gdi.swap_buffers(hdc)
-            pump_messages()
-            Win32.sleep(16)
-            continue(i + 1)
-        }
-
-        let _ = Wgl.make_current(0, 0)
-        let _ = Wgl.delete_context(hglrc)
-        let _ = Win32.release_dc(hwnd, hdc)
-        Win32.destroy_window(hwnd)
-        0
+    let s = gl_init()
+    if s.err != 0 { return s.err }
+    loop (i: u64 = 0) {
+        if i >= 120 { break }
+        gl_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+        gl_present(mut s)
+        continue(i + 1)
+    }
+    gl_shutdown(s)
+    0
 }

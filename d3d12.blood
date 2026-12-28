@@ -450,43 +450,82 @@ fn rt_blend() -> RenderTargetBlendDesc {
 }
 
 // ---------------------------------------------------------------------------
-// The triangle
+// Gpu.D3d12 service layer + the triangle
 // ---------------------------------------------------------------------------
 
-fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+/// All the D3D12 handles + per-frame dispatch pointers that survive between frames. Boxed with
+/// `std.hot` and driven by the `Gpu.D3d12` layer, so game code only ever sees `needs { Gpu }`.
+@derive(Copy, Eq)
+pub struct D3d12State {
+    pub err: u8 = 0
+    pub device: u64 = 0
+    pub queue: u64 = 0
+    pub swapchain: u64 = 0
+    pub allocator: u64 = 0
+    pub cmdlist: u64 = 0
+    pub pipeline: u64 = 0
+    pub root_sig: u64 = 0
+    pub fence: u64 = 0
+    pub rtv_start: u64 = 0
+    pub rtv_inc: u32 = 0
+    pub hwnd: u64 = 0
+    pub frame: u64 = 0
+    pub fn_close: u64 = 0
+    pub fn_reset: u64 = 0
+    pub fn_draw: u64 = 0
+    pub fn_vp: u64 = 0
+    pub fn_scissor: u64 = 0
+    pub fn_set_pso: u64 = 0
+    pub fn_set_rs: u64 = 0
+    pub fn_om: u64 = 0
+    pub fn_clear: u64 = 0
+    pub fn_iast: u64 = 0
+    pub fn_iasetvb: u64 = 0
+    pub fn_exec: u64 = 0
+    pub fn_qsignal: u64 = 0
+    pub fn_areset: u64 = 0
+    pub fn_present: u64 = 0
+    pub cmdlist_arr: u64 = 0
+    pub viewport_ptr: u64 = 0
+    pub scissor_ptr: u64 = 0
+    pub clear_color_ptr: u64 = 0
+    pub vbv_ptr: u64 = 0
+}
+
+pub fn d3d12_init() -> D3d12State needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
     // Verify C-ABI struct sizes against the Windows SDK headers (guards layout drift).
-    if std.mem.size_of<Guid>() != 16 { return 90 }
-    if std.mem.size_of<SampleDesc>() != 8 { return 91 }
-    if std.mem.size_of<ShaderBytecode>() != 16 { return 92 }
-    if std.mem.size_of<StreamOutputDesc>() != 32 { return 93 }
-    if std.mem.size_of<RenderTargetBlendDesc>() != 40 { return 94 }
-    if std.mem.size_of<BlendDesc>() != 328 { return 95 }
-    if std.mem.size_of<RasterizerDesc>() != 44 { return 96 }
-    if std.mem.size_of<DepthStencilDesc>() != 52 { return 97 }
-    if std.mem.size_of<GraphicsPipelineStateDesc>() != 656 { return 98 }
-    if std.mem.size_of<SwapChainDesc1>() != 48 { return 99 }
-    if std.mem.size_of<RootSignatureDesc>() != 40 { return 100 }
-    if std.mem.size_of<DescriptorHeapDesc>() != 16 { return 101 }
-    if std.mem.size_of<CommandQueueDesc>() != 16 { return 102 }
-    if std.mem.size_of<D3d12Viewport>() != 24 { return 103 }
-    if std.mem.size_of<Rect>() != 16 { return 104 }
-    if std.mem.size_of<Float4>() != 16 { return 105 }
-    if std.mem.size_of<HeapProperties>() != 20 { return 106 }
-    if std.mem.size_of<ResourceDesc>() != 56 { return 107 }
-    if std.mem.size_of<InputElementDesc>() != 32 { return 108 }
-    if std.mem.size_of<VertexBufferView>() != 16 { return 109 }
+    if std.mem.size_of<Guid>() != 16 { return D3d12State { err: 90 } }
+    if std.mem.size_of<SampleDesc>() != 8 { return D3d12State { err: 91 } }
+    if std.mem.size_of<ShaderBytecode>() != 16 { return D3d12State { err: 92 } }
+    if std.mem.size_of<StreamOutputDesc>() != 32 { return D3d12State { err: 93 } }
+    if std.mem.size_of<RenderTargetBlendDesc>() != 40 { return D3d12State { err: 94 } }
+    if std.mem.size_of<BlendDesc>() != 328 { return D3d12State { err: 95 } }
+    if std.mem.size_of<RasterizerDesc>() != 44 { return D3d12State { err: 96 } }
+    if std.mem.size_of<DepthStencilDesc>() != 52 { return D3d12State { err: 97 } }
+    if std.mem.size_of<GraphicsPipelineStateDesc>() != 656 { return D3d12State { err: 98 } }
+    if std.mem.size_of<SwapChainDesc1>() != 48 { return D3d12State { err: 99 } }
+    if std.mem.size_of<RootSignatureDesc>() != 40 { return D3d12State { err: 100 } }
+    if std.mem.size_of<DescriptorHeapDesc>() != 16 { return D3d12State { err: 101 } }
+    if std.mem.size_of<CommandQueueDesc>() != 16 { return D3d12State { err: 102 } }
+    if std.mem.size_of<D3d12Viewport>() != 24 { return D3d12State { err: 103 } }
+    if std.mem.size_of<Rect>() != 16 { return D3d12State { err: 104 } }
+    if std.mem.size_of<Float4>() != 16 { return D3d12State { err: 105 } }
+    if std.mem.size_of<HeapProperties>() != 20 { return D3d12State { err: 106 } }
+    if std.mem.size_of<ResourceDesc>() != 56 { return D3d12State { err: 107 } }
+    if std.mem.size_of<InputElementDesc>() != 32 { return D3d12State { err: 108 } }
+    if std.mem.size_of<VertexBufferView>() != 16 { return D3d12State { err: 109 } }
 
     // --- load DLLs and resolve flat entry points ---
     let d3d12_dll = Win32.load_library(c"d3d12.dll")
-    if d3d12_dll == 0 { return 1 }
+    if d3d12_dll == 0 { return D3d12State { err: 1 } }
     let dxgi_dll = Win32.load_library(c"dxgi.dll")
-    if dxgi_dll == 0 { return 2 }
+    if dxgi_dll == 0 { return D3d12State { err: 2 } }
     let fp_create_device = Win32.get_proc(d3d12_dll, c"D3D12CreateDevice")
-    if fp_create_device == 0 { return 3 }
+    if fp_create_device == 0 { return D3d12State { err: 3 } }
     let fp_create_factory = Win32.get_proc(dxgi_dll, c"CreateDXGIFactory2")
-    if fp_create_factory == 0 { return 4 }
+    if fp_create_factory == 0 { return D3d12State { err: 4 } }
     let fp_serialize_rs = Win32.get_proc(d3d12_dll, c"D3D12SerializeRootSignature")
-    if fp_serialize_rs == 0 { return 5 }
+    if fp_serialize_rs == 0 { return D3d12State { err: 5 } }
 
     // --- enable the D3D12 debug layer for better diagnostics (best-effort) ---
     let fp_get_debug = Win32.get_proc(d3d12_dll, c"D3D12GetDebugInterface")
@@ -502,7 +541,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     // --- device ---
     let riid_device = heap(guid(0x189819F1, 0x1DB6, 0x4B57, 0x211854BE, 0xF7859B33))
     let device: u64 = 0
-    if D3d12.d3d12_create_device(fp_create_device, 0, D3D_FEATURE_LEVEL_11_0, riid_device, mut device) != S_OK { return 6 }
+    if D3d12.d3d12_create_device(fp_create_device, 0, D3D_FEATURE_LEVEL_11_0, riid_device, mut device) != S_OK { return D3d12State { err: 6 } }
     D3d12Shim.trace(1)
 
     // --- command queue ---
@@ -515,29 +554,29 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     }
     let queue: u64 = 0
     let fn_q = vtbl_fn(device, IDX_DEVICE_CREATE_COMMAND_QUEUE)
-    if D3d12.device_create_command_queue(fn_q, device, heap(queue_desc), riid_queue, mut queue) != S_OK { return 7 }
+    if D3d12.device_create_command_queue(fn_q, device, heap(queue_desc), riid_queue, mut queue) != S_OK { return D3d12State { err: 7 } }
     D3d12Shim.trace(2)
 
     // --- command allocator ---
     let riid_allocator = heap(guid(0x6102DEE4, 0xAF59, 0x4B09, 0x4DB499B9, 0x249BF073))
     let allocator: u64 = 0
     let fn_a = vtbl_fn(device, IDX_DEVICE_CREATE_COMMAND_ALLOCATOR)
-    if D3d12.device_create_command_allocator(fn_a, device, D3D12_COMMAND_LIST_TYPE_DIRECT, riid_allocator, mut allocator) != S_OK { return 8 }
+    if D3d12.device_create_command_allocator(fn_a, device, D3D12_COMMAND_LIST_TYPE_DIRECT, riid_allocator, mut allocator) != S_OK { return D3d12State { err: 8 } }
     D3d12Shim.trace(3)
 
     // --- command list ---
     let riid_cmdlist = heap(guid(0x5B160D0F, 0xAC1B, 0x4185, 0xAEB3A88B, 0x55A4A542))
     let cmdlist: u64 = 0
     let fn_cl = vtbl_fn(device, IDX_DEVICE_CREATE_COMMAND_LIST)
-    if D3d12.device_create_command_list(fn_cl, device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, 0, riid_cmdlist, mut cmdlist) != S_OK { return 9 }
+    if D3d12.device_create_command_list(fn_cl, device, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, 0, riid_cmdlist, mut cmdlist) != S_OK { return D3d12State { err: 9 } }
     D3d12Shim.trace(4)
 
     // --- swap chain ---
     let riid_factory = heap(guid(0x50C83A1C, 0xE072, 0x4C48, 0x3036B087, 0xD0A636FA))
     let factory: u64 = 0
-    if D3d12.create_dxgi_factory2(fp_create_factory, 0, riid_factory, mut factory) != S_OK { return 10 }
+    if D3d12.create_dxgi_factory2(fp_create_factory, 0, riid_factory, mut factory) != S_OK { return D3d12State { err: 10 } }
     let hwnd = open_window()
-    if hwnd == 0 { return 11 }
+    if hwnd == 0 { return D3d12State { err: 11 } }
     let sc_desc = SwapChainDesc1 {
         width: 640,
         height: 480,
@@ -553,7 +592,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     }
     let swapchain: u64 = 0
     let fn_sc = vtbl_fn(factory, IDX_FACTORY_CREATE_SWAP_CHAIN_FOR_HWND)
-    if D3d12.factory_create_swap_chain_for_hwnd(fn_sc, factory, queue, hwnd, heap(sc_desc), 0, 0, mut swapchain) != S_OK { return 12 }
+    if D3d12.factory_create_swap_chain_for_hwnd(fn_sc, factory, queue, hwnd, heap(sc_desc), 0, 0, mut swapchain) != S_OK { return D3d12State { err: 12 } }
     D3d12Shim.trace(5)
 
     // --- RTV descriptor heap ---
@@ -566,7 +605,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     }
     let rtv_heap: u64 = 0
     let fn_h = vtbl_fn(device, IDX_DEVICE_CREATE_DESCRIPTOR_HEAP)
-    if D3d12.device_create_descriptor_heap(fn_h, device, heap(heap_desc), riid_heap, mut rtv_heap) != S_OK { return 13 }
+    if D3d12.device_create_descriptor_heap(fn_h, device, heap(heap_desc), riid_heap, mut rtv_heap) != S_OK { return D3d12State { err: 13 } }
     D3d12Shim.trace(6)
 
     let fn_inc = vtbl_fn(device, IDX_DEVICE_GET_DESCRIPTOR_HANDLE_INCREMENT_SIZE)
@@ -585,7 +624,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
         if i >= 2 { break }
         let buffer: u64 = 0
         let gb = D3d12.swapchain_get_buffer(fn_getbuf, swapchain, i, riid_resource, mut buffer)
-        if gb != S_OK { return 14 }
+        if gb != S_OK { return D3d12State { err: 14 } }
         D3d12Shim.trace(22)
         let handle = rtv_start + (rtv_inc.to_u64() * i.to_u64())
         D3d12.device_create_render_target_view(fn_rtv, device, buffer, 0, handle)
@@ -604,7 +643,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     }
     let rs_blob: u64 = 0
     let err_blob: u64 = 0
-    if D3d12.serialize_root_signature(fp_serialize_rs, heap(rs_desc), D3D_ROOT_SIGNATURE_VERSION_1, mut rs_blob, mut err_blob) != S_OK { return 15 }
+    if D3d12.serialize_root_signature(fp_serialize_rs, heap(rs_desc), D3D_ROOT_SIGNATURE_VERSION_1, mut rs_blob, mut err_blob) != S_OK { return D3d12State { err: 15 } }
     D3d12Shim.trace(8)
     let fn_bp = vtbl_fn(rs_blob, IDX_BLOB_GET_BUFFER_POINTER)
     let rs_blob_ptr = D3d12.blob_get_buffer_pointer(fn_bp, rs_blob)
@@ -614,7 +653,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     let riid_rs = heap(guid(0xC54A6B66, 0x72DF, 0x4EE8, 0x46A9E58B, 0x149242A1))
     let root_sig: u64 = 0
     let fn_rs = vtbl_fn(device, IDX_DEVICE_CREATE_ROOT_SIGNATURE)
-    if D3d12.device_create_root_signature(fn_rs, device, 0, rs_blob_ptr, rs_blob_len, riid_rs, mut root_sig) != S_OK { return 16 }
+    if D3d12.device_create_root_signature(fn_rs, device, 0, rs_blob_ptr, rs_blob_len, riid_rs, mut root_sig) != S_OK { return D3d12State { err: 16 } }
     D3d12Shim.trace(9)
 
     // --- vertex buffer (upload heap) + input layout ---
@@ -641,10 +680,10 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     }
     let vertex_buffer: u64 = 0
     let fn_cr = vtbl_fn(device, IDX_DEVICE_CREATE_COMMITTED_RESOURCE)
-    if D3d12.device_create_committed_resource(fn_cr, device, heap(heap_props), D3D12_HEAP_FLAG_NONE, heap(res_desc), D3D12_RESOURCE_STATE_GENERIC_READ, 0, riid_resource, mut vertex_buffer) != S_OK { return 17 }
+    if D3d12.device_create_committed_resource(fn_cr, device, heap(heap_props), D3D12_HEAP_FLAG_NONE, heap(res_desc), D3D12_RESOURCE_STATE_GENERIC_READ, 0, riid_resource, mut vertex_buffer) != S_OK { return D3d12State { err: 17 } }
     let data_ptr: u64 = 0
     let fn_map = vtbl_fn(vertex_buffer, IDX_RESOURCE_MAP)
-    if D3d12.resource_map(fn_map, vertex_buffer, 0, 0, mut data_ptr) != S_OK { return 22 }
+    if D3d12.resource_map(fn_map, vertex_buffer, 0, 0, mut data_ptr) != S_OK { return D3d12State { err: 22 } }
     let verts: [f32; 9] = [0.0, -0.7, 0.0, 0.7, 0.7, 0.0, -0.7, 0.7, 0.0]
     let vp: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(data_ptr)
     loop (i: u64 = 0) {
@@ -774,7 +813,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
             D3d12Shim.trace(mid)
             D3d12Shim.trace(n.to_i32())
         }
-        return (psohr & 0xFF).to_u8()
+        return D3d12State { err: (psohr & 0xFF).to_u8() }
     }
     D3d12Shim.trace(10)
 
@@ -782,7 +821,7 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     let riid_fence = heap(guid(0x0A753DCF, 0xC4D8, 0x4B91, 0x5ABEF6AD, 0x765AD960))
     let fence: u64 = 0
     let fn_fence = vtbl_fn(device, IDX_DEVICE_CREATE_FENCE)
-    if D3d12.device_create_fence(fn_fence, device, 0, D3D12_FENCE_FLAG_NONE, riid_fence, mut fence) != S_OK { return 18 }
+    if D3d12.device_create_fence(fn_fence, device, 0, D3D12_FENCE_FLAG_NONE, riid_fence, mut fence) != S_OK { return D3d12State { err: 18 } }
     D3d12Shim.trace(11)
 
     // --- resolve command-list / queue / swapchain method pointers once ---
@@ -808,43 +847,96 @@ fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } 
     let cmdlist_arr = heap(cmdlist)
     let viewport_ptr = heap(D3d12Viewport { top_left_x: 0.0, top_left_y: 0.0, width: 640.0, height: 480.0, min_depth: 0.0, max_depth: 1.0 })
     let scissor_ptr = heap(Rect { left: 0, top: 0, right: 640, bottom: 480 })
-    let clear_color = heap(Float4 { x: 0.05, y: 0.06, z: 0.09, w: 1.0 })
+    let clear_color_ptr = heap(Float4 { x: 0.05, y: 0.06, z: 0.09, w: 1.0 })
 
     Win32.show_window(hwnd, 1)
     Win32.update_window(hwnd)
 
+    D3d12State {
+        err: 0,
+        device: device,
+        queue: queue,
+        swapchain: swapchain,
+        allocator: allocator,
+        cmdlist: cmdlist,
+        pipeline: pipeline,
+        root_sig: root_sig,
+        fence: fence,
+        rtv_start: rtv_start,
+        rtv_inc: rtv_inc,
+        hwnd: hwnd,
+        frame: 0,
+        fn_close: fn_close,
+        fn_reset: fn_reset,
+        fn_draw: fn_draw,
+        fn_vp: fn_vp,
+        fn_scissor: fn_scissor,
+        fn_set_pso: fn_set_pso,
+        fn_set_rs: fn_set_rs,
+        fn_om: fn_om,
+        fn_clear: fn_clear,
+        fn_iast: fn_iast,
+        fn_iasetvb: fn_iasetvb,
+        fn_exec: fn_exec,
+        fn_qsignal: fn_qsignal,
+        fn_areset: fn_areset,
+        fn_present: fn_present,
+        cmdlist_arr: cmdlist_arr,
+        viewport_ptr: viewport_ptr,
+        scissor_ptr: scissor_ptr,
+        clear_color_ptr: clear_color_ptr,
+        vbv_ptr: vbv_ptr,
+    }
+}
+
+pub fn d3d12_clear(mut s: D3d12State, color: ClearColor) needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    fence_wait(s.fence, s.frame)
+    D3d12.allocator_reset(s.fn_areset, s.allocator)
+    D3d12.list_reset(s.fn_reset, s.cmdlist, s.allocator, 0)
+    let bb: u64 = s.frame & 1
+    let rtv_handle = s.rtv_start + (s.rtv_inc.to_u64() * bb)
+    let cp: std.ffi.MutPtr<Float4> = std.ffi.MutPtr.from_raw(s.clear_color_ptr)
+    cp.write(Float4 { x: color.r, y: color.g, z: color.b, w: color.a })
+    D3d12.list_clear_render_target_view(s.fn_clear, s.cmdlist, rtv_handle, s.clear_color_ptr, 0, 0)
+    D3d12.list_om_set_render_targets(s.fn_om, s.cmdlist, 1, heap(rtv_handle), 0, 0)
+    D3d12.list_set_graphics_root_signature(s.fn_set_rs, s.cmdlist, s.root_sig)
+    D3d12.list_rs_set_viewports(s.fn_vp, s.cmdlist, 1, s.viewport_ptr)
+    D3d12.list_rs_set_scissor_rects(s.fn_scissor, s.cmdlist, 1, s.scissor_ptr)
+    D3d12.list_set_pipeline_state(s.fn_set_pso, s.cmdlist, s.pipeline)
+    D3d12.list_iaset_primitive_topology(s.fn_iast, s.cmdlist, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+    D3d12.list_iaset_vertex_buffers(s.fn_iasetvb, s.cmdlist, 0, 1, s.vbv_ptr)
+    D3d12.list_draw_instanced(s.fn_draw, s.cmdlist, 3, 1, 0, 0)
+    D3d12.list_close(s.fn_close, s.cmdlist)
+    D3d12.queue_execute_command_lists(s.fn_exec, s.queue, 1, s.cmdlist_arr)
+}
+
+pub fn d3d12_present(mut s: D3d12State) needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    let _ = D3d12.swapchain_present(s.fn_present, s.swapchain, 1, 0)
+    let _ = D3d12.queue_signal(s.fn_qsignal, s.queue, s.fence, s.frame + 1)
+    pump_messages()
+    s.frame += 1
+}
+
+pub fn d3d12_shutdown(s: D3d12State) needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    fence_wait(s.fence, 120)
+    let _ = Win32.destroy_window(s.hwnd)
+}
+
+pub layer Gpu.D3d12(move raw: u64): Gpu needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    fn clear(color: ClearColor) { std.hot.with_box_mut<D3d12State, ()>(raw) { s => d3d12_clear(mut s, color) } }
+    fn present() { std.hot.with_box_mut<D3d12State, ()>(raw) { s => d3d12_present(mut s) } }
+}
+
+fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    let s = d3d12_init()
+    if s.err != 0 { return s.err }
     loop (frame: u64 = 0) {
         if frame >= 120 { break }
-        D3d12Shim.trace(12)
-        // Wait for the previous frame's GPU work, then reuse the allocator/list.
-        fence_wait(fence, frame)
-
-        if D3d12.allocator_reset(fn_areset, allocator) != S_OK { return 19 }
-        if D3d12.list_reset(fn_reset, cmdlist, allocator, 0) != S_OK { return 20 }
-
-        let bb: u64 = frame & 1
-        let rtv_handle = rtv_start + (rtv_inc.to_u64() * bb)
-
-        D3d12.list_clear_render_target_view(fn_clear, cmdlist, rtv_handle, clear_color, 0, 0)
-        D3d12.list_om_set_render_targets(fn_om, cmdlist, 1, heap(rtv_handle), 0, 0)
-        D3d12.list_set_graphics_root_signature(fn_set_rs, cmdlist, root_sig)
-        D3d12.list_rs_set_viewports(fn_vp, cmdlist, 1, viewport_ptr)
-        D3d12.list_rs_set_scissor_rects(fn_scissor, cmdlist, 1, scissor_ptr)
-        D3d12.list_set_pipeline_state(fn_set_pso, cmdlist, pipeline)
-        D3d12.list_iaset_primitive_topology(fn_iast, cmdlist, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
-        D3d12.list_iaset_vertex_buffers(fn_iasetvb, cmdlist, 0, 1, vbv_ptr)
-        D3d12.list_draw_instanced(fn_draw, cmdlist, 3, 1, 0, 0)
-        if D3d12.list_close(fn_close, cmdlist) != S_OK { return 21 }
-
-        D3d12.queue_execute_command_lists(fn_exec, queue, 1, cmdlist_arr)
-        let _ = D3d12.swapchain_present(fn_present, swapchain, 1, 0)
-        let _ = D3d12.queue_signal(fn_qsignal, queue, fence, frame + 1)
-
-        pump_messages()
+        d3d12_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+        d3d12_present(mut s)
         continue(frame + 1)
     }
-    fence_wait(fence, 120)
-    Win32.destroy_window(hwnd)
+    d3d12_shutdown(s)
     0
 }
 

@@ -127,23 +127,39 @@ extern service D3d11Shim {
 // The triangle
 // ---------------------------------------------------------------------------
 
-fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+/// All the D3D11 handles + per-frame dispatch pointers that survive between frames. Boxed with
+/// `std.hot` and driven by the `Gpu.D3d11` layer, so game code only ever sees `needs { Gpu }`.
+@derive(Copy, Eq)
+pub struct D3d11State {
+    pub err: u8 = 0
+    pub device: u64 = 0
+    pub context: u64 = 0
+    pub swapchain: u64 = 0
+    pub rtv: u64 = 0
+    pub hwnd: u64 = 0
+    pub fn_clear: u64 = 0
+    pub fn_draw: u64 = 0
+    pub fn_present: u64 = 0
+    pub clear_color_ptr: u64 = 0
+}
+
+pub fn d3d11_init() -> D3d11State needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
     // Verify C-ABI struct sizes against the Windows SDK headers (guards layout drift).
     // Note: DXGI_SWAP_CHAIN_DESC is 72 bytes on x86-64 (HWND output_window forces 8-byte
     // alignment + tail padding), and D3D11_USAGE_IMMUTABLE == 1 (3 is STAGING).
-    if std.mem.size_of<D3d11BufferDesc>() != 24 { return 90 }
-    if std.mem.size_of<SubresourceData>() != 16 { return 91 }
-    if std.mem.size_of<SwapChainDesc>() != 72 { return 92 }
+    if std.mem.size_of<D3d11BufferDesc>() != 24 { return D3d11State { err: 90 } }
+    if std.mem.size_of<SubresourceData>() != 16 { return D3d11State { err: 91 } }
+    if std.mem.size_of<SwapChainDesc>() != 72 { return D3d11State { err: 92 } }
 
     // --- load d3d11.dll and resolve the flat entry point ---
     let d3d11_dll = Win32.load_library(c"d3d11.dll")
-    if d3d11_dll == 0 { return 1 }
+    if d3d11_dll == 0 { return D3d11State { err: 1 } }
     let fp_create = Win32.get_proc(d3d11_dll, c"D3D11CreateDeviceAndSwapChain")
-    if fp_create == 0 { return 2 }
+    if fp_create == 0 { return D3d11State { err: 2 } }
 
     // --- device + context + swap chain (D3D11CreateDeviceAndSwapChain) ---
     let hwnd = open_window()
-    if hwnd == 0 { return 3 }
+    if hwnd == 0 { return D3d11State { err: 3 } }
     let sc_desc = SwapChainDesc {
         width: 640,
         height: 480,
@@ -170,10 +186,10 @@ fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } 
         0, 0, D3D11_SDK_VERSION, heap(sc_desc),
         mut swapchain, mut device, mut feature_level, mut context,
     )
-    if hr != S_OK { return 4 }
-    if device == 0 { return 5 }
-    if context == 0 { return 6 }
-    if swapchain == 0 { return 7 }
+    if hr != S_OK { return D3d11State { err: 4 } }
+    if device == 0 { return D3d11State { err: 5 } }
+    if context == 0 { return D3d11State { err: 6 } }
+    if swapchain == 0 { return D3d11State { err: 7 } }
 
     // --- vertex buffer (immutable, 3 x float3 position) ---
     let verts: [f32; 9] = [0.0, -0.7, 0.0, 0.7, 0.7, 0.0, -0.7, 0.7, 0.0]
@@ -189,7 +205,7 @@ fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } 
     let init = SubresourceData { p_sys_mem: vert_data, sys_mem_pitch: 0, sys_mem_slice_pitch: 0 }
     let vertex_buffer: u64 = 0
     let fn_cb = vtbl_fn(device, D3D11_DEVICE_CREATE_BUFFER)
-    if D3d11.device_create_buffer(fn_cb, device, heap(vb_desc), heap(init), mut vertex_buffer) != S_OK { return 8 }
+    if D3d11.device_create_buffer(fn_cb, device, heap(vb_desc), heap(init), mut vertex_buffer) != S_OK { return D3d11State { err: 8 } }
 
     // --- shaders (DXBC embedded in vk_shim.c) ---
     let vs_ptr = D3d11Shim.vs_ptr()
@@ -198,10 +214,10 @@ fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } 
     let ps_len = D3d11Shim.ps_len()
     let vertex_shader: u64 = 0
     let fn_vs = vtbl_fn(device, D3D11_DEVICE_CREATE_VERTEX_SHADER)
-    if D3d11.device_create_vertex_shader(fn_vs, device, vs_ptr, vs_len, 0, mut vertex_shader) != S_OK { return 9 }
+    if D3d11.device_create_vertex_shader(fn_vs, device, vs_ptr, vs_len, 0, mut vertex_shader) != S_OK { return D3d11State { err: 9 } }
     let pixel_shader: u64 = 0
     let fn_ps = vtbl_fn(device, D3D11_DEVICE_CREATE_PIXEL_SHADER)
-    if D3d11.device_create_pixel_shader(fn_ps, device, ps_ptr, ps_len, 0, mut pixel_shader) != S_OK { return 10 }
+    if D3d11.device_create_pixel_shader(fn_ps, device, ps_ptr, ps_len, 0, mut pixel_shader) != S_OK { return D3d11State { err: 10 } }
 
     // --- input layout (single POSITION float3) ---
     let pos_elem = InputElementDesc {
@@ -216,17 +232,17 @@ fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } 
     let input_layout_arr = heap_arr([pos_elem])
     let input_layout: u64 = 0
     let fn_il = vtbl_fn(device, D3D11_DEVICE_CREATE_INPUT_LAYOUT)
-    if D3d11.device_create_input_layout(fn_il, device, input_layout_arr, 1, vs_ptr, vs_len, mut input_layout) != S_OK { return 11 }
+    if D3d11.device_create_input_layout(fn_il, device, input_layout_arr, 1, vs_ptr, vs_len, mut input_layout) != S_OK { return D3d11State { err: 11 } }
 
     // --- render target view (back buffer 0; IID_ID3D11Texture2D) ---
     let riid_texture = heap(guid(0x6F15AAF2, 0xD208, 0x4E89, 0x9548B49A, 0x9C4FD335))
     let texture: u64 = 0
     let fn_getbuf = vtbl_fn(swapchain, D3D11_SWAPCHAIN_GET_BUFFER)
-    if D3d11.swapchain_get_buffer(fn_getbuf, swapchain, 0, riid_texture, mut texture) != S_OK { return 12 }
+    if D3d11.swapchain_get_buffer(fn_getbuf, swapchain, 0, riid_texture, mut texture) != S_OK { return D3d11State { err: 12 } }
     let rtv: u64 = 0
     let fn_rtv = vtbl_fn(device, D3D11_DEVICE_CREATE_RENDER_TARGET_VIEW)
     D3d11.device_create_render_target_view(fn_rtv, device, texture, 0, mut rtv)
-    if rtv == 0 { return 13 }
+    if rtv == 0 { return D3d11State { err: 13 } }
 
     // --- bind the immutable pipeline state once ---
     let fn_iasil = vtbl_fn(context, D3D11_CTX_IA_SET_INPUT_LAYOUT)
@@ -251,21 +267,56 @@ fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } 
     D3d11.ctx_ps_set_shader(fn_psset, context, pixel_shader, 0, 0)
     let rtv_arr = heap(rtv)
     D3d11.ctx_om_set_render_targets(fn_om, context, 1, rtv_arr, 0)
-    let clear_color = heap(Float4 { x: 0.05, y: 0.06, z: 0.09, w: 1.0 })
+    let clear_color_ptr = heap(Float4 { x: 0.05, y: 0.06, z: 0.09, w: 1.0 })
 
     Win32.show_window(hwnd, 1)
     Win32.update_window(hwnd)
 
+    D3d11State {
+        err: 0,
+        device: device,
+        context: context,
+        swapchain: swapchain,
+        rtv: rtv,
+        hwnd: hwnd,
+        fn_clear: fn_clear,
+        fn_draw: fn_draw,
+        fn_present: fn_present,
+        clear_color_ptr: clear_color_ptr,
+    }
+}
+
+pub fn d3d11_clear(mut s: D3d11State, color: ClearColor) needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    let cp: std.ffi.MutPtr<Float4> = std.ffi.MutPtr.from_raw(s.clear_color_ptr)
+    cp.write(Float4 { x: color.r, y: color.g, z: color.b, w: color.a })
+    D3d11.ctx_clear_render_target_view(s.fn_clear, s.context, s.rtv, s.clear_color_ptr)
+    D3d11.ctx_draw(s.fn_draw, s.context, 3, 0)
+}
+
+pub fn d3d11_present(mut s: D3d11State) needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    let _ = D3d11.swapchain_present(s.fn_present, s.swapchain, 1, 0)
+    pump_messages()
+}
+
+pub fn d3d11_shutdown(s: D3d11State) needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    let _ = Win32.destroy_window(s.hwnd)
+}
+
+pub layer Gpu.D3d11(move raw: u64): Gpu needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    fn clear(color: ClearColor) { std.hot.with_box_mut<D3d11State, ()>(raw) { s => d3d11_clear(mut s, color) } }
+    fn present() { std.hot.with_box_mut<D3d11State, ()>(raw) { s => d3d11_present(mut s) } }
+}
+
+fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    let s = d3d11_init()
+    if s.err != 0 { return s.err }
     loop (frame: u64 = 0) {
         if frame >= 120 { break }
-        D3d11.ctx_clear_render_target_view(fn_clear, context, rtv, clear_color)
-        D3d11.ctx_draw(fn_draw, context, 3, 0)
-        let _ = D3d11.swapchain_present(fn_present, swapchain, 1, 0)
-        pump_messages()
+        d3d11_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+        d3d11_present(mut s)
         continue(frame + 1)
     }
-
-    Win32.destroy_window(hwnd)
+    d3d11_shutdown(s)
     0
 }
 
