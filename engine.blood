@@ -1,0 +1,28 @@
+/// M6: the unified engine entry. One game program selects a graphics backend; the per-backend
+/// implementations stay behind this dispatcher, so a game can run on Vulkan, D3D12, D3D11 or
+/// OpenGL from identical call sites.
+namespace bgame
+
+/// The available direct-to-driver backends.
+enum Backend { Vulkan, D3d12, D3d11, OpenGl }
+
+/// Run the selected backend's triangle. The game stays backend-agnostic; only this dispatcher
+/// (and the per-backend `*_triangle` functions) know the details.
+pub fn run(backend: Backend) -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl, Vk, VkShim, D3d12, D3d12Shim, D3d11, D3d11Shim } {
+    match backend {
+        .Vulkan => vk_triangle(),
+        .D3d12 => d3d12_triangle(),
+        .D3d11 => d3d11_triangle(),
+        .OpenGl => gl_triangle(),
+    }
+}
+
+/// The game's entry point. Change the backend here (or wire it to a setting) to select a
+/// different direct-to-driver renderer — no other game code changes.
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { Win32, Gdi, Wgl, Gl, Vk, VkShim, D3d12, D3d12Shim, D3d11, D3d11Shim } {
+            run(.Vulkan)
+        }
+    }
+}

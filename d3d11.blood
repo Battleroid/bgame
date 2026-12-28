@@ -273,10 +273,6 @@ fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } 
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn main() -> u8 {
-    provide { std.Unsafe } {
-        provide { Win32, D3d11, D3d11Shim, VkShim } {
-            d3d11_triangle()
-        }
-    }
+pub fn d3d11_main() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    d3d11_triangle()
 }
