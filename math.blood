@@ -91,3 +91,93 @@ test "a rotation and its inverse cancel" {
     assert q.inverse().turn(q.turn(v)).distance(v) < 0.0001
     assert q.times(q.inverse()).turn(v).distance(v) < 0.0001
 }
+
+/// A column-major 4x4 matrix in GPU memory order: `m[0..4]` is column 0, `m[4..8]` column 1, and
+/// so on. Column-major so it can be handed straight to Vulkan/D3D as a uniform buffer.
+@derive(Copy, Eq)
+pub struct Mat4 { pub m: [f32; 16] }
+
+pub fn mat4(m: [f32; 16]) -> Mat4 { Mat4 { m } }
+
+pub fn Mat4.identity() -> Mat4 {
+    Mat4 { m: [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ] }
+}
+
+/// Vulkan-style perspective: right-handed, +Y-down clip, depth in [0, 1].
+pub fn Mat4.perspective(fov_y_rad: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let f = 1.0 / std.f32.tan(fov_y_rad * 0.5)
+    Mat4 { m: [
+        f / aspect, 0.0, 0.0, 0.0,
+        0.0, -f, 0.0, 0.0,
+        0.0, 0.0, far / (near - far), -1.0,
+        0.0, 0.0, far * near / (near - far), 0.0,
+    ] }
+}
+
+/// Right-handed look-at view matrix (Y up, -Z forward).
+pub fn Mat4.look_at(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = center.sub(eye).unit()
+    let s = f.cross(up).unit()
+    let u = s.cross(f)
+    Mat4 { m: [
+        s.x, u.x, -f.x, 0.0,
+        s.y, u.y, -f.y, 0.0,
+        s.z, u.z, -f.z, 0.0,
+        -s.dot(eye), -u.dot(eye), f.dot(eye), 1.0,
+    ] }
+}
+
+/// Column-major matrix product `a * b`.
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let am = a.m
+    let bm = b.m
+    Mat4 { m: [
+        am[0] * bm[0] + am[4] * bm[1] + am[8] * bm[2] + am[12] * bm[3],
+        am[1] * bm[0] + am[5] * bm[1] + am[9] * bm[2] + am[13] * bm[3],
+        am[2] * bm[0] + am[6] * bm[1] + am[10] * bm[2] + am[14] * bm[3],
+        am[3] * bm[0] + am[7] * bm[1] + am[11] * bm[2] + am[15] * bm[3],
+        am[0] * bm[4] + am[4] * bm[5] + am[8] * bm[6] + am[12] * bm[7],
+        am[1] * bm[4] + am[5] * bm[5] + am[9] * bm[6] + am[13] * bm[7],
+        am[2] * bm[4] + am[6] * bm[5] + am[10] * bm[6] + am[14] * bm[7],
+        am[3] * bm[4] + am[7] * bm[5] + am[11] * bm[6] + am[15] * bm[7],
+        am[0] * bm[8] + am[4] * bm[9] + am[8] * bm[10] + am[12] * bm[11],
+        am[1] * bm[8] + am[5] * bm[9] + am[9] * bm[10] + am[13] * bm[11],
+        am[2] * bm[8] + am[6] * bm[9] + am[10] * bm[10] + am[14] * bm[11],
+        am[3] * bm[8] + am[7] * bm[9] + am[11] * bm[10] + am[15] * bm[11],
+        am[0] * bm[12] + am[4] * bm[13] + am[8] * bm[14] + am[12] * bm[15],
+        am[1] * bm[12] + am[5] * bm[13] + am[9] * bm[14] + am[13] * bm[15],
+        am[2] * bm[12] + am[6] * bm[13] + am[10] * bm[14] + am[14] * bm[15],
+        am[3] * bm[12] + am[7] * bm[13] + am[11] * bm[14] + am[15] * bm[15],
+    ] }
+}
+
+/// Transform a point (divides by w).
+pub fn Mat4.transform_point(m: Mat4, v: Vec3) -> Vec3 {
+    let mm = m.m
+    let w = mm[3] * v.x + mm[7] * v.y + mm[11] * v.z + mm[15]
+    let inv = if w == 0.0 { 1.0 } else { 1.0 / w }
+    vec3(
+        (mm[0] * v.x + mm[4] * v.y + mm[8] * v.z + mm[12]) * inv,
+        (mm[1] * v.x + mm[5] * v.y + mm[9] * v.z + mm[13]) * inv,
+        (mm[2] * v.x + mm[6] * v.y + mm[10] * v.z + mm[14]) * inv,
+    )
+}
+
+test "look_at centers the camera on the target" {
+    let view = Mat4.look_at(vec3(0.0, 0.0, 3.0), vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0))
+    let p = view.transform_point(vec3(0.0, 0.0, 0.0))
+    assert p.distance(vec3(0.0, 0.0, -3.0)) < 0.0001
+}
+
+test "perspective maps near plane to z=0 and far plane to z=1" {
+    let p = Mat4.perspective(PI / 2.0, 1.0, 0.5, 50.0)
+    let n = p.transform_point(vec3(0.0, 0.0, -0.5))
+    assert std.f32.abs(n.z) < 0.0001
+    let f = p.transform_point(vec3(0.0, 0.0, -50.0))
+    assert std.f32.abs(f.z - 1.0) < 0.0001
+}
