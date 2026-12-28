@@ -475,6 +475,39 @@ struct SemaphoreCreateInfo { s_type: i32, p_next: u64, flags: u32 }
 @repr(C) @derive(Copy)
 struct FenceCreateInfo { s_type: i32, p_next: u64, flags: u32 }
 
+/// All the Vulkan handles + per-frame dispatch pointers that survive between frames. Boxed with
+/// `std.hot` and driven by the `Gpu.Vulkan` layer, so game code only ever sees `needs { Gpu }`.
+@derive(Copy, Eq)
+pub struct VkState {
+    pub err: u8 = 0
+    pub instance: u64 = 0
+    pub device: u64 = 0
+    pub queue: u64 = 0
+    pub swapchain: u64 = 0
+    pub render_pass: u64 = 0
+    pub pipeline: u64 = 0
+    pub cmd: u64 = 0
+    pub image_available: u64 = 0
+    pub render_finished: u64 = 0
+    pub fb_buf: u64 = 0
+    pub img_count: u32 = 0
+    pub extent_w: u32 = 0
+    pub extent_h: u32 = 0
+    pub hwnd: u64 = 0
+    pub image_index: u32 = 0
+    pub fp_acquire: u64 = 0
+    pub fp_submit: u64 = 0
+    pub fp_present: u64 = 0
+    pub fp_reset: u64 = 0
+    pub fp_begin_cb: u64 = 0
+    pub fp_end_cb: u64 = 0
+    pub fp_cmd_begin_rp: u64 = 0
+    pub fp_cmd_bind: u64 = 0
+    pub fp_cmd_draw: u64 = 0
+    pub fp_cmd_end_rp: u64 = 0
+    pub fp_wait: u64 = 0
+}
+
 // ---------------------------------------------------------------------------
 // Vulkan entry points (all via @indirect — resolved at runtime)
 // ---------------------------------------------------------------------------
@@ -619,10 +652,10 @@ fn pick_queue_family(gipa: u64, instance: u64, pd: u64) -> u32 needs { std.Unsaf
     result
 }
 
-pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
+pub fn vk_init() -> VkState needs { std.Unsafe, Win32, Vk, VkShim } {
         // --- load + instance ---
         let gipa = load_vk()
-        if gipa == 0 { return 1 }
+        if gipa == 0 { return VkState { err: 1 } }
 
         // Instance with VK_KHR_win32_surface + VK_KHR_surface enabled.
         let ext_name = c"VK_KHR_win32_surface".as_ptr()
@@ -639,13 +672,13 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         }
         let fp_create = Vk.get_instance_proc(gipa, 0, c"vkCreateInstance")
         let instance: u64 = 0
-        if Vk.create_instance(fp_create, inst_info, 0, mut instance) != VK_SUCCESS { return 2 }
+        if Vk.create_instance(fp_create, inst_info, 0, mut instance) != VK_SUCCESS { return VkState { err: 2 } }
 
         // --- physical device ---
         let fp_enum = Vk.get_instance_proc(gipa, instance, c"vkEnumeratePhysicalDevices")
         let pd_count: u32 = 0
         Vk.enumerate_physical_devices(fp_enum, instance, mut pd_count, 0)
-        if pd_count == 0 { return 3 }
+        if pd_count == 0 { return VkState { err: 3 } }
         let pd_buf = VkShim.alloc(pd_count.to_u64() * 8)
         Vk.enumerate_physical_devices(fp_enum, instance, mut pd_count, pd_buf)
         let pd: u64 = std.ffi.MutPtr<u64>.from_raw(pd_buf).read()
@@ -653,7 +686,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         // --- surface ---
         let fp_surface = Vk.get_instance_proc(gipa, instance, c"vkCreateWin32SurfaceKHR")
         let hwnd = open_window()
-        if hwnd == 0 { return 4 }
+        if hwnd == 0 { return VkState { err: 4 } }
         let surf_info = Win32SurfaceCreateInfoKHR {
             s_type: ST_WIN32_SURFACE_CREATE_INFO_KHR,
             p_next: 0,
@@ -662,11 +695,11 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
             hwnd: hwnd,
         }
         let surface: u64 = 0
-        if Vk.create_win32_surface(fp_surface, instance, surf_info, 0, mut surface) != VK_SUCCESS { return 5 }
+        if Vk.create_win32_surface(fp_surface, instance, surf_info, 0, mut surface) != VK_SUCCESS { return VkState { err: 5 } }
 
         // --- queue family ---
         let qf = pick_queue_family(gipa, instance, pd)
-        if qf == 0xFFFFFFFF { return 6 }
+        if qf == 0xFFFFFFFF { return VkState { err: 6 } }
 
         // --- device + queue ---
         let priority_val: f32 = 1.0
@@ -696,7 +729,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         }
         let fp_dev = Vk.get_instance_proc(gipa, instance, c"vkCreateDevice")
         let device: u64 = 0
-        if Vk.create_device(fp_dev, pd, dev_info, 0, mut device) != VK_SUCCESS { return 7 }
+        if Vk.create_device(fp_dev, pd, dev_info, 0, mut device) != VK_SUCCESS { return VkState { err: 7 } }
         let fp_getq = Vk.get_instance_proc(gipa, instance, c"vkGetDeviceQueue")
         let queue: u64 = 0
         Vk.get_device_queue(fp_getq, device, qf, 0, mut queue)
@@ -715,7 +748,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
             supported_composite_alpha: 0,
             supported_usage_flags: 0,
         }
-        if Vk.get_surface_caps(fp_caps, pd, surface, mut caps) != VK_SUCCESS { return 8 }
+        if Vk.get_surface_caps(fp_caps, pd, surface, mut caps) != VK_SUCCESS { return VkState { err: 8 } }
         let extent = caps.current_extent
         let image_count: u32 = if caps.min_image_count < 2 { 2 } else { caps.min_image_count }
 
@@ -755,7 +788,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         }
         let fp_sc = Vk.get_instance_proc(gipa, instance, c"vkCreateSwapchainKHR")
         let swapchain: u64 = 0
-        if Vk.create_swapchain(fp_sc, device, sc_info, 0, mut swapchain) != VK_SUCCESS { return 9 }
+        if Vk.create_swapchain(fp_sc, device, sc_info, 0, mut swapchain) != VK_SUCCESS { return VkState { err: 9 } }
 
         // --- swapchain images + views + framebuffers ---
         let fp_getimg = Vk.get_instance_proc(gipa, instance, c"vkGetSwapchainImagesKHR")
@@ -814,7 +847,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         }
         let fp_rp = Vk.get_instance_proc(gipa, instance, c"vkCreateRenderPass")
         let render_pass: u64 = 0
-        if Vk.create_render_pass(fp_rp, device, rp_info, 0, mut render_pass) != VK_SUCCESS { return 10 }
+        if Vk.create_render_pass(fp_rp, device, rp_info, 0, mut render_pass) != VK_SUCCESS { return VkState { err: 10 } }
 
         // --- shader modules ---
         let fp_sm = Vk.get_instance_proc(gipa, instance, c"vkCreateShaderModule")
@@ -826,7 +859,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
             p_code: VkShim.vert_spv_ptr(),
         }
         let vert_module: u64 = 0
-        if Vk.create_shader_module(fp_sm, device, vert_mod_info, 0, mut vert_module) != VK_SUCCESS { return 11 }
+        if Vk.create_shader_module(fp_sm, device, vert_mod_info, 0, mut vert_module) != VK_SUCCESS { return VkState { err: 11 } }
         let frag_mod_info = ShaderModuleCreateInfo {
             s_type: ST_SHADER_MODULE_CREATE_INFO,
             p_next: 0,
@@ -835,7 +868,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
             p_code: VkShim.frag_spv_ptr(),
         }
         let frag_module: u64 = 0
-        if Vk.create_shader_module(fp_sm, device, frag_mod_info, 0, mut frag_module) != VK_SUCCESS { return 12 }
+        if Vk.create_shader_module(fp_sm, device, frag_mod_info, 0, mut frag_module) != VK_SUCCESS { return VkState { err: 12 } }
 
         // --- pipeline ---
         let main_name = c"main".as_ptr()
@@ -960,7 +993,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         }
         let fp_pl = Vk.get_instance_proc(gipa, instance, c"vkCreatePipelineLayout")
         let pipeline_layout: u64 = 0
-        if Vk.create_pipeline_layout(fp_pl, device, layout_info, 0, mut pipeline_layout) != VK_SUCCESS { return 13 }
+        if Vk.create_pipeline_layout(fp_pl, device, layout_info, 0, mut pipeline_layout) != VK_SUCCESS { return VkState { err: 13 } }
 
         let vert_input_ptr = heap(vertex_input)
         let input_asm_ptr = heap(input_assembly)
@@ -992,7 +1025,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         let gpipe_arr = heap(gpipe)
         let fp_gpipe = Vk.get_instance_proc(gipa, instance, c"vkCreateGraphicsPipelines")
         let pipeline: u64 = 0
-        if Vk.create_graphics_pipelines(fp_gpipe, device, 0, 1, gpipe_arr, 0, mut pipeline) != VK_SUCCESS { return 14 }
+        if Vk.create_graphics_pipelines(fp_gpipe, device, 0, 1, gpipe_arr, 0, mut pipeline) != VK_SUCCESS { return VkState { err: 14 } }
 
         // --- image views + framebuffers (one per swapchain image) ---
         let fp_iv = Vk.get_instance_proc(gipa, instance, c"vkCreateImageView")
@@ -1046,7 +1079,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
             queue_family_index: qf,
         }
         let command_pool: u64 = 0
-        if Vk.create_command_pool(fp_cp, device, cp_info, 0, mut command_pool) != VK_SUCCESS { return 15 }
+        if Vk.create_command_pool(fp_cp, device, cp_info, 0, mut command_pool) != VK_SUCCESS { return VkState { err: 15 } }
         let fp_alloc_cb = Vk.get_instance_proc(gipa, instance, c"vkAllocateCommandBuffers")
         let cb_info = CommandBufferAllocateInfo {
             s_type: ST_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -1056,7 +1089,7 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
             command_buffer_count: 1,
         }
         let cmd: u64 = 0
-        if Vk.allocate_command_buffers(fp_alloc_cb, device, cb_info, mut cmd) != VK_SUCCESS { return 16 }
+        if Vk.allocate_command_buffers(fp_alloc_cb, device, cb_info, mut cmd) != VK_SUCCESS { return VkState { err: 16 } }
 
         // --- sync objects ---
         let fp_sem = Vk.get_instance_proc(gipa, instance, c"vkCreateSemaphore")
@@ -1065,12 +1098,8 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         Vk.create_semaphore(fp_sem, device, sem_info, 0, mut image_available)
         let render_finished: u64 = 0
         Vk.create_semaphore(fp_sem, device, sem_info, 0, mut render_finished)
-        let fp_fence = Vk.get_instance_proc(gipa, instance, c"vkCreateFence")
-        let fence_info = FenceCreateInfo { s_type: ST_FENCE_CREATE_INFO, p_next: 0, flags: VK_FENCE_CREATE_SIGNALED_BIT }
-        let in_flight: u64 = 0
-        Vk.create_fence(fp_fence, device, fence_info, 0, mut in_flight)
 
-        // --- render loop: re-record the command buffer against the acquired image's framebuffer ---
+        // --- per-frame fn pointers ---
         let fp_acquire = Vk.get_instance_proc(gipa, instance, c"vkAcquireNextImageKHR")
         let fp_submit = Vk.get_instance_proc(gipa, instance, c"vkQueueSubmit")
         let fp_present = Vk.get_instance_proc(gipa, instance, c"vkQueuePresentKHR")
@@ -1081,79 +1110,134 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         let fp_cmd_bind = Vk.get_instance_proc(gipa, instance, c"vkCmdBindPipeline")
         let fp_cmd_draw = Vk.get_instance_proc(gipa, instance, c"vkCmdDraw")
         let fp_cmd_end_rp = Vk.get_instance_proc(gipa, instance, c"vkCmdEndRenderPass")
+        let fp_wait = Vk.get_instance_proc(gipa, instance, c"vkDeviceWaitIdle")
+
+        Win32.show_window(hwnd, 1)
+        Win32.update_window(hwnd)
+
+        VkState {
+            err: 0,
+            instance: instance,
+            device: device,
+            queue: queue,
+            swapchain: swapchain,
+            render_pass: render_pass,
+            pipeline: pipeline,
+            cmd: cmd,
+            image_available: image_available,
+            render_finished: render_finished,
+            fb_buf: fb_buf,
+            img_count: img_count,
+            extent_w: extent.width,
+            extent_h: extent.height,
+            hwnd: hwnd,
+            image_index: 0,
+            fp_acquire: fp_acquire,
+            fp_submit: fp_submit,
+            fp_present: fp_present,
+            fp_reset: fp_reset,
+            fp_begin_cb: fp_begin_cb,
+            fp_end_cb: fp_end_cb,
+            fp_cmd_begin_rp: fp_cmd_begin_rp,
+            fp_cmd_bind: fp_cmd_bind,
+            fp_cmd_draw: fp_cmd_draw,
+            fp_cmd_end_rp: fp_cmd_end_rp,
+            fp_wait: fp_wait,
+        }
+}
+
+pub fn vk_clear(mut s: VkState, color: ClearColor) needs { std.Unsafe, Win32, Vk, VkShim } {
+        let image_index: u32 = 0
+        let acq = Vk.acquire_next_image(s.fp_acquire, s.device, s.swapchain, VK_WHOLE_SIZE, s.image_available, 0, mut image_index)
+        if acq != VK_SUCCESS { return }
+        s.image_index = image_index
+
+        let fb: u64 = std.ffi.MutPtr<u64>.from_raw(s.fb_buf).read_at(image_index.to_u64())
+
+        Vk.reset_command_buffer(s.fp_reset, s.cmd, 0)
+
         let begin_info = CommandBufferBeginInfo {
             s_type: ST_COMMAND_BUFFER_BEGIN_INFO,
             p_next: 0,
             flags: VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
             p_inheritance_info: 0,
         }
-        let clear = heap(ClearValue { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
-        let stage_mask = heap(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
-        let cmd_arr = heap(cmd)
-        let sig_sem_arr = heap(render_finished)
-        let wait_sem_arr = heap(image_available)
-        let sc_arr = heap(swapchain)
+        Vk.begin_command_buffer(s.fp_begin_cb, s.cmd, begin_info)
 
-        Win32.show_window(hwnd, 1)
-        Win32.update_window(hwnd)
+        let clear = heap(ClearValue { r: color.r, g: color.g, b: color.b, a: color.a })
 
-        loop (frame: u64 = 0) {
-            if frame >= 120 { break }
-            let image_index: u32 = 0
-            let acq = Vk.acquire_next_image(fp_acquire, device, swapchain, VK_WHOLE_SIZE, image_available, 0, mut image_index)
-            if acq != VK_SUCCESS { continue(frame + 1) }
-
-            let fb: u64 = std.ffi.MutPtr<u64>.from_raw(fb_buf).read_at(image_index.to_u64())
-            Vk.reset_command_buffer(fp_reset, cmd, 0)
-            Vk.begin_command_buffer(fp_begin_cb, cmd, begin_info)
-            let rp_begin = RenderPassBeginInfo {
-                s_type: ST_RENDER_PASS_BEGIN_INFO,
-                p_next: 0,
-                render_pass: render_pass,
-                framebuffer: fb,
-                render_area: Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: extent },
-                clear_value_count: 1,
-                p_clear_values: clear,
-            }
-            Vk.cmd_begin_render_pass(fp_cmd_begin_rp, cmd, rp_begin, VK_SUBPASS_CONTENTS_INLINE)
-            Vk.cmd_bind_pipeline(fp_cmd_bind, cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline)
-            Vk.cmd_draw(fp_cmd_draw, cmd, 3, 1, 0, 0)
-            Vk.cmd_end_render_pass(fp_cmd_end_rp, cmd)
-            Vk.end_command_buffer(fp_end_cb, cmd)
-
-            let submit = SubmitInfo {
-                s_type: ST_SUBMIT_INFO,
-                p_next: 0,
-                wait_semaphore_count: 1,
-                p_wait_semaphores: wait_sem_arr,
-                p_wait_dst_stage_mask: stage_mask,
-                command_buffer_count: 1,
-                p_command_buffers: cmd_arr,
-                signal_semaphore_count: 1,
-                p_signal_semaphores: sig_sem_arr,
-            }
-            let submit_arr = heap(submit)
-            Vk.queue_submit(fp_submit, queue, 1, submit_arr, 0)
-
-            let image_index_arr = heap(image_index)
-            let present = PresentInfoKHR {
-                s_type: ST_PRESENT_INFO_KHR,
-                p_next: 0,
-                wait_semaphore_count: 1,
-                p_wait_semaphores: sig_sem_arr,
-                swapchain_count: 1,
-                p_swapchains: sc_arr,
-                p_image_indices: image_index_arr,
-                p_results: 0,
-            }
-            Vk.queue_present(fp_present, queue, present)
-
-            pump_messages()
-            continue(frame + 1)
+        let rp_begin = RenderPassBeginInfo {
+            s_type: ST_RENDER_PASS_BEGIN_INFO,
+            p_next: 0,
+            render_pass: s.render_pass,
+            framebuffer: fb,
+            render_area: Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: Extent2D { width: s.extent_w, height: s.extent_h } },
+            clear_value_count: 1,
+            p_clear_values: clear,
         }
 
-        let fp_wait = Vk.get_instance_proc(gipa, instance, c"vkDeviceWaitIdle")
-        Vk.device_wait_idle(fp_wait, device)
-        Win32.destroy_window(hwnd)
+        Vk.cmd_begin_render_pass(s.fp_cmd_begin_rp, s.cmd, rp_begin, VK_SUBPASS_CONTENTS_INLINE)
+        Vk.cmd_bind_pipeline(s.fp_cmd_bind, s.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s.pipeline)
+        Vk.cmd_draw(s.fp_cmd_draw, s.cmd, 3, 1, 0, 0)
+        Vk.cmd_end_render_pass(s.fp_cmd_end_rp, s.cmd)
+        Vk.end_command_buffer(s.fp_end_cb, s.cmd)
+
+        let wait_sem_arr = heap(s.image_available)
+        let stage_mask = heap(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)
+        let cmd_arr = heap(s.cmd)
+        let sig_sem_arr = heap(s.render_finished)
+        let submit = SubmitInfo {
+            s_type: ST_SUBMIT_INFO,
+            p_next: 0,
+            wait_semaphore_count: 1,
+            p_wait_semaphores: wait_sem_arr,
+            p_wait_dst_stage_mask: stage_mask,
+            command_buffer_count: 1,
+            p_command_buffers: cmd_arr,
+            signal_semaphore_count: 1,
+            p_signal_semaphores: sig_sem_arr,
+        }
+        let submit_arr = heap(submit)
+        let _ = Vk.queue_submit(s.fp_submit, s.queue, 1, submit_arr, 0)
+}
+
+pub fn vk_present(mut s: VkState) needs { std.Unsafe, Win32, Vk, VkShim } {
+        let image_index_arr = heap(s.image_index)
+        let sig_sem_arr = heap(s.render_finished)
+        let sc_arr = heap(s.swapchain)
+        let present = PresentInfoKHR {
+            s_type: ST_PRESENT_INFO_KHR,
+            p_next: 0,
+            wait_semaphore_count: 1,
+            p_wait_semaphores: sig_sem_arr,
+            swapchain_count: 1,
+            p_swapchains: sc_arr,
+            p_image_indices: image_index_arr,
+            p_results: 0,
+        }
+        Vk.queue_present(s.fp_present, s.queue, present)
+        pump_messages()
+}
+
+pub fn vk_shutdown(s: VkState) needs { std.Unsafe, Win32, Vk, VkShim } {
+        let _ = Vk.device_wait_idle(s.fp_wait, s.device)
+        let _ = Win32.destroy_window(s.hwnd)
+}
+
+pub layer Gpu.Vulkan(move raw: u64): Gpu needs { std.Unsafe, Win32, Vk, VkShim } {
+        fn clear(color: ClearColor) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_clear(mut s, color) } }
+        fn present() { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_present(mut s) } }
+}
+
+pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
+        let s = vk_init()
+        if s.err != 0 { return s.err }
+        loop (frame: u64 = 0) {
+            if frame >= 120 { break }
+            vk_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+            vk_present(mut s)
+            continue(frame + 1)
+        }
+        vk_shutdown(s)
         0
 }
