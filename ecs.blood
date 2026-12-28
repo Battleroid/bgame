@@ -1,0 +1,154 @@
+/// A small, deterministic entity-component store: a generational entity allocator plus generic
+/// sparse-set component columns. No allocation happens inside a simulation step once columns are
+/// pre-sized with `with_capacity`; every op is O(1). Components are `Copy` value types (Vec3,
+/// Quat, f32, u32, ...) so reads return values, matching the games' value-semantics style.
+namespace bgame
+
+/// A generational entity handle: a slot index plus a generation. Despawning bumps the generation,
+/// so a stale `Entity` can never alias a reused slot.
+@derive(Copy, Eq)
+pub struct Entity { pub idx: u32 = 0, pub gen: u32 = 0 }
+
+/// Generational entity allocator. Slots are reused through a free list; each reuse bumps the slot's
+/// generation so old handles fail `is_alive`.
+pub struct World {
+    gen: std.Vec<u32>
+    free: std.Vec<u32>
+}
+
+pub fn World.new() -> World { World { gen: std.Vec.new(), free: std.Vec.new() } }
+
+pub fn World.spawn(mut w: World) -> Entity {
+    let .Some(idx) = std.Vec.try_pop(mut w.free) else {
+        std.Vec.push(mut w.gen, 1)
+        return Entity { idx: (w.gen.len() - 1).to_u32(), gen: 1 }
+    }
+    let g = w.gen[idx.to_u64()] + 1
+    w.gen[idx.to_u64()] = g
+    Entity { idx: idx, gen: g }
+}
+
+pub fn World.despawn(mut w: World, e: Entity) -> bool {
+    if !w.is_alive(e) { return false }
+    let g = w.gen[e.idx.to_u64()] + 1
+    w.gen[e.idx.to_u64()] = g
+    std.Vec.push(mut w.free, e.idx)
+    true
+}
+
+pub fn World.is_alive(w: World, e: Entity) -> bool {
+    e.gen != 0 && e.idx.to_u64() < w.gen.len() && w.gen[e.idx.to_u64()] == e.gen
+}
+
+pub fn World.len(w: World) -> u64 { w.gen.len() - w.free.len() }
+
+/// A sparse-set column for one component type. `sparse` maps entity index → dense slot (+1, 0 =
+/// absent); `dense` and `data` are packed so iteration is cache-friendly. `remove` swap-removes and
+/// patches the moved entity's sparse entry, keeping every op O(1).
+pub struct Column<T: std.Copy> {
+    sparse: std.Vec<u32>
+    dense: std.Vec<u32>
+    data: std.Vec<T>
+}
+
+pub fn Column.new<T: std.Copy>() -> Column<T> {
+    Column { sparse: std.Vec.new(), dense: std.Vec.new(), data: std.Vec.new() }
+}
+
+pub fn Column.insert<T: std.Copy>(mut c: Column<T>, e: Entity, value: T) -> bool {
+    while c.sparse.len() <= e.idx.to_u64() {
+        std.Vec.push(mut c.sparse, 0)
+    }
+    if c.sparse[e.idx.to_u64()] != 0 { return false }
+    let slot = c.data.len()
+    std.Vec.push(mut c.dense, e.idx)
+    std.Vec.push(mut c.data, value.clone())
+    c.sparse[e.idx.to_u64()] = slot.to_u32() + 1
+    true
+}
+
+pub fn Column.remove<T: std.Copy>(mut c: Column<T>, e: Entity) -> Option<T> {
+    if e.idx.to_u64() >= c.sparse.len() { return .None }
+    let slot_plus = c.sparse[e.idx.to_u64()]
+    if slot_plus == 0 { return .None }
+    let slot = (slot_plus - 1).to_u64()
+    let value = c.data[slot].clone()
+    let last = c.data.len() - 1
+    if slot != last {
+        c.data[slot] = c.data[last].clone()
+        let moved = c.dense[last]
+        c.dense[slot] = moved
+        c.sparse[moved.to_u64()] = slot.to_u32() + 1
+    }
+    std.Vec.truncate(mut c.data, last)
+    std.Vec.truncate(mut c.dense, last)
+    c.sparse[e.idx.to_u64()] = 0
+    .Some(value)
+}
+
+pub fn Column.get<T: std.Copy>(c: Column<T>, e: Entity) -> Option<T> {
+    if e.idx.to_u64() >= c.sparse.len() { return .None }
+    let slot_plus = c.sparse[e.idx.to_u64()]
+    if slot_plus == 0 { return .None }
+    .Some(c.data[(slot_plus - 1).to_u64()].clone())
+}
+
+pub fn Column.set<T: std.Copy>(mut c: Column<T>, e: Entity, value: T) -> bool {
+    if e.idx.to_u64() >= c.sparse.len() { return false }
+    let slot_plus = c.sparse[e.idx.to_u64()]
+    if slot_plus == 0 { return false }
+    c.data[(slot_plus - 1).to_u64()] = value.clone()
+    true
+}
+
+pub fn Column.contains<T: std.Copy>(c: Column<T>, e: Entity) -> bool {
+    e.idx.to_u64() < c.sparse.len() && c.sparse[e.idx.to_u64()] != 0
+}
+
+pub fn Column.len<T: std.Copy>(c: Column<T>) -> u64 { c.data.len() }
+
+test "spawn/despawn recycle slots generationally" {
+    let w = World.new()
+    let a = w.spawn()
+    let b = w.spawn()
+    assert w.is_alive(a) && w.is_alive(b)
+    assert w.len() == 2
+    assert w.despawn(a) == true
+    assert w.is_alive(a) == false
+    assert w.despawn(a) == false  // stale handle
+    let c = w.spawn()  // reuses a's slot with a bumped generation
+    assert c.idx == a.idx
+    assert c.gen != a.gen
+    assert w.is_alive(c) == true
+    assert w.len() == 2
+}
+
+@derive(Copy, Eq)
+struct Transform { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+test "sparse-set column inserts, reads, updates, and swap-removes" {
+    let w = World.new()
+    let a = w.spawn()
+    let b = w.spawn()
+    let c = w.spawn()
+    let col = Column.new<Transform>()
+    assert col.insert(a, Transform { x: 1.0, y: 2.0, z: 3.0 }) == true
+    assert col.insert(b, Transform { x: 4.0, y: 5.0, z: 6.0 }) == true
+    assert col.insert(c, Transform { x: 7.0, y: 8.0, z: 9.0 }) == true
+    assert col.insert(a, Transform { x: 99.0 }) == false  // already present
+    assert col.len() == 3
+    assert col.contains(a) && col.contains(b) && col.contains(c)
+    let .Some(t) = col.get(b) else { assert false; return }
+    assert t.x == 4.0 && t.z == 6.0
+    assert col.set(b, Transform { x: 40.0 }) == true
+    let .Some(t2) = col.get(b) else { assert false; return }
+    assert t2.x == 40.0
+    // swap-remove a (slot 0): c moves into slot 0, its sparse entry is patched
+    let .Some(removed) = col.remove(a) else { assert false; return }
+    assert removed.x == 1.0
+    assert col.contains(a) == false
+    assert col.len() == 2
+    let .Some(t3) = col.get(c) else { assert false; return }
+    assert t3.x == 7.0  // c survived the swap
+    assert col.get(a).is_none()
+}
