@@ -11,3 +11,26 @@ pub fn Tick.next(t: Tick) -> Tick { Tick { n: t.n + 1 } }
 
 /// How many whole 1/60 s steps fit in `elapsed` seconds.
 pub fn steps_in(elapsed: f32) -> u64 { (elapsed / DT).to_u64() }
+
+/// Accumulates wall-clock time and turns it into a whole number of fixed steps, capping the
+/// catch-up so a hitch plays in slow motion instead of spiraling into a backlog.
+@derive(Copy, Eq)
+pub struct Stepper { pub acc: f32 = 0.0, pub max_steps: u32 = 4 }
+
+pub fn Stepper.new(max_steps: u32) -> Stepper { Stepper { acc: 0.0, max_steps: max_steps } }
+
+/// Feed `elapsed` seconds; returns how many 1/60 s steps to run now. The leftover stays in `acc`.
+pub fn Stepper.step(mut s: Stepper, elapsed: f32) -> u32 {
+    s.acc += elapsed
+    let want: u32 = (s.acc / DT).to_u32()
+    let run = if want > s.max_steps { s.max_steps } else { want }
+    s.acc -= run.to_f32() * DT
+    run
+}
+
+test "stepper turns wall time into fixed steps and caps catch-up" {
+    let s = Stepper.new(4)
+    assert s.step(DT) == 1
+    assert s.step(DT * 2.0) == 2
+    assert s.step(DT * 100.0) == 4
+}
