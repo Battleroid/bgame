@@ -5,8 +5,12 @@
 *.obj
 *.pdb
 
-# Intermediate SPIR-V (regenerated from shaders/*.hlsl by tools/build-shaders.ps1)
+# Intermediate shader bytecode (regenerated from shaders/*.hlsl by tools/build-shaders.ps1)
 shaders/*.spv
+shaders/*.dxil
+
+# Debug trace from the D3D12 backend's checkpoint helpers
+bgame_trace.txt
 
 # Blood store (if it ever materializes in-tree)
 .blood/
