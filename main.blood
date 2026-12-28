@@ -79,6 +79,7 @@ const PFD_TYPE_RGBA: u8 = 0
 extern service Win32 {
     fn get_module_handle(name: Option<std.ffi.CStr>) -> u64 = "GetModuleHandleA"
     fn get_proc(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn load_library(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
     fn register_class(cls: WndClassA) -> u16 = "RegisterClassA"
     fn create_window_ex(
         ex_style: u32, class: std.ffi.CStr, title: std.ffi.CStr, style: u32,

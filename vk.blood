@@ -1,0 +1,65 @@
+/// M3a: Vulkan loader via runtime `LoadLibrary` + `vkGetInstanceProcAddr` dispatch tables — the
+/// volk-style pattern, no Vulkan SDK import library and no wgpu-native/Dawn layer.
+namespace bgame
+
+/// VkInstanceCreateInfo, with every pointer field NULL (a minimal instance needs no app info,
+/// layers or extensions). `@repr(C)` gives the 40-byte x86-64 layout.
+@repr(C)
+struct InstanceCreateInfo {
+    s_type: i32
+    p_next: u64
+    flags: u32
+    p_app_info: u64
+    enabled_layer_count: u32
+    pp_enabled_layer_names: u64
+    enabled_extension_count: u32
+    pp_enabled_extension_names: u64
+}
+
+const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: i32 = 1
+const VK_SUCCESS: i32 = 0
+
+/// Vulkan entry points, all reached through `@indirect` (raw function pointers resolved at runtime).
+extern service Vk {
+    @indirect fn get_instance_proc(fp: u64, instance: u64, name: std.ffi.CStr) -> u64
+    @indirect fn create_instance(fp: u64, info: InstanceCreateInfo, alloc: u64, mut out: u64) -> i32
+    @indirect fn enumerate_physical_devices(fp: u64, instance: u64, mut count: u32, devices: u64) -> i32
+}
+
+/// How many physical devices (GPUs) Vulkan sees. Loads `vulkan-1.dll` at runtime, resolves
+/// `vkGetInstanceProcAddr`, then chains `vkCreateInstance` -> `vkEnumeratePhysicalDevices`.
+fn physical_device_count() -> u32 needs { std.Unsafe, Win32, Vk } {
+    let vulkan = Win32.load_library(c"vulkan-1.dll")
+    if vulkan == 0 { return 0 }
+    let gipa = Win32.get_proc(vulkan, c"vkGetInstanceProcAddr")
+    if gipa == 0 { return 0 }
+    let fp_create = Vk.get_instance_proc(gipa, 0, c"vkCreateInstance")
+    if fp_create == 0 { return 0 }
+    let info = InstanceCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        p_next: 0,
+        flags: 0,
+        p_app_info: 0,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: 0,
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: 0,
+    }
+    let instance: u64 = 0
+    let rc = Vk.create_instance(fp_create, info, 0, mut instance)
+    if rc != VK_SUCCESS { return 0 }
+    let fp_enum = Vk.get_instance_proc(gipa, instance, c"vkEnumeratePhysicalDevices")
+    if fp_enum == 0 { return 0 }
+    let count: u32 = 0
+    let rc2 = Vk.enumerate_physical_devices(fp_enum, instance, mut count, 0)
+    if rc2 != VK_SUCCESS { return 0 }
+    count
+}
+
+test "vulkan loader creates an instance and counts GPUs" {
+    provide { std.Unsafe } {
+        provide { Win32, Vk } {
+            assert physical_device_count() >= 1
+        }
+    }
+}
