@@ -5,6 +5,9 @@
 *.obj
 *.pdb
 
+# Intermediate SPIR-V (regenerated from shaders/*.hlsl by tools/build-shaders.ps1)
+shaders/*.spv
+
 # Blood store (if it ever materializes in-tree)
 .blood/
 

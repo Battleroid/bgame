@@ -2,6 +2,9 @@
 /// which is the exact shape of the Vulkan loader table, wglGetProcAddress and COM vtable slots.
 namespace bgame
 
+@repr(C) @derive(Copy)
+struct Point2 { x: f32, y: f32 }
+
 test "call a runtime function pointer through @indirect" {
     provide { std.Unsafe } {
         provide { Win32 } {
@@ -12,6 +15,21 @@ test "call a runtime function pointer through @indirect" {
             let t1 = Win32.call_tick(fp)
             assert t1 >= t0
             assert t0 > 0
+        }
+    }
+}
+
+test "malloc + MutPtr roundtrip writes and reads a @repr(C) struct" {
+    provide { std.Unsafe } {
+        provide { VkShim } {
+            let p = VkShim.alloc(std.mem.size_of<Point2>())
+            assert p != 0
+            let mp: std.ffi.MutPtr<Point2> = std.ffi.MutPtr.from_raw(p)
+            mp.write(Point2 { x: 1.5, y: -2.5 })
+            let back: Point2 = mp.read()
+            assert back.x == 1.5
+            assert back.y == -2.5
+            VkShim.free(p)
         }
     }
 }

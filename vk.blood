@@ -26,6 +26,17 @@ extern service Vk {
     @indirect fn enumerate_physical_devices(fp: u64, instance: u64, mut count: u32, devices: u64) -> i32
 }
 
+/// The self-authored C shim (`vk_shim.c`): offline-compiled SPIR-V getters and a general scratch
+/// allocator so Blood can build Vulkan structs that hold nested pointers.
+extern service VkShim {
+    fn alloc(size: u64) -> u64 = "bgame_alloc"
+    fn free(ptr: u64) = "bgame_free"
+    fn vert_spv_ptr() -> u64 = "bgame_vk_vert_spv"
+    fn vert_spv_len() -> u64 = "bgame_vk_vert_spv_len"
+    fn frag_spv_ptr() -> u64 = "bgame_vk_frag_spv"
+    fn frag_spv_len() -> u64 = "bgame_vk_frag_spv_len"
+}
+
 /// How many physical devices (GPUs) Vulkan sees. Loads `vulkan-1.dll` at runtime, resolves
 /// `vkGetInstanceProcAddr`, then chains `vkCreateInstance` -> `vkEnumeratePhysicalDevices`.
 fn physical_device_count() -> u32 needs { std.Unsafe, Win32, Vk } {

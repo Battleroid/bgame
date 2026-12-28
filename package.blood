@@ -16,8 +16,12 @@ Package {
             "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglGetProcAddress",
             "glClearColor", "glClear", "glBegin", "glEnd", "glColor3f", "glVertex3f",
             "glMatrixMode", "glLoadIdentity", "glOrtho", "glViewport",
+            "bgame_vk_vert_spv", "bgame_vk_vert_spv_len", "bgame_vk_frag_spv", "bgame_vk_frag_spv_len",
+            "bgame_alloc", "bgame_free",
         ]
         windows: Link {
+            c_sources: ["vk_shim.c"]
+            c_flags: ["-std=c23"]
             libs: ["user32", "gdi32", "opengl32"]
         }
     }
