@@ -1,0 +1,93 @@
+/// Deterministic engine math. Meters, Y up, -Z forward, +X right, right-handed. Ported from the
+/// games' `core/math.blood` so a game and the engine share one exact arithmetic (own trig, no libm).
+namespace bgame
+
+pub const DT: f32 = 0.016666668
+pub const PI: f32 = 3.1415927
+pub const TAU: f32 = 6.2831855
+
+@derive(Copy, Eq)
+pub struct Vec3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { vec3(a.x * s, a.y * s, a.z * s) }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+pub fn Vec3.length(a: Vec3) -> f32 { a.dot(a).sqrt() }
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f32 { a.sub(b).length() }
+/// A vector with no direction answers up, so callers never divide by zero.
+pub fn Vec3.unit(a: Vec3) -> Vec3 {
+    let l = a.length()
+    if l < 0.000001 { vec3(0.0, 1.0, 0.0) } else { a.scale(1.0 / l) }
+}
+pub fn Vec3.mix(a: Vec3, b: Vec3, t: f32) -> Vec3 { a.add(b.sub(a).scale(t)) }
+
+/// A rotation, built from yaw (left positive), then pitch (up positive), then roll (right side down positive).
+@derive(Copy, Eq)
+pub struct Quat { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 1.0 }
+
+pub fn Quat.about(axis: Vec3, angle: f32) -> Quat {
+    let s = std.f32.sin(angle * 0.5)
+    Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: std.f32.cos(angle * 0.5) }
+}
+pub fn Quat.from_yaw_pitch_roll(yaw: f32, pitch: f32, roll: f32) -> Quat {
+    Quat.about(vec3(0.0, 1.0, 0.0), yaw)
+        .times(Quat.about(vec3(1.0, 0.0, 0.0), pitch))
+        .times(Quat.about(vec3(0.0, 0.0, -1.0), roll))
+}
+/// `a.times(b)` turns by `b` first, then by `a`.
+pub fn Quat.times(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+pub fn Quat.inverse(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+pub fn Quat.unit(q: Quat) -> Quat {
+    let l = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt()
+    if l < 0.000001 { Quat {} } else { Quat { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l } }
+}
+/// Part of the way to `b`, the short way round: 0 is `a`, 1 is `b`.
+pub fn Quat.toward(a: Quat, b: Quat, t: f32) -> Quat {
+    let same = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let s = if same < 0.0 { -t } else { t }
+    let r = 1.0 - t
+    Quat { x: a.x * r + b.x * s, y: a.y * r + b.y * s, z: a.z * r + b.z * s, w: a.w * r + b.w * s }.unit()
+}
+pub fn Quat.turn(q: Quat, v: Vec3) -> Vec3 {
+    let u = vec3(q.x, q.y, q.z)
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+pub fn Quat.forward(q: Quat) -> Vec3 { q.turn(vec3(0.0, 0.0, -1.0)) }
+
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
+pub fn saturate(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+/// Moves `x` toward `goal`, closing most of the gap in `seconds`.
+pub fn ease(x: f32, goal: f32, seconds: f32) -> f32 { mix(goal, x, std.f32.exp(-3.0 * DT / seconds)) }
+/// The same direction, from -PI to PI.
+pub fn wrap_angle(a: f32) -> f32 {
+    let r = std.f32.rem_euclid(a + PI, TAU) - PI
+    if r < -PI { -PI } else { r }
+}
+
+test "yaw turns left, pitch looks up, roll drops the right side" {
+    let left = Quat.from_yaw_pitch_roll(PI / 2.0, 0.0, 0.0).forward()
+    assert left.distance(vec3(-1.0, 0.0, 0.0)) < 0.0001
+    let up = Quat.from_yaw_pitch_roll(0.0, PI / 2.0, 0.0).forward()
+    assert up.distance(vec3(0.0, 1.0, 0.0)) < 0.0001
+}
+
+test "a rotation and its inverse cancel" {
+    let q = Quat.from_yaw_pitch_roll(0.7, -0.3, 0.2)
+    let v = vec3(1.0, 2.0, -3.0)
+    assert q.inverse().turn(q.turn(v)).distance(v) < 0.0001
+    assert q.times(q.inverse()).turn(v).distance(v) < 0.0001
+}

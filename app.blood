@@ -1,0 +1,13 @@
+/// The fixed-timestep game loop primitives. One tick is one 1/60 s simulation step; games drive the
+/// world by an integer tick so the whole history — and any replay — stays deterministic.
+namespace bgame
+
+/// One simulation step.
+@derive(Copy, Eq)
+pub struct Tick { pub n: u64 }
+
+pub fn Tick.new() -> Tick { Tick { n: 0 } }
+pub fn Tick.next(t: Tick) -> Tick { Tick { n: t.n + 1 } }
+
+/// How many whole 1/60 s steps fit in `elapsed` seconds.
+pub fn steps_in(elapsed: f32) -> u64 { (elapsed / DT).to_u64() }
