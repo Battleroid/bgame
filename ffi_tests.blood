@@ -1,0 +1,17 @@
+/// FFI primitives spike: `@indirect` calls a function pointer fetched at runtime (via GetProcAddress),
+/// which is the exact shape of the Vulkan loader table, wglGetProcAddress and COM vtable slots.
+namespace bgame
+
+test "call a runtime function pointer through @indirect" {
+    provide { std.Unsafe } {
+        provide { Win32 } {
+            let k32 = Win32.get_module_handle(.Some(c"kernel32.dll"))
+            let fp = Win32.get_proc(k32, c"GetTickCount64")
+            assert fp != 0
+            let t0 = Win32.call_tick(fp)
+            let t1 = Win32.call_tick(fp)
+            assert t1 >= t0
+            assert t0 > 0
+        }
+    }
+}

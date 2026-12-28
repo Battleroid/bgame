@@ -1,0 +1,13 @@
+# Build artifacts
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+
+# Blood store (if it ever materializes in-tree)
+.blood/
+
+# Editor
+.vscode/
+.idea/

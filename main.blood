@@ -1,0 +1,243 @@
+/// M2: a native Win32 window with an OpenGL (WGL) context, drawing a colored triangle through
+/// `opengl32`/`gdi32` directly. Pure Blood over `extern service` — no Dawn, wgpu-native or SDL.
+namespace bgame
+
+// ---------------------------------------------------------------------------
+// Win32 types
+// ---------------------------------------------------------------------------
+
+@repr(C)
+struct WndClassA {
+    style: u32
+    lpfn_wnd_proc: u64
+    cb_cls_extra: i32
+    cb_wnd_extra: i32
+    h_instance: u64
+    h_icon: u64
+    h_cursor: u64
+    hbr_background: u64
+    lpsz_menu_name: u64
+    lpsz_class_name: u64
+}
+
+@repr(C)
+struct Msg {
+    hwnd: u64
+    message: u32
+    wparam: u64
+    lparam: u64
+    time: u32
+    pt_x: i32
+    pt_y: i32
+}
+
+/// PIXELFORMATDESCRIPTOR (40 bytes).
+@repr(C)
+struct PixelFormatDescriptor {
+    n_size: u16
+    n_version: u16
+    dw_flags: u32
+    i_pixel_type: u8
+    c_color_bits: u8
+    c_red_bits: u8
+    c_red_shift: u8
+    c_green_bits: u8
+    c_green_shift: u8
+    c_blue_bits: u8
+    c_blue_shift: u8
+    c_alpha_bits: u8
+    c_alpha_shift: u8
+    c_accum_bits: u8
+    c_accum_red_bits: u8
+    c_accum_green_bits: u8
+    c_accum_blue_bits: u8
+    c_accum_alpha_bits: u8
+    c_depth_bits: u8
+    c_stencil_bits: u8
+    c_aux_buffers: u8
+    i_layer_type: u8
+    b_reserved: u8
+    dw_layer_mask: u32
+    dw_visible_mask: u32
+    dw_damage_mask: u32
+}
+
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000
+const GL_COLOR_BUFFER_BIT: u32 = 0x00004000
+const GL_TRIANGLES: u32 = 0x0004
+const GL_PROJECTION: u32 = 0x1701
+const GL_MODELVIEW: u32 = 0x1700
+
+// PFD flags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER.
+const PFD_FLAGS: u32 = 0x4 | 0x20 | 0x1
+const PFD_TYPE_RGBA: u8 = 0
+
+// ---------------------------------------------------------------------------
+// Foreign services (user32 / kernel32 / gdi32 / opengl32)
+// ---------------------------------------------------------------------------
+
+extern service Win32 {
+    fn get_module_handle(name: Option<std.ffi.CStr>) -> u64 = "GetModuleHandleA"
+    fn get_proc(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn register_class(cls: WndClassA) -> u16 = "RegisterClassA"
+    fn create_window_ex(
+        ex_style: u32, class: std.ffi.CStr, title: std.ffi.CStr, style: u32,
+        x: i32, y: i32, w: i32, h: i32,
+        parent: u64, menu: u64, instance: u64, param: u64,
+    ) -> u64 = "CreateWindowExA"
+    fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow"
+    fn update_window(hwnd: u64) -> i32 = "UpdateWindow"
+    fn peek_message(mut msg: Msg, hwnd: u64, min: u32, max: u32, remove: u32) -> i32 = "PeekMessageA"
+    fn translate_message(msg: Msg) -> i32 = "TranslateMessage"
+    fn dispatch_message(msg: Msg) -> i64 = "DispatchMessageA"
+    fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow"
+    fn sleep(ms: u32) = "Sleep"
+    fn get_dc(hwnd: u64) -> u64 = "GetDC"
+    fn release_dc(hwnd: u64, hdc: u64) -> i32 = "ReleaseDC"
+
+    /// Call a runtime-obtained function pointer directly (the Vulkan/COM/GL dispatch primitive).
+    @indirect fn call_tick(fp: u64) -> u64
+}
+
+extern service Gdi {
+    fn choose_pixel_format(hdc: u64, pfd: PixelFormatDescriptor) -> i32 = "ChoosePixelFormat"
+    fn set_pixel_format(hdc: u64, format: i32, pfd: PixelFormatDescriptor) -> i32 = "SetPixelFormat"
+    fn swap_buffers(hdc: u64) -> i32 = "SwapBuffers"
+}
+
+extern service Wgl {
+    fn create_context(hdc: u64) -> u64 = "wglCreateContext"
+    fn make_current(hdc: u64, hglrc: u64) -> i32 = "wglMakeCurrent"
+    fn delete_context(hglrc: u64) -> i32 = "wglDeleteContext"
+    fn get_proc_address(name: std.ffi.CStr) -> u64 = "wglGetProcAddress"
+}
+
+extern service Gl {
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) = "glClearColor"
+    fn clear(mask: u32) = "glClear"
+    fn begin(mode: u32) = "glBegin"
+    fn end() = "glEnd"
+    fn color_3f(r: f32, g: f32, b: f32) = "glColor3f"
+    fn vertex_3f(x: f32, y: f32, z: f32) = "glVertex3f"
+    fn matrix_mode(mode: u32) = "glMatrixMode"
+    fn load_identity() = "glLoadIdentity"
+    fn ortho(l: f64, r: f64, b: f64, t: f64, near: f64, far: f64) = "glOrtho"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+}
+
+// ---------------------------------------------------------------------------
+// Program
+// ---------------------------------------------------------------------------
+
+fn open_window() -> u64 needs { Win32 } {
+    let user32 = Win32.get_module_handle(.Some(c"user32.dll"))
+    let def_wnd_proc = Win32.get_proc(user32, c"DefWindowProcA")
+    let hinst = Win32.get_module_handle(.None)
+    let cls = WndClassA {
+        style: 0,
+        lpfn_wnd_proc: def_wnd_proc,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: hinst,
+        h_icon: 0,
+        h_cursor: 0,
+        hbr_background: 0,
+        lpsz_menu_name: 0,
+        lpsz_class_name: c"bgame_win".as_ptr(),
+    }
+    let _ = Win32.register_class(cls)
+    Win32.create_window_ex(
+        0, c"bgame_win", c"bgame M2 - OpenGL", WS_OVERLAPPEDWINDOW,
+        100, 100, 640, 480,
+        0, 0, hinst, 0,
+    )
+}
+
+fn pump_messages() needs { Win32 } {
+    let msg = Msg { hwnd: 0, message: 0, wparam: 0, lparam: 0, time: 0, pt_x: 0, pt_y: 0 }
+    while Win32.peek_message(mut msg, 0, 0, 0, 1) != 0 {
+        Win32.translate_message(msg)
+        Win32.dispatch_message(msg)
+    }
+}
+
+fn draw_frame() needs { Gl } {
+    Gl.clear_color(0.05, 0.06, 0.09, 1.0)
+    Gl.clear(GL_COLOR_BUFFER_BIT)
+    Gl.matrix_mode(GL_PROJECTION)
+    Gl.load_identity()
+    Gl.ortho(-1.0, 1.0, -1.0, 1.0, -1.0, 1.0)
+    Gl.matrix_mode(GL_MODELVIEW)
+    Gl.load_identity()
+    Gl.begin(GL_TRIANGLES)
+    Gl.color_3f(1.0, 0.2, 0.2)
+    Gl.vertex_3f(0.0, 0.7, 0.0)
+    Gl.color_3f(0.2, 1.0, 0.2)
+    Gl.vertex_3f(-0.7, -0.7, 0.0)
+    Gl.color_3f(0.2, 0.4, 1.0)
+    Gl.vertex_3f(0.7, -0.7, 0.0)
+    Gl.end()
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+    provide { Win32, Gdi, Wgl, Gl } {
+        let hwnd = open_window()
+        if hwnd == 0 { return 1 }
+        Win32.show_window(hwnd, 1)
+        Win32.update_window(hwnd)
+
+        let hdc = Win32.get_dc(hwnd)
+        if hdc == 0 { return 2 }
+        let pfd = PixelFormatDescriptor {
+            n_size: std.mem.size_of<PixelFormatDescriptor>().to_u16(),
+            n_version: 1,
+            dw_flags: PFD_FLAGS,
+            i_pixel_type: PFD_TYPE_RGBA,
+            c_color_bits: 32,
+            c_red_bits: 0,
+            c_red_shift: 0,
+            c_green_bits: 0,
+            c_green_shift: 0,
+            c_blue_bits: 0,
+            c_blue_shift: 0,
+            c_alpha_bits: 0,
+            c_alpha_shift: 0,
+            c_accum_bits: 0,
+            c_accum_red_bits: 0,
+            c_accum_green_bits: 0,
+            c_accum_blue_bits: 0,
+            c_accum_alpha_bits: 0,
+            c_depth_bits: 24,
+            c_stencil_bits: 0,
+            c_aux_buffers: 0,
+            i_layer_type: 0,
+            b_reserved: 0,
+            dw_layer_mask: 0,
+            dw_visible_mask: 0,
+            dw_damage_mask: 0,
+        }
+        let format = Gdi.choose_pixel_format(hdc, pfd)
+        if format == 0 { return 3 }
+        let _ = Gdi.set_pixel_format(hdc, format, pfd)
+        let hglrc = Wgl.create_context(hdc)
+        if hglrc == 0 { return 4 }
+        let _ = Wgl.make_current(hdc, hglrc)
+
+        loop (i: u64 = 0) {
+            if i >= 120 { break }
+            draw_frame()
+            let _ = Gdi.swap_buffers(hdc)
+            pump_messages()
+            Win32.sleep(16)
+            continue(i + 1)
+        }
+
+        let _ = Wgl.make_current(0, 0)
+        let _ = Wgl.delete_context(hglrc)
+        let _ = Win32.release_dc(hwnd, hdc)
+        Win32.destroy_window(hwnd)
+        0
+    }
+    }
+}

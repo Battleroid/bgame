@@ -1,0 +1,24 @@
+/// bgame: a direct-to-driver native game engine in Blood. M1 spike: Win32 windowing in pure Blood,
+/// no translation layer (no Dawn/wgpu-native/SDL) and no C shim — the window proc is DefWindowProcA
+/// fetched through GetProcAddress, and the message loop runs in Blood.
+Package {
+    name: "bgame"
+    entry: "bgame.main"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "GetModuleHandleA", "GetProcAddress", "Sleep",
+            "RegisterClassA", "CreateWindowExA", "ShowWindow", "UpdateWindow",
+            "PeekMessageA", "TranslateMessage", "DispatchMessageA", "DestroyWindow",
+            "GetDC", "ReleaseDC",
+            "ChoosePixelFormat", "SetPixelFormat", "SwapBuffers",
+            "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglGetProcAddress",
+            "glClearColor", "glClear", "glBegin", "glEnd", "glColor3f", "glVertex3f",
+            "glMatrixMode", "glLoadIdentity", "glOrtho", "glViewport",
+        ]
+        windows: Link {
+            libs: ["user32", "gdi32", "opengl32"]
+        }
+    }
+}
