@@ -30,7 +30,7 @@ It takes `.wgsl` files as they are, or a list:
 ```
 
 - A line `// include: name.wgsl` is replaced with that file, looked for beside the file it is in, then in `include`. `instead` takes another file in its place; one that nothing includes is an error.
-- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`. `keepLoopCounters`: see "Loops".
+- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`. `keepLoopCounters`: see "Loops". `noContraction`: see "Every step rounded".
 - Results are `<name>.<id>.<format>`, where `id` is the entry point and its constants (`main.VERTICAL1`), and one `<name>.json`.
 - `--help` has the rest: `--formats`, `--only`, `--jobs`, `--keep` (the HLSL), `--report` (times), `--no-cache`.
 - `naga` must be **31.0.1**, exactly: the tool changes naga's code afterwards and knows how this version writes them. For another version, change `NAGA` in `build.mjs` and run every check below.
@@ -57,7 +57,7 @@ It takes `.wgsl` files as they are, or a list:
 - **OpenGL texture units** stand for a texture with a sampler. `glUnits` lists them: `{ unit, texture: [g, b], sampler: [g, b] or null }`. Put the texture and its sampler object on that unit, or for `null` sampler object 0 and the texture's own compare mode off. One texture can be on two units.
 - **First vertex and instance:** D3D's own counts begin at 0 whatever the draw says. Where an entry point has `firstVertex` or `firstInstance`, set `{ u32 first_vertex, u32 first_instance }` before the draw.
 
-The JSON, `version` 1, begins with `name`, `naga` and, if there is SPIR-V, `spirvOpt`: the version of each, `null` with `--no-spirv-opt`. Then:
+The JSON, `version` 1, begins with `name`, `naga` and, if there is SPIR-V, `spirvOpt`: the version of each, `null` with `--no-spirv-opt`. `noContraction` is there if it was asked for. Then:
 
 | Field | What |
 |---|---|
@@ -146,6 +146,42 @@ Core GLSL has no `textureLod` for lists and cubes of depths. For `textureSampleC
 - **A list of cubes without the extension** is looked at with `texture`, which in a fragment shader chooses the mip itself. That only matters if it has several.
 - A driver without the extension warns about it in the shader's log. That is no error.
 
+## Every step rounded
+
+A driver may work out `a * b + c` in one step that rounds once, which is called contraction. It is faster and closer to the truth, but the last bit is another. `"noContraction": true` for a shader of a list forbids it:
+
+| Format | How |
+|---|---|
+| SPIR-V | `NoContraction` on every step with floats, before `spirv-opt`, which then puts no steps together either, and again behind it |
+| DXIL, DXBC | `-Gis`, "IEEE strictness" |
+| GLSL | `precise` on every variable that a step ends in. Indices, conditions, results and arguments get a variable of their own for it (`tools/shaders/exact.mjs`) |
+
+**A shader needs it** where the last bit decides over what one sees, above all for chance like `fract(sin(x * 12.9898 + 4.1414) * 43758.5453)`, and there if its picture has to be the same as a browser's or another card's. On an RTX 4090 a quarter of 1024 such numbers are more than 0.01 off without it. Chance from whole numbers, `hash * 747796405u`, needs nothing and is the same everywhere: better for anything new.
+
+**What it promises:** `+`, `-`, `*` and steps made of them are rounded one by one, as written. `compute.rounding` in `examples/conformance` holds every backend to that, to the last bit.
+
+**What it doesn't:**
+
+- `sin`, `cos`, `exp`, `pow` and the like aren't the same on every card, whatever is said about them. On one RTX 4090 all four backends give the same 1024 numbers. WARP shares the products and sums with them, but 63 of the sines and 99 of the hashes.
+- Division and `sqrt` may be off by a little, and what `mix`, `dot`, `length` and products of matrices are made of is the driver's choice. `fma` may be one step or two.
+- In GLSL, `(a * b + c).x`, a part taken straight from what was worked out, loses `precise` in `glslangValidator`. NVIDIA's compiler and Mesa keep it. A `let` in between keeps it everywhere.
+
+**What browsers do,** by Dawn's source at `d988a1d`: on D3D12 and D3D11, so on Windows, every shader is compiled with `D3DCOMPILE_IEEE_STRICTNESS` (`/Gis`) unless a toggle or the page says otherwise. On Vulkan it writes no `NoContraction`, and Metal gets "relaxed" math, so there the driver may contract. To look like Chrome on Windows a shader needs the option, on Vulkan and OpenGL as well.
+
+**What it costs** in `examples/shaders`, in percent of the time without, on an RTX 4090:
+
+| | Vulkan | D3D12 | D3D11 | OpenGL |
+|---|---|---|---|---|
+| `paint`, fragment | 107 | 105 | 115 | 108 |
+| `fill`, compute | 106 | 106 | 115 | 106 |
+| `paint_lamp`, fragment | 106 | 108 | 113 | 107 |
+| `fill_lamp`, compute | 104 | 105 | 114 | 110 |
+| `paint_sum`, fragment | 157 | 111 | 127 | 192 |
+| `fill_sum`, compute | 148 | 115 | 147 | 143 |
+| `paint_shadow`, `fill_shadow` | 100 | 100 | 100 | 102 |
+
+So: only for the shaders that need it, and measured. Another program on the card can make a run look 3 times slower, so measure twice. `shader_speed` ends with 1 here if over 200 pixels at the edges of things differ, as they may.
+
 ## Measure it
 
 **Before a shader that matters is shipped, measure it both ways.** The program takes any two builds of `speed.wgsl` and one of the four backends, and is the pattern for others:
@@ -185,7 +221,7 @@ build/shader_speed.exe vulkan build/speed/before build/speed/after
 
 ## Checks
 
-None of them uses the graphics card. The tests need `spirv-opt` and `spirv-val`, both in the Vulkan SDK. The pairs are vertex and fragment shaders that belong together.
+None of them uses the graphics card. The tests need `spirv-opt`, `spirv-val` and `glslangValidator`, all in the Vulkan SDK. The pairs are vertex and fragment shaders that belong together.
 
 ```powershell
 node --test tools/shaders/build.test.mjs
