@@ -188,7 +188,9 @@ priv fn close_screen(mut s: State) needs { Vk } {
     // A picture that the program still has goes back first, for its views are in the list of textures.
     if s.screen.frame is .Some(f) && f.id is .Some(id) { swap_picture(mut s, id, f.image) }
     // The device was waited for. If this fails it is lost, and then nothing uses them.
-    let _ = try rest_pictures(mut s)
+    try { rest_pictures(mut s)? } catch { r => {
+        let _ = told(mut s, r)
+    } }
     free_pictures(mut s)
     for r in s.screen.ready { Vk.destroy_semaphore(s.d.table, s.d.handle, r.semaphore) }
     s.screen.ready.clear()
@@ -288,14 +290,16 @@ priv fn present_frame(mut s: State, id: u32) needs { Vk } fails { Refused } {
     let .Some(swapchain) = s.screen.swapchain else { return }
     let drawn = s.screen.drawn[f.image]
     s.screen.frame = .None
+    // Until it went well: a picture that never reaches the screen is only got back with a new swapchain.
+    s.screen.stale = true
     // The lists before it know nothing of `present`, so the signal goes behind all of them here.
     check(.QueueSubmit, Vk.queue_submit(s.d.table, s.queue, .None, .None, 0, .Some(drawn), 0))?
     let r = Vk.present(s.d.table, s.queue, swapchain, f.image, drawn)
     if r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR {
         // This one isn't seen. The next `acquire` looks for a way on.
-        s.screen.stale = true
         s.screen.gone = r == VK_ERROR_SURFACE_LOST_KHR
         return
     }
     check(.QueuePresentKHR, r)?
+    s.screen.stale = false
 }

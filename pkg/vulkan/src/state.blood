@@ -38,7 +38,9 @@ priv linear struct State {
     priv computes: Vec<Option<PipelineState>> = []
 
     // submit.blood
+    /// The last submission, and the last that was found to be done.
     priv sent: u64 = 0
+    priv done: u64 = 0
     priv slots: Vec<Slot> = []
     /// Copies for the next submission, and the memory they come from: the last chunk has room.
     priv pending: Vec<Pending> = []
@@ -143,11 +145,18 @@ priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
 priv fn nothing_found(messages: u32) requires messages == 0 {}
 
 /// The driver's failure in the words of the contract. Keeps what it was for `Gpu.message()`.
-priv fn told(mut s: State, r: Refused) -> bgame.GpuError {
+priv fn told(mut s: State, r: Refused) -> bgame.GpuError needs { Vk } {
     s.words = "vk${r.call}: ${result_name(r.result)}"
     let e = gpu_error(r.result)
-    if e is .DeviceLost { s.lost = true }
+    if e is .DeviceLost { lose(mut s) }
     e
+}
+
+/// From here on everything may be freed at once. So nothing of it may run any more, whatever the reason was: on a card
+/// that is really gone this returns immediately.
+priv fn lose(mut s: State) needs { Vk } {
+    s.lost = true
+    let _ = Vk.wait_idle(s.d.table, s.d.handle)
 }
 
 /// What went wrong last, and all that the validation layer said.

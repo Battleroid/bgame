@@ -1,30 +1,27 @@
 // The least of a system that a test needs: Vulkan's loader, and a window or a surface without one.
-#include <stdint.h>
-
-typedef void (*Any)(void);
-#if defined(_WIN32)
-  #define CALL __stdcall
-#else
-  #define CALL
-#endif
-typedef Any(CALL* Loader)(void* instance, const char* name);
+#include "faults.h"
 
 #if defined(_WIN32)
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
-Loader bgame_vkt_loader(void) {
+static Loader system_loader(void) {
     HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (!lib) return NULL;
     return (Loader)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
 }
 #else
   #include <dlfcn.h>
-Loader bgame_vkt_loader(void) {
+static Loader system_loader(void) {
     void* lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) return NULL;
     return (Loader)dlsym(lib, "vkGetInstanceProcAddr");
 }
 #endif
+
+static uint32_t faulty;
+Loader bgame_vkt_loader(void) { return faulty ? through_faults(system_loader()) : system_loader(); }
+// The call number `at` fails from here on with `error`, and what is made and destroyed is counted. 0: no more of that.
+void bgame_vkt_fail(uint32_t at, int32_t error) { faulty = at; faults_reset(at, error); }
 
 typedef struct { uint32_t type; const void* next; uint32_t flags; } Headless;
 typedef int32_t(CALL* CreateHeadless)(void*, const Headless*, const void*, void**);

@@ -7,6 +7,7 @@
 namespace bgame_vulkan
 
 /// Where to draw, and how to open: for `DriverAt`.
+@derive(Copy)
 pub struct Place {
     /// `None`: there is no window, and `Gpu.surface_format()` is `None`.
     pub window: Option<view bgame.OpenWindow> = .None

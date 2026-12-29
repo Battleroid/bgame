@@ -140,9 +140,9 @@ priv fn fill_group(mut s: State, id: u32, layout: u32, set: SetHandle, entries: 
                 let flat = if v.part().dimension is .D2 { VK_IMAGE_VIEW_TYPE_2D } else { VK_IMAGE_VIEW_TYPE_2D_ARRAY }
                 let view = view_of(s.d, mut s.texture_states[texture], flat, part)?
                 let stores = shape.kind is .StorageTexture { .. }
-                let layout = if stores { VK_IMAGE_LAYOUT_GENERAL } else if v.format().is_depth() { VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
-                Vk.set_image(t, h, set, shape.binding, kind, .Some(view), layout, .None)
-                s.groups[id].uses.push(.Texture { texture, part, uses: if stores { USE_STORAGE } else { read_uses(shape.stages) }, layout })
+                let state = if stores { VK_IMAGE_LAYOUT_GENERAL } else if v.format().is_depth() { VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } else { VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }
+                Vk.set_image(t, h, set, shape.binding, kind, .Some(view), state, .None)
+                s.groups[id].uses.push(.Texture { texture, part, uses: if stores { USE_STORAGE } else { read_uses(shape.stages) }, layout: state })
             }
             .Sampler { id: sampler, .. } => Vk.set_image(t, h, set, shape.binding, kind, .None, VK_IMAGE_LAYOUT_UNDEFINED, s.samplers[sampler.index()])
         }

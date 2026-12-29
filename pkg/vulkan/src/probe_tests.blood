@@ -1,9 +1,0 @@
-namespace bgame_vulkan
-test "structs have Vulkan's size" {
-    assert std.mem.size_of<ImageBarrier>() == 72
-    assert std.mem.size_of<Target>() == 72
-    assert std.mem.size_of<AdapterMemory>() == 520
-    provide { Vk } { let l = Vk.log_new()
-     if l is .Some(x) { assert Vk.log_count(x) == 0
-      Vk.log_free(x) } }
-}

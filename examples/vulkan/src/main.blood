@@ -1,22 +1,29 @@
 /// Tries what `examples/conformance` can't see of `bgame_vulkan`: a window's pictures, work in flight, allocations.
 ///
-///     vulkan [software] [validation] [window]
+///     vulkan [software] [validation] [window | memory | lost | surface | date]
 ///     vulkan cards
 ///
 /// `software` asks for a driver that needs no card. `validation` switches the validation layer on and counts all it says as
-/// a failure. `window` draws to a window on the screen, on Windows only. Without it the surface is Vulkan's headless one.
+/// a failure. `window` draws to a window on the screen, on Windows only. Without it the surface is Vulkan's headless one,
+/// which NVIDIA's driver doesn't have. The other words let every
+/// call that can fail in that way do so once: out of memory, card lost, surface lost, swapchain out of date. That is with
+/// `software`, for it opens the driver up to 230 times.
 namespace bgame_vulkan_tests
 
-priv const USAGE: str = "vulkan [software] [validation] [window]\nvulkan cards"
+priv const USAGE: str = "vulkan [software] [validation] [window | memory | lost | surface | date]\nvulkan cards"
 
-priv struct Order { priv options: bgame_vulkan.Options = bgame_vulkan.Options {}, priv window: bool = false, priv cards: bool = false }
+priv struct Order { priv options: bgame_vulkan.Options = bgame_vulkan.Options {}, priv window: bool = false, priv fault: Option<str> = .None, priv cards: bool = false }
 
 priv fn order_of(args: Vec<str>) -> Option<Order> {
-    let (card, validation, window, cards) = (bgame_vulkan.Choice.Best, bgame_vulkan.Validation.Off, false, false)
+    let (card, validation, window, fault, cards) = (bgame_vulkan.Choice.Best, bgame_vulkan.Validation.Off, false, Option<str>.None, false)
     for a in args {
-        if a == "software" { card = .Software } else if a == "validation" { validation = .Strict } else if a == "window" { window = true } else if a == "cards" { cards = true } else { return .None }
+        if a == "software" { card = .Software } else if a == "validation" { validation = .Strict } else if a == "window" { window = true } else if a == "cards" { cards = true } else if is_fault(a) { fault = .Some(a.clone()) } else { return .None }
     }
-    .Some(Order { options: bgame_vulkan.Options { card, validation }, window, cards })
+    .Some(Order { options: bgame_vulkan.Options { card, validation }, window, fault, cards })
+}
+priv fn is_fault(word: str) -> bool {
+    for (kind, _, _) in FAULTS { if kind == word { return true } }
+    false
 }
 
 /// 0: all is well. 1: something isn't. 64: nobody knows what was meant.
@@ -31,6 +38,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
             if o.cards {
                 provide { Platform(.None) } { say_cards()? }
                 return 0
+            }
+            if o.fault is .Some(word) {
+                provide { bgame.Window.Sim } { all_faults(mut r, word, o.options)? }
+                return verdict(r)
             }
             provide { Platform(.None) } {
                 provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { options: o.options }), bgame.Gpu.Hosted } { without_window(mut r)? }
@@ -51,12 +62,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 }
             }
         }
-        std.sys.Stdio.eprintln("${r.checks} compared, ${r.failed} wrong")
-        if r.failed == 0 { 0 } else { 1 }
+        verdict(r)
     } catch { e => {
         std.sys.Stdio.eprintln("stopped: $e")
         1
     } }
+}
+
+priv fn verdict(r: Report) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${r.checks} compared, ${r.failed} wrong")
+    if r.failed == 0 { 0 } else { 1 }
 }
 
 /// The surface needs a window of the contract. `Platform` draws elsewhere, so a simulated one will do.
@@ -70,6 +85,7 @@ priv fn say_cards() needs { bgame.VkPlatform, bgame_vulkan.Vk, std.sys.Stdio } f
 }
 
 /// Counts what was compared.
+@derive(Copy)
 pub struct Report { priv checks: u32 = 0, priv failed: u32 = 0 }
 
 /// One comparison. What differs is said at once.

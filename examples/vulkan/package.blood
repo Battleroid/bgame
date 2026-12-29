@@ -12,7 +12,7 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["bgame_vkt_*"]
-        common: Link { c_flags: ["-std=c11"], c_sources: ["src/platform.c"] }
+        common: Link { c_flags: ["-std=c11"], c_sources: ["src/platform.c", "src/faults.c"] }
         windows: Link { libs: ["user32", "gdi32"] }
         linux: Link { libs: ["dl"] }
     }
