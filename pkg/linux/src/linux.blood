@@ -67,6 +67,11 @@ pub layer Desktop: bgame.WindowDriver, bgame.InputEvents, bgame.VkPlatform needs
     fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } {
         st.with { mut r => room_capture(mut r, on)? }
     }
+    fn set_hidden(id: bgame.WindowId, on: bool) {
+        st.with { mut r =>
+            if !r.desks.is_empty() { desk_hide(mut r.desks[0], on) }
+        }
+    }
 
     // --- InputEvents ---
     fn next() -> Option<bgame.InputEvent> {

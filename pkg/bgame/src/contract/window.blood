@@ -6,6 +6,9 @@
 ///     let w = Window.open(WindowDesc { title: "Works" })?
 ///     defer Window.close(move w)
 ///     provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game(w)? }
+///
+/// So the window outlives the backend, which may take seconds to end while the computer is busy. A game that ends calls
+/// `Window.hide` first.
 namespace bgame
 
 @derive(Copy, Eq, Show)
@@ -32,6 +35,8 @@ pub struct WindowDesc {
     pub height: u32 = 720
     pub resizable: bool = true
     pub fullscreen: bool = false
+    /// Off the screen until `Window.show`, for a game that has no picture yet.
+    pub hidden: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -65,6 +70,8 @@ pub struct WindowState {
     pub focused: bool = false
     pub fullscreen: bool = false
     pub captured: bool = false
+    /// By `WindowDesc.hidden` or `hide`.
+    pub hidden: bool = false
 }
 
 pub service Window {
@@ -82,8 +89,14 @@ pub service Window {
     /// Over the whole screen the window is on, without a change of its resolution. `Resized` follows.
     fn set_fullscreen(w: OpenWindow, on: bool) fails { WindowError }
     /// Hides the cursor and holds it, so that the mouse can move on without end: `InputEvent.Motion`.
-    /// Fails `Refused` while the window has no focus.
+    /// Fails `Refused` while the window has no focus or is hidden.
     fn capture_cursor(w: OpenWindow, on: bool) fails { WindowError }
+    /// Takes it off the screen and out of the taskbar, and gives the cursor back. It only asks for that and never waits,
+    /// so the window is gone a moment later. It stays open, with its size, and can be drawn to. `FocusLost` follows if
+    /// it had the focus.
+    fn hide(w: OpenWindow)
+    /// Puts it on the screen, in front, as large as it was, also when it was minimized. `FocusGained` follows if the system gives it that.
+    fn show(w: OpenWindow)
 }
 
 /// A platform's windows. All calls come from the thread that provided the layer.
@@ -100,6 +113,9 @@ pub service WindowDriver {
     fn set_fullscreen(id: WindowId, on: bool) fails { WindowError }
     /// The window has the focus when `on`.
     fn capture_cursor(id: WindowId, on: bool) fails { WindowError }
+    /// Ends the capture and hides the window, or shows it again: only when it isn't so already. Waits for nobody. No
+    /// `Filled` comes of it, and `Resized` only for a window that was minimized.
+    fn set_hidden(id: WindowId, on: bool)
 }
 
 priv struct WindowHost { priv scope: u64, priv slots: Slots = Slots {}, priv open: bool = false, priv state: WindowState = WindowState {} }
@@ -128,7 +144,7 @@ pub layer Window.Hosted: Window needs { WindowDriver } {
         let id = st.with { mut h =>
             if h.open { fail .Refused }
             h.open = true
-            h.state = WindowState { fullscreen: desc.fullscreen }
+            h.state = WindowState { fullscreen: desc.fullscreen, hidden: desc.hidden }
             WindowId { raw: slots_add(mut h.slots, h.scope) }
         }
         try { WindowDriver.open(id, desc)? } catch { e => {
@@ -181,8 +197,21 @@ pub layer Window.Hosted: Window needs { WindowDriver } {
     fn capture_cursor(w: OpenWindow, on: bool) fails { WindowError } {
         let is = window_now(st, w.id)
         if is.captured == on { return }
-        if on && !is.focused { fail .Refused }
+        if on && (!is.focused || is.hidden) { fail .Refused }
         WindowDriver.capture_cursor(w.id, on)?
         st.with { mut h => h.state.captured = on }
+    }
+    fn hide(w: OpenWindow) {
+        if window_now(st, w.id).hidden { return }
+        WindowDriver.set_hidden(w.id, true)
+        st.with { mut h =>
+            h.state.hidden = true
+            h.state.captured = false
+        }
+    }
+    fn show(w: OpenWindow) {
+        if !window_now(st, w.id).hidden { return }
+        WindowDriver.set_hidden(w.id, false)
+        st.with { mut h => h.state.hidden = false }
     }
 }

@@ -116,6 +116,8 @@ pub extern service Win {
     /// What the procedure answers. Waits for the window's thread, which never waits for this one.
     priv fn send(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_send"
     priv fn post(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_post"
+    /// Says how the window should be, from `GONE` to `LARGE`, and which capture is over, and has another thread post `TURN`.
+    priv fn turn(w: Native, shown: u32, ended: u32) -> bool = "bgame_win_turn"
     priv fn cursor(mut p: Point) -> u32 = "bgame_win_cursor"
     priv fn clip(mut r: Rect) -> u32 = "bgame_win_clip"
     priv fn metric(which: i32) -> i32 = "bgame_win_metric"

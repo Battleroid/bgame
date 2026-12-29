@@ -61,11 +61,11 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
     if desc.fullscreen && managed { put_property(mut out, window, atoms.state, ATOM, [atoms.fullscreen]) }
     let no_cursor = link_id(link)
     put_no_cursor(mut out, root, (no_cursor, link_id(link), link_id(link)))
-    put_map(mut out, window)
+    if !desc.hidden { put_map(mut out, window) }
     link_send(mut link, mut out)
     link_flush(link)
 
-    let front = Front { window, screen: link.screen, xi, managed, atoms, size, told: size, scale, full: desc.fullscreen, managed_full: desc.fullscreen, asked: desc.fullscreen && managed, table: key_table(), mouse: move mouse }
+    let front = Front { window, screen: link.screen, xi, managed, atoms, size, told: size, scale, full: desc.fullscreen, managed_full: desc.fullscreen, asked: desc.fullscreen && managed, away: desc.hidden, apart: desc.hidden, table: key_table(), mouse: move mouse }
     front.events.items.push(.Scaled { scale })
     front.events.items.push(.Resized { width: size.0, height: size.1 })
     let text = text_open(at, link)
@@ -185,6 +185,11 @@ priv fn desk_pump(mut d: Desk) needs { X11, Kernel } {
             .None => {}
         }
     }
+    // When a window manager had unmapped the window itself just then, a word is awaited that never comes.
+    if d.front.apart && !d.front.away && !d.front.unmapped && Kernel.now() >= d.asked_until {
+        front_back(mut d.front, mut d.out)
+        link_send(mut d.link, mut d.out)
+    }
     if d.front.asked && Kernel.now() >= d.asked_until { front_answered(mut d.front) }
     if d.front.refilled {
         d.front.refilled = false
@@ -219,6 +224,13 @@ priv fn desk_fill(mut d: Desk, on: bool) needs { X11, Kernel } fails { Trouble }
     if d.front.managed {
         // Some refuse to make a window larger that says it can't be.
         if d.fixed is .Some(size) { put_limits(mut d.out, f, size, !on) }
+        if d.front.away {
+            // The window manager looks at it when the window comes back.
+            d.front.full = on
+            front_forget_filled(mut d.front)
+            desk_send(mut d)
+            return
+        }
         let data: [u32; 5] = [if on { 1 } else { 0 }, d.front.atoms.fullscreen, 0, 1, 0]
         put_message(mut d.out, d.front.screen.root, SUBSTRUCTURE_BOTH, f, d.front.atoms.state, data)
         d.front.asked = true
@@ -242,6 +254,33 @@ priv fn desk_fill(mut d: Desk, on: bool) needs { X11, Kernel } fails { Trouble }
     } else if d.before is .Some((x, y, width, height)) {
         d.before = .None
         put_place(mut d.out, f, x, y, width, height)
+    }
+    desk_send(mut d)
+}
+
+/// Only writes to the server, and waits for no answer.
+priv fn desk_hide(mut d: Desk, on: bool) needs { X11, Kernel } {
+    let (window, atoms) = (d.front.window, d.front.atoms)
+    d.front.away = on
+    if on {
+        d.front.apart = true
+        if !d.front.unmapped { d.front.unmaps += 1 }
+        d.front.asked = false
+        front_free_pointer(mut d.front, mut d.out)
+        put_withdraw(mut d.out, d.front.screen.root, window)
+    } else {
+        if d.front.managed {
+            // As for a new window: what the window manager knew went with it.
+            d.front.hidden = false
+            d.front.managed_full = d.front.full
+            d.front.asked = true
+            let state: Vec<u32> = if d.front.full { [atoms.fullscreen] } else { [] }
+            put_property(mut d.out, window, atoms.state, ATOM, state)
+        }
+        // From here on it's as good as there, for a `hide` that comes before the server's word.
+        d.front.unmapped = false
+        d.asked_until = Kernel.now() + FILL_NS
+        put_map(mut d.out, window)
     }
     desk_send(mut d)
 }

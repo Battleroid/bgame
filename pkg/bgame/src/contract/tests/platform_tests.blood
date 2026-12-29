@@ -58,6 +58,28 @@ test "somebody else makes the window cover the screen, and it's said once" {
     }
 }
 
+test "a window that is hidden until the first picture, and hidden again at the end" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a", hidden: true })?
+        defer Window.close(move w)
+        while Window.poll(w) is .Some(e) { assert e != .FocusGained }
+        assert Window.state(w).hidden && WindowTape.is_hidden() && Window.state(w).width == 1280
+        Window.show(w)
+        assert Window.poll(w) == .Some(.FocusGained)
+        Window.show(w)
+        assert Window.poll(w) == .None
+        Window.capture_cursor(w, true)?
+        Window.hide(w)
+        assert WindowTape.is_hidden() && !Window.state(w).captured
+        assert (try Window.capture_cursor(w, true)) == .Err(.Refused)
+        Window.hide(w)
+        assert Window.poll(w) == .Some(.FocusLost)
+        assert Window.poll(w) == .None
+        assert InputEvents.next() == .Some(.AllReleased)
+        assert Window.state(w).width == 1280
+    }
+}
+
 test "one window at a time, and one that didn't open leaves room for the next" {
     provide { Window.Sim } {
         WindowTape.fail_open(.NoDisplay)
