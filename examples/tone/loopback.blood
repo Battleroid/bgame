@@ -1,0 +1,142 @@
+/// Records what a device is given to play. For measuring: it hears every program, and nothing after the device's own
+/// buffer.
+namespace tone
+
+@repr(transparent) @derive(Copy) pub struct Enumerator { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Devices { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Device { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Store { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct WideText { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Client { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Capture { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Packet { priv raw: u64 }
+
+extern service Loop {
+    fn enter() -> u32 = "bgame_wasapi_loop_enter"
+    fn leave() = "bgame_wasapi_loop_leave"
+    fn enumerator(mut hr: u32) -> Option<Enumerator> = "bgame_wasapi_loop_enumerator"
+    fn enumerator_free(e: Enumerator) = "bgame_wasapi_loop_release"
+    fn all(e: Enumerator, mut hr: u32) -> Option<Devices> = "bgame_wasapi_loop_all"
+    fn all_free(d: Devices) = "bgame_wasapi_loop_release"
+    fn count(d: Devices, mut n: u32) -> u32 = "bgame_wasapi_loop_count"
+    fn item(d: Devices, i: u32, mut hr: u32) -> Option<Device> = "bgame_wasapi_loop_item"
+    fn usual(e: Enumerator, mut hr: u32) -> Option<Device> = "bgame_wasapi_loop_default"
+    fn named(e: Enumerator, @ptr id: [u16], mut hr: u32) -> Option<Device> = "bgame_wasapi_loop_named"
+    fn device_free(d: Device) = "bgame_wasapi_loop_release"
+    fn id(d: Device, mut hr: u32) -> Option<WideText> = "bgame_wasapi_loop_id"
+    fn properties(d: Device, mut hr: u32) -> Option<Store> = "bgame_wasapi_loop_properties"
+    fn properties_free(s: Store) = "bgame_wasapi_loop_release"
+    fn name(s: Store, mut hr: u32) -> Option<WideText> = "bgame_wasapi_loop_name"
+    fn text(t: WideText, mut out: [u16]) = "bgame_wasapi_loop_text"
+    fn text_free(t: WideText) = "bgame_wasapi_loop_text_free"
+    fn client(d: Device, mut hr: u32) -> Option<Client> = "bgame_wasapi_loop_client"
+    fn client_free(c: Client) = "bgame_wasapi_loop_release"
+    fn init(c: Client, rate: u32) -> u32 = "bgame_wasapi_loop_init"
+    fn capture(c: Client, mut hr: u32) -> Option<Capture> = "bgame_wasapi_loop_capture"
+    fn capture_free(c: Capture) = "bgame_wasapi_loop_release"
+    fn start(c: Client) -> u32 = "bgame_wasapi_loop_start"
+    fn waiting(c: Capture, mut frames: u32) -> u32 = "bgame_wasapi_loop_waiting"
+    fn take(c: Capture, mut frames: u32, mut flags: u32, mut at: u64, mut hr: u32) -> Option<Packet> = "bgame_wasapi_loop_take"
+    fn read(from: Packet, mut to: [f32]) = "bgame_wasapi_loop_read"
+    fn give(c: Capture, frames: u32) -> u32 = "bgame_wasapi_loop_give"
+}
+
+/// A call into Windows that failed, with its HRESULT.
+@derive(Copy, Eq, Show)
+pub struct Refused { pub what: u32 }
+
+priv fn ok(hr: u32) fails { Refused } { if hr >= 0x8000_0000 { fail Refused { what: hr } } }
+priv fn some<T>(move x: Option<T>, hr: u32) -> T fails { Refused } {
+    let .Some(it) = x else { fail Refused { what: hr } }
+    it
+}
+
+/// A recording that runs: stereo at 48 kHz.
+pub linear struct Recorder { client: Client, capture: Capture, block: Vec<f32> }
+
+priv fn recorder(device: Option<str>) -> Recorder needs { Loop } fails { Refused } {
+    let hr: u32 = 0
+    let e = Loop.enumerator(mut hr)
+    let e = some(e, hr)?
+    defer Loop.enumerator_free(e)
+    let d = if device is .Some(id) { Loop.named(e, std.sys.utf8_to_utf16_nul(id), mut hr) } else { Loop.usual(e, mut hr) }
+    let d = some(d, hr)?
+    defer Loop.device_free(d)
+    let client = Loop.client(d, mut hr)
+    let client = some(client, hr)?
+    errdefer Loop.client_free(client)
+    ok(Loop.init(client, 48_000))?
+    let capture = Loop.capture(client, mut hr)
+    let capture = some(capture, hr)?
+    errdefer Loop.capture_free(capture)
+    ok(Loop.start(client))?
+    Recorder { client, capture, block: [] }
+}
+priv fn recorder_close(move r: Recorder) needs { Loop } {
+    let Recorder { client, capture, .. } = move r
+    Loop.capture_free(capture)
+    Loop.client_free(client)
+}
+
+/// What was recorded, and when the first frame of each packet was, by the clock of `std.perf.now_ns`.
+pub struct Tape { pub samples: Vec<f32>, pub marks: Vec<Mark> }
+@derive(Copy)
+pub struct Mark { pub frame: u64, pub at_ns: u64 }
+
+/// Adds what has come since the last time.
+priv fn record(mut r: Recorder, mut t: Tape) needs { Loop } fails { Refused } {
+    loop {
+        let frames: u32 = 0
+        ok(Loop.waiting(r.capture, mut frames))?
+        if frames == 0 { return }
+        let (flags, at, hr): (u32, u64, u32) = (0, 0, 0)
+        let packet = Loop.take(r.capture, mut frames, mut flags, mut at, mut hr)
+        let packet = some(packet, hr)?
+        let count = frames.to_u64() * 2
+        r.block.clear()
+        for _ in 0..count { r.block.push(0.0) }
+        // 2: the packet stands for silence, whatever is in it.
+        if flags & 2 == 0 { Loop.read(packet, mut r.block) }
+        t.marks.push(Mark { frame: t.samples.len() / 2, at_ns: at * 100 })
+        t.samples.append_copy(r.block)
+        ok(Loop.give(r.capture, frames))?
+    }
+}
+
+pub struct Output { pub id: str, pub name: str }
+
+priv fn text_of(t: WideText) -> str needs { Loop } {
+    let units: Vec<u16> = Vec.filled(256, 0u16)
+    Loop.text(t, mut units)
+    Loop.text_free(t)
+    let end: u64 = 0
+    while units[end] != 0 { end += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..end])
+}
+
+/// The devices that sound can go to right now.
+priv fn outputs() -> Vec<Output> needs { Loop } fails { Refused } {
+    let hr: u32 = 0
+    let e = Loop.enumerator(mut hr)
+    let e = some(e, hr)?
+    defer Loop.enumerator_free(e)
+    let all = Loop.all(e, mut hr)
+    let all = some(all, hr)?
+    defer Loop.all_free(all)
+    let n: u32 = 0
+    ok(Loop.count(all, mut n))?
+    let out: Vec<Output> = []
+    for i in 0..n {
+        let d = Loop.item(all, i, mut hr)
+        let d = some(d, hr)?
+        defer Loop.device_free(d)
+        let s = Loop.properties(d, mut hr)
+        let s = some(s, hr)?
+        defer Loop.properties_free(s)
+        let id = Loop.id(d, mut hr)
+        let id = text_of(some(id, hr)?)
+        let name = Loop.name(s, mut hr)
+        out.push(Output { id, name: text_of(some(name, hr)?) })
+    }
+    out
+}

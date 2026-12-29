@@ -1,0 +1,288 @@
+/// The sound thread: takes what the game wrote and gives it to the device, and finds another device when that one goes.
+///
+/// Windows starts it, not `std.tasks`: a task belongs to a scope that waits for it, and the scope would have to be the
+/// whole game. The function is Blood from its first line on, though, with its own count of allocations.
+/// Between it and the game there are only atomics and events, so neither can hold up the other.
+namespace bgame_windows.audio
+
+/// What the game wants, in `Link.want`.
+priv const PAUSED: u32 = 0
+priv const PLAYING: u32 = 1
+priv const CLOSED: u32 = 2
+
+/// What the game's side and the sound thread know of each other.
+priv struct Link {
+    want: std.sync.Atomic<u32>
+    lost: std.sync.Atomic<bool>
+    /// The last thing that went wrong, by `fault_pack`
+    fault: std.sync.Atomic<u64>
+    /// Another device to play on: a box with its name, which whoever takes it out owns. 0 is none.
+    name: std.sync.Atomic<u64>
+    opened: std.sync.Atomic<u32>
+    first: std.sync.Atomic<bool>
+    frames: std.sync.Atomic<u32>
+    blocks: std.sync.Atomic<u64>
+    gaps: std.sync.Atomic<u64>
+    ahead_us: std.sync.Atomic<u32>
+    longest_us: std.sync.Atomic<u32>
+    allocs: std.sync.Atomic<u64>
+}
+
+priv fn link_new() -> std.sync.Shared<Link> {
+    std.sync.Shared.new(Link {
+        want: std.sync.Atomic.new(PAUSED), lost: std.sync.Atomic.new(false), fault: std.sync.Atomic.new(0u64), name: std.sync.Atomic.new(0u64)
+        opened: std.sync.Atomic.new(0u32), first: std.sync.Atomic.new(false), frames: std.sync.Atomic.new(0u32), blocks: std.sync.Atomic.new(0u64)
+        gaps: std.sync.Atomic.new(0u64), ahead_us: std.sync.Atomic.new(0u32), longest_us: std.sync.Atomic.new(0u32), allocs: std.sync.Atomic.new(0u64)
+    })
+}
+priv fn link_note(k: Link, f: Fault) { k.fault.store(fault_pack(f), .Release) }
+priv fn link_fault(k: Link) -> Option<Fault> { fault_unpack(k.fault.load(.Acquire)) }
+priv fn link_report(k: Link) -> SoundReport {
+    SoundReport {
+        opened: k.opened.load(.Relaxed), buffer: k.frames.load(.Relaxed), ahead_us: k.ahead_us.load(.Relaxed), blocks: k.blocks.load(.Relaxed)
+        gaps: k.gaps.load(.Relaxed), longest_us: k.longest_us.load(.Relaxed), first: k.first.load(.Relaxed), allocs: k.allocs.load(.Relaxed)
+    }
+}
+/// Leaves a name for the thread to take, in place of one that it hasn't taken.
+priv fn link_choose(k: Link, name: [u16]) {
+    match move std.hot.try_box_new_shared(name.to_vec()) {
+        .Ok(box) => {
+            let old = k.name.swap(box, .AcqRel)
+            if old != 0 { let _ = std.hot.try_box_drop<Vec<u16>>(old) }
+        }
+        // Blood has room for so many boxes at a time and no more. It stays on its device.
+        .Err(_) => link_note(k, Fault { call: .FindDevice, code: 0x8007_000E })
+    }
+}
+/// The name that `choose` left, if it left one.
+priv fn link_name(k: Link) -> Option<Vec<u16>> {
+    let box = k.name.swap(0u64, .AcqRel)
+    if box == 0 { .None } else { std.hot.try_box_into_inner<Vec<u16>>(box) }
+}
+
+/// All that the thread owns, handed over in a box when it starts.
+priv linear struct Job { tap: bgame.AudioTap, link: std.sync.Shared<Link>, bells: Bells, opened: Event, shape: Shape }
+
+/// For a thread that never was.
+priv fn job_drop(move job: Job) {
+    let Job { tap, link, .. } = move job
+    tap.close()
+    std.sync.Shared.release(move link)
+}
+
+/// Plays until the game closes the stream. When it comes back nothing holds the tap any more.
+priv fn sound(move job: Job) needs { Endpoint } {
+    let Job { tap, link, bells, opened, shape } = move job
+    link.with { k => sound_in(mut tap, k, bells, opened, shape) }
+    tap.close()
+    std.sync.Shared.release(move link)
+}
+
+priv linear struct Session { watch: Watch, line: Line }
+
+/// Watches first and looks second, so that no change can fall between the two.
+priv fn connect(k: Link, name: [u16], bells: Bells, shape: Shape) -> Session needs { Endpoint } fails { Fault } {
+    let watch = Endpoint.watch(bells)?
+    let line = try { Endpoint.open(watch, name, shape, bells)? } catch { e => {
+        Endpoint.unwatch(move watch)
+        fail e
+    } }
+    connected(k, line)
+    Session { watch, line }
+}
+priv fn connected(k: Link, l: Line) {
+    k.frames.store(l.frames, .Relaxed)
+    let _ = k.opened.fetch_add(1, .Relaxed)
+}
+priv fn disconnect(move s: Session) needs { Endpoint } {
+    let Session { watch, line } = move s
+    Endpoint.close(move line)
+    Endpoint.unwatch(move watch)
+}
+
+/// `opened` rings once, when there is a device or the reason why not: `Link.opened` is 0 then.
+priv fn sound_in(mut tap: bgame.AudioTap, k: Link, bells: Bells, opened: Event, shape: Shape) needs { Endpoint } {
+    let entered = try { Endpoint.enter()? } catch { e => {
+        link_note(k, e)
+        Endpoint.tell(opened)
+        return
+    } }
+    defer Endpoint.leave(entered)
+    match entered {
+        .First(_) => k.first.store(true, .Relaxed)
+        .Usual(code) => link_note(k, Fault { call: .JoinThreadClass, code })
+    }
+    let name = link_name(k) ?? []
+    let first = try { connect(k, name, bells, shape)? } catch { e => {
+        link_note(k, e)
+        Endpoint.tell(opened)
+        return
+    } }
+    Endpoint.tell(opened)
+    // Devices in a row that opened and then failed before they played a block.
+    let useless: u32 = 0
+    loop (s: Session = move first) {
+        let blocks = k.blocks.load(.Relaxed)
+        let end = try serve(mut tap, k, s, mut name, bells, shape)
+        disconnect(move s)
+        match end {
+            .Ok(.Closed) => return
+            .Ok(.Moved) => useless = 0
+            .Err(e) => {
+                link_note(k, e)
+                useless = if k.blocks.load(.Relaxed) == blocks { std.num.min(useless + 1, 2) } else { 0 }
+            }
+        }
+        // The second time it rests first, or it would open such a device again and again.
+        let .Some(next) = find_again(k, mut name, bells, shape, useless > 1) else { return }
+        continue(move next)
+    }
+}
+
+/// How long a thread without a device sleeps before it looks again by itself. Windows says when one comes, but not when
+/// its sound service is back.
+priv const LOOK_AGAIN_MS: u32 = 500
+
+/// Waits for a device; with `rest` before it looks for the first time. `None` when the game closed the stream meanwhile.
+priv fn find_again(k: Link, mut name: Vec<u16>, bells: Bells, shape: Shape, rest: bool) -> Option<Session> needs { Endpoint } {
+    let resting = rest
+    loop {
+        if k.want.load(.Acquire) == CLOSED { return .None }
+        if link_name(k) is .Some(other) { name = other }
+        // A new one every time: the old one is deaf if the sound service was restarted.
+        match move (try Endpoint.watch(bells)) {
+            .Ok(watch) => {
+                if resting { resting = false } else {
+                    match move (try Endpoint.open(watch, name, shape, bells)) {
+                        .Ok(line) => {
+                            connected(k, line)
+                            return .Some(Session { watch, line })
+                        }
+                        .Err(e) => link_note(k, e)
+                    }
+                }
+                // Sleeps while it still watches, so that Windows can wake it. Whatever does, it looks again.
+                k.lost.store(true, .Release)
+                let _ = Endpoint.wait(bells, LOOK_AGAIN_MS)
+                Endpoint.unwatch(move watch)
+            }
+            .Err(e) => {
+                link_note(k, e)
+                k.lost.store(true, .Release)
+                let _ = Endpoint.wait(bells, LOOK_AGAIN_MS)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv enum End { Closed, Moved }
+
+/// A device that plays asks for more every 10 ms. After this long it never will again.
+priv const STALLED_MS: u32 = 2000
+priv const FOR_EVER: u32 = 0xFFFF_FFFF
+
+/// Plays on one device until the game or Windows wants something else. From a block to the next it takes no lock and
+/// allocates nothing. Only when Windows reports a change does it ask which device is the default one, which takes about
+/// a millisecond of the 12 or more that the device has left.
+priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, bells: Bells, shape: Shape) -> End needs { Endpoint } fails { Fault } {
+    // Frames times channels that go to the device at once. Its buffer has about 1000 frames, so that is one or a few rounds.
+    let block: [f32; 2048] = [0.0; 2048]
+    let playing = false
+    // Whether the device has taken what it wants at the start, which may be all there is.
+    let swallowed = false
+    let written: u64 = 0
+    let last: u64 = 0
+    let allocs = std.perf.heap_allocs()
+    // When to see whether another device is the right one, in the time of `now_ns`.
+    let look_at: Option<u64> = .None
+    loop {
+        match k.want.load(.Acquire) {
+            CLOSED => return .Closed
+            PLAYING if !playing => {
+                written += if written == 0 { prime(s.line, shape, mut block)? } else { fill(mut tap, s.line, Endpoint.waiting(s.line)?, shape, mut block)? }
+                Endpoint.start(s.line)?
+                playing = true
+                swallowed = false
+                last = std.perf.now_ns()
+            }
+            PAUSED if playing => {
+                Endpoint.stop(s.line)?
+                playing = false
+            }
+            _ => {}
+        }
+        // Only here: a device that opens but won't start is no better than none.
+        k.lost.store(false, .Release)
+        let bell = Endpoint.wait(bells, if playing { STALLED_MS } else if look_at is .Some(_) { LOOK_AGAIN_MS } else { FOR_EVER })
+        match bell {
+            .Asked => {}
+            .Changed => {
+                if link_name(k) is .Some(other) { name = other }
+                look_at = .Some(0)
+            }
+            // One may be left from before a pause.
+            .Ready => if playing {
+                let waiting = Endpoint.waiting(s.line)?
+                if waiting == 0 && swallowed { let _ = k.gaps.fetch_add(1, .Relaxed) }
+                swallowed = true
+                written += fill(mut tap, s.line, waiting, shape, mut block)?
+                let now = std.perf.now_ns()
+                k.longest_us.store(std.num.max(k.longest_us.load(.Relaxed), micros(now - last)), .Relaxed)
+                last = now
+                let ahead = written.to_f64() / shape.rate.to_f64() - Endpoint.heard(s.line)?
+                k.ahead_us.store((std.num.max(ahead, 0.0) * 1_000_000.0).to_u32_sat(), .Relaxed)
+                let _ = k.blocks.fetch_add(1, .Relaxed)
+                let count = std.perf.heap_allocs()
+                let _ = k.allocs.fetch_add(count - allocs, .Relaxed)
+                allocs = count
+            }
+            .Quiet => if playing { fail Fault { call: .Stalled, code: 0 } }
+        }
+        if look_at is .Some(at) && (bell is .Quiet || std.perf.now_ns() >= at) {
+            // Fails if this device is the one that went, also in a pause.
+            let _ = Endpoint.waiting(s.line)?
+            match try Endpoint.is_other(s.watch, name, s.line) {
+                .Ok(true) => return .Moved
+                .Ok(false) => look_at = .None
+                // Windows doesn't know right now, or the chosen device isn't there. This one still plays.
+                .Err(e) => {
+                    link_note(k, e)
+                    look_at = .Some(std.perf.now_ns() + LOOK_AGAIN_MS.to_u64() * 1_000_000)
+                }
+            }
+        }
+    }
+}
+
+priv fn micros(ns: u64) -> u32 { std.num.min(ns / 1000, 0xFFFF_FFFF).to_u32() }
+
+/// Fills the device's buffer to the brim with what comes next, and with silence where the game was late. Says how many
+/// frames that were.
+priv fn fill(mut tap: bgame.AudioTap, l: Line, waiting: u32, shape: Shape, mut block: [f32]) -> u64 needs { Endpoint } fails { Fault } {
+    let channels = shape.channels.to_u64()
+    let room = l.frames.saturating_sub(waiting).to_u64()
+    loop (left: u64 = room) {
+        if left == 0 { break }
+        let frames = std.num.min(left, block.len() / channels)
+        let _ = tap.read(mut block[0..frames * channels])
+        Endpoint.put(l, frames.to_u32(), block[0..frames * channels])?
+        continue(left - frames)
+    }
+    room
+}
+
+/// Fills a new line with silence, for what it swallows when it starts: most devices one block, some three at once, more
+/// than the buffer holds. That hole then lies before the first sound and not in it, and the ring stays full. It costs
+/// no delay later on, because the buffer is always kept full.
+priv fn prime(l: Line, shape: Shape, mut block: [f32]) -> u64 needs { Endpoint } fails { Fault } {
+    for x in mut block { x = 0.0 }
+    let channels = shape.channels.to_u64()
+    loop (left: u64 = l.frames.to_u64()) {
+        if left == 0 { break }
+        let frames = std.num.min(left, block.len() / channels)
+        Endpoint.put(l, frames.to_u32(), block[0..frames * channels])?
+        continue(left - frames)
+    }
+    l.frames.to_u64()
+}
