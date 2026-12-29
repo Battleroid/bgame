@@ -1,0 +1,11 @@
+/// Time that only goes forward, for frames and steps. A platform package has the real one: this package may
+/// not even name `std.sys.Clock`, for Blood Bank gives it no capability.
+namespace bgame
+
+/// Any thread may ask.
+pub shareable service Clock {
+    fn now() -> std.time.Instant
+    /// Comes back at `at` or a little after, at once when that has passed. A platform gives the most exact
+    /// wait it has: a millisecond too late is a frame that stutters.
+    fn wait_until(at: std.time.Instant)
+}

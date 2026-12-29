@@ -1,0 +1,217 @@
+# The graphics contract
+
+`Gpu` is what a game calls, `GpuDriver` is what a backend implements, and `Gpu.Hosted` stands between them. The shape is WebGPU's. The calls and their rules are described at the code; this is what is behind them.
+
+| To do this | Read |
+|---|---|
+| use it | `gpu.blood`, `desc.blood`, `encoder.blood`, `frames.blood` |
+| write a backend | the second half of `gpu.blood`, `commands.blood`, `shader.blood`, and the tables here |
+| change a rule | `encoder.blood` for what a call shows by itself, `rules.blood` for the rest, `error.blood` for its name |
+
+```blood
+let w = Window.open(WindowDesc { title: "Works" })?
+defer Window.close(move w)
+provide { bgame_vulkan.Driver(w), Gpu.Hosted } { game(w)? }   // the card
+provide { Gpu.Sim } { game_test()? }                          // memory
+```
+
+## Who makes the handles
+
+**The problem:** `Buffer` is `linear` and its fields are `priv`, so only the package that declares it can make one. That keeps a game from inventing one, and a backend in another package as well. A public `Buffer.from_raw` would let both.
+
+**So a backend never makes one.** `Gpu.Hosted` is in the same package as the types:
+
+1. The game calls `Gpu.create_buffer(desc)`.
+2. `Gpu.Hosted` checks `desc`, makes a `BufferId` and calls `GpuDriver.create_buffer(id, desc)`.
+3. The backend makes its `VkBuffer` and keeps it in a table under `id.index()`.
+4. `Gpu.Hosted` wraps the id in a `Buffer` and gives that to the game. If the driver failed, the id is taken back and no handle ever existed.
+
+| Who | Can | Can't |
+|---|---|---|
+| game | own `Buffer`, copy its `BufferId` and `BufferSlice` | make either, or free one twice, or forget to: none of that compiles |
+| game | call `Gpu` | call `GpuDriver`: a function only has the services in its `needs`, and asking for that one stands in its signature |
+| backend | use ids as keys | make one, or see a handle |
+
+- **An id that outlived its object** is found when it is used. It holds a number of its `Gpu` that no other in the process has, a place, and how often that place was used: `Rule.StaleHandle`, `Rule.ForeignHandle`.
+- **Every backend gets the same checks,** and the simulated one too, since they are all behind `Gpu.Hosted`. A program that breaks no rule on `Gpu.Sim` breaks none anywhere.
+- **Destroying waits by itself.** `Gpu.Hosted` holds back `destroy_*` until the last submission that uses the object is done. A backend can free at once.
+- `Window`, `Audio` and their drivers work the same way.
+
+`node src/contract/refused/check.mjs` holds the "doesn't compile" part: 20 programs that must be refused, each beside one that differs only in the mistake and must not.
+
+## Decisions
+
+- **Recording is plain data.** `Encoder`, `RenderPass` and `ComputePass` only fill a list, so they need no service, can't fail, and allocate nothing once lists are warm. `Gpu.submit` checks the list and hands it over whole. A backend can go through it twice: once to find barriers, once to record. D3D11 and OpenGL just play it.
+- **The first broken rule is told by `submit`,** with the number of its command. Nothing of that list reaches the card.
+- **Ids in passes, not handles.** Blood shares no `linear` value with another thread. Ids, slices and views can be copied, so a worker can record. The encoder goes there and back through a `std.sync.Channel`: `tests/worker_tests.blood`.
+- **No `?` while an encoder is open:** it would leak the encoder, so Blood refuses it. A frame has two halves: first everything that can fail (`write_buffer`, slices, `acquire`), then `begin_encoder`, the passes and `submit`, with no `?` between. A `SurfaceFrame` is given back by hand when `submit` fails: match on it and call `discard_frame`.
+- **One submission after another.** One queue, fences numbered 1, 2, 3. There is no second queue, since D3D11 and OpenGL have none.
+- **A lost device stays lost.** All calls fail `DeviceLost`, everything can still be freed, and the program leaves the `provide` block and enters a new one. Nothing comes back by magic with its contents gone.
+- **`write_buffer` and `write_texture` count from the next submission on,** as in WebGPU. So one buffer can be written each frame while the card still reads the last contents.
+
+**From Blood's `gpu` package:** `RowLayout`, `DeviceBox` and `max_mip_levels` are used as they are, and its `CacheKey` and `LruIndex` suit a backend that wants to keep pipelines or views. Two parts don't fit:
+- `LeaseTracker` is for fences that finish in any order, with a fixed room for leases. Submissions here finish in order, so one number for each object does it.
+- `FrameRing` wants a `gpu.Fence`, which only a `LeaseTracker` makes. `Frames` is the same idea with this `Fence`.
+
+## Rules that come from one API
+
+| Rule | Because of |
+|---|---|
+| `BUF_UNIFORM` only goes with copies | D3D11 constant buffers |
+| `BUF_MAP_READ` only goes with `BUF_COPY_DST` | D3D11 staging, D3D12 readback heaps |
+| textures are copied only to a `BUF_MAP_READ` buffer, and never from a buffer | D3D11 can't copy between the two |
+| such a copy begins at a multiple of 512, its rows at multiples of 256 | D3D12 footprints |
+| uniform buffers are written in steps of 16 bytes, the last may be shorter | D3D11 drops other parts of a constant buffer |
+| a set of timestamps waits until the card is done with it | Vulkan has to reset it first |
+| 8 written bindings in a stage, buffers and textures together | D3D11.0 has 8 `u` registers |
+| the first pass on a window's picture clears it | flip swap chains keep nothing |
+| bindings begin at multiples of 256 | D3D12 constant buffers, D3D11.1 offsets |
+| one dispatch doesn't bind a buffer to read and to write, not even two parts of it | D3D11 binds views of whole resources |
+| storage is written in compute shaders only | D3D11 counts such slots with the color targets |
+| a storage texture is written, never read | D3D11 reads typed views in few formats |
+| vertex and fragment shader come from one `ShaderDesc` | OpenGL and D3D11 slots are counted over the module |
+| no index buffer with a strip | what cuts a strip differs |
+| indirect draws begin at vertex and instance 0 | D3D doesn't tell a shader where they begin |
+| for an indexed one the index buffer is set from its start | OpenGL takes no offset there |
+| no upload to a `BUF_MAP_READ` buffer | nobody could say when to read it |
+| depth textures aren't copied | each API has other rules for it |
+| `Min` and `Max` want both factors `One` | D3D and OpenGL ignore the factors, WebGPU forbids others |
+
+**Left out, since nothing needs it yet:** MSAA, stencil, 3D and cube textures, compressed formats, occlusion queries, render bundles, `layout: "auto"`, pipeline constants (each set is a shader of its own).
+
+## Each call on each API
+
+What to use, not how to write it. "Staging" is memory of the backend's own that both sides see, used again when its fence is done.
+
+### Things
+
+| `GpuDriver` | Vulkan 1.2 | D3D12 | D3D11.1 | OpenGL 4.6 |
+|---|---|---|---|---|
+| `create_buffer` | `vkCreateBuffer`, device memory, `vkCmdFillBuffer` 0 | `CreateCommittedResource`, zeroed by itself | `CreateBuffer`, `DEFAULT`, first contents 0 | `glNamedBufferStorage` with zeros |
+| ... with `BUF_STORAGE` | `STORAGE_BUFFER` | `ALLOW_UNORDERED_ACCESS`, raw views | `SHADER_RESOURCE`, `UNORDERED_ACCESS`, `ALLOW_RAW_VIEWS` | `GL_SHADER_STORAGE_BUFFER` |
+| ... with `BUF_UNIFORM` | `UNIFORM_BUFFER` | size rounded up to 256 | `CONSTANT_BUFFER`, size rounded up to 256 | `GL_UNIFORM_BUFFER` |
+| ... with `BUF_MAP_READ` | host visible and cached, stays mapped | `READBACK` heap | `STAGING`, see below | persistent map |
+| `write_buffer` | staging, `vkCmdCopyBuffer` ahead of the next list | upload heap, `CopyBufferRegion` | `UpdateSubresource`; for a constant buffer see below | `glNamedBufferSubData` |
+| `read_buffer` | the mapped memory | `Map` | `Map(READ)` | the mapped memory |
+| `create_texture` | `vkCreateImage`, cleared to 0 | `CreateCommittedResource` | `CreateTexture2D`, then cleared to 0 | `glTextureStorage2D` or `3D`, `glClearTexImage` |
+| `write_texture` | staging, `vkCmdCopyBufferToImage` | upload heap with a footprint, `CopyTextureRegion` | `UpdateSubresource` with the row pitch | `glTextureSubImage*`, `GL_UNPACK_ROW_LENGTH` |
+| a `TextureView` | `VkImageView` | SRV, RTV, DSV or UAV | the same | `glTextureView`; mip and layer when it is attached |
+| `create_sampler` | `vkCreateSampler` | sampler heap | `CreateSamplerState` | `glCreateSamplers`; `GL_COMPARE_REF_TO_TEXTURE` to compare |
+| `create_shader` | `vkCreateShaderModule` | keep the bytes | keep the bytes | keep the text; link in the pipeline |
+| `create_bind_group_layout` | `vkCreateDescriptorSetLayout` | ranges of a root signature | keep the entries | keep the entries |
+| `create_bind_group` | `vkAllocateDescriptorSets`, update | descriptors in a heap | a list of views | a list of names |
+| `create_render_pipeline` | `vkCreateGraphicsPipelines`, dynamic rendering or a render pass | root signature, `CreateGraphicsPipelineState` | input layout, shaders, blend, depth and raster state | program, vertex array, saved state |
+| `create_compute_pipeline` | `vkCreateComputePipelines` | `CreateComputePipelineState` | `CreateComputeShader` | program |
+| `*_pipeline_ready` | made on a thread of the backend | the same | the same | `GL_COMPLETION_STATUS_KHR`, or `true` |
+| `create_timestamps` | `VkQueryPool` | query heap and readback buffer | a `TIMESTAMP` query each, and `TIMESTAMP_DISJOINT` | `glCreateQueries(GL_TIMESTAMP)` |
+| `read_timestamps` | results times `timestampPeriod` | divided by the queue's frequency | divided by the disjoint query's frequency | nanoseconds already |
+
+### Commands
+
+| `GpuCommand` | Vulkan | D3D12 | D3D11 | OpenGL |
+|---|---|---|---|---|
+| `BeginRender` | `vkCmdBeginRendering`, load and store ops | `OMSetRenderTargets`, `Clear*View`, `DiscardResource` | the same, `DiscardView` | framebuffer, `glClearNamedFramebuffer*`, `glInvalidate*` |
+| ... `depth.read_only` | `DEPTH_STENCIL_READ_ONLY_OPTIMAL` | `DEPTH_READ` and `PIXEL_SHADER_RESOURCE` | DSV with `READ_ONLY_DEPTH` | `glDepthMask(false)` |
+| `SetBindGroup` | `vkCmdBindDescriptorSets` with offsets | descriptor tables; a root CBV for each dynamic binding | `*SetShaderResources`, `*SetConstantBuffers1`, `CSSetUnorderedAccessViews` | `glBindBufferRange`, `glBindTextureUnit`, `glBindSampler`, `glBindImageTexture` |
+| `SetVertexBuffer`, `SetIndexBuffer` | `vkCmdBind*Buffer` | `IASet*Buffer` | `IASet*Buffer` | `glVertexArrayVertexBuffer`, `glVertexArrayElementBuffer` |
+| `SetViewport` | negative height, see below | as it is | as it is | `glViewportIndexedf` |
+| `Draw`, `DrawIndexed` | `vkCmdDraw*` | `Draw*Instanced`, first two root constants | `Draw*Instanced`, `b13` | `glDraw*InstancedBaseVertexBaseInstance` |
+| `DrawIndirect`, `DispatchIndirect` | `vkCmd*Indirect` | `ExecuteIndirect` | `*InstancedIndirect` | `gl*Indirect` |
+| `Dispatch` | `vkCmdDispatch`, then a barrier | `Dispatch`, then UAV barriers | `Dispatch`; the driver orders them | `glDispatchCompute`, `glMemoryBarrier` |
+| `CopyBuffer` | `vkCmdCopyBuffer` | `CopyBufferRegion` | `CopySubresourceRegion`, see below | `glCopyNamedBufferSubData` |
+| `ClearBuffer` | `vkCmdFillBuffer` | `CopyBufferRegion` from a buffer of zeros | the same, `CopySubresourceRegion` | `glClearNamedBufferSubData` |
+| `CopyTexture` | `vkCmdCopyImage` | `CopyTextureRegion` | `CopySubresourceRegion` | `glCopyImageSubData` |
+| `CopyTextureToBuffer` | `vkCmdCopyImageToBuffer` | `CopyTextureRegion` to a footprint | a staging texture, see below | `glGetTextureSubImage` into the buffer |
+| pass timestamps | `vkCmdWriteTimestamp2` | `EndQuery`, `ResolveQueryData` | `End` of the query | `glQueryCounter` |
+
+### Submissions and the window
+
+| `GpuDriver` | Vulkan | D3D12 | D3D11 | OpenGL |
+|---|---|---|---|---|
+| `submit` | `vkQueueSubmit`, timeline semaphore = `fence.number()` | `ExecuteCommandLists`, `Signal(fence.number())` | play it, then an `EVENT` query | play it, then `glFenceSync`, `glFlush` |
+| `completed` | `vkGetSemaphoreCounterValue` | `GetCompletedValue` | `GetData` of the oldest queries | `glClientWaitSync` with 0 |
+| `wait` | `vkWaitSemaphores` | `SetEventOnCompletion` | `GetData` until it is there | `glClientWaitSync` |
+| `configure_surface` | `vkCreateSwapchainKHR` | flip swap chain, `ResizeBuffers` when the card is done | the same | a texture of that size |
+| `acquire` | `vkAcquireNextImageKHR`; out of date is `None` | `GetCurrentBackBufferIndex` | buffer 0 | that texture |
+| `present` | `vkQueuePresentKHR` | `Present1` | `Present1` | blit upside down, `SwapBuffers` |
+| `DeviceLost` | `VK_ERROR_DEVICE_LOST` | `DXGI_ERROR_DEVICE_REMOVED`, `_RESET`, `_HUNG` | the same | `glGetGraphicsResetStatus` |
+
+## For who writes a backend
+
+**All**
+- Clip space is WebGPU's: +X right, +Y up, depth 0 to 1, with textures and the screen from the top left. A backend whose API differs corrects it itself; a game never knows. D3D11 and D3D12 have it so already. Vulkan: a viewport of negative height, and front faces stay what they were. OpenGL: `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`, row 0 of a texture on top, and the last blit turns the picture over.
+- New buffers and textures hold zeros. After `Discard` anything goes.
+- Each dispatch sees what those before it wrote, and each pass what the passes before it did. The rules say that nothing within one dispatch or render pass conflicts.
+- Everything set in a pass stays set when the pipeline changes, and may be set before there is one: groups, also those past the new pipeline's last one, vertex and index buffers, viewport, scissor. D3D11 and OpenGL can only bind groups once they know the pipeline, for its shader has the slots: note what is set, and bind before the draw. Vulkan and D3D12 drop bindings when the layout or root signature changes, so set all the pipeline's groups again before the next draw.
+- A `Texture` binding with `UnfilterableFloat` can hold a depth texture. Reading depth as a plain float and comparing with it are two bindings or, in OpenGL, two units.
+- `ShaderDesc.entries` may lack your format for an entry point nobody uses. Fail `MissingBlob` when a pipeline asks for it, not before.
+- A pipeline that shares a format with an earlier one is made anew. Keep a cache on disk outside, if at all: the core has no files.
+- What the constants of `desc.blood` promise, check once when the layer opens, and fail `NoDevice` when the card has less. OpenGL promises no storage buffers in vertex shaders, for one.
+
+**Vulkan**
+- Turn on `robustBufferAccess`: the shaders don't check the ends of buffers. `maxStorageBufferRange` is `max_storage_size`.
+- The swapchain's image must be `PRESENT_SRC` at `present`, and nothing in the list says so.
+
+**D3D12**
+- Root signature at worst: 4 groups with 2 tables each, 16 root CBVs, 2 constants. That is 42 of 64 words.
+- A dynamic uniform binding's size isn't in a root CBV. The shader's own struct bounds it.
+- Timestamps go to the set's readback buffer at the end of the list.
+
+**D3D11**
+- Needs 11.1 for `*SetConstantBuffers1`: first and count in constants of 16 bytes, both in steps of 16, so round the size up to 256.
+- A resource can't be bound to read and to write at once, and D3D drops the older binding without an error. Before you bind views to write, clear the slots that read them, and the other way around. After a compute pass clear all writing slots.
+- `CopyTextureToBuffer`: copy to a staging texture, and note where in the buffer it belongs. `read_buffer` maps it and copies the rows it is asked for, which may begin in the middle of one. `CopyBuffer` writes to such buffers, too: keep all writes in order and let the later one win.
+- A part of a constant buffer: `UpdateSubresource` with a box does nothing, without an error, whatever `ConstantBufferPartialUpdate` says (tried on WARP). Write to a scratch buffer and copy it over with `CopySubresourceRegion`. A last piece that isn't a multiple of 16 is filled up with zeros: the buffer's memory was rounded up.
+- A `D2` view of one layer of an array is a `TEXTURE2DARRAY` view with one slice, though the shader says `Texture2D`: there is no other. WARP reads the right layer.
+- Registers are counted over the module and stages have 13 `b` and 16 `s`. `tools/shaders` refuses more.
+- There is one immediate context, so everything happens in `submit`. No deferred contexts.
+- Timestamps need one disjoint query around the whole list. If it says disjoint, give 0.
+
+**OpenGL**
+- One context, on the thread that opened the layer. Make it 4.6 core, robust, with `LOSE_CONTEXT_ON_RESET`.
+- A texture unit stands for a pair of texture and sampler: `ShaderDesc.pairs`. A pair without a sampler gets sampler object 0 and the texture's own compare mode off.
+- Bind a storage view as a `glTextureView` with `layered` true. Without the view it begins at layer 0, whatever its base layer is.
+- Set both filters of every texture and `glTextureView` to `GL_NEAREST` once. The default asks for mips and mixing, which leaves `Rgba32Uint` incomplete, and then even `texelFetch` gives nothing.
+- `gl_unit` is counted over a whole module. The specification promises only 8 image units and 8 storage blocks for all stages together: compare with `GL_MAX_IMAGE_UNITS`, `GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS`, `GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES` and the like, and fail `Unsupported`.
+- A uniform buffer's memory and range are rounded up to 256, for a block's size may be more than what is in it. Take care that the range ends in the memory.
+- `glMemoryBarrier` after each dispatch that writes and before whatever uses it: storage, images, textures, vertex, index and indirect buffers, copies and uploads, framebuffers, mapped memory. After a list that writes to a `BUF_MAP_READ` buffer, `GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT`.
+- `depth.read_only` draws with a texture attached that a shader reads. That is allowed while depth writes are off, and worth a look in the conformance run.
+
+## Coming from WebGPU
+
+| WebGPU | Here |
+|---|---|
+| `requestAdapter`, `requestDevice`, `limits`, `features` | the backend's layer, `Gpu.limits()` |
+| `device.lost` | `GpuError.DeviceLost` from any call |
+| `pushErrorScope`, `popErrorScope` | the error of the call itself |
+| `createBuffer`, `createTexture`, `createSampler`, `.destroy()` | `create_*`, `destroy_*` |
+| `createShaderModule` | `create_shader` with a `ShaderDesc`, filled from the JSON that `tools/shaders` writes |
+| `createBindGroupLayout`, `createBindGroup` | the same. `layout: "auto"`: write the layout out |
+| `createPipelineLayout` | `groups` of the pipeline |
+| `createRenderPipeline`, `createComputePipelineAsync` | `create_*_pipeline`, then `*_pipeline_ready`. `constants`: a shader for each set |
+| `createView` | `t.view()`, `t.view_with(..)`, `t.mip_view(mip, layer)` |
+| `queue.writeBuffer`, `queue.writeTexture` | `write_buffer`, `write_texture`. While recording: before `begin_encoder` |
+| `copyExternalImageToTexture` | decode it, multiply by alpha if you want that, `write_texture` |
+| `createCommandEncoder`, `finish`, `queue.submit` | `begin_encoder`, `submit` |
+| `beginRenderPass`, `beginComputePass`, `end` | `e.begin_render(..)`, `e.begin_compute(..)`, `p.end()` gives the encoder back |
+| `depthReadOnly` | `view.read_only_depth()` |
+| `setBindGroup(i, g, [offset])`, `setPipeline`, `setVertexBuffer`, `setIndexBuffer`, `setScissorRect`, `setViewport` | the same names in lower case |
+| `draw`, `drawIndexed`, `dispatchWorkgroups`, `*Indirect` | `draw`, `draw_indexed`, `dispatch`, `*_indirect` |
+| `clearBuffer`, `copyBufferToBuffer`, `copyTextureToTexture`, `copyTextureToBuffer` | `clear_buffer`, `copy_buffer`, `copy_texture`, `copy_texture_to_buffer` |
+| `mapAsync`, `getMappedRange`, `unmap` | `poll_fence`, then `read_buffer` |
+| `createQuerySet`, `resolveQuerySet`, `timestampWrites` | `create_timestamps`, `timestamps` of a pass, `read_timestamps`. One set for each frame in flight |
+| `onSubmittedWorkDone` | `in_flight`, `poll_fence`, or `Frames` |
+| `context.configure`, `getCurrentTexture` | `configure_surface`, `acquire`, `present` |
+| `getPreferredCanvasFormat` | `surface_format` |
+| `bgra8unorm`, `rgba8unorm`, `rgba16float`, ... | `TextureFormat`. `depth24plus` is `Depth32Float` |
+
+## The simulated card
+
+`Gpu.Sim` runs every rule and really does copies, uploads, clears and timestamps, so they can be read back. It follows index buffers and indirect arguments to see that they stay in bounds, which no real backend does. It draws no triangles and runs no shaders. `GpuTape` tells what was asked of the driver, makes the card slow, makes one call fail, or loses the device.
+
+## Not yet tried on a card
+
+The contract was checked against the four APIs on paper. `examples/conformance` should look at these first:
+- OpenGL: that `Ccw` is `GL_CCW` under `glClipControl` with `GL_UPPER_LEFT`, as the specification says, and reading a depth texture that is attached with depth writes off.
+- D3D11: raw views on a buffer that is also a vertex or index buffer, a part of a constant buffer copied over, and one layer of an array read as `Texture2D`, all with the debug layer on.
+- Depth bias on all four with the same picture.

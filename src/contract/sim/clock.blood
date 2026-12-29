@@ -1,0 +1,26 @@
+/// `Clock.Sim`: a clock that stands still until a test moves it, or somebody waits.
+namespace bgame
+
+pub shareable service ClockTape {
+    fn advance(by: std.time.Duration)
+    /// How often somebody waited for a time that had not come yet.
+    fn waits() -> u32
+}
+
+priv struct SimTime { priv now: u64 = 1_000_000_000, priv waits: u32 = 0 }
+priv fn time_new() -> std.sync.Mutex<SimTime> { std.sync.Mutex.new(SimTime {}) }
+
+pub layer Clock.Sim: Clock, ClockTape {
+    let st: std.sync.Mutex<SimTime> = time_new()
+
+    fn now() -> std.time.Instant { std.time.Instant { ns: st.with { mut t => t.now } } }
+    fn wait_until(at: std.time.Instant) {
+        st.with { mut t =>
+            if at.ns <= t.now { return }
+            t.now = at.ns
+            t.waits += 1
+        }
+    }
+    fn advance(by: std.time.Duration) { st.with { mut t => t.now += by.ns.to_u64() } }
+    fn waits() -> u32 { st.with { mut t => t.waits } }
+}

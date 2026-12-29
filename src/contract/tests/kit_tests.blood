@@ -1,0 +1,141 @@
+/// A small program's things on the card, for the tests of `Gpu`.
+namespace bgame
+
+/// Traps.
+priv fn never<T: ?Discard>(why: str) -> T requires why.is_empty() { never<T>(why) }
+
+/// What a test counts on. Traps instead of failing, so nothing is left behind half made.
+priv fn must<T: ?Discard>(move r: Result<T, GpuError>) -> T {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => never<T>("the simulated card said $e")
+    }
+}
+
+priv fn usage(bits: u32) -> BufferUsage { BufferUsage.from_bits(bits) }
+
+priv fn buffer(size: u64, bits: u32) -> Buffer needs { Gpu } { must(try Gpu.create_buffer(BufferDesc { size, usage: usage(bits) })) }
+
+priv fn texture(width: u32, height: u32, format: TextureFormat, bits: u32) -> Texture needs { Gpu } {
+    must(try Gpu.create_texture(TextureDesc { width, height, format, usage: TextureUsage.from_bits(bits) }))
+}
+
+priv const CODE: [u8; 4] = [1, 2, 3, 4]
+
+/// `draw` and `paint` read a uniform at group 0. `work` reads and writes storage at group 0, too.
+priv fn shader() -> Shader needs { Gpu } {
+    let slot = BindingSlot { group: 0, binding: 0, kind: .Uniform(false), min_size: 256, d3d12_register: 0, d3d12_space: 0, d3d11_register: 0, gl_unit: 0 }
+    let slots: [BindingSlot; 3] = [
+        slot
+        BindingSlot { binding: 1, kind: .ReadStorage, min_size: 16, ..slot }
+        BindingSlot { binding: 2, kind: .Storage, min_size: 16, ..slot }
+    ]
+    must(try Gpu.create_shader(ShaderDesc {
+        entries: [
+            ShaderEntry { name: "draw", stage: .Vertex, uses: [0], spirv: CODE }
+            ShaderEntry { name: "stand", stage: .Vertex, uses: [0], inputs: [ShaderLocation { location: 0 }], spirv: CODE }
+            ShaderEntry { name: "paint", stage: .Fragment, uses: [0], outputs: [ShaderLocation { location: 0 }], spirv: CODE }
+            ShaderEntry { name: "work", stage: .Compute, uses: [1, 2], spirv: CODE }
+        ]
+        slots
+    }))
+}
+
+priv const VERTEX_AND_FRAGMENT: ShaderStages = ShaderStages { bits: STAGE_VERTEX | STAGE_FRAGMENT }
+priv const WORK: ShaderStages = ShaderStages { bits: STAGE_COMPUTE }
+
+priv linear struct Kit {
+    priv shader: Shader
+    priv moves: BindGroupLayout
+    priv stores: BindGroupLayout
+    priv uniform: Buffer
+    priv from: Buffer
+    priv to: Buffer
+    priv corners: Buffer
+    priv indices: Buffer
+    priv back: Buffer
+    priv color: Texture
+    priv depth: Texture
+    priv look: BindGroup
+    priv work: BindGroup
+    priv draw: RenderPipeline
+    priv run: ComputePipeline
+}
+
+priv fn kit() -> Kit needs { Gpu } {
+    let shader = shader()
+    let moves = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .Uniform(true) }]))
+    let stores = must(try Gpu.create_bind_group_layout([
+        LayoutEntry { binding: 2, stages: WORK, kind: .Storage }
+        LayoutEntry { binding: 1, stages: WORK, kind: .ReadStorage }
+    ]))
+    let uniform = buffer(1024, BUF_UNIFORM | BUF_COPY_DST)
+    let from = buffer(256, BUF_STORAGE | BUF_COPY_DST | BUF_COPY_SRC | BUF_INDIRECT)
+    let to = buffer(256, BUF_STORAGE | BUF_COPY_DST | BUF_COPY_SRC | BUF_VERTEX)
+    let corners = buffer(48, BUF_VERTEX | BUF_COPY_DST)
+    let indices = buffer(24, BUF_INDEX | BUF_COPY_DST)
+    let back = buffer(8192, BUF_MAP_READ | BUF_COPY_DST)
+    let color = texture(8, 4, .Rgba8Unorm, TEX_RENDER_ATTACHMENT | TEX_SAMPLED | TEX_COPY_SRC | TEX_COPY_DST)
+    let depth = texture(8, 4, .Depth32Float, TEX_RENDER_ATTACHMENT | TEX_SAMPLED)
+    let look = must(try Gpu.create_bind_group(moves, [bind(0, must(try uniform.slice(0, 256)).bound())]))
+    let work = must(try Gpu.create_bind_group(stores, [bind(1, from.whole().bound()), bind(2, to.whole().bound())]))
+    let draw = must(try Gpu.create_render_pipeline(RenderPipelineDesc {
+        shader: shader.id()
+        vertex: "stand"
+        fragment: .Some("paint")
+        groups: [moves.id()]
+        buffers: [VertexLayout { stride: 12, attributes: [VertexAttribute { location: 0, format: .Float32x3, offset: 0 }] }]
+        targets: [ColorTarget { format: .Rgba8Unorm }]
+        depth: .Some(DepthState {})
+    }))
+    let run = must(try Gpu.create_compute_pipeline(ComputePipelineDesc { shader: shader.id(), entry: "work", groups: [stores.id()] }))
+    Kit { shader, moves, stores, uniform, from, to, corners, indices, back, color, depth, look, work, draw, run }
+}
+
+priv fn kit_free(move k: Kit) needs { Gpu } {
+    let Kit { shader, moves, stores, uniform, from, to, corners, indices, back, color, depth, look, work, draw, run } = move k
+    Gpu.destroy_compute_pipeline(move run)
+    Gpu.destroy_render_pipeline(move draw)
+    Gpu.destroy_bind_group(move work)
+    Gpu.destroy_bind_group(move look)
+    Gpu.destroy_texture(move depth)
+    Gpu.destroy_texture(move color)
+    Gpu.destroy_buffer(move back)
+    Gpu.destroy_buffer(move indices)
+    Gpu.destroy_buffer(move corners)
+    Gpu.destroy_buffer(move to)
+    Gpu.destroy_buffer(move from)
+    Gpu.destroy_buffer(move uniform)
+    Gpu.destroy_bind_group_layout(move stores)
+    Gpu.destroy_bind_group_layout(move moves)
+    Gpu.destroy_shader(move shader)
+}
+
+/// A pass into the kit's targets, cleared to `color`.
+priv fn kit_pass(k: Kit, move e: Encoder, color: ClearColor) -> RenderPass {
+    e.begin_render(RenderPassDesc {
+        colors: [ColorAttachment { view: k.color.view(), load: .Clear(color) }]
+        depth: .Some(DepthAttachment { view: k.depth.view() })
+    })
+}
+
+/// All that a triangle needs, set.
+priv fn kit_ready(k: Kit, mut p: RenderPass) {
+    p.set_pipeline(k.draw.id())
+    p.set_bind_group(0, k.look.id(), [0])
+    p.set_vertex_buffer(0, k.corners.whole())
+    p.set_index_buffer(k.indices.whole(), .U32)
+}
+
+/// What `submit` says about a recording that breaks a rule.
+priv fn broken(move e: Encoder) -> Option<(Rule, u32)> needs { Gpu } {
+    match try Gpu.submit(move e) {
+        .Ok(_) => .None
+        .Err(.Misuse { rule, command }) => .Some((rule, command))
+        .Err(other) => never<Option<(Rule, u32)>>("not a rule: $other")
+    }
+}
+
+priv fn rule_of<T: ?Discard>(r: Result<T, GpuError>) -> Option<Rule> {
+    if r is .Err(.Misuse { rule, .. }) { .Some(rule) } else { .None }
+}

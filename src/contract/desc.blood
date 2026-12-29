@@ -1,0 +1,498 @@
+/// What a game says when it asks a `Gpu` for something, and the rules for it. Every rule here holds
+/// on Vulkan, D3D12, D3D11 and OpenGL 4.6: docs/guide/gpu.md says which of them it comes from.
+namespace bgame
+
+pub const MAX_COLOR_TARGETS: u32 = 8
+pub const MAX_BIND_GROUPS: u32 = 4
+pub const MAX_VERTEX_BUFFERS: u32 = 8
+pub const MAX_VERTEX_ATTRIBUTES: u32 = 16
+/// Bindings of one layout.
+pub const MAX_BINDINGS: u32 = 16
+/// Bindings with a dynamic offset in one layout.
+pub const MAX_DYNAMIC: u32 = 4
+/// What one shader stage may have over all of a pipeline's layouts.
+pub const MAX_STAGE_UNIFORMS: u32 = 12
+pub const MAX_STAGE_STORAGE_BUFFERS: u32 = 8
+pub const MAX_STAGE_STORAGE_TEXTURES: u32 = 4
+/// `Storage` and `StorageTexture` together.
+pub const MAX_STAGE_WRITES: u32 = 8
+pub const MAX_STAGE_TEXTURES: u32 = 16
+pub const MAX_STAGE_SAMPLERS: u32 = 16
+/// Offsets of uniform and storage bindings, dynamic ones too, are multiples of this.
+pub const BINDING_ALIGN: u64 = 256
+/// Writes and copies to a `BUF_UNIFORM` buffer begin at a multiple of this, and have a multiple of it or end
+/// where the buffer does.
+pub const UNIFORM_ALIGN: u64 = 16
+/// Bytes a shader sees of one uniform binding, at most.
+pub const MAX_UNIFORM_SIZE: u64 = 65_536
+pub const MAX_WORKGROUPS: u32 = 65_535
+pub const MAX_TIMESTAMPS: u32 = 4096
+
+/// What this card can do. The constants above hold everywhere.
+@derive(Copy, Eq, Show)
+pub struct GpuLimits {
+    pub api: GpuApi
+    pub max_texture_size: u32
+    pub max_texture_layers: u32
+    pub max_buffer_size: u64
+    /// Bytes of one storage binding.
+    pub max_storage_size: u64
+    /// `create_timestamps` works.
+    pub timestamps: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuApi { Vulkan, D3d12, D3d11, OpenGl, Simulated }
+
+// --- Buffers ---------------------------------------------------------------------------------
+
+/// How a buffer may be used: `BUF_*` joined with `|`.
+@derive(Copy, Eq, Show)
+pub struct BufferUsage { pub bits: u32 }
+
+/// `Gpu.read_buffer` gives its bytes to the program. Only `BUF_COPY_DST` goes with it.
+pub const BUF_MAP_READ: u32 = 0x0001
+pub const BUF_COPY_SRC: u32 = 0x0004
+/// For `Gpu.write_buffer`, too.
+pub const BUF_COPY_DST: u32 = 0x0008
+pub const BUF_INDEX: u32 = 0x0010
+pub const BUF_VERTEX: u32 = 0x0020
+/// Only `BUF_COPY_SRC` and `BUF_COPY_DST` go with it: D3D11 wants constant buffers alone.
+pub const BUF_UNIFORM: u32 = 0x0040
+pub const BUF_STORAGE: u32 = 0x0080
+pub const BUF_INDIRECT: u32 = 0x0100
+priv const BUF_ALL: u32 = 0x01FD
+
+@inline
+pub fn BufferUsage.from_bits(bits: u32) -> BufferUsage { BufferUsage { bits } }
+@inline
+pub fn BufferUsage.has(u: BufferUsage, flags: u32) -> bool { (u.bits & flags) == flags }
+
+/// A new buffer holds zeros.
+@derive(Copy, Eq, Show)
+pub struct BufferDesc {
+    /// A multiple of 4.
+    pub size: u64
+    pub usage: BufferUsage
+}
+
+/// Whether so many bytes can be written there. That they fit is another question.
+priv fn takes(d: BufferDesc, offset: u64, size: u64) -> bool {
+    if !d.usage.has(BUF_UNIFORM) { return offset % 4 == 0 && size % 4 == 0 }
+    offset % UNIFORM_ALIGN == 0 && (size % UNIFORM_ALIGN == 0 || size % 4 == 0 && offset + size == d.size)
+}
+
+pub fn BufferDesc.validate(d: BufferDesc) fails { GpuError } {
+    if d.size == 0 || d.usage.bits == 0 { fail misuse(.Empty) }
+    if d.size % 4 != 0 { fail misuse(.Unaligned) }
+    if d.usage.bits & ~BUF_ALL != 0 { fail misuse(.ConflictingUsage) }
+    if d.usage.has(BUF_MAP_READ) && d.usage.bits & ~(BUF_MAP_READ | BUF_COPY_DST) != 0 { fail misuse(.ConflictingUsage) }
+    if d.usage.has(BUF_UNIFORM) && d.usage.bits & ~(BUF_UNIFORM | BUF_COPY_SRC | BUF_COPY_DST) != 0 { fail misuse(.ConflictingUsage) }
+}
+
+// --- Textures --------------------------------------------------------------------------------
+
+/// How a texture may be used: `TEX_*` joined with `|`.
+@derive(Copy, Eq, Show)
+pub struct TextureUsage { pub bits: u32 }
+
+pub const TEX_COPY_SRC: u32 = 0x0001
+/// For `Gpu.write_texture`, too.
+pub const TEX_COPY_DST: u32 = 0x0002
+pub const TEX_SAMPLED: u32 = 0x0004
+/// Compute shaders write to it.
+pub const TEX_STORAGE: u32 = 0x0008
+pub const TEX_RENDER_ATTACHMENT: u32 = 0x0010
+priv const TEX_ALL: u32 = 0x001F
+
+@inline
+pub fn TextureUsage.from_bits(bits: u32) -> TextureUsage { TextureUsage { bits } }
+@inline
+pub fn TextureUsage.has(u: TextureUsage, flags: u32) -> bool { (u.bits & flags) == flags }
+
+/// A flat texture, or `layers` of them that a shader picks from by number. A new one holds zeros.
+@derive(Copy, Eq, Show)
+pub struct TextureDesc {
+    pub width: u32
+    pub height: u32
+    pub layers: u32 = 1
+    /// How many sizes of the picture there are, each half of the one before.
+    pub mips: u32 = 1
+    pub format: TextureFormat
+    pub usage: TextureUsage
+}
+
+/// How many sizes a picture has at most, down to one pixel.
+@inline
+pub fn max_mips(width: u32, height: u32) -> u32 { gpu.max_mip_levels(width, height) }
+
+/// `size` in mip `mip`.
+@inline
+pub fn mip_size(size: u32, mip: u32) -> u32 {
+    if mip >= 32 { 1 } else { std.num.max<u32>(1, size >> mip) }
+}
+
+pub fn TextureDesc.validate(d: TextureDesc) fails { GpuError } {
+    if d.width == 0 || d.height == 0 || d.layers == 0 || d.mips == 0 || d.usage.bits == 0 { fail misuse(.Empty) }
+    if d.mips > max_mips(d.width, d.height) { fail misuse(.TooMany) }
+    if d.usage.bits & ~TEX_ALL != 0 { fail misuse(.ConflictingUsage) }
+    if d.usage.has(TEX_STORAGE) && !d.format.is_storage() { fail misuse(.WrongFormat) }
+    // Copies of depth have rules of their own in every API, and nothing needs them.
+    if d.format.is_depth() && d.usage.bits & (TEX_COPY_SRC | TEX_COPY_DST) != 0 { fail misuse(.WrongFormat) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ViewDimension { D2, D2Array }
+
+/// Every mip or layer from the base on.
+pub const REST: u32 = std.u32.MAX
+
+/// Which part of a texture a `TextureView` shows.
+@derive(Copy, Eq, Show)
+pub struct ViewDesc {
+    pub dimension: ViewDimension = .D2
+    pub base_mip: u32 = 0
+    pub mips: u32 = REST
+    pub base_layer: u32 = 0
+    pub layers: u32 = REST
+}
+
+/// Where in a texture a copy or an upload begins.
+@derive(Copy, Eq, Show)
+pub struct TextureOrigin {
+    pub mip: u32 = 0
+    pub layer: u32 = 0
+    pub x: u32 = 0
+    pub y: u32 = 0
+}
+
+// --- Samplers --------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum AddressMode { ClampToEdge, Repeat, MirrorRepeat }
+@derive(Copy, Eq, Show)
+pub enum FilterMode { Nearest, Linear }
+@derive(Copy, Eq, Show)
+pub enum CompareOp { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqual, Always }
+
+@derive(Copy, Eq, Show)
+pub struct SamplerDesc {
+    pub address_u: AddressMode = .ClampToEdge
+    pub address_v: AddressMode = .ClampToEdge
+    pub mag: FilterMode = .Nearest
+    pub min: FilterMode = .Nearest
+    pub mip: FilterMode = .Nearest
+    pub lod_min: f32 = 0.0
+    pub lod_max: f32 = 32.0
+    /// 1 to 16. More than 1 needs all three filters `Linear`.
+    pub anisotropy: u32 = 1
+    /// It compares with a depth instead of reading one: WGSL's `sampler_comparison`.
+    pub compare: Option<CompareOp> = .None
+}
+
+pub fn SamplerDesc.validate(d: SamplerDesc) fails { GpuError } {
+    if d.anisotropy == 0 { fail misuse(.Empty) }
+    if d.anisotropy > 16 { fail misuse(.TooMany) }
+    if d.anisotropy > 1 && !(d.mag is .Linear && d.min is .Linear && d.mip is .Linear) { fail misuse(.ConflictingUsage) }
+    if !(d.lod_min >= 0.0 && d.lod_max >= d.lod_min) { fail misuse(.OutOfBounds) }
+}
+
+@inline
+priv fn sampler_kind(d: SamplerDesc) -> SamplerKind {
+    if d.compare is .Some(_) { return .Comparison }
+    if d.mag is .Linear || d.min is .Linear || d.mip is .Linear { .Filtering } else { .NonFiltering }
+}
+
+// --- Bind groups -----------------------------------------------------------------------------
+
+/// Which shaders see a binding: `STAGE_*` joined with `|`.
+@derive(Copy, Eq, Show)
+pub struct ShaderStages { pub bits: u32 }
+
+pub const STAGE_VERTEX: u32 = 0x1
+pub const STAGE_FRAGMENT: u32 = 0x2
+pub const STAGE_COMPUTE: u32 = 0x4
+
+@inline
+pub fn ShaderStages.from_bits(bits: u32) -> ShaderStages { ShaderStages { bits } }
+@inline
+pub fn ShaderStages.has(s: ShaderStages, flags: u32) -> bool { (s.bits & flags) == flags }
+
+/// What a shader gets from reading a texture.
+@derive(Copy, Eq, Show)
+pub enum SampleKind {
+    Float
+    /// Numbers that no linear sampler may read: `Rgba32Float`. Every float and depth format fits.
+    UnfilterableFloat
+    Depth
+    Uint
+}
+
+/// A `NonFiltering` sampler fits a `Filtering` binding, not the other way around.
+@derive(Copy, Eq, Show)
+pub enum SamplerKind { Filtering, NonFiltering, Comparison }
+
+@derive(Copy, Eq, Show)
+pub enum BindingKind {
+    /// WGSL's `var<uniform>`. With `dynamic`, each `set_bind_group` says anew where it begins.
+    Uniform { dynamic: bool = false }
+    /// `var<storage, read>`
+    ReadStorage
+    /// `var<storage, read_write>`, for compute shaders alone.
+    Storage
+    Texture { sample: SampleKind = .Float, dimension: ViewDimension = .D2 }
+    /// `texture_storage_2d<format, write>`, for compute shaders alone. They can't read it.
+    StorageTexture { format: TextureFormat, dimension: ViewDimension = .D2 }
+    Sampler { kind: SamplerKind = .Filtering }
+}
+
+@derive(Copy, Eq, Show)
+pub struct LayoutEntry {
+    /// WGSL's `@binding`
+    pub binding: u32
+    pub stages: ShaderStages
+    pub kind: BindingKind
+}
+
+/// The rules of a bind group layout.
+pub fn validate_layout(entries: [LayoutEntry]) fails { GpuError } {
+    if entries.len() > MAX_BINDINGS.to_u64() { fail misuse(.TooMany) }
+    let dynamic: u32 = 0
+    for i in 0..entries.len() {
+        let e = entries[i]
+        for k in 0..i { if entries[k].binding == e.binding { fail misuse(.Duplicate) } }
+        if e.stages.bits == 0 { fail misuse(.Empty) }
+        if e.stages.bits & ~(STAGE_VERTEX | STAGE_FRAGMENT | STAGE_COMPUTE) != 0 { fail misuse(.ConflictingUsage) }
+        match e.kind {
+            .Uniform { dynamic: moves } => if moves { dynamic += 1 }
+            .Storage => if e.stages.bits != STAGE_COMPUTE { fail misuse(.ConflictingUsage) }
+            .StorageTexture { format, .. } => {
+                if e.stages.bits != STAGE_COMPUTE { fail misuse(.ConflictingUsage) }
+                if !format.is_storage() { fail misuse(.WrongFormat) }
+            }
+            .ReadStorage | .Texture { .. } | .Sampler(_) => {}
+        }
+    }
+    if dynamic > MAX_DYNAMIC { fail misuse(.TooMany) }
+}
+
+// --- Pipelines -------------------------------------------------------------------------------
+
+/// `first_instance` counts for buffers that move on per instance, too.
+@derive(Copy, Eq, Show)
+pub enum StepMode { Vertex, Instance }
+
+@derive(Copy, Eq, Show)
+pub struct VertexAttribute {
+    /// WGSL's `@location`
+    pub location: u32
+    pub format: VertexFormat
+    pub offset: u32
+}
+
+@derive(Copy)
+pub struct VertexLayout {
+    /// Bytes from one vertex to the next, a multiple of 4.
+    pub stride: u32
+    pub step: StepMode = .Vertex
+    pub attributes: [VertexAttribute]
+}
+
+@derive(Copy, Eq, Show)
+pub enum Topology { TriangleList, TriangleStrip, LineList }
+@derive(Copy, Eq, Show)
+pub enum CullMode { None, Front, Back }
+/// Seen with y up, as WGSL's `@builtin(position)` has it.
+@derive(Copy, Eq, Show)
+pub enum FrontFace { Ccw, Cw }
+
+@derive(Copy, Eq, Show)
+pub enum BlendFactor { Zero, One, Src, OneMinusSrc, SrcAlpha, OneMinusSrcAlpha, Dst, OneMinusDst, DstAlpha, OneMinusDstAlpha }
+@derive(Copy, Eq, Show)
+pub enum BlendOp { Add, Subtract, ReverseSubtract, Min, Max }
+
+/// `src * what is drawn (op) dst * what is there`. `Min` and `Max` want both factors `One`.
+@derive(Copy, Eq, Show)
+pub struct BlendPart {
+    pub src: BlendFactor = .One
+    pub dst: BlendFactor = .Zero
+    pub op: BlendOp = .Add
+}
+
+/// In `alpha`, a factor without `Alpha` in its name means the alpha as well.
+@derive(Copy, Eq, Show)
+pub struct Blend { pub color: BlendPart, pub alpha: BlendPart }
+
+/// Light on light.
+pub const BLEND_ADD: Blend = Blend { color: BlendPart { src: .One, dst: .One }, alpha: BlendPart { src: .One, dst: .One } }
+/// A picture over another, its color already multiplied by its alpha.
+pub const BLEND_OVER: Blend = Blend { color: BlendPart { src: .One, dst: .OneMinusSrcAlpha }, alpha: BlendPart { src: .One, dst: .OneMinusSrcAlpha } }
+
+pub const WRITE_RED: u32 = 0x1
+pub const WRITE_GREEN: u32 = 0x2
+pub const WRITE_BLUE: u32 = 0x4
+pub const WRITE_ALPHA: u32 = 0x8
+pub const WRITE_ALL: u32 = 0xF
+
+@derive(Copy, Eq, Show)
+pub struct ColorTarget {
+    pub format: TextureFormat
+    pub blend: Option<Blend> = .None
+    /// `WRITE_*` joined with `|`. 0 leaves the target as it is.
+    pub write: u32 = WRITE_ALL
+}
+
+@derive(Copy, Eq, Show)
+pub struct DepthState {
+    pub format: TextureFormat = .Depth32Float
+    pub write: bool = true
+    pub compare: CompareOp = .Less
+    /// For triangles. Added to every depth, in the smallest steps it can hold there.
+    pub bias: i32 = 0
+    /// Added once more for each step the depth changes from pixel to pixel.
+    pub bias_slope: f32 = 0.0
+}
+
+/// Vertex and fragment shader come from one module: OpenGL numbers what they bind together.
+pub struct RenderPipelineDesc {
+    pub shader: ShaderId
+    pub vertex: view str
+    /// Without one only the depth is drawn.
+    pub fragment: Option<view str> = .None
+    /// The layout of `@group(0)`, `@group(1)` and so on.
+    pub groups: [BindGroupLayoutId] = []
+    pub buffers: [VertexLayout] = []
+    pub targets: [ColorTarget] = []
+    pub depth: Option<DepthState> = .None
+    pub topology: Topology = .TriangleList
+    pub cull: CullMode = .None
+    pub front: FrontFace = .Ccw
+}
+
+@derive(Copy)
+pub struct ComputePipelineDesc {
+    pub shader: ShaderId
+    pub entry: view str
+    pub groups: [BindGroupLayoutId] = []
+}
+
+priv fn blend_ok(p: BlendPart) -> bool {
+    !(p.op is .Min | .Max) || (p.src is .One && p.dst is .One)
+}
+
+pub fn RenderPipelineDesc.validate(d: RenderPipelineDesc) fails { GpuError } {
+    if d.groups.len() > MAX_BIND_GROUPS.to_u64() || d.buffers.len() > MAX_VERTEX_BUFFERS.to_u64()
+        || d.targets.len() > MAX_COLOR_TARGETS.to_u64() { fail misuse(.TooMany) }
+    if d.targets.len() == 0 && d.depth is .None { fail misuse(.Empty) }
+    if d.targets.len() > 0 && d.fragment is .None { fail misuse(.NoSuchEntry) }
+    for t in d.targets {
+        if t.format.is_depth() { fail misuse(.WrongFormat) }
+        if t.write & ~WRITE_ALL != 0 { fail misuse(.OutOfBounds) }
+        if t.blend is .Some(b) {
+            if !t.format.is_blendable() { fail misuse(.WrongFormat) }
+            if !blend_ok(b.color) || !blend_ok(b.alpha) { fail misuse(.ConflictingUsage) }
+        }
+    }
+    if d.depth is .Some(s) {
+        if !s.format.is_depth() { fail misuse(.WrongFormat) }
+        if d.topology is .LineList && (s.bias != 0 || s.bias_slope != 0.0) { fail misuse(.ConflictingUsage) }
+    }
+    let taken: u32 = 0
+    for b in d.buffers {
+        if b.attributes.len() == 0 || b.stride == 0 { fail misuse(.Empty) }
+        if b.stride % 4 != 0 { fail misuse(.Unaligned) }
+        if b.stride > 2048 { fail misuse(.TooMany) }
+        for a in b.attributes {
+            if a.location >= MAX_VERTEX_ATTRIBUTES { fail misuse(.TooMany) }
+            if taken & (1u32 << a.location) != 0 { fail misuse(.Duplicate) }
+            taken |= 1u32 << a.location
+            if a.offset % 4 != 0 { fail misuse(.Unaligned) }
+            if a.offset > b.stride || a.format.byte_size() > b.stride - a.offset { fail misuse(.OutOfBounds) }
+        }
+    }
+}
+
+// --- Passes ----------------------------------------------------------------------------------
+
+/// Linear light. For whole-number formats the whole number.
+@derive(Copy, Eq, Show)
+pub struct ClearColor { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 0.0 }
+
+/// What a pass finds in a color target.
+@derive(Copy, Eq, Show)
+pub enum LoadColor {
+    Load
+    Clear { color: ClearColor = ClearColor {} }
+}
+@derive(Copy, Eq, Show)
+pub enum LoadDepth { Load, Clear { depth: f32 = 1.0 } }
+
+/// After `Discard` nobody may count on what is in it.
+@derive(Copy, Eq, Show)
+pub enum StoreOp { Store, Discard }
+
+/// `view` shows one mip of one layer.
+@derive(Copy, Eq, Show)
+pub struct ColorAttachment {
+    pub view: TextureView
+    pub load: LoadColor = .Clear(ClearColor {})
+    pub store: StoreOp = .Store
+}
+
+/// With `read_only` the pass can test against the depth and also read it as a texture. It must
+/// `Load` and `Store` it then, and none of its pipelines may write depth.
+@derive(Copy, Eq, Show)
+pub struct DepthAttachment {
+    pub view: TextureView
+    pub load: LoadDepth = .Clear(1.0)
+    pub store: StoreOp = .Store
+    pub read_only: bool = false
+}
+
+/// The pass notes the card's time in `set` when it begins and when it ends. Each gets a number of its
+/// own in a submission, and no earlier submission still writes to the set: have one for each place of
+/// `Frames`.
+@derive(Copy, Eq, Show)
+pub struct TimestampWrites { pub set: TimestampSetId, pub begin: u32, pub end: u32 }
+
+/// To test against the depth and read it as a texture.
+@inline
+pub fn TextureView.read_only_depth(v: TextureView) -> DepthAttachment { DepthAttachment { view: v, load: .Load, read_only: true } }
+
+pub struct RenderPassDesc {
+    pub colors: [ColorAttachment] = []
+    pub depth: Option<DepthAttachment> = .None
+    pub timestamps: Option<TimestampWrites> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct ComputePassDesc { pub timestamps: Option<TimestampWrites> = .None }
+
+/// What `draw_indirect` finds in a buffer: 16 bytes. All of these are little-endian `u32`s in this
+/// order, and the ones named `zero` have to be 0, for D3D can't tell a shader about them.
+pub const DRAW_INDIRECT_SIZE: u64 = 16
+/// vertices, instances, zero (first vertex), zero (first instance)
+pub const DRAW_INDEXED_INDIRECT_SIZE: u64 = 20
+/// indices, instances, first index, zero (base vertex), zero (first instance)
+pub const DISPATCH_INDIRECT_SIZE: u64 = 12
+
+// --- The window's picture --------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum PresentMode {
+    /// Waits for the screen, so nothing tears.
+    Vsync
+    /// At once, for measuring and for the least delay.
+    Immediate
+}
+
+/// In pixels, as `WindowEvent.Resized` has them. 0 by 0 while it is minimized.
+@derive(Copy, Eq, Show)
+pub struct SurfaceDesc {
+    pub width: u32
+    pub height: u32
+    pub present: PresentMode = .Vsync
+}
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceSize { pub width: u32, pub height: u32 }

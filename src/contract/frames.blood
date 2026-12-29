@@ -1,0 +1,33 @@
+/// Several frames in flight: the program works on the next one while the card is still at the last.
+namespace bgame
+
+pub const MAX_FRAMES: u32 = 4
+
+/// Which of `count` sets of things a frame may use: buffers to read back, timestamps, whatever the card
+/// mustn't still be busy with. `Gpu.write_buffer` needs none of this.
+///
+///     let slot = frames.begin()?
+///     ...
+///     frames.end(Gpu.submit(move e)?)
+@derive(Copy)
+pub struct Frames { priv fences: [Option<Fence>; 4], priv count: u32, priv next: u32 = 0 }
+
+pub fn Frames.new(count: u32) -> Frames requires count >= 1 && count <= 4 { Frames { fences: [Option<Fence>.None; 4], count } }
+
+/// Waits until the card is done with the frame that had this place last. Gives the place.
+pub fn Frames.begin(mut f: Frames) -> u32 needs { Gpu } fails { GpuError } {
+    if f.fences[f.next] is .Some(fence) { Gpu.wait_fence(fence)? }
+    f.fences[f.next] = .None
+    f.next
+}
+
+/// Whether `begin` would have to wait. A game may leave a frame out instead of falling behind.
+pub fn Frames.is_behind(f: Frames) -> bool needs { Gpu } {
+    if f.fences[f.next] is .Some(fence) { !Gpu.poll_fence(fence) } else { false }
+}
+
+/// `last` is the frame's last submission.
+pub fn Frames.end(mut f: Frames, last: Fence) {
+    f.fences[f.next] = .Some(last)
+    f.next = (f.next + 1) % f.count
+}
