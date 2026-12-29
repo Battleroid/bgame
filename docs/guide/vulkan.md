@@ -53,6 +53,30 @@ blood build bgame_vulkan_tests.screen.main -o build/screen.exe
 - **Barriers** are looked at only with `VK_LAYER_VALIDATE_SYNC=1` in the environment, and what shaders do to storage only with `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` as well: without that a missing barrier before a dispatch goes unnoticed. Layers before 1.3.296, Ubuntu 24.04's among them, don't follow a timeline semaphore in this check and call a hazard what the program waited for. They take `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`.
 - **llvmpipe passes all of conformance. SwiftShader fails two cases of the conformance program,** and not because of this backend: `depth.bias` (it takes the step of a float at each pixel's depth, not at the triangle's largest) and `load.views` (`textureLoad` from a view that begins at mip 1 reads one mip further).
 
+## How long the start takes
+
+`examples/vulkan/src/start.blood` tells it for each backend. Milliseconds, RTX 4090, driver 610.88, Windows 11, the middle of 9 runs that weren't the first:
+
+| | opening the card | `configure_surface` with `.Vsync` | both |
+|---|---|---|---|
+| Vulkan | 165 | 160 | 325 |
+| D3D12 | 189 | 3 | 192 |
+
+All but about a millisecond is inside four calls of the driver, timed one by one in a changed copy of the backend: `vkCreateInstance` 125 to 155, the formats of the surface 3, `vkCreateDevice` 35 to 40, `vkCreateSwapchainKHR` 160 to 200. The first `acquire` finds its picture there already. Leaving out what can be left out, the question for the loader's version, changed nothing that could be measured, for `vkCreateInstance` then does that work itself.
+
+- **The swapchain is slow because NVIDIA's driver shows `FIFO` pictures through D3D12:** within that call it loads `d3d12.dll` and its own D3D driver and opens a device there, what D3D12 pays when the card is opened. `IMMEDIATE` and `MAILBOX` don't go that way and take 10 ms. The number of images, their usage, the size, a hidden window and exclusive full screen left alone make no difference.
+- **Each later one with `.Vsync` takes 25 ms,** so call `configure_surface` once when the size has settled, not at every event.
+- **Not done:** a D3D12 device that another thread opens beside `vkCreateInstance` brings the swapchain down to 37 ms and the whole start from 339 to 234 (a C program without bgame, the middle of 5). That leans on the insides of one driver, and every game would hold a second device.
+- **What a game can do:** begin to read files and unpack them on other threads before it opens the card. Calls of `Gpu` stay on one thread (`gpu.md`).
+
+```powershell
+blood build bgame_vulkan_tests.start.main -o build/start.exe
+```
+
+```powershell
+build/start.exe vulkan
+```
+
 ## `discard` in a shader that writes depth
 
 Such a pass can take several times as long as the same one without `discard`. That is the card and its driver, not this backend: D3D11 and D3D12 have it too, and the numbers differ either way. `examples/vulkan/src/discard.blood` shows it, us of the card, RTX 4090, driver 610.88, 1440 by 1080, four color targets, the nearest layer first, the middle of 40 rounds:
