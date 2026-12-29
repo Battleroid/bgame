@@ -1,6 +1,6 @@
 /// Asset hot-reload: track file modification times and report what changed since it was last seen,
 /// so a game can reload just the assets the artist touched. The mtime is passed in, keeping the
-/// watcher pure and testable; `mtime_of` reads it from `std.sys.Fs` in production.
+/// watcher pure and testable: the program reads it with `std.sys.Fs.stat`.
 namespace bgame
 
 pub struct Watcher {
@@ -33,15 +33,6 @@ pub fn Watcher.changed(mut w: Watcher, path: str, mtime: u64) -> bool {
     std.Vec.push(mut w.paths, path.clone())
     std.Vec.push(mut w.mtimes, mtime)
     false
-}
-
-/// The modification time (nanoseconds) of a file, or `.None` when it can't be read.
-pub fn mtime_of(path: str) -> Option<u64> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.stat(path)?.modified.ns.to_u64())
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
 }
 
 test "the watcher reports only a moved mtime" {

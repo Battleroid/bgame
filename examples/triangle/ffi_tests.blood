@@ -1,6 +1,6 @@
 /// FFI primitives spike: `@indirect` calls a function pointer fetched at runtime (via GetProcAddress),
 /// which is the exact shape of the Vulkan loader table, wglGetProcAddress and COM vtable slots.
-namespace bgame
+namespace triangle
 
 @repr(C) @derive(Copy)
 struct Point2 { x: f32, y: f32 }
