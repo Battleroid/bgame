@@ -1,0 +1,76 @@
+/// What entities, particles, paths and the scheduler did before anything here was made faster or tidier. A lockstep
+/// game rests on it: if one of these fails, the change is wrong, not the test.
+namespace bgame
+
+test "golden: particles" {
+    let r = Rng.new(19)
+    let pool = Pool.new(37)
+    let h = SEAL
+    for _ in 0u32..400 {
+        let at = golden_point(mut r, 20.0)
+        let vel = golden_point(mut r, 4.0)
+        pool.spawn(at, vel, r.range(0.05, 1.5))
+        pool.step(DT)
+        check_in(mut h, pool.alive().to_f32())
+    }
+    for p in pool.items {
+        check_in3(mut h, p.at)
+        check_in3(mut h, p.vel)
+        check_in(mut h, p.age)
+        check_in(mut h, p.life)
+    }
+    assert h == 15428068861084489805
+}
+
+test "golden: paths, down to which of several shortest ones" {
+    let r = Rng.new(23)
+    let h = SEAL
+    for _ in 0u32..300 {
+        let w = 1 + r.below(24)
+        let d = 1 + r.below(24)
+        let fill = r.range(0.0, 0.45)
+        let blocked = [r.chance(fill) for _ in 0u32..w * d]
+        let g = NavGrid.new(w, d, blocked)
+        for _ in 0u32..4 {
+            let from = r.below(w * d)
+            let to = r.below(w * d)
+            if g.astar(from, to) is .Some(p) {
+                for c in p { check_in(mut h, c.to_f32()) }
+            }
+            check_in(mut h, -1.0)
+        }
+    }
+    assert h == 10746343010344896159
+}
+
+test "golden: which slot a new entity gets" {
+    let r = Rng.new(29)
+    let w = World.new()
+    let live: Vec<Entity> = []
+    let h = SEAL
+    for _ in 0u32..2000 {
+        if live.is_empty() || r.chance(0.55) {
+            let e = w.spawn()
+            check_in(mut h, e.idx.to_f32())
+            check_in(mut h, e.gen.to_f32())
+            live.push(e)
+        } else {
+            let e = live.swap_remove(r.below(live.len().to_u32()).to_u64())?
+            assert w.despawn(e)
+        }
+        assert w.len() == live.len()
+    }
+    assert h == 13234478654309516493
+}
+
+test "golden: when events fire" {
+    let r = Rng.new(31)
+    let s = Scheduler.new()
+    let h = SEAL
+    for tick in 0u64..500 {
+        for _ in 0u32..r.below(4) { s.schedule(tick + r.below(40).to_u64(), r.below(1000)) }
+        for id in s.due(tick) { check_in(mut h, id.to_f32()) }
+        check_in(mut h, s.pending().to_f32())
+    }
+    assert h == 14740846232058889807
+}
