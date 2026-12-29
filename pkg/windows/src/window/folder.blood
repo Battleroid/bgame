@@ -1,0 +1,48 @@
+/// The folder of the running program.
+namespace bgame_windows.window
+
+/// For most paths. A longer one is asked for again, with twice the room: 32 767 units and the prefix `\\?\` are the most.
+priv const FOLDER_ROOM: u64 = 512
+priv const FOLDER_MOST: u64 = 65_536
+
+pub layer Program: bgame.ProgramFolder needs { Win } {
+    fn path() -> str fails { bgame.FolderError } { program_folder(FOLDER_ROOM)? }
+}
+
+priv fn program_folder(move room: u64) -> str needs { Win } fails { bgame.FolderError } {
+    while room <= FOLDER_MOST {
+        let units = [0u16 for _ in 0..room]
+        let n = Win.program(mut units).to_u64()
+        if n == 0 { fail .Refused }
+        // When all of the room is taken, some of the path is missing.
+        if n < room { return folder_of(without_prefix(units[0..n]))? }
+        room *= 2
+    }
+    fail .Refused
+}
+
+/// MAX_PATH, with the 0 at the end.
+priv const SHORT_PATH: u64 = 260
+
+/// `\\?\C:\a` as `C:\a`, and `\\?\UNC\a\b` as `\\a\b`. Somebody may start a program by such a path, but behind that prefix
+/// Windows takes no `/`, which `std.path.join` writes. A path that is too long without it keeps it.
+priv fn without_prefix(path: [u16]) -> Vec<u16> {
+    let (drive, share): ([u16; 4], [u16; 8]) = (['\\', '\\', '?', '\\'], ['\\', '\\', '?', '\\', 'U', 'N', 'C', '\\'])
+    if path.len() < 8 || path[0..4] != drive[..] { return path.to_vec() }
+    if path[5] == ':' && path.len() - 4 < SHORT_PATH { return path[4..path.len()].to_vec() }
+    if path[0..8] != share[..] || path.len() - 6 >= SHORT_PATH { return path.to_vec() }
+    // Its last `\` is the second of the two in front of a share.
+    let plain = path[6..path.len()].to_vec()
+    plain[0] = '\\'
+    plain
+}
+
+/// What is before the last `\`, which stays after a drive: `C:` alone is whatever folder is current there.
+priv fn folder_of(path: [u16]) -> str fails { bgame.FolderError } {
+    let end = path.len()
+    while end > 0 && path[end - 1] != '\\' { end -= 1 }
+    if end == 0 { fail .Refused }
+    if end < 2 || path[end - 2] != ':' { end -= 1 }
+    let .Ok(text) = (try std.bytes.to_str(utf8_of(path[0..end]))) else { fail .NotText }
+    text
+}

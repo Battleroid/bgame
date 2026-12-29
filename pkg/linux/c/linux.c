@@ -25,6 +25,7 @@ void bgame_linux_library_words(char* out, size_t len) {
 }
 const char* bgame_linux_variable(const char* name) { return getenv(name); }
 uint32_t bgame_linux_process(void) { return (uint32_t)getpid(); }
+int64_t bgame_linux_program(char* out, size_t len) { return readlink("/proc/self/exe", out, len); }
 int32_t bgame_linux_machine(char* out, size_t len) { return gethostname(out, len); }
 
 // --- Time ------------------------------------------------------------------------------------

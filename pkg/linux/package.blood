@@ -74,6 +74,7 @@ Package {
             "bgame_linux_library_words",
             "bgame_linux_variable",
             "bgame_linux_process",
+            "bgame_linux_program",
             "bgame_linux_machine",
             "bgame_linux_now",
             "bgame_linux_sleep_until",

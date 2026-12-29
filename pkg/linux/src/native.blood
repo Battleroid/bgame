@@ -110,6 +110,8 @@ pub shareable extern service Kernel {
     priv fn library_words(mut out: [u8]) = "bgame_linux_library_words"
     priv fn variable(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "bgame_linux_variable"
     priv fn process() -> u32 = "bgame_linux_process"
+    /// The path of the running program: how long it is, or all of the room if it may be longer. -1: an error.
+    priv fn program(mut out: [u8]) -> i64 = "bgame_linux_program"
     priv fn machine(mut out: [u8]) -> i32 = "bgame_linux_machine"
 
     priv fn now() -> u64 = "bgame_linux_now"

@@ -14,6 +14,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 | `src/x11/wire.blood`, `front.blood` | bytes to and from the server, and what they mean for the game. Pure, tested without a server |
 | `src/x11/board.blood` | the clipboard. Pure, too |
 | `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
+| `src/folder.blood` | `Program`: the program's own folder, from `/proc/self/exe`. Through a link it is the folder of the real file |
 | `src/pads/` | `pad.blood` turns the kernel's events into the contract's, `pads.blood` reads them |
 | `src/sound/` | `voice.blood` is the thread, `sound.blood` the layer, `mic.blood` both for the microphone |
 | `examples/look/` | a program to see and hear it: `look window 10`, `tour`, `tone 2`, `surface` |

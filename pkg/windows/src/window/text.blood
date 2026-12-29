@@ -35,6 +35,42 @@ priv fn joined(mut j: Joiner, unit: u32) -> Option<std.text.Char> {
     std.text.Char.check(unit)
 }
 
+/// UTF-8 up to a 0. Half a character becomes a byte that is never in UTF-8, so that whoever makes text of it finds that.
+priv fn utf8_of(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(units.len())
+    let i: u64 = 0
+    while i < units.len() && units[i] != 0 {
+        let unit = units[i].to_u32()
+        i += 1
+        let c = unit
+        if unit >= 0xD800 && unit < 0xE000 {
+            let next = if i < units.len() { units[i].to_u32() } else { 0u32 }
+            if unit >= 0xDC00 || next < 0xDC00 || next >= 0xE000 {
+                out.push(0xFF)
+                continue
+            }
+            i += 1
+            c = 0x10000 + ((unit - 0xD800) << 10) + (next - 0xDC00)
+        }
+        if c < 0x80 {
+            out.push(c.to_u8())
+        } else if c < 0x800 {
+            out.push((0xC0 | (c >> 6)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        } else {
+            if c < 0x10000 {
+                out.push((0xE0 | (c >> 12)).to_u8())
+            } else {
+                out.push((0xF0 | (c >> 18)).to_u8())
+                out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+            }
+            out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        }
+    }
+    out
+}
+
 /// What Windows says about an error, without the line's end it puts there.
 priv fn plain_text(wide: [u16]) -> str {
     let out = ""

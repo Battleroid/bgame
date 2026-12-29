@@ -1,0 +1,25 @@
+/// Where the program is, so that a game finds its files from whatever folder it was started. Blood's own
+/// `std.sys.Process.self_path` needs a capability that may start programs, too.
+///
+///     let at = std.path.join_in(std.path.host_flavor(), ProgramFolder.path()?, "models")
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum FolderError {
+    /// The system didn't say.
+    Refused
+    /// The path has a name that is no valid Unicode, so it can't be told as text.
+    NotText
+}
+
+pub service ProgramFolder {
+    /// The folder that the running program's file lies in: the whole path, without a separator at the end unless it is
+    /// the root of a drive. On Windows one that begins with `\\?\`, as very long ones may, takes only `\` behind it:
+    /// `std.path.join_in` writes that, `std.path.join` doesn't. Not the folder that the program was started from.
+    fn path() -> str fails { FolderError }
+}
+
+/// Always the same answer.
+pub layer ProgramFolder.Sim(answer: Result<str, FolderError>): ProgramFolder {
+    fn path() -> str fails { FolderError } { match answer { .Ok(at) => at.clone(), .Err(e) => fail e } }
+}

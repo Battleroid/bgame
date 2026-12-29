@@ -123,9 +123,9 @@ priv fn stand_in(mut s: Saying, move b: Board) needs { Win } {
 test "UTF-16 as it comes becomes UTF-8, or something that isn't text" {
     let good = board_wide("aé\n窓😀")
     assert good == [97u16, 0xE9, 13, 10, 0x7A93, 0xD83D, 0xDE00, 0]
-    assert board_bytes(good) == std.bytes.of_str("aé\r\n窓😀").clone()
+    assert utf8_of(good) == std.bytes.of_str("aé\r\n窓😀").clone()
     let halves: [[u16; 3]; 4] = [[0xD83D, 97, 0], [0xDE00, 97, 0], [97, 0xD83D, 0], [0xD83D, 0xD83D, 0]]
-    for half in halves { assert board_bytes(half).contains(0xFF) }
+    for half in halves { assert utf8_of(half).contains(0xFF) }
 }
 
 /// Only `bgame.Window` makes them.

@@ -1,0 +1,32 @@
+/// The folder of the running program.
+namespace bgame_linux
+
+/// For most paths. A longer one is asked for again, with twice the room.
+const FOLDER_ROOM: u64 = 512
+const FOLDER_MOST: u64 = 65_536
+
+pub layer Program: bgame.ProgramFolder needs { Kernel } {
+    fn path() -> str fails { bgame.FolderError } { program_folder(FOLDER_ROOM)? }
+}
+
+priv fn program_folder(move room: u64) -> str needs { Kernel } fails { bgame.FolderError } {
+    while room <= FOLDER_MOST {
+        let bytes = Vec.zeroed_u8(room)
+        let n = Kernel.program(mut bytes)
+        if n <= 0 { fail .Refused }
+        // When all of the room is taken, some of the path may be missing.
+        if n.to_u64() < room { return folder_of(bytes[0..n.to_u64()])? }
+        room *= 2
+    }
+    fail .Refused
+}
+
+/// What is before the last `/`, or the root.
+priv fn folder_of(path: [u8]) -> str fails { bgame.FolderError } {
+    let end = path.len()
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    if end == 0 { fail .Refused }
+    if end > 1 { end -= 1 }
+    let .Ok(text) = (try std.bytes.to_str(path[0..end])) else { fail .NotText }
+    text
+}
