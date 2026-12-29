@@ -170,6 +170,14 @@ priv fn play(mut c: Card, list: bgame.CommandList) needs { Gl } {
     for command in list.commands() { step(mut c, mut w, mut p, list, command) }
     let bits = (if p.shader_writes { AFTER_WRITES } else { 0 }) | (if p.readback { GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT } else { 0 })
     if bits != 0 { Gl.memory_barrier(c.t, bits) }
+    put_program_down(mut c.set, c.t)
+}
+
+/// A clear uses no program, but NVIDIA's driver looks at the one that is set, and warns when a texture or sampler of its
+/// units is gone.
+priv fn put_program_down(mut s: Set, t: Table) needs { Gl } {
+    if s.program != 0 { Gl.use_program(t, 0) }
+    s.program = 0
 }
 
 /// Before anything that may read or write what a dispatch wrote.
@@ -306,6 +314,7 @@ priv fn begin_render(mut c: Card, mut w: Walk, list: bgame.CommandList, pass: u3
     let open = Look { depth_write: true, ..c.set.look }
     for i in 0..8u64 { open.targets[i].write = bgame.WRITE_ALL }
     set_look(mut c.set.look, open, t, c.can.bias_unit)
+    put_program_down(mut c.set, t)
     let colors = list.colors(pass)
     for i in 0..colors.len() {
         if colors[i].load is .Clear(k) {

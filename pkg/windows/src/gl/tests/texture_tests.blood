@@ -176,3 +176,43 @@ test "mips made by drawing each from the one before" {
         }
     }
 }
+
+@target(os: "windows") @tag("gpu")
+test "a shader that compares leaves nothing behind when its sampler and texture go" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let fragment = """
+                #version 460 core
+                layout(binding = 0) uniform sampler2DShadow deep;
+                layout(location = 0) out vec4 color;
+                void main() { color = vec4(textureLod(deep, vec3(0.5, 0.5, 0.25), 0.0)); }
+                """
+            let kind: bgame.BindingKind = .Texture { sample: .Depth }
+            let s = drawing(EVERYWHERE, fragment, [slot(0, 0, kind, 0), slot(0, 1, .Sampler(.Comparison), 0)], [pair((0, 0), .Some((0, 1)), 0)], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move s)
+            let l = layout([entry(0, DRAWING, kind), entry(1, DRAWING, .Sampler(.Comparison))])
+            defer bgame.Gpu.destroy_bind_group_layout(move l)
+            let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", groups: [l.id()], targets: RGBA8 })
+            defer bgame.Gpu.destroy_render_pipeline(move draw)
+            let t = picture(1, 1, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            for depth in [0.125f32, 0.75] {
+                let z = depth_picture(2, 2)
+                let compare = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { compare: .Some(.Less) }))
+                let g = must(try bgame.Gpu.create_bind_group(l, [bgame.bind(0, z.view().bound()), bgame.bind(1, compare.bound())]))
+                // The clears come while the shader of the round before could still be set.
+                let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: z.view(), load: .Clear(depth) }) }).end()
+                let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+                p.set_pipeline(draw.id())
+                p.set_bind_group(0, g.id(), [])
+                p.draw(3, 1, 0, 0)
+                done(p.end())
+                bgame.Gpu.destroy_bind_group(move g)
+                bgame.Gpu.destroy_sampler(move compare)
+                bgame.Gpu.destroy_texture(move z)
+                assert pixels(t)[0] == (if depth > 0.25 { 255 } else { 0 })
+            }
+            expect_silence()
+        }
+    }
+}

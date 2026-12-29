@@ -22,21 +22,18 @@ priv fn must<T: ?Discard>(move r: Result<T, bgame.GpuError>) -> T needs { bgame.
 }
 
 /// Nothing that the driver had to say is left.
-priv fn expect_silence() needs { DebugLog } { expect_only(0) }
-/// NVIDIA's driver compiles a shader with `flat` values for the last corner, and once more when it finds out at the first
-/// draw that the first one counts. It says so, and nothing can be done: OpenGL has no way to tell it before.
-priv const COMPILED_AGAIN: u32 = 131218
-
-/// Nothing but messages of that number.
-priv fn expect_only(id: u32) needs { DebugLog } {
+priv fn expect_silence() needs { DebugLog } {
     let count: u32 = 0
     while DebugLog.next_message() is .Some(m) {
-        if m.id == id { continue }
+        // The one exception. NVIDIA's driver compiles some shaders once more at a draw and says so, now and then: what
+        // it kept from earlier runs decides. OpenGL has no way to tell it the state beforehand, and pictures don't differ.
+        if m.id == COMPILED_AGAIN { continue }
         let _ = dbg("${m.severity} ${m.id}: ${m.text}")
         count += 1
     }
     assert count == 0
 }
+priv const COMPILED_AGAIN: u32 = 131218
 
 // --- Making things ---------------------------------------------------------------------------
 
@@ -186,6 +183,7 @@ priv fn onto(t: bgame.Texture, load: bgame.LoadColor) -> bgame.ColorAttachment {
 
 // --- A window --------------------------------------------------------------------------------
 
+@derive(Copy)
 priv struct Desk { priv window: Option<(bgame.WindowId, bgame.Win32Window)> = .None, priv shown: bool }
 
 /// Resizes the window as somebody at the screen would.

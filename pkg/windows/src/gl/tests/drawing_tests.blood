@@ -31,7 +31,7 @@ test "every vertex format reaches the shader as the number it says" {
             check_whole_attribute(.Uint32x4, bytes, raw)
             check_whole_attribute(.Uint16x4, bytes, [0x3C00, 0xC000, 0x7F80, 0x4000])
             check_whole_attribute(.Uint8x4, bytes, [0x00, 0x3C, 0x00, 0xC0])
-            expect_only(COMPILED_AGAIN)
+            expect_silence()
         }
     }
 }
@@ -176,7 +176,7 @@ test "blending, write masks and several targets at once" {
             // The clear goes past the mask of the pipeline before.
             check_blend(s, a, b, c, .None, .None, bgame.WRITE_GREEN | bgame.WRITE_ALPHA, [153, 102, 153, 102], [204, 204, 204, 51], 1)
             check_blend(s, a, b, c, .None, .None, bgame.WRITE_ALL, [51, 102, 153, 102], [204, 204, 204, 51], 5)
-            expect_only(COMPILED_AGAIN)
+            expect_silence()
         }
     }
 }

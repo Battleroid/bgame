@@ -195,6 +195,7 @@ priv fn make_program(mut c: Card, id: bgame.ShaderId, names: [(str, bgame.Shader
     p
 }
 
+@derive(Copy)
 priv enum LogOf { Shader(u32), Program(u32) }
 
 /// Why the driver turned something down, in its own words.
