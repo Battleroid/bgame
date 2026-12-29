@@ -1,0 +1,75 @@
+/// A place for a thread before those of other programs, so that a busy computer doesn't make it wait for its turn.
+namespace bgame
+
+/// What the thread does with its place.
+@derive(Copy, Eq, Show)
+pub enum PlaceKind {
+    /// It feeds an `AudioFeed`: a few milliseconds late are heard. Little and often, nothing long.
+    Sound
+    /// The loop of a game: input, a step, a picture. It goes after sound, and may work through a whole frame.
+    Loop
+}
+
+/// Why a thread stays where it is.
+@derive(Copy, Eq, Show)
+pub enum NoPlace {
+    /// This system gives none to a program without special rights
+    Unsupported
+    /// This thread already has one, of this or the other kind, and keeps it
+    HasOne
+    /// The system has such places and said no, with its own number for the reason
+    Refused { code: u32 }
+}
+
+/// What a thread has from `ThreadPlaces.take` until it gives it back. It belongs to the thread that took it: it goes
+/// into no `fork` and no `Channel`.
+pub linear struct ThreadPlace { priv got: Result<HeldPlace, NoPlace>, priv here: std.Pinned }
+
+/// `None`: this thread has the place. Otherwise other programs may keep it off the processor for a tenth of a second.
+/// One that feeds then needs an `AudioDesc.room` that lasts that long.
+pub fn ThreadPlace.missing(p: ThreadPlace) -> Option<NoPlace> { if p.got is .Err(why) { .Some(why) } else { .None } }
+
+/// Places for a game's own threads, each asked for by the thread that it is for:
+///
+///     let place = ThreadPlaces.take(.Loop)
+///     defer ThreadPlaces.leave(move place)
+///
+/// A thread has one at a time. The game's other threads stay where they are, but a task may run on the one that waits
+/// for it, and has its place then.
+pub shareable service ThreadPlaces {
+    /// Always gives something back, so that a game goes on without the place.
+    fn take(kind: PlaceKind) -> ThreadPlace
+    fn leave(move p: ThreadPlace)
+}
+
+/// What a platform needs to end a place. It is open because the platforms are packages of their own; a game never sees
+/// one, for only `ThreadPlaceDriver` gives and takes it.
+@derive(Copy, Eq, Show)
+pub struct HeldPlace { pub kind: PlaceKind, pub raw: u64 }
+
+/// A platform's places. Both are called on the thread that they are about, `take` only when it has none.
+pub shareable service ThreadPlaceDriver {
+    fn take(kind: PlaceKind) -> HeldPlace fails { NoPlace }
+    fn leave(p: HeldPlace)
+}
+
+/// The threads that have a place.
+priv fn no_threads() -> std.sync.Mutex<Vec<u64>> { std.sync.Mutex.new([]) }
+
+pub layer ThreadPlaces.Hosted: ThreadPlaces needs { ThreadPlaceDriver } {
+    let threads: std.sync.Mutex<Vec<u64>> = no_threads()
+
+    fn take(kind: PlaceKind) -> ThreadPlace {
+        let me = std.perf.thread_id()
+        let got: Result<HeldPlace, NoPlace> = if (threads.with { mut t => t.contains(me) }) { .Err(.HasOne) } else { try ThreadPlaceDriver.take(kind) }
+        if got is .Ok(_) { threads.with { mut t => t.push(me) } }
+        ThreadPlace { got, here: std.Pinned {} }
+    }
+    fn leave(move p: ThreadPlace) {
+        let ThreadPlace { got, .. } = move p
+        let .Ok(held) = got else { return }
+        ThreadPlaceDriver.leave(held)
+        let me = std.perf.thread_id()
+        threads.with { mut t => t.retain { x => x != me } }
+    }
+}

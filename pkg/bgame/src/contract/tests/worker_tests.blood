@@ -59,16 +59,16 @@ priv fn hear_all(mut tap: AudioTap) -> Option<u64> {
 }
 
 /// Feeds for a while from the place that it takes for itself, if it gets it.
-priv fn feed_first(ends: std.sync.Channel<AudioFeed>) -> (bool, Option<NoPlace>) needs { AudioPlaces } {
-    let place = AudioPlaces.take()
-    defer AudioPlaces.leave(move place)
+priv fn feed_first(ends: std.sync.Channel<AudioFeed>) -> (bool, Option<NoPlace>) needs { ThreadPlaces } {
+    let place = ThreadPlaces.take(.Sound)
+    defer ThreadPlaces.leave(move place)
     (feed_there(ends, 5000), place.missing())
 }
 
 test "a task takes a place for itself and gives it back, and feeds without one too" {
     for why in [Option<NoPlace>.None, .Some(.Unsupported), .Some(.Refused { code: 5 })] {
-        provide { std.tasks.PoolTasks, AudioPlaces.Sim } {
-            AudioPlaceTape.refuse(why)
+        provide { std.tasks.PoolTasks, ThreadPlaces.Sim } {
+            ThreadPlaceTape.refuse(why)
             let ends = std.sync.Channel.new<AudioFeed>(1)
             defer std.sync.Channel.close_drain(move ends) { move f => f.close() }
             let (feed, tap) = audio_ring(AudioDesc { room: 64 })
@@ -81,25 +81,64 @@ test "a task takes a place for itself and gives it back, and feeds without one t
                 (heard, fed, missing)
             }
             assert fed && heard == .Some(5000) && missing == why
-            assert AudioPlaceTape.held() == 0
-            let notes: Vec<PlaceNote> = if why is .Some(w) { [.Missed(w)] } else { [.Taken, .Left] }
-            assert AudioPlaceTape.notes() == notes
+            assert ThreadPlaceTape.held() == 0
+            let notes: Vec<PlaceNote> = if why is .Some(w) { [.Missed(.Sound, w)] } else { [.Taken(.Sound), .Left(.Sound)] }
+            assert ThreadPlaceTape.notes() == notes
         }
     }
 }
 
-test "a thread has one place at a time, and the second doesn't end the first" {
-    provide { AudioPlaces.Sim } {
-        let first = AudioPlaces.take()
-        let second = AudioPlaces.take()
-        assert first.missing() is .None && second.missing() is .Some(.Refused(_))
-        AudioPlaces.leave(move second)
-        assert AudioPlaceTape.held() == 1
-        AudioPlaces.leave(move first)
-        let again = AudioPlaces.take()
-        assert again.missing() is .None
-        AudioPlaces.leave(move again)
-        assert AudioPlaceTape.held() == 0
+test "a thread has one place at a time, of whichever kind, and the second doesn't end the first" {
+    provide { ThreadPlaces.Sim } {
+        for (kind, other) in [(PlaceKind.Sound, PlaceKind.Loop), (.Loop, .Sound), (.Loop, .Loop)] {
+            let first = ThreadPlaces.take(kind)
+            let second = ThreadPlaces.take(other)
+            assert first.missing() is .None && second.missing() == .Some(.HasOne)
+            ThreadPlaces.leave(move second)
+            assert ThreadPlaceTape.held() == 1
+            ThreadPlaces.leave(move first)
+            assert ThreadPlaceTape.held() == 0
+        }
+        assert ThreadPlaceTape.notes() == [.Taken(.Sound), .Left(.Sound), .Taken(.Loop), .Left(.Loop), .Taken(.Loop), .Left(.Loop)]
+    }
+}
+
+test "a refused place can be asked for again" {
+    provide { ThreadPlaces.Sim } {
+        ThreadPlaceTape.refuse(.Some(.Refused { code: 5 }))
+        let none = ThreadPlaces.take(.Loop)
+        assert none.missing() == .Some(.Refused { code: 5 })
+        ThreadPlaceTape.refuse(.None)
+        let place = ThreadPlaces.take(.Loop)
+        assert place.missing() is .None
+        ThreadPlaces.leave(move none)
+        assert ThreadPlaceTape.held() == 1
+        ThreadPlaces.leave(move place)
+    }
+}
+
+test "the loop's place doesn't stand in the way of a task's, nor the other way around" {
+    provide { std.tasks.PoolTasks, ThreadPlaces.Sim } {
+        let mine = ThreadPlaces.take(.Loop)
+        let me = std.perf.thread_id()
+        let begun = std.sync.Atomic.new(false)
+        let (id, theirs) = scope {
+            let work = fork {
+                begun.store(true, .Release)
+                let p = ThreadPlaces.take(.Sound)
+                let missing = p.missing()
+                ThreadPlaces.leave(move p)
+                (std.perf.thread_id(), missing)
+            }
+            // A pool may run the task on the thread that waits for it, so another gets five seconds to begin with it.
+            let until = std.perf.now_ns() + 5_000_000_000
+            while !begun.load(.Acquire) && std.perf.now_ns() < until {}
+            work.join_ok()
+        }
+        assert mine.missing() is .None
+        assert theirs == if id == me { Option<NoPlace>.Some(.HasOne) } else { .None }
+        ThreadPlaces.leave(move mine)
+        assert ThreadPlaceTape.held() == 0
     }
 }
 

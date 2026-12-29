@@ -1,0 +1,38 @@
+namespace bgame_windows.thread
+
+priv fn ours() -> bgame.ThreadPlace needs { bgame.ThreadPlaces } { bgame.ThreadPlaces.take(.Loop) }
+
+@target(os: "windows")
+test "a loop's thread goes before normal ones, and is where it was after that" {
+    provide { Threads, Places, bgame.ThreadPlaces.Hosted } {
+        let first = Threads.priority()
+        // -2 is the lowest, 2 the highest of the usual ones: nobody is put lower than they were.
+        for (before, during) in [(0i32, 1i32), (-1, 1), (-2, 1), (1, 1), (2, 2)] {
+            assert Threads.set_priority(before) != 0
+            let place = ours()
+            assert place.missing() is .None && Threads.priority() == during
+            bgame.ThreadPlaces.leave(move place)
+            assert Threads.priority() == before
+        }
+        assert Threads.set_priority(first) != 0
+    }
+}
+
+@target(os: "windows")
+test "a thread takes the place of a sound thread again and again, or is told each time why not" {
+    provide { Threads, Places, bgame.ThreadPlaces.Hosted } {
+        let had: Vec<Option<bgame.NoPlace>> = []
+        for _ in 0..3 {
+            let place = bgame.ThreadPlaces.take(.Sound)
+            // One at a time: a second is refused, and giving that back doesn't end the first.
+            let second = ours()
+            if place.missing() is .None { assert second.missing() == .Some(.HasOne) }
+            bgame.ThreadPlaces.leave(move second)
+            had.push(place.missing())
+            bgame.ThreadPlaces.leave(move place)
+        }
+        // The service for multimedia classes may be off. Then it says so each time.
+        assert had[1] == had[0] && had[2] == had[0]
+        if had[0] is .Some(why) { assert why is .Refused(code) && code != 0 }
+    }
+}

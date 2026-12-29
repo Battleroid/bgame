@@ -1,0 +1,51 @@
+/// `ThreadPlaces.Sim`: places that nobody goes before, and a list of who took and left them.
+namespace bgame
+
+pub bundle ThreadPlaces.Sim = { ThreadPlaceDriver.Sim, ThreadPlaces.Hosted }
+
+/// What the driver was asked for. A `take` that is refused with `HasOne` never reaches it.
+@derive(Copy, Eq, Show)
+pub enum PlaceNote { Taken(PlaceKind), Missed(PlaceKind, NoPlace), Left(PlaceKind) }
+
+pub shareable service ThreadPlaceTape {
+    /// Every `take` from here on misses for this reason, or none with `None`.
+    fn refuse(why: Option<NoPlace>)
+    /// What happened, in order.
+    fn notes() -> Vec<PlaceNote>
+    /// Places that are taken and not given back.
+    fn held() -> u64
+}
+
+priv struct SimPlaces { priv why: Option<NoPlace>, priv notes: Vec<PlaceNote>, priv held: Vec<HeldPlace> }
+priv fn places_new() -> std.sync.Mutex<SimPlaces> { std.sync.Mutex.new(SimPlaces { why: .None, notes: [], held: [] }) }
+
+pub layer ThreadPlaceDriver.Sim: ThreadPlaceDriver, ThreadPlaceTape {
+    let st: std.sync.Mutex<SimPlaces> = places_new()
+
+    fn take(kind: PlaceKind) -> HeldPlace fails { NoPlace } {
+        st.with { mut s =>
+            if s.why is .Some(why) {
+                s.notes.push(.Missed(kind, why))
+                fail why
+            }
+            let place = HeldPlace { kind, raw: std.perf.thread_id() }
+            s.held.push(place)
+            s.notes.push(.Taken(kind))
+            place
+        }
+    }
+    /// One that isn't held, or on another thread, traps.
+    fn leave(p: HeldPlace) {
+        assert p.raw == std.perf.thread_id()
+        st.with { mut s =>
+            let before = s.held.len()
+            s.held.retain { x => x != p }
+            assert s.held.len() + 1 == before
+            s.notes.push(.Left(p.kind))
+        }
+    }
+
+    fn refuse(why: Option<NoPlace>) { st.with { mut s => s.why = why } }
+    fn notes() -> Vec<PlaceNote> { st.with { mut s => s.notes.clone() } }
+    fn held() -> u64 { st.with { mut s => s.held.len() } }
+}

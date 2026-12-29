@@ -1,0 +1,10 @@
+/// Measures how even the loop of a game goes on Windows, with the place for its thread and without. Windows only.
+Package {
+    name: "pace"
+    entry: "pace.main"
+    caps: [.Env, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
+    ]
+}
