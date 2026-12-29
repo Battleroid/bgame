@@ -82,7 +82,7 @@ priv fn fit(t: Tape, side: u64, hz: f64) -> Fit fails { ToneError } {
 }
 
 priv fn measure(device: Option<str>, part: str)
-    needs { bgame.Audio, bgame.AudioPlaces, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
+    needs { bgame.Audio, bgame.ThreadPlaces, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
 {
     try { ok(Loop.enter())? } catch { e => fail .Recording(e) }
     defer Loop.leave()
@@ -210,7 +210,7 @@ priv struct Fed { missing: Option<bgame.NoPlace>, longest_us: u64, starved: u64 
 
 /// A task of the game's own for the feed, with a ring of 1024 frames, a look at it every 2 ms and 7% load, beside a busy
 /// thread for nearly every core. Without the place and with it in turn, so that both see the same computer.
-priv fn feeders() needs { bgame.Audio, bgame.AudioPlaces, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError } {
+priv fn feeders() needs { bgame.Audio, bgame.ThreadPlaces, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError } {
     let hogs = std.tasks.Tasks.width() - 2
     for i in 0..4u64 {
         let first = i % 2 == 1
@@ -234,15 +234,15 @@ priv fn feeders() needs { bgame.Audio, bgame.AudioPlaces, std.sys.Stdio, std.sys
         say("feed: place $place: late by ${f.longest_us} us at most, ${f.starved} frames missed, beside $hogs busy threads")
     }
 }
-priv fn feed_until(ends: std.sync.Channel<bgame.AudioFeed>, until: u64, first: bool) -> Option<Fed> needs { bgame.AudioPlaces, std.sys.Clock } {
+priv fn feed_until(ends: std.sync.Channel<bgame.AudioFeed>, until: u64, first: bool) -> Option<Fed> needs { bgame.ThreadPlaces, std.sys.Clock } {
     match try ends.recv() {
         .Err(_) => .None
         .Ok(feed) => {
             let fed = if first {
-                let place = bgame.AudioPlaces.take()
+                let place = bgame.ThreadPlaces.take(.Sound)
                 let (longest_us, starved) = keep_full(mut feed, until)
                 let missing = place.missing()
-                bgame.AudioPlaces.leave(move place)
+                bgame.ThreadPlaces.leave(move place)
                 Fed { missing, longest_us, starved }
             } else {
                 let (longest_us, starved) = keep_full(mut feed, until)

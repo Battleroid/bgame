@@ -1,0 +1,160 @@
+/// A loop of 60 rounds a second, as a game has it: input, a step of so much work, a picture, and a wait for the next one.
+/// Without the place of a loop and with it in turn, twice, so that both see the same computer.
+namespace pace
+
+priv const USAGE: str = """
+pace waits [WORK_MS] [busy]     no window, only work and waits; a millisecond of work unless told
+pace draw [WORK_MS] [busy]      a window and pictures through D3D12
+busy: beside them a thread for every core that does nothing but work
+"""
+
+@derive(Copy)
+priv struct Wish { draw: bool, work_ms: u64 = 1, busy: bool = false }
+
+priv fn wish_of(args: [str]) -> Option<Wish> {
+    if args.len() == 0 || (args[0] != "waits" && args[0] != "draw") { return .None }
+    let w = Wish { draw: args[0] == "draw" }
+    for a in args[1..] {
+        if a == "busy" {
+            w.busy = true
+        } else {
+            let n: Option<u64> = try std.num.parse_u64(a)
+            let .Some(ms) = n else { return .None }
+            if ms > 1000 { return .None }
+            w.work_ms = ms
+        }
+    }
+    .Some(w)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { bgame.WindowError, bgame.GpuError } {
+    let .Some(wish) = wish_of(std.os.args()) else {
+        say(USAGE)
+        return 2
+    }
+    provide { bgame_windows.window.Win, bgame_windows.window.Ticks, bgame_windows.thread.Threads, bgame_windows.d3d12.Dx12, std.tasks.PoolTasks } {
+        provide { bgame_windows.window.Driver, bgame_windows.window.Time, bgame.Window.Hosted, bgame_windows.thread.Places, bgame.ThreadPlaces.Hosted } {
+            if wish.draw {
+                let w = bgame.Window.open(bgame.WindowDesc { title: "bgame: pace", width: 640, height: 360, resizable: false })?
+                defer bgame.Window.close(move w)
+                provide { bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted, OnCard(w) } {
+                    let s = bgame.Window.state(w)
+                    bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: s.width, height: s.height, present: .Immediate })?
+                    turns(wish)?
+                }
+            } else {
+                provide { NoPicture } { turns(wish)? }
+            }
+            0
+        }
+    }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+
+priv const STEP: u64 = 16_666_667
+priv const ROUNDS: u64 = 600
+
+/// The same work each time, however often the thread is held up in the middle of it.
+priv fn work(times: u64) {
+    let n: u64 = 1
+    for _ in 0..times { n = n.wrapping_mul(6364136223846793005).wrapping_add(1).black_box() }
+}
+
+/// How much of it fits into so much time. The fastest of many short tries, so that it doesn't count being held up.
+priv fn work_for(ms: u64) -> u64 needs { bgame.Clock } {
+    let best = std.u64.MAX
+    for _ in 0..500u64 {
+        let from = bgame.Clock.now().ns
+        work(TRY)
+        best = std.num.min<u64>(best, bgame.Clock.now().ns - from)
+    }
+    ms * 1_000_000 * TRY / std.num.max<u64>(best, 1)
+}
+priv const TRY: u64 = 100_000
+
+priv fn spin(over: std.sync.Atomic<bool>) { while !over.load(.Relaxed) { work(10_000) } }
+
+/// What a round shows.
+priv service Picture { fn show() fails { bgame.GpuError } }
+priv layer NoPicture: Picture { fn show() fails { bgame.GpuError } {} }
+
+/// Input first, as a game does, then a picture in one color that is shown at once.
+priv layer OnCard(w: bgame.OpenWindow): Picture needs { bgame.Window, bgame.InputEvents, bgame.Gpu } {
+    fn show() fails { bgame.GpuError } {
+        while bgame.Window.poll(w) is .Some(_) {}
+        while bgame.InputEvents.next() is .Some(_) {}
+        clear()?
+    }
+}
+priv fn clear() needs { bgame.Gpu } fails { bgame.GpuError } {
+    match move bgame.Gpu.acquire()? {
+        .None => {}
+        .Some(f) => {
+            let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: f.view(), load: .Clear(bgame.ClearColor { g: 0.3, a: 1.0 }) }] })
+            match try bgame.Gpu.submit(pass.end()) {
+                .Ok(_) => bgame.Gpu.present(move f)?
+                .Err(e) => {
+                    bgame.Gpu.discard_frame(move f)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+priv fn turns(wish: Wish) needs { bgame.Clock, bgame.ThreadPlaces, Picture, std.sys.Stdio, std.tasks.Tasks } fails { bgame.GpuError } {
+    let hogs = if wish.busy { std.tasks.Tasks.width() } else { 0 }
+    say("${wish.work_ms} ms of work a round, beside $hogs busy threads. In us: half, 99 of 100, the longest")
+    for turn in 0..4u64 {
+        let over = std.sync.Atomic.new(false)
+        let ended = scope {
+            let load = fork { std.tasks.par_for([i for i in 0..hogs], { _ => spin(over) }) }
+            let ended = try rounds(wish, turn % 2 == 1)
+            over.store(true, .Relaxed)
+            load.join_ok()
+            ended
+        }
+        match ended {
+            .Ok(line) => say(line)
+            .Err(e) => fail e
+        }
+    }
+}
+
+priv fn rounds(wish: Wish, first: bool) -> str needs { bgame.Clock, bgame.ThreadPlaces, Picture } fails { bgame.GpuError } {
+    if !first { return "no place asked for: ${loop_of(wish)?}" }
+    let place = bgame.ThreadPlaces.take(.Loop)
+    defer bgame.ThreadPlaces.leave(move place)
+    let line = loop_of(wish)?
+    if place.missing() is .Some(why) { "no place, $why: $line" } else { "with the place: $line" }
+}
+
+/// How late each wait ended, and how long it was from picture to picture.
+priv fn loop_of(wish: Wish) -> str needs { bgame.Clock, Picture } fails { bgame.GpuError } {
+    let late: Vec<u64> = Vec.with_capacity(ROUNDS)
+    let apart: Vec<u64> = Vec.with_capacity(ROUNDS)
+    let times = work_for(wish.work_ms)
+    let at = bgame.Clock.now().ns
+    let shown: u64 = 0
+    for i in 0..ROUNDS {
+        at += STEP
+        bgame.Clock.wait_until(std.time.Instant { ns: at })
+        late.push(bgame.Clock.now().ns - at)
+        work(times)
+        Picture.show()?
+        let now = bgame.Clock.now().ns
+        // There is no picture before the first.
+        if i > 0 { apart.push(now - shown) }
+        shown = now
+        // A round that took too long isn't made up for.
+        at = std.num.max<u64>(at, now.saturating_sub(STEP))
+    }
+    "waits late by ${spread(mut late)}; from picture to picture ${spread(mut apart)}"
+}
+
+priv fn spread(mut ns: Vec<u64>) -> str {
+    ns.sort()
+    let n = ns.len()
+    "${ns[n / 2] / 1000}, ${ns[n * 99 / 100] / 1000}, ${ns[n - 1] / 1000}"
+}

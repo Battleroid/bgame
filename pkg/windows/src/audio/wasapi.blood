@@ -65,10 +65,3 @@ pub extern service Wasapi {
     fn clock_rate(c: Clock, mut rate: u64) -> u32 = "bgame_wasapi_clock_rate"
     fn clock_at(c: Clock, mut at: u64) -> u32 = "bgame_wasapi_clock_at"
 }
-
-/// Windows' multimedia classes for threads. Each call is about the thread that makes it, so any thread may.
-pub shareable extern service Avrt {
-    fn enter() -> Option<bgame.ThreadPlace> = "bgame_wasapi_class_enter"
-    fn leave(p: bgame.ThreadPlace) -> i32 = "bgame_wasapi_class_leave"
-    fn why() -> u32 = "bgame_wasapi_last_error"
-}

@@ -13,7 +13,6 @@ A game that downloads the package also allows its callbacks, as [windows.md](win
 | `driver.blood` | the layer, its report (`WasapiSound`), starting and ending the thread |
 | `thread.blood` | the sound thread: `serve` plays on one device, `find_again` looks for the next one |
 | `endpoint.blood` | `Endpoint`, the device as that thread sees it, and its layer on Windows. The start of the thread |
-| `places.blood` | `SoundPlaces`: the place of a sound thread for a game's own |
 | `fault.blood` | which call failed, and what `Audio.message()` says |
 | `wasapi.blood`, `wasapi.c` | one function for one call |
 | `thread_tests.blood` | a device that comes, goes and fails by script, on every system |
@@ -60,11 +59,11 @@ A virtual device of Steam's, without electronics behind it, still ran dry once i
 A game that has to sound whole on a busy computer feeds from a task, and that task asks for the same place as the sound thread:
 
 ```blood
-provide { …, bgame_windows.audio.Avrt, bgame_windows.audio.SoundPlaces, bgame.AudioPlaces.Hosted } { game() }
+provide { …, bgame_windows.thread.Threads, bgame_windows.thread.Places, bgame.ThreadPlaces.Hosted } { game() }
 
-priv fn feed_all(…) needs { bgame.AudioPlaces, … } {          // runs in a `fork`
-    let place = bgame.AudioPlaces.take()
-    defer bgame.AudioPlaces.leave(move place)
+priv fn feed_all(…) needs { bgame.ThreadPlaces, … } {          // runs in a `fork`
+    let place = bgame.ThreadPlaces.take(.Sound)
+    defer bgame.ThreadPlaces.leave(move place)
     if place.missing() is .Some(_) { … }                      // the place wasn't given: a larger ring
 }
 ```
@@ -78,10 +77,10 @@ A task that looks at a ring of 1024 frames every 2 ms, with 7% load, beside a bu
 
 Without the place it differs much from run to run: four more were 45 to 303 ms late and missed 5,312 to 96,704 frames. With it, four more stayed below 0.8 ms and missed none.
 
-- **It is about the thread that calls.** `AudioPlace` is `linear`, so forgetting to leave doesn't compile. It also holds a `std.Pinned`, so it goes to no other thread, neither through a `Channel` nor into a `fork` or out of one.
+- **It is about the thread that calls.** `ThreadPlace` is `linear`, so forgetting to leave doesn't compile. It also holds a `std.Pinned`, so it goes to no other thread, neither through a `Channel` nor into a `fork` or out of one.
 - **Do little and often there.** The thread goes before the game's other threads and nearly every other program. A task that waits for others inside it may run their work in the meantime, with the same place.
-- A thread has one at a time: a second `take` is `Refused`, and leaving that one doesn't end the first.
-- `Avrt` is a service of its own because it is `shareable`, which `Wasapi` isn't: only one thread at a time may open and close streams.
+- A thread has one at a time, for sound or for the loop of a game (`windows.md`): a second `take` is `HasOne`, and leaving that one doesn't end the first.
+- `Threads` is `shareable`, because each thread asks for itself. `Wasapi` isn't: only one thread at a time may open and close streams.
 
 ## Other rates and channels
 
