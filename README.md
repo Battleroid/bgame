@@ -55,6 +55,8 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     slot, no allocation in a step).
   - `scheduler.blood` — deterministic tick-based `Scheduler` (`schedule`/`due`, insertion-order
     firing), for "do X in N steps" / "expire at tick T" logic.
+  - `config.blood` — `key = value` config parser with typed getters (`str`/`f32`/`u32`/`bool`).
+  - `profile.blood` — `FrameTimer` (exponential moving average, worst frame, FPS).
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
