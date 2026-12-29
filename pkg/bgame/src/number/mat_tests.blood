@@ -178,6 +178,20 @@ test "a camera looking straight down keeps its right side where yaw puts it" {
     }
 }
 
+test "where a camera looks doesn't depend on where it stands" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..50 {
+        let c = Camera { yaw: r.range(-3.0, 3.0), pitch: r.range(-1.6, 1.6) }
+        let home = c.view()
+        for far in [1.0f32, 100.0, 10_000.0, 1.0e6, 1.0e9] {
+            let v = Camera { at: golden_point(mut r, far), ..c }.view()
+            for i in 0u64..12 { assert v.m[i].to_bits() == home.m[i].to_bits() }
+            // The third row looks back.
+            check_near(vec3(-v.m[2], -v.m[6], -v.m[10]), c.forward(), 0.0)
+        }
+    }
+}
+
 test "a minimized window leaves the camera as it was" {
     let c = Camera {}.with_size(1000, 500)
     assert c.aspect == 2.0

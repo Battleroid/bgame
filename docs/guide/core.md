@@ -23,7 +23,7 @@ Everything a frame or a step calls. Each such function has a call under `@budget
 - **A step:** `World.spawn` and `despawn`, then `Column.each`, `values_mut` or `retain`, and `Column.sweep(world)` for every column after the last `despawn`. A stale `Entity` finds nothing, even when its slot is used again.
 - **Removing while iterating:** `Column.retain`. The compiler refuses it inside a loop over `entities()` or `values()`.
 - **Paths:** keep one `PathFinder`. What `find` answers is good until its next search. Cells come from `NavGrid.cell`.
-- **Events:** `Scheduler<T>` with an enum of the game for `T`; pass the same `out` to `due` every step.
+- **Events:** `Scheduler<T>` with an enum of the game for `T`, at `now.later(90)`, where `now` is the `Step` a session counts; pass the same `out` to `due` every step.
 - **Culling:** `camera.frustum()`, then `sees(bounds.moved(matrix))`.
 - **Many at once:** `Mat4.mul_each` for a skeleton, `Noise.fbm_each` for ground. Same bits as one by one.
 - **Smooth turns:** `slerp` is even, `toward` is cheaper and good enough for small angles.

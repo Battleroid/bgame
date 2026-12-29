@@ -2,7 +2,7 @@
 //
 //     node pkg/bgame/src/contract/refused/check.mjs [path to blood.exe]
 //
-// Every case is a function in a package outside of the contract, where a game or a backend stands. `good`
+// Every case is a function in a package outside of bgame, where a game or a backend stands. `good`
 // compiles. `bad` is the same with one mistake, and has to be refused with the error named in `why`: so a
 // case can't pass because of a typo. It works in a temporary folder.
 import { execFile } from "node:child_process";
@@ -96,6 +96,55 @@ const cases = [
     { name: "a handle of Vulkan made out of a number", why: "privacy_violation",
       good: `pub fn f(i: bgame.VkInstance) -> bgame.VkInstance { i }`,
       bad: `pub fn f(i: bgame.VkInstance) -> bgame.VkInstance { bgame.VkInstance { raw: 5 } }` },
+    // The core.
+    { name: "an entity made out of numbers", why: "privacy_violation",
+      good: `pub fn f(mut w: bgame.World) -> bgame.Entity { w.spawn() }`,
+      bad: `pub fn f(mut w: bgame.World) -> bgame.Entity { bgame.Entity { idx: 0, gen: 1 } }` },
+    { name: "a seat made out of a number", why: "privacy_violation",
+      good: `pub fn f() -> Option<bgame.Seat> { bgame.Seat.of(9) }`,
+      bad: `pub fn f() -> Option<bgame.Seat> { .Some(bgame.Seat { at: 9 }) }` },
+    { name: "a step made out of a number", why: "privacy_violation",
+      good: `pub fn f(n: u32) -> Option<bgame.Step> { bgame.Step.of(n) }`,
+      bad: `pub fn f(n: u32) -> Option<bgame.Step> { .Some(bgame.Step { n }) }` },
+    { name: "a cell that a grid didn't give", why: "privacy_violation",
+      good: `pub fn f(g: bgame.NavGrid) -> Option<bgame.Cell> { g.cell(3, 4) }`,
+      bad: `pub fn f(g: bgame.NavGrid) -> Option<bgame.Cell> { .Some(bgame.Cell { x: 3, y: 4 }) }` },
+    { name: "a node made out of a number", why: "privacy_violation",
+      good: `pub fn f(m: bgame.Model) -> Option<bgame.NodeId> { m.find_node("hand") }`,
+      bad: `pub fn f(m: bgame.Model) -> Option<bgame.NodeId> { .Some(bgame.NodeId { i: 3 }) }` },
+    { name: "a row changed behind the walk's back", why: "sealed_field_read",
+      good: `pub fn f(mut p: bgame.Page, s: bgame.Step) { p.row.step = s }`,
+      bad: `pub fn f(mut p: bgame.Page, s: bgame.Step) { p.row.v.clear() }` },
+    { name: "a clip in place of a node", why: "type_mismatch",
+      good: `pub fn f(p: bgame.Pose, id: bgame.NodeId) -> bgame.NodePlace { p.local(id) }`,
+      bad: `pub fn f(p: bgame.Pose, id: bgame.ClipId) -> bgame.NodePlace { p.local(id) }` },
+    { name: "a page that is filled and never finished", why: "linear_not_consumed",
+      good: `pub fn f(move p: bgame.Page, s: bgame.Step) -> bgame.Page { let w = (move p).tell(s); w.part(); (move w).done() }`,
+      bad: `pub fn f(move p: bgame.Page, s: bgame.Step) { let w = (move p).tell(s); w.part() }` },
+    { name: "a page that is read and never finished", why: "linear_not_consumed",
+      good: `pub fn f(move p: bgame.Page) -> bgame.Page { let w = (move p).read(); w.part(); (move w).done() }`,
+      bad: `pub fn f(move p: bgame.Page) { let w = (move p).read(); w.part() }` },
+    { name: "a page that is read while it is filled", why: "use_after_move",
+      good: `pub fn f(move p: bgame.Page, s: bgame.Step) -> bgame.Reading { let w = (move p).tell(s); let q = (move w).done(); (move q).read() }`,
+      bad: `pub fn f(move p: bgame.Page, s: bgame.Step) -> bgame.Reading { let w = (move p).tell(s); let _ = (move w).done(); (move p).read() }` },
+    { name: "a recorder that goes on after it was saved", why: "use_after_move",
+      good: `pub fn f(move r: bgame.Recorder) -> bool fails { bgame.PenFull } { let due = r.is_due(); let _ = (move r).save()?; due }`,
+      bad: `pub fn f(move r: bgame.Recorder) -> bool fails { bgame.PenFull } { let _ = (move r).save()?; r.is_due() }` },
+    { name: "a player who joins with what became of the last attempt", why: "use_after_move",
+      good: `pub fn f<G: bgame.Playable>(move j: bgame.Joining<G>, b: [u8]) -> bgame.Joined<G> { (move j).hear(b) }`,
+      bad: `pub fn f<G: bgame.Playable>(move j: bgame.Joining<G>, b: [u8]) -> bgame.Joined<G> { let _ = (move j).hear(b); (move j).hear(b) }` },
+    { name: "a removal while going through a column", why: "live_view",
+      good: `pub fn f(mut c: bgame.Column<u32>) { c.retain { e, n => n > 3 } }`,
+      bad: `pub fn f(mut c: bgame.Column<u32>) { for e in c.entities() { let _ = c.remove(e) } }` },
+    { name: "a way that is kept while another is looked for", why: "live_view",
+      good: `pub fn f(mut p: bgame.PathFinder, g: bgame.NavGrid, a: bgame.Cell, b: bgame.Cell) -> u64 { let n = match p.find(g, a, b) { .Some(w) => w.len(), .None => 0 }; let _ = p.find(g, b, a); n }`,
+      bad: `pub fn f(mut p: bgame.PathFinder, g: bgame.NavGrid, a: bgame.Cell, b: bgame.Cell) -> u64 { let way = p.find(g, a, b); let _ = p.find(g, b, a); match way { .Some(w) => w.len(), .None => 0 } }` },
+    { name: "more bits at once than a pen takes", why: "contract_violation_static",
+      good: `pub fn f(mut o: bgame.Pen) { o.put(1, 48) }`,
+      bad: `pub fn f(mut o: bgame.Pen) { o.put(1, 49) }` },
+    { name: "a reader of bytes that are gone", why: "view_escapes",
+      good: `pub fn f(b: Vec<u8>) -> bgame.Reader from { b } { bgame.Reader.of(b) }`,
+      bad: `pub fn f() -> bgame.Reader { let b: Vec<u8> = [1]; bgame.Reader.of(b) }` },
 ];
 
 const shared = `namespace outside
@@ -123,9 +172,9 @@ async function prepare() {
     return dir;
 }
 
-function check(base, at, code) {
-    const dir = join(root, String(at));
-    cpSync(base, dir, { recursive: true });
+// All in one folder, one after the other: Blood remembers what it checked by folder, and the core takes it
+// more than a minute, a changed case seconds.
+function check(dir, code) {
     writeFileSync(join(dir, "outside/case.blood"), shared + code);
     return run(["check"], dir);
 }
@@ -136,14 +185,13 @@ const say = (ok, name, text) => {
     console.log(`${ok ? "ok     " : "FAILED "}${name}${ok ? "" : `\n${text}`}`);
 };
 try {
-    const named = (kind) => cases.map((c, i) => ({ ...c, code: lines(c[kind]).replace("fn f(", `fn f${i}(`), id: `outside.f${i})` }));
+    const named = (kind) => cases.map((c, i) => ({ ...c, code: lines(c[kind]).replace(/fn f(?=[<(])/, `fn f${i}`), id: `outside.f${i})` }));
     const base = await prepare();
     // Blood stops at the first of its stages that refuses something, so each kind of error has a run of its own.
     const kinds = [...new Set(cases.map((c) => c.why))];
-    const [fine, ...results] = await Promise.all([
-        check(base, "good", named("good").map((c) => c.code).join("\n")),
-        ...kinds.map((why) => check(base, why, named("bad").filter((c) => c.why === why).map((c) => c.code).join("\n"))),
-    ]);
+    const fine = await check(base, named("good").map((c) => c.code).join("\n"));
+    const results = [];
+    for (const why of kinds) results.push(await check(base, named("bad").filter((c) => c.why === why).map((c) => c.code).join("\n")));
     say(fine.ok, "the good twins compile", fine.text);
     for (const c of named("bad")) {
         const { text } = results[kinds.indexOf(c.why)];
