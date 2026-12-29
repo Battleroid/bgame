@@ -53,6 +53,8 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     `.None`).
   - `particles.blood` — fixed particle pool (`Pool.spawn`/`step`/`alive`, ring recycles the oldest
     slot, no allocation in a step).
+  - `scheduler.blood` — deterministic tick-based `Scheduler` (`schedule`/`due`, insertion-order
+    firing), for "do X in N steps" / "expire at tick T" logic.
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
