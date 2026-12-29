@@ -30,7 +30,8 @@ function build(files, first, ...more) {
 const works = (r) => {
   assert.equal(r.status, 0, r.stderr);
   const { compared, wrong } = agree(r.out);
-  assert.ok(compared > 0);
+  // SPIR-V alone has no registers in words.
+  assert.ok(compared > 0 || !readdirSync(r.out).some((f) => /\.(dxil|dxbc|glsl)$/.test(f)));
   assert.deepEqual(wrong, []);
   built.push(r.out);
   return r;
@@ -729,6 +730,68 @@ fn push(q: ptr<private, array<f32, 8>>, i: u32) { (*q)[i & 7u] = 3.0; }
   for (const line of ['doubles, glsl: wide stays an array of each invocation\'s own, which can be slow in OpenGL: it takes 40960 bytes', 'others, glsl: the array in held stays an array of each invocation\'s own, which can be slow in OpenGL: it lies in a struct', 'others, glsl: given stays an array of each invocation\'s own, which can be slow in OpenGL: it is used as a whole']) assert.ok(held.stdout.includes(line), `${line}\n${held.stdout}`);
   const plain = '#version 460 core\nlayout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;\n\nvoid main() {\n    return;\n}\n';
   assert.deepEqual(sharedGlsl(plain), { text: plain, left: [] });
+});
+
+/** A query beside loads from a texture, one of them from a mip that isn't known, and an entry point without any. */
+const RAYS = `enable wgpu_ray_query;
+@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;
+@group(1) @binding(3) var world: acceleration_structure;
+@group(1) @binding(4) var picture: texture_2d<f32>;
+@compute @workgroup_size(8, 8) fn look(@builtin(global_invocation_id) id: vec3u) {
+  var near = 0.0;
+  for (var i = 0u; i < 8u; i++) {
+    var q: ray_query;
+    rayQueryInitialize(&q, world, RayDesc(RAY_FLAG_NONE, 0xffu, 0.0, 9.0, vec3f(id), vec3f(0, 0, 1)));
+    while (rayQueryProceed(&q)) {}
+    near = near * 0.5 + rayQueryGetCommittedIntersection(&q).t;
+  }
+  o[id.x] = textureLoad(picture, id.xy, i32(id.x)) + textureLoad(picture, id.xy, 0) * near;
+}
+@compute @workgroup_size(8, 8) fn plain(@builtin(global_invocation_id) id: vec3u) { for (var i = 0u; i < id.x; i++) { o[i] = vec4f(f32(i)); } }
+`, WITH_RAYS = { formats: ['spv', 'dxil'] };
+
+test('ray queries in SPIR-V and DXIL, with their own binding, shader model and counters', () => {
+  const r = works(listed(RAYS, WITH_RAYS, '--no-spirv-opt')), map = r.map('s'), [look, plain] = map.entries, world = map.bindings.find((b) => b.name === 'world');
+  assert.deepEqual(world, { group: 1, binding: 3, name: 'world', kind: 'rayScene', stages: ['compute'], vulkan: { set: 1, binding: 3 }, d3d12: { register: 't', index: 3, space: 1 } });
+  // It takes no slot from the others.
+  assert.deepEqual(map.bindings.find((b) => b.name === 'picture').d3d11, { register: 't', slot: 0 });
+  assert.deepEqual([look.capabilities, plain.capabilities], [['RayQuery'], undefined]);
+  for (const e of [look, plain]) assert.deepEqual(Object.keys(e.files), windows ? ['spv', 'dxil'] : ['spv']);
+  assert.ok(!readdirSync(r.out).some((f) => /glsl|dxbc/.test(f)));
+  // Counters stay where there are rays, and only there. Checks of loads go in both.
+  const spv = (x, id) => counted(readFileSync(join(x.out, `s.${id}.spv`))), ALL = 155, a = spv(r, 'look');
+  assert.deepEqual([a[ALL], a[QUERIES.levels], a[QUERIES.sizeOfMip], spv(r, 'plain')[ALL]], [2, 1, undefined, undefined]);
+  const off = works(listed(RAYS, { ...WITH_RAYS, keepLoopCounters: false }, '--no-spirv-opt'));
+  assert.equal(spv(off, 'look')[ALL], undefined);
+  assert.ok(spv(works(listed(RAYS, { ...WITH_RAYS, keepLoopCounters: true }, '--no-spirv-opt')), 'plain')[ALL] > 0);
+  // The two settings that change the code, and the passes, go with it. `spirv-val` looks at what comes out, below.
+  works(listed(RAYS, { ...WITH_RAYS, noContraction: true }));
+  if (!windows) return;
+  assert.match(r.text('s.look.dxil.hlsl'), /RaytracingAccelerationStructure world : register\(t3, space1\);/);
+  assert.match(r.text('s.look.dxil.hlsl'), /loop_bound/);
+  assert.doesNotMatch(off.text('s.look.dxil.hlsl') + r.text('s.plain.dxil.hlsl'), /loop_bound/);
+  // The profile stands two words before the last "DXIL": the minor number in the low half byte, the major one above it.
+  const model = (id) => { const b = readFileSync(join(r.out, `s.${id}.dxil`)), v = b.readUInt32LE(b.lastIndexOf('DXIL') - 8); return [(v >> 4) & 15, v & 15]; };
+  assert.deepEqual([model('look'), model('plain')], [[6, 5], [6, 0]]);
+});
+
+test('ray queries are refused where an API has none', () => {
+  fails(one(RAYS, '--formats', 'glsl'), /s\.wgsl:5: s, look, glsl: OpenGL has no ray queries\. Say "formats": \["spv","dxil"\] for this shader in the list, and it gets no glsl/);
+  fails(listed(RAYS, { entries: ['plain'] }, '--formats', 'glsl'), /s\.wgsl:15: s, plain, glsl: a file that enables ray queries gives no glsl/);
+  if (windows) fails(one(RAYS, '--formats', 'spv,dxbc'), /s, look, dxbc: Direct3D 11 has no ray queries/);
+  if (windows) fails(listed(RAYS, { entries: ['plain'] }, '--formats', 'spv,dxbc'), /s, plain, dxbc: a file that enables ray queries gives no dxbc/);
+});
+
+test('a shader of a list can have some formats alone', () => {
+  const r = works(listed(LEAVES, { formats: ['spv'] }));
+  assert.deepEqual(r.map('s').entries.map((e) => Object.keys(e.files)), [['spv'], ['spv'], ['spv']]);
+  assert.ok(readdirSync(r.out).every((f) => /\.(spv|json)$/.test(f)));
+  // One that gets nothing has its map all the same, so that a backend finds out what it lacks.
+  const none = listed(LEAVES, { formats: ['spv'] }, '--formats', 'glsl');
+  assert.equal(none.status, 0, none.stderr);
+  assert.deepEqual([readdirSync(none.out), none.map('s').entries[0].files], [['s.json'], {}]);
+  fails(listed(LEAVES, { formats: ['spirv'] }), /"formats" of s\.wgsl: there is no format "spirv", only spv, dxil, dxbc, glsl/);
+  for (const wrong of [[], 'spv', null]) fails(listed(LEAVES, { formats: wrong }), /"formats" of s\.wgsl must be a list of formats/);
 });
 
 test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says', async () => {

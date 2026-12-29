@@ -85,7 +85,7 @@ priv fn find_entry(mut l: Log, code: ShaderCode, name: str, stage: bgame.ShaderS
 /// Which list of registers a binding is in.
 priv fn range_kind(k: bgame.BindingKind) -> u32 {
     match k {
-        .Texture { .. } | .ReadStorage => 0
+        .Texture { .. } | .ReadStorage | .RayScene => 0
         .Storage | .StorageTexture { .. } => 1
         .Uniform(_) => 2
         .Sampler(_) => 3

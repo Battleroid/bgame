@@ -220,6 +220,8 @@ priv fn play(mut c: Card, list: bgame.CommandList) needs { D3d11 } fails { bgame
                 D3d11.copy_pixels(cx, memory(held(c.textures[t].it)), to_sub, to_at.x, to_at.y, memory(held(c.textures[f].it)), from_sub, from_at.x, from_at.y, width, height)
             }
             .CopyTextureToBuffer { from, at, to, layout } => copy_texture_to_buffer(mut c, from, at, to, layout)?
+            // `limits().rays` is `false`, so none of these comes.
+            .BuildRayMesh { .. } | .RefitRayMesh { .. } | .BuildRayScene { .. } => fail .Unsupported
         }
     }
 }

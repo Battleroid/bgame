@@ -24,6 +24,8 @@ pub linear struct GpuBag {
     priv groups: Vec<BindGroup>
     priv renders: Vec<RenderPipeline>
     priv computes: Vec<ComputePipeline>
+    priv ray_meshes: Vec<RayMesh>
+    priv ray_scenes: Vec<RayScene>
 }
 
 /// A buffer in a bag.
@@ -36,20 +38,27 @@ pub struct BagTexture { priv at: u64, priv all: TextureView }
 @derive(Copy, Eq, Show)
 pub struct BagLayout { priv at: u64, priv id: BindGroupLayoutId }
 
+/// A scene for rays in a bag.
+@derive(Copy, Eq, Show)
+pub struct BagRayScene { priv at: u64, priv id: RaySceneId }
+
 pub fn GpuBag.new() -> GpuBag {
     GpuBag {
         buffers: Vec.new_linear<Buffer>(), textures: Vec.new_linear<Texture>(), samplers: Vec.new_linear<Sampler>(), shaders: Vec.new_linear<Shader>()
         layouts: Vec.new_linear<BindGroupLayout>(), groups: Vec.new_linear<BindGroup>()
         renders: Vec.new_linear<RenderPipeline>(), computes: Vec.new_linear<ComputePipeline>()
+        ray_meshes: Vec.new_linear<RayMesh>(), ray_scenes: Vec.new_linear<RayScene>()
     }
 }
 
 /// As `Gpu.destroy_*`: the card finishes with all of it first, and nobody waits.
 pub fn GpuBag.free(move b: GpuBag) needs { Gpu } {
-    let GpuBag { buffers, textures, samplers, shaders, layouts, groups, renders, computes } = move b
+    let GpuBag { buffers, textures, samplers, shaders, layouts, groups, renders, computes, ray_meshes, ray_scenes } = move b
     (move computes).drain_with { move x => Gpu.destroy_compute_pipeline(move x) }
     (move renders).drain_with { move x => Gpu.destroy_render_pipeline(move x) }
     (move groups).drain_with { move x => Gpu.destroy_bind_group(move x) }
+    (move ray_scenes).drain_with { move x => Gpu.destroy_ray_scene(move x) }
+    (move ray_meshes).drain_with { move x => Gpu.destroy_ray_mesh(move x) }
     (move layouts).drain_with { move x => Gpu.destroy_bind_group_layout(move x) }
     (move shaders).drain_with { move x => Gpu.destroy_shader(move x) }
     (move samplers).drain_with { move x => Gpu.destroy_sampler(move x) }
@@ -74,6 +83,8 @@ pub fn GpuBag.bind_group(b: GpuBag, layout: BagLayout, entries: [BindGroupEntry]
 }
 pub fn GpuBag.create_render_pipeline(mut b: GpuBag, desc: RenderPipelineDesc) -> RenderPipelineId needs { Gpu } fails { GpuError } { b.keep_render_pipeline(Gpu.create_render_pipeline(desc)?) }
 pub fn GpuBag.create_compute_pipeline(mut b: GpuBag, desc: ComputePipelineDesc) -> ComputePipelineId needs { Gpu } fails { GpuError } { b.keep_compute_pipeline(Gpu.create_compute_pipeline(desc)?) }
+pub fn GpuBag.create_ray_mesh(mut b: GpuBag, desc: RayMeshDesc) -> RayMeshId needs { Gpu } fails { GpuError } { b.keep_ray_mesh(Gpu.create_ray_mesh(desc)?) }
+pub fn GpuBag.create_ray_scene(mut b: GpuBag, desc: RaySceneDesc) -> BagRayScene needs { Gpu } fails { GpuError } { b.keep_ray_scene(Gpu.create_ray_scene(desc)?) }
 
 /// All that `Gpu.end_pipelines` or `bgame_tasks.create_pipelines` made. The names come in the order of the two lists.
 pub fn GpuBag.keep_pipelines(mut b: GpuBag, move made: Pipelines) -> (Vec<RenderPipelineId>, Vec<ComputePipelineId>) {
@@ -127,7 +138,23 @@ pub fn GpuBag.keep_compute_pipeline(mut b: GpuBag, move x: ComputePipeline) -> C
     b.computes.push_linear(move x)
     id
 }
+/// A build and an instance need no more than its id.
+pub fn GpuBag.keep_ray_mesh(mut b: GpuBag, move x: RayMesh) -> RayMeshId {
+    let id = x.id()
+    b.ray_meshes.push_linear(move x)
+    id
+}
+pub fn GpuBag.keep_ray_scene(mut b: GpuBag, move x: RayScene) -> BagRayScene {
+    let kept = BagRayScene { at: b.ray_scenes.len_linear(), id: x.id() }
+    b.ray_scenes.push_linear(move x)
+    kept
+}
 
+/// `Gpu.write_ray_scene`
+pub fn GpuBag.write_ray_scene(b: GpuBag, to: BagRayScene, instances: [RayInstance]) needs { Gpu } fails { GpuError } {
+    if to.at >= b.ray_scenes.len_linear() || b.ray_scenes.view_linear()[to.at].id != to.id { fail misuse(.StaleHandle) }
+    Gpu.write_ray_scene(b.ray_scenes.view_linear()[to.at], instances)?
+}
 /// `Gpu.write_buffer`. A buffer of another bag is a `Rule.StaleHandle`.
 pub fn GpuBag.write_buffer(b: GpuBag, to: BagBuffer, offset: u64, bytes: [u8]) needs { Gpu } fails { GpuError } {
     b.has_buffer(to)?
@@ -168,6 +195,12 @@ pub fn BagTexture.view(t: BagTexture) -> TextureView { t.all }
 pub fn BagTexture.view_with(t: BagTexture, desc: ViewDesc) -> TextureView fails { GpuError } { part_of_texture(t.all.texture, t.all.of, desc)? }
 /// As `Texture.mip_view`
 pub fn BagTexture.mip_view(t: BagTexture, mip: u32, layer: u32) -> TextureView fails { GpuError } { part_of_texture(t.all.texture, t.all.of, one_mip(mip, layer))? }
+
+@inline
+pub fn BagRayScene.id(s: BagRayScene) -> RaySceneId { s.id }
+/// As `RayScene.bound`
+@inline
+pub fn BagRayScene.bound(s: BagRayScene) -> Binding { .RayScene(s.id) }
 
 @inline
 pub fn BagLayout.id(l: BagLayout) -> BindGroupLayoutId { l.id }

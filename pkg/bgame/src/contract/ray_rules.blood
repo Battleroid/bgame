@@ -1,0 +1,141 @@
+/// The rules for rays: what was built from what, and in which order. Every build has a number, counted up over all of a `Gpu`,
+/// so a scene is behind when one of its meshes has a higher one.
+namespace bgame
+
+priv struct RayState {
+    priv meshes: Vec<RayMeshRecord> = []
+    priv scenes: Vec<RaySceneRecord> = []
+    /// Number of the last build, or refit.
+    priv builds: u64 = 0
+    /// Of the last `write_ray_scene`, for `RayMeshRecord.seen`.
+    priv writes: u64 = 0
+    /// What the recording that is checked changed, for when it is turned down.
+    priv meshes_were: Vec<(u32, RayMeshBuilt)> = []
+    priv scenes_were: Vec<(u32, u64)> = []
+}
+
+/// `number` 0: never.
+@derive(Copy, Eq)
+priv struct RayMeshBuilt { priv number: u64 = 0, priv corners: u32 = 0, priv triangles: u32 = 0 }
+
+@derive(Copy)
+priv struct RayMeshRecord { priv desc: RayMeshDesc, priv built: RayMeshBuilt = RayMeshBuilt {}, priv seen: u64 = 0 }
+
+/// The lists have each mesh once, however many instances it has.
+priv struct RaySceneRecord {
+    /// Of the last `write_ray_scene`.
+    priv written: Vec<RayMeshId> = []
+    /// Of the last build, and of the last one before the recording that is checked.
+    priv holds: Vec<RayMeshId> = []
+    priv held: Vec<RayMeshId> = []
+    /// Number of that build. 0: never.
+    priv built: u64 = 0
+    /// The last recording that built it.
+    priv changed: u64 = 0
+    /// The last recording that found all of it good, and the number of the last build at that time.
+    priv good: u64 = 0
+    priv good_at: u64 = 0
+}
+
+/// With room for as many meshes as most games have, so that a scene that grows takes none in a frame.
+priv fn ray_scene_record(d: RaySceneDesc) -> RaySceneRecord {
+    let room = std.num.min<u32>(d.instances, 1024).to_u64()
+    RaySceneRecord { written: Vec.with_capacity(room), holds: Vec.with_capacity(room), held: Vec.with_capacity(room) }
+}
+
+/// Whether `s` can have them.
+priv fn check_instances(h: HostState, s: RayScene, instances: [RayInstance]) fails { GpuError } {
+    known(h, h.ray_scenes, s.id.raw)?
+    if instances.len() > s.desc.instances.to_u64() { fail misuse(.TooMany) }
+    for i in instances {
+        known(h, h.ray_meshes, i.mesh.raw)?
+        if i.number >= MAX_RAY_NUMBER { fail misuse(.OutOfBounds) }
+        if !is_ray_place(i.place) { fail misuse(.NoPlace) }
+    }
+}
+
+priv fn note_instances(mut r: RayState, scene: RaySceneId, instances: [RayInstance]) {
+    r.writes += 1
+    let at = scene.raw.index
+    r.scenes[at].written.clear()
+    for i in instances {
+        if r.meshes[i.mesh.raw.index].seen == r.writes { continue }
+        r.meshes[i.mesh.raw.index].seen = r.writes
+        r.scenes[at].written.push(i.mesh)
+    }
+}
+
+/// Keeps what the last recording built, or takes it back.
+priv fn settle_rays(mut r: RayState, keep: bool) {
+    if !keep {
+        // The oldest comes last, and stays.
+        while r.meshes_were.try_pop() is .Some(m) { r.meshes[m.0].built = m.1 }
+        for s in r.scenes_were {
+            r.scenes[s.0].built = s.1
+            std.mem.swap(mut r.scenes[s.0].holds, mut r.scenes[s.0].held)
+        }
+    }
+    r.meshes_were.clear()
+    r.scenes_were.clear()
+}
+
+/// A mesh is built or refitted.
+priv fn mesh_rule(mut s: HostState, mesh: RayMeshId, t: RayTriangles, refit: bool, now: u64) -> Option<Rule> {
+    let there = both(uses(mut s.ray_meshes, mesh.raw, now), uses(mut s.buffers, t.corners.buffer.raw, now))
+    if t.indices is .Some(i) { there = uses(mut s.buffers, i.buffer.raw, now) && there }
+    if !there { return .Some(.StaleHandle) }
+    let at = mesh.raw.index
+    let (desc, built) = (s.rays.meshes[at].desc, s.rays.meshes[at].built)
+    if (t.indices is .Some(_)) != (desc.indices is .Some(_)) { return .Some(.LayoutMismatch) }
+    if t.corner_count > desc.corners || t.triangles > desc.triangles { return .Some(.TooMany) }
+    if t.indices is .Some(i) && desc.indices is .Some(f) && t.triangles.to_u64() * 3 * f.byte_size() > i.size { return .Some(.OutOfBounds) }
+    if refit {
+        if !desc.moves { return .Some(.MissingUsage) }
+        if built.number == 0 { return .Some(.NotBuilt) }
+        if t.corner_count != built.corners || t.triangles != built.triangles { return .Some(.LayoutMismatch) }
+    }
+    s.rays.builds += 1
+    s.rays.meshes_were.push((at, built))
+    s.rays.meshes[at].built = RayMeshBuilt { number: s.rays.builds, corners: t.corner_count, triangles: t.triangles }
+    .None
+}
+
+/// A scene is built from the instances that were written last.
+priv fn scene_rule(mut s: HostState, scene: RaySceneId, now: u64) -> Option<Rule> {
+    if !uses(mut s.ray_scenes, scene.raw, now) { return .Some(.StaleHandle) }
+    let at = scene.raw.index
+    for i in 0..s.rays.scenes[at].written.len() {
+        let mesh = s.rays.scenes[at].written[i]
+        if !uses(mut s.ray_meshes, mesh.raw, now) { return .Some(.StaleHandle) }
+        if s.rays.meshes[mesh.raw.index].built.number == 0 { return .Some(.NotBuilt) }
+    }
+    s.rays.builds += 1
+    // Nothing is written during a recording, so a second build in it has the same meshes.
+    if s.rays.scenes[at].changed != s.checks {
+        s.rays.scenes_were.push((at, s.rays.scenes[at].built))
+        s.rays.scenes[at].changed = s.checks
+        std.mem.swap(mut s.rays.scenes[at].holds, mut s.rays.scenes[at].held)
+        s.rays.scenes[at].holds.clear()
+        for i in 0..s.rays.scenes[at].written.len() { s.rays.scenes[at].holds.push(s.rays.scenes[at].written[i]) }
+    }
+    s.rays.scenes[at].built = s.rays.builds
+    .None
+}
+
+/// Every scene of the group is built, and none of its meshes is gone or was built after it.
+priv fn scenes_rule(mut s: HostState, group: BindGroupId, now: u64) -> Option<Rule> {
+    for i in 0..s.group_records[group.raw.index].entries.len() {
+        let .RayScene(scene) = s.group_records[group.raw.index].entries[i].resource else { continue }
+        let at = scene.raw.index
+        if s.rays.scenes[at].built == 0 { return .Some(.NotBuilt) }
+        if s.rays.scenes[at].good == s.checks && s.rays.scenes[at].good_at == s.rays.builds { continue }
+        for k in 0..s.rays.scenes[at].holds.len() {
+            let mesh = s.rays.scenes[at].holds[k]
+            if !uses(mut s.ray_meshes, mesh.raw, now) { return .Some(.StaleHandle) }
+            if s.rays.meshes[mesh.raw.index].built.number > s.rays.scenes[at].built { return .Some(.RaySceneBehind) }
+        }
+        s.rays.scenes[at].good = s.checks
+        s.rays.scenes[at].good_at = s.rays.builds
+    }
+    .None
+}

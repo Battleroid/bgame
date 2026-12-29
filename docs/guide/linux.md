@@ -15,6 +15,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 | `src/x11/board.blood` | the clipboard. Pure, too |
 | `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
 | `src/folder.blood` | `Program`: the program's own folder, from `/proc/self/exe`. Through a link it is the folder of the real file |
+| `src/notice.blood` | `NoMessageBox`: `Notice`, which always fails with `Unsupported` |
 | `src/pads/` | `pad.blood` turns the kernel's events into the contract's, `pads.blood` reads them |
 | `src/sound/` | `voice.blood` is the thread, `sound.blood` the layer, `mic.blood` both for the microphone |
 | `examples/look/` | a program to see and hear it: `look window 10`, `tour`, `tone 2`, `surface` |
@@ -34,6 +35,10 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 - **Scale** is `Xft.dpi` divided by 96.
 - **Gamepads** are read from `/dev/input/event*` where the person may, and found when plugged in. X and Y are swapped for all but Sony's and Nintendo's, since the kernel's names for them don't agree with where they lie. Only made-up events have tested this, never a real gamepad.
 
+## Messages without a window
+
+`Notice` can't be shown. X11 has no message box, and the programs that show one (`zenity`, `kdialog`, `xmessage`) aren't on every system and would need the right to start programs. A box of our own would take a window with letters from the server's built-in font, which has no more than Latin-1 and doesn't scale, and a button. So a game writes the message to the error output instead, where a terminal or the desktop's log has it.
+
 ## Screen readers
 
 Nothing yet. Orca and others listen on a D-Bus of their own (AT-SPI), not to X11. One sentence would take: asking `org.a11y.Bus` on the session bus for the address of that other bus and connecting to it; registering as a program with `org.a11y.atspi.Registry`; answering for at least two objects, the program and its window, what they are called and what they are; and sending the signal `Announcement` from the window, which only newer readers know. That is a client for D-Bus in Blood, over a Unix socket the kernel layer would have to open, or libdbus opened at run time as libxcb is. Written from the documentation, nothing of it tried.
@@ -52,7 +57,7 @@ Nothing yet. Orca and others listen on a D-Bus of their own (AT-SPI), not to X11
 - **Nothing takes out an echo or noise,** and `Mic.effects` says `Missing` for all three. A sound server may do it before ALSA sees the sound, if the person set that up. A game should offer to talk only while a key is held.
 - `list` is what ALSA's settings show a person that can listen, with `default` as the default one. Which device that is, ALSA doesn't tell. A sound server moves the open stream by itself when it changes, and nobody hears of it.
 - `start` lets the thread open the microphone, and `stop` lets go of it. The game waits for neither, and a thread whose device doesn't answer is set aside, as on Windows (`windows-audio.md`). 40 ms fit into the device's buffer, and it is emptied every 10.
-- **`Mic.changes`** follows the files in `/dev/snd` by inotify and without a thread. A card counts several times: when the file of its microphone comes, when its control file does, and when udev lets people use them, for ALSA lists it only after that. What only a sound server has, such as headphones over Bluetooth, has no file there and isn't counted.
+- **`Mic.changes`** follows the files in `/dev/snd` by inotify and without a thread. A card counts several times: when the file of its microphone comes, when its control file does, and when udev lets people use them, for ALSA lists it only after that. What only a sound server has, such as headphones over Bluetooth, has no file there and isn't counted. Neither is another device behind `default`, for ALSA tells nobody. The list doesn't change by it either: its default one is always the entry `default`, under the same name.
 - `Blocked` is `EPERM` or `EACCES`: the person may not use the device. There are no other privacy settings here.
 - **After the device ran over it goes on,** and says how much was missed by the clock, so not to the sample.
 - **`snd_pcm_avail_delay` and `snd_pcm_wait` can both answer well for a device that is gone or ran over,** again and again: the state is what counts.

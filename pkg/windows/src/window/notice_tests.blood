@@ -1,0 +1,55 @@
+/// Message boxes on a desktop that nobody sees, each closed by the test itself. Without the icon Windows plays no sound.
+namespace bgame_windows.window
+
+/// What a box said, once it is closed. `None` when none was seen.
+@derive(Eq, Show)
+priv struct Shown { text: Option<str>, result: Result<(), bgame.NoticeError> }
+
+priv const SILENT: u32 = 0
+
+/// For the thread that shows the box. A thread of its own, for one that has shown a box can't go to another desktop.
+priv struct BoxJob { title: str, text: str, on: DesktopHandle }
+priv fn box_run(move s: BoxJob) -> Result<(), bgame.NoticeError> needs { Box } {
+    assert Box.desktop_use(s.on) == 0
+    try notice_show(s.title, s.text, SILENT)
+}
+
+/// Windows starts threads of its own for typing (`MSCTF.dll`) with the second box or so, and they stay on its desktop. So it
+/// may be there until the program ends, and `room_end` would fail.
+priv fn box_room_end(move r: Room) needs { Win } {
+    let Room { own, before } = move r
+    assert Win.desktop_use(before) == 0
+    let _ = Win.desktop_close(own)
+}
+
+priv fn shown(title: str, text: str) -> Shown needs { Win, Box, std.sys.Threads } fails { bgame.WindowError } {
+    let room = room_new()?
+    defer box_room_end(move room)
+    let what = BoxJob { title: title.clone(), text: text.clone(), on: room.own }
+    match move std.sys.Thread.spawn(move what, std.sys.Thread.Options {}, { move s => box_run(move s) }) {
+        .Ok(thread) => {
+            let said: Option<str> = .None
+            let from = Win.milliseconds()
+            while !thread.is_finished() {
+                let .Some(box) = Box.notice_find(wide_text(title)) else { continue }
+                let units = [0u16 for _ in 0..4096]
+                let n = Box.notice_text(box, mut units).to_u64()
+                if n > 0 { said = .Some(std.bytes.to_str(utf8_of(units[0..n])) ?? "") }
+                // The box is there before its text is. After a while it is closed all the same, so that none can stay.
+                if said is .Some(_) || Win.milliseconds() - from > 5000 { let _ = Box.notice_close(box) }
+            }
+            Shown { text: said, result: thread.join() }
+        }
+        .Err(_) => fail .Refused
+    }
+}
+
+@target(os: "windows")
+test "a message is shown with its title until it is closed" {
+    provide { std.sys.Threads.Live, Win, Box } {
+        let text = "No driver fits.\n\nGröße 日本語 😀"
+        assert shown("bgame: a message", text)? == Shown { text: .Some(text), result: .Ok(()) }
+        // A 0 inside ends neither of them.
+        assert shown("bgame: a\0nother", "one\0two")? == Shown { text: .Some("onetwo"), result: .Ok(()) }
+    }
+}

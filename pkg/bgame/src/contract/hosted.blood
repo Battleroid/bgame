@@ -56,6 +56,8 @@ priv enum Gone {
     Render(RenderPipelineId)
     Compute(ComputePipelineId)
     Timestamps(TimestampSetId)
+    RayMesh(RayMeshId)
+    RayScene(RaySceneId)
 }
 
 @derive(Copy)
@@ -69,6 +71,8 @@ priv struct BindGroupInfo {
     priv dynamic: u32 = 0
     /// How far each dynamic offset can go, in the order of their bindings.
     priv room: [u64; 4] = [0; 4]
+    /// It has a scene for rays.
+    priv rays: bool = false
 }
 
 @derive(Copy, Eq)
@@ -125,6 +129,9 @@ priv struct HostState {
     priv renders: Slots = Slots {}
     priv computes: Slots = Slots {}
     priv timestamps: Slots = Slots {}
+    priv ray_meshes: Slots = Slots {}
+    priv ray_scenes: Slots = Slots {}
+    priv rays: RayState = RayState {}
     /// For each number of a set, the last recording that writes to it.
     priv stamps: Vec<Vec<u64>> = []
     priv texture_descs: Vec<TextureDesc> = []
@@ -189,6 +196,8 @@ priv fn free_place(mut s: HostState, what: Gone) {
         .Render(id) => slots_free(mut s.renders, id.raw.index)
         .Compute(id) => slots_free(mut s.computes, id.raw.index)
         .Timestamps(id) => slots_free(mut s.timestamps, id.raw.index)
+        .RayMesh(id) => slots_free(mut s.ray_meshes, id.raw.index)
+        .RayScene(id) => slots_free(mut s.ray_scenes, id.raw.index)
     }
 }
 
@@ -237,6 +246,8 @@ priv fn sweep(st: std.sync.Mutex<HostState>) needs { GpuDriver } {
             .Render(id) => GpuDriver.destroy_render_pipeline(id)
             .Compute(id) => GpuDriver.destroy_compute_pipeline(id)
             .Timestamps(id) => GpuDriver.destroy_timestamps(id)
+            .RayMesh(id) => GpuDriver.destroy_ray_mesh(id)
+            .RayScene(id) => GpuDriver.destroy_ray_scene(id)
         }
     }
 }
@@ -255,6 +266,8 @@ priv fn retire(st: std.sync.Mutex<HostState>, what: Gone, id: ObjectId) needs { 
             .Render(_) => gone_from(mut s.renders, id)
             .Compute(_) => gone_from(mut s.computes, id)
             .Timestamps(_) => gone_from(mut s.timestamps, id)
+            .RayMesh(_) => gone_from(mut s.ray_meshes, id)
+            .RayScene(_) => gone_from(mut s.ray_scenes, id)
         }
         s.gone.push_back(Waits { what, until })
         true
@@ -458,6 +471,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
         desc.validate()?
         let id = st.with { mut s =>
             alive(s)?
+            refuse(!s.limits.rays && desc.slots.any({ b => b.kind is .RayScene }), .Unsupported)?
             let id = ShaderId { raw: slots_add(mut s.shaders, s.scope) }
             put_at(mut s.shader_records, id.raw.index, shader_record(desc))
             id
@@ -472,6 +486,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
 
     fn create_bind_group_layout(entries: [LayoutEntry]) -> BindGroupLayout fails { GpuError } {
         validate_layout(entries)?
+        if entries.any({ e => e.kind is .RayScene }) { st.with { mut s => refuse(!s.limits.rays, .Unsupported)? } }
         let sorted: Vec<LayoutEntry> = entries.to_vec()
         sorted.sort_by { a, b => a.binding.cmp(b.binding) }
         let id = st.with { mut s =>
@@ -619,6 +634,49 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
         try { GpuDriver.read_timestamps(t.id, first, mut out)? } catch { e => failed(st, e)? }
     }
 
+    // --- Rays ---
+
+    fn create_ray_mesh(desc: RayMeshDesc) -> RayMesh fails { GpuError } {
+        desc.validate()?
+        let id = st.with { mut s =>
+            alive(s)?
+            refuse(!s.limits.rays, .Unsupported)?
+            let id = RayMeshId { raw: slots_add(mut s.ray_meshes, s.scope) }
+            put_at(mut s.rays.meshes, id.raw.index, RayMeshRecord { desc })
+            id
+        }
+        try { GpuDriver.create_ray_mesh(id, desc)? } catch { e => { not_made(st, .RayMesh(id), e); fail e } }
+        RayMesh { id, desc }
+    }
+    fn destroy_ray_mesh(move m: RayMesh) {
+        let RayMesh { id, .. } = move m
+        retire(st, .RayMesh(id), id.raw)
+    }
+    fn create_ray_scene(desc: RaySceneDesc) -> RayScene fails { GpuError } {
+        desc.validate()?
+        let id = st.with { mut s =>
+            alive(s)?
+            refuse(!s.limits.rays, .Unsupported)?
+            let id = RaySceneId { raw: slots_add(mut s.ray_scenes, s.scope) }
+            put_at(mut s.rays.scenes, id.raw.index, ray_scene_record(desc))
+            id
+        }
+        try { GpuDriver.create_ray_scene(id, desc)? } catch { e => { not_made(st, .RayScene(id), e); fail e } }
+        RayScene { id, desc }
+    }
+    fn destroy_ray_scene(move s: RayScene) {
+        let RayScene { id, .. } = move s
+        retire(st, .RayScene(id), id.raw)
+    }
+    fn write_ray_scene(s: RayScene, instances: [RayInstance]) fails { GpuError } {
+        st.with { mut h =>
+            check_instances(h, s, instances)?
+            h.ray_scenes.used[s.id.raw.index] = h.submitted + 1
+        }
+        try { GpuDriver.write_ray_scene(s.id, instances)? } catch { e => failed(st, e)? }
+        st.with { mut h => note_instances(mut h.rays, s.id, instances) }
+    }
+
     // --- Submissions ---
 
     fn begin_encoder() -> Encoder {
@@ -641,7 +699,10 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
                 let found = check_list(mut s, rec.list)
                 let broken = if found is .Some(_) { found } else { rec.error }
                 settle(mut s, broken is .None)
-                if broken is .Some(_) { s.frame_drawn = drawn }
+                if broken is .Some(_) {
+                    s.frame_drawn = drawn
+                    settle_rays(mut s.rays, false)
+                }
                 if broken is .Some(x) { refuse(true, x)? }
                 s.submitted += 1
                 Fence { scope: s.scope, number: s.submitted }
@@ -652,6 +713,8 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
         } }
         let sent = try GpuDriver.submit(rec.list, fence)
         give_back(st, move rec)
+        // A driver that turns the submission down has built nothing.
+        st.with { mut s => settle_rays(mut s.rays, sent is .Ok(_)) }
         if sent is .Err(x) { failed(st, x)? }
         sweep(st)
         fence

@@ -229,6 +229,8 @@ priv fn record(mut s: State, c: CommandsHandle, list: bgame.CommandList) needs {
                 Vk.cmd_image_to_buffer(t, c, s.texture_states[source.index()].image, a, buffer_at(s, to), to.offset(), row, layout.width(), layout.height())
                 reads_back = true
             }
+            // Without `limits().rays` none of these comes.
+            .BuildRayMesh { .. } | .RefitRayMesh { .. } | .BuildRayScene { .. } => {}
         }
     }
     if reads_back {

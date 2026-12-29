@@ -60,7 +60,8 @@ pub struct BindingSlot {
     /// The least bytes that a buffer has to be bound with. Behind them the shader may look past its end.
     pub min_size: u64 = 0
     /// The number of a `b`, `t`, `u` or `s` register, by `kind`: `Uniform` is b, `ReadStorage` and
-    /// `Texture` are t, `Storage` and `StorageTexture` are u, `Sampler` is s.
+    /// `Texture` are t, `Storage` and `StorageTexture` are u, `Sampler` is s. `RayScene` is t, and only here: D3D11 and
+    /// OpenGL have none.
     pub d3d12_register: u32
     pub d3d12_space: u32
     /// D3D11 has no spaces: numbers of its own, the same in every stage.
@@ -93,7 +94,7 @@ pub struct ShaderDesc {
 /// Whether a shader that has `slot` can be given what a layout has as `given`.
 priv fn kind_fits(slot: BindingKind, given: BindingKind) -> bool {
     match (slot, given) {
-        (.Uniform(_), .Uniform(_)) | (.ReadStorage, .ReadStorage) | (.Storage, .Storage) => true
+        (.Uniform(_), .Uniform(_)) | (.ReadStorage, .ReadStorage) | (.Storage, .Storage) | (.RayScene, .RayScene) => true
         (.Texture { sample: want, dimension: a }, .Texture { sample: is, dimension: b }) =>
             a == b && (want == is || want is .Float && is is .UnfilterableFloat)
         (.StorageTexture { format: want, dimension: a }, .StorageTexture { format: is, dimension: b }) => a == b && want == is

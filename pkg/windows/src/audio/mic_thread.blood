@@ -272,8 +272,9 @@ priv fn mic_packet(mut feed: bgame.MicFeed, k: MicLink, p: Packet, due: Option<u
 
 // --- Which there are --------------------------------------------------------------------------
 
-/// How long the lookout sleeps at most. Windows says when a device comes or goes, but not when its sound service is back,
-/// and then it is deaf to the old one.
+/// How long the lookout sleeps at most. Windows says when a device comes or goes or another is the default, but not when its
+/// sound service is back, and then it is deaf to the old one. A new name is found by this, too: Windows would tell of it only
+/// among all that programs write down about devices, and that would wake the threads with sound as well.
 priv const LOOK_OUT_MS: u32 = 10_000
 
 /// All that the lookout's thread owns.
@@ -285,7 +286,7 @@ priv fn look_job_drop(move job: LookJob) {
     std.sync.Shared.release(move seen)
 }
 
-/// Counts the microphones that come and go, until the layer ends.
+/// Counts how the list of microphones changes, until the layer ends.
 priv fn look_out(move job: LookJob) needs { Listening } {
     let LookJob { seen, bells } = move job
     seen.with { s => look_on(s.count, s.closed, s.fault, bells) }
@@ -294,7 +295,7 @@ priv fn look_out(move job: LookJob) needs { Listening } {
 priv fn look_on(count: std.sync.Atomic<u64>, closed: std.sync.Atomic<bool>, fault: std.sync.Atomic<u64>, bells: Bells) needs { Listening } {
     let .Some(entered) = look_enter(closed, fault, bells) else { return }
     defer Listening.leave(entered)
-    let known: Option<Vec<str>> = .None
+    let known: Option<Vec<bgame.MicInfo>> = .None
     while !closed.load(.Acquire) {
         // Watches first and looks second. While Windows can't answer, nothing has come or gone that a game could use.
         match move (try Listening.watch(bells)) {
@@ -302,7 +303,8 @@ priv fn look_on(count: std.sync.Atomic<u64>, closed: std.sync.Atomic<bool>, faul
                 match try Listening.all(watch) {
                     .Ok(now) => {
                         // The first look counts too: whoever listed them before it may have missed one.
-                        let news = if known is .Some(old) { others(old, now) + others(now, old) } else { 1 }
+                        // Windows tells of a new default once for each of its three roles. Only one of them changes the list.
+                        let news = if known is .Some(old) { bgame.mic_changes(old, now) } else { 1 }
                         let _ = count.fetch_add(news, .Release)
                         known = .Some(now)
                     }
@@ -328,14 +330,4 @@ priv fn look_enter(closed: std.sync.Atomic<bool>, fault: std.sync.Atomic<u64>, b
         }
         let _ = Listening.wait(bells, LOOK_AGAIN_MS)
     }
-}
-/// How many of `these` aren't among `those`.
-priv fn others(these: [str], those: [str]) -> u64 {
-    let n: u64 = 0
-    for x in these {
-        let there = false
-        for y in those { there = there || x == y }
-        if !there { n += 1 }
-    }
-    n
 }

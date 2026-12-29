@@ -5,7 +5,7 @@ WGSL is the only source. `tools/shaders/build.mjs` turns it into what each backe
 | Backend | Gets | By way of |
 |---|---|---|
 | Vulkan | `.spv`, SPIR-V 1.3 (Vulkan 1.1) | `naga`, `spirv-opt` |
-| D3D12 | `.dxil`, shader model 6.0 | `naga` to HLSL, `dxc` |
+| D3D12 | `.dxil`, shader model 6.0, or 6.5 with ray queries | `naga` to HLSL, `dxc` |
 | D3D11 | `.dxbc`, shader model 5.0 (feature level 11.0) | `naga` to HLSL, `fxc` |
 | OpenGL | `.glsl`, 4.60 core, as text | `naga` |
 
@@ -30,7 +30,7 @@ It takes `.wgsl` files as they are, or a list:
 ```
 
 - A line `// include: name.wgsl` is replaced with that file, looked for beside the file it is in, then in `include`. `instead` takes another file in its place; one that nothing includes is an error.
-- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`. `keepLoopCounters`: see "Loops". `keepLoadChecks`: see "Loads outside a texture". `mergeReturn`: see "Faster SPIR-V". `noContraction`: see "Every step rounded".
+- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`. `formats`: only these of what is asked for, see "Ray queries". `keepLoopCounters`: see "Loops". `keepLoadChecks`: see "Loads outside a texture". `mergeReturn`: see "Faster SPIR-V". `noContraction`: see "Every step rounded".
 - Results are `<name>.<id>.<format>`, where `id` is the entry point and its constants (`main.VERTICAL1`), and one `<name>.json`.
 - `--help` has the rest: `--formats`, `--only`, `--jobs`, `--keep` (the HLSL), `--report` (times), `--no-cache`.
 - `naga` must be **31.0.1**, exactly: the tool changes naga's code afterwards and knows how this version writes them. For another version, change `NAGA` in `build.mjs` and run every check below.
@@ -50,6 +50,7 @@ It takes `.wgsl` files as they are, or a list:
 | texture | sampled image | `t` | `t` | texture units |
 | sampler | sampler | `s` | `s` | texture units |
 | storage texture | storage image | `u` | `u` | `image` |
+| `acceleration_structure` | acceleration structure | `t` | none | none |
 | first vertex and instance | - | root constants `b0, space15` | `b13` | - |
 
 - D3D11 and OpenGL have no groups. There the numbers are counted over all entry points of a shader that are built, in order of group and binding. **They change when a shader's bindings change: read them from the JSON, never write them down.** One slot is the same for all entry points of a shader. Two globals at the same group and binding, for different entry points, share one.
@@ -61,14 +62,14 @@ The JSON, `version` 1, begins with `name`, `naga` and, if there is SPIR-V, `spir
 
 | Field | What |
 |---|---|
-| `entries[]` | `name`, `id`, `stage`, `constants`, `workgroup`, `files` by format, `bindings` (places in the list below), `glUnits` (units it uses), `capabilities` (what a Vulkan device must be asked for; what all have isn't listed) |
+| `entries[]` | `name`, `id`, `stage`, `constants`, `workgroup`, `files` by format (one that the list leaves out is missing), `bindings` (places in the list below), `glUnits` (units it uses), `capabilities` (what a Vulkan device must be asked for; what all have isn't listed) |
 | vertex entries | `inputs[]`: `location`, `name`, `type`; `firstVertex`, `firstInstance` |
 | fragment entries | `outputs[]`: `location`, `type`; `blendSource` 0 and 1 where two of them are for one target (`@blend_src`) |
-| `bindings[]` | `group`, `binding`, `name`, `kind` (`uniform`, `storage`, `texture`, `sampler`, `storageTexture`), `stages` |
+| `bindings[]` | `group`, `binding`, `name`, `kind` (`uniform`, `storage`, `texture`, `sampler`, `storageTexture`, `rayScene`), `stages` |
 | buffers | `size`: the least it must be bound with, `@size` and `@align` counted, a list without an end as one; `stride` of that list; `access` |
 | textures | `dimension`, `sample` (`float`, `depth`, `sint`, `uint`), `filtered`: used with a sampler; storage: `format`, `access` |
 | samplers | `comparison` |
-| each binding | `vulkan`, `d3d12`, `d3d11`, `gl`: where it goes |
+| each binding | `vulkan`, `d3d12`, `d3d11`, `gl`: where it goes. A `rayScene` has only the first two |
 
 ## Load them
 
@@ -82,7 +83,7 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 ```
 
 - A pipeline asks for an entry point by its `id`, constants included: `main.VERTICAL1`.
-- **A `ShaderFileError` names the file, the entry point and the binding.** What the contract has no place for is `Unsupported` there, on every backend alike: `blendSource`, `sint`, `multisampled`, `1d`, `3d` and `cube` textures, storage textures that are read, buffers and textures written by a shader that draws, `i32` and `f16` inputs and outputs, every capability but `Int8`. So `sample_index`, `@interpolate(…, sample)` and `dot4U8Packed` build, but don't load.
+- **A `ShaderFileError` names the file, the entry point and the binding.** What the contract has no place for is `Unsupported` there, on every backend alike: `blendSource`, `sint`, `multisampled`, `1d`, `3d` and `cube` textures, storage textures that are read, buffers and textures written by a shader that draws, `i32` and `f16` inputs and outputs, every capability but `Int8` and `RayQuery`. So `sample_index`, `@interpolate(…, sample)` and `dot4U8Packed` build, but don't load.
 - **`Invalid` is a map that contradicts itself,** such as two bindings on one register. The tool never writes one.
 - **A new field in the JSON** that a backend has to know about needs a new `version`: the loader skips fields it doesn't know.
 
@@ -98,7 +99,7 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 
 **Every loop must end.** One that doesn't is undefined for the driver: the compiler may drop what comes after it, or the card is lost.
 
-naga ends every loop in SPIR-V and HLSL after 2^64 turns with a counter, and drivers can't unroll such a loop. A browser needs that for strangers' shaders. The tool takes the counters out, before `spirv-opt`, `dxc` and `fxc` (`tools/shaders/loops.mjs`). To keep them: `--keep-loop-counters`, or `"keepLoopCounters": true` for one shader of a list. The checks of indices stay in any case.
+naga ends every loop in SPIR-V and HLSL after 2^64 turns with a counter, and drivers can't unroll such a loop. A browser needs that for strangers' shaders. The tool takes the counters out, before `spirv-opt`, `dxc` and `fxc` (`tools/shaders/loops.mjs`). To keep them: `--keep-loop-counters`, or `"keepLoopCounters": true` for one shader of a list. An entry point with ray queries keeps them by itself. The checks of indices stay in any case.
 
 naga gives GLSL no counters. There it puts what a loop does between two turns at its beginning, behind a flag, and that stops NVIDIA's driver from unrolling, too. The tool puts it at the end. A loop with a `continue` keeps its flag if it also has a `switch` and a `break if`.
 
@@ -160,6 +161,34 @@ naga would ask the texture for its size before every load, compare and branch. T
 - **Write `0` where it is mip 0.** A variable costs the look, 1.4 times here.
 - **`"keepLoadChecks": true`** for one shader of a list, or `--keep-load-checks`, leaves naga's checks in. No shader here is faster with them, so set it only where a measurement says so.
 - **Code built like this needs a bgame that turns `robustImageAccess` on.** Without it what lies outside is undefined.
+
+## Ray queries
+
+A compute shader can ask the card's own units what a ray meets. WebGPU has no words for it yet, so these are naga's:
+
+```wgsl
+enable wgpu_ray_query;
+@group(0) @binding(2) var world: acceleration_structure;
+...
+var q: ray_query;
+rayQueryInitialize(&q, world, RayDesc(RAY_FLAG_NONE, 0xffu, least, most, start, way));
+while (rayQueryProceed(&q)) {}
+let hit = rayQueryGetCommittedIntersection(&q);     // hit.kind is RAY_QUERY_INTERSECTION_NONE when it met nothing
+```
+
+```json
+{ "file": "rays.wgsl", "formats": ["spv", "dxil"] }
+```
+
+- **Direct3D 11 and OpenGL have nothing like it.** The list has to say so with `formats`, or the tool refuses. A shader that then gets no file at all still gets its JSON.
+- **A file that enables them gives no DXBC and no GLSL for any entry point.** Put what every backend needs into a file of its own.
+- An entry point with a ray query, or with an `acceleration_structure`, is made for shader model 6.5, by the same `dxc`, and has the capability `RayQuery`. The others in the file stay at 6.0.
+- **Loop counters stay** in such an entry point, in all of its loops. Without them a loop of 8 rays took 1650 to 1730 us for a picture of 1920 by 1080 on Vulkan, and 890 to 950 with them (RTX 4090, driver 610.88). `"keepLoopCounters": false` takes them out: only where a measurement says so.
+- naga puts checks around each query. The same shader by hand in HLSL took as long, so they stay.
+- `hit.front_face`: the corners go around counterclockwise, seen from where the ray starts, in the mesh's own space.
+- **WARP isn't exact about the least distance:** of 768 rays that began behind a triangle, 74 met it, up to 0.46 too early. A test should leave a meter between them.
+
+`examples/conformance/shaders/rays.wgsl` met what a walk on the processor says on an RTX 4090 with Vulkan and D3D12, and on Mesa 26.3.3: distance, place, triangle, instance, side, masks, and corners that a shader wrote. WARP did but for the least distance. A loop of 8 queries beside loads without a check, from mips that exist and mips that don't, was right on all four.
 
 ## Shadow maps in OpenGL
 
@@ -289,5 +318,5 @@ wsl python3 tools/shaders/check-gl.py build/shaders mesh.vertex_main+mesh.fragme
 ```
 
 - The tests end with all their GLSL going through `check-gl.py`; without WSL or Mesa that one is skipped, and says so. `agree.mjs` compares the registers and units in the HLSL and GLSL with the JSON, and needs a build with `--keep`. The tests do that for all they build.
-- `check-d3d.py` makes root signatures, input layouts and pipelines from the JSON on WARP. `check-vk.py` does the same on SwiftShader, which lies in Chrome's and Edge's folder; it is no validator. That is `spirv-val`, through which the tests send all their SPIR-V. `check-gl.py` compiles and links with Mesa's software driver.
+- `check-d3d.py` makes root signatures, input layouts and pipelines from the JSON on WARP. `check-vk.py` does the same on SwiftShader, which lies in Chrome's and Edge's folder; it is no validator, and has no ray queries, so those are skipped. That is `spirv-val`, through which the tests send all their SPIR-V. `check-gl.py` compiles and links with Mesa's software driver.
 - That a pipeline can be made doesn't say that its picture is right. `examples/conformance` is for that.

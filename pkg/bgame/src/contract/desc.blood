@@ -20,6 +20,7 @@ pub const MAX_STAGE_STORAGE_TEXTURES: u32 = 4
 pub const MAX_STAGE_WRITES: u32 = 8
 pub const MAX_STAGE_TEXTURES: u32 = 16
 pub const MAX_STAGE_SAMPLERS: u32 = 16
+pub const MAX_STAGE_RAY_SCENES: u32 = 16
 /// Offsets of uniform and storage bindings, dynamic ones too, are multiples of this.
 pub const BINDING_ALIGN: u64 = 256
 /// Writes and copies to a `BUF_UNIFORM` buffer begin at a multiple of this, and have a multiple of it or end
@@ -41,6 +42,8 @@ pub struct GpuLimits {
     pub max_storage_size: u64
     /// `create_timestamps` works.
     pub timestamps: bool
+    /// It has units for rays: `create_ray_mesh`, `create_ray_scene` and `BindingKind.RayScene` work. Never on D3D11 and OpenGL.
+    pub rays: bool
 }
 
 @derive(Copy, Eq, Show)
@@ -63,7 +66,9 @@ pub const BUF_VERTEX: u32 = 0x0020
 pub const BUF_UNIFORM: u32 = 0x0040
 pub const BUF_STORAGE: u32 = 0x0080
 pub const BUF_INDIRECT: u32 = 0x0100
-priv const BUF_ALL: u32 = 0x01FD
+/// A `RayMesh` is built from it. Without `GpuLimits.rays` it means nothing, and does no harm.
+pub const BUF_RAYS: u32 = 0x0200
+priv const BUF_ALL: u32 = 0x03FD
 
 @inline
 pub fn BufferUsage.from_bits(bits: u32) -> BufferUsage { BufferUsage { bits } }
@@ -246,6 +251,8 @@ pub enum BindingKind {
     /// `texture_storage_2d<format, write>`, for compute shaders alone. They can't read it.
     StorageTexture { format: TextureFormat, dimension: ViewDimension = .D2 }
     Sampler { kind: SamplerKind = .Filtering }
+    /// `acceleration_structure`, for compute shaders alone. Only with `GpuLimits.rays`.
+    RayScene
 }
 
 @derive(Copy, Eq, Show)
@@ -267,7 +274,7 @@ pub fn validate_layout(entries: [LayoutEntry]) fails { GpuError } {
         if e.stages.bits & ~(STAGE_VERTEX | STAGE_FRAGMENT | STAGE_COMPUTE) != 0 { fail misuse(.ConflictingUsage) }
         match e.kind {
             .Uniform { dynamic: moves } => if moves { dynamic += 1 }
-            .Storage => if e.stages.bits != STAGE_COMPUTE { fail misuse(.ConflictingUsage) }
+            .Storage | .RayScene => if e.stages.bits != STAGE_COMPUTE { fail misuse(.ConflictingUsage) }
             .StorageTexture { format, .. } => {
                 if e.stages.bits != STAGE_COMPUTE { fail misuse(.ConflictingUsage) }
                 if !format.is_storage() { fail misuse(.WrongFormat) }

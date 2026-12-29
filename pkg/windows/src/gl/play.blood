@@ -286,6 +286,8 @@ priv fn step(mut c: Card, mut w: Walk, mut p: Pending, list: bgame.CommandList, 
             copy_out(c, from, at, to, layout)
             p.readback = true
         }
+        // `limits().rays` is `false`, so none of these comes.
+        .BuildRayMesh { .. } | .RefitRayMesh { .. } | .BuildRayScene { .. } => {}
     }
 }
 

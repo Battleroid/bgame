@@ -101,6 +101,7 @@ priv fn binds_of(mut c: Card, shader: u32, entry: u32, groups: [bgame.BindGroupL
             .ReadStorage | .Texture { .. } => (SlotKind.Read, READ_SLOTS)
             .Storage | .StorageTexture { .. } => (SlotKind.Write, WRITE_SLOTS)
             .Sampler(_) => (SlotKind.Sampler, SAMPLER_SLOTS)
+            .RayScene => fail .Unsupported
         }
         if slot.d3d11_register >= most {
             c.words = "binding ${slot.binding} of group ${slot.group} is in register ${slot.d3d11_register}, and D3D11 has $most of that kind"

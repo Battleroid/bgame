@@ -37,6 +37,14 @@ pub enum GpuCommand {
     CopyTexture { from: TextureId, from_at: TextureOrigin, to: TextureId, to_at: TextureOrigin, width: u32, height: u32 }
     /// `to` is a `BUF_MAP_READ` buffer. Its rows are `layout.aligned_bpr()` bytes apart.
     CopyTextureToBuffer { from: TextureId, at: TextureOrigin, to: BufferSlice, layout: gpu.RowLayout }
+    /// Only between passes, as the copies. The three see all that was written before them, and what comes later sees what they
+    /// built. Those in a row had better run beside each other, for one after the other is slower. Not a scene and a mesh that it has,
+    /// though, whichever comes first, and not one mesh or one scene twice: there the later one waits.
+    BuildRayMesh { mesh: RayMeshId, from: RayTriangles }
+    /// Of a mesh that `moves` and was built, from as many corners and triangles.
+    RefitRayMesh { mesh: RayMeshId, from: RayTriangles }
+    /// With the instances of the last `GpuDriver.write_ray_scene`, all of whose meshes are built. None were written: it is empty.
+    BuildRayScene { scene: RaySceneId }
 }
 
 @derive(Copy, Eq, Show)

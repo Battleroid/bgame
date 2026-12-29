@@ -14,9 +14,10 @@ blood build conformance.main -o build/conformance.exe
 build/conformance.exe sim
 ```
 
-- `conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]`. `software` asks for WARP or Mesa. `debug` turns on the API's own checks, D3D's debug layer ("Graphics Tools", an optional part of Windows), Khronos' validation (the Vulkan SDK) or OpenGL's debug context, and what they find is a failure. `draw` runs all of `draw.*`, `draw.up` only that one. `conformance list` names them all.
+- `conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER] [--need-rays]`. `software` asks for WARP or Mesa. `debug` turns on the API's own checks, D3D's debug layer ("Graphics Tools", an optional part of Windows), Khronos' validation (the Vulkan SDK) or OpenGL's debug context, and what they find is a failure. `draw` runs all of `draw.*`, `draw.up` only that one. `conformance list` names them all.
 - It ends with 0 when all is well, 1 when a case failed or the backend didn't open, 64 when it didn't understand.
 - A failure says the case, the comparison, the first wrong pixel with what came and what was wanted, how much it may be off and why, and how many pixels are wrong. `--save` writes both pictures as PNG, enlarged so that one pixel is easy to see, always opaque, gray where nothing is expected.
+- **`rays.*`** needs a card with units for rays, and says `skipped` on another, which has `rays.without` instead. With `--need-rays` that is a failure: say it wherever the card is known to have them, WARP and Mesa's Vulkan included, so that nothing is skipped by accident.
 - **`sim`** draws nothing and looks at no `software`. There a case has to keep every rule, and what copies, uploads and clears leave is compared.
 
 ## Add a backend
@@ -43,7 +44,7 @@ With any backend that draws:
 node examples/conformance/prove.mjs build/conformance.exe d3d11 software
 ```
 
-It spoils one shader at a time in a copy, or leaves out an option of `shaders.json`, runs all cases, and ends with 1 unless exactly the cases fail that should. With `--formats dxbc` it builds only what the backend takes. Half a minute on WARP; without `software` one run comes after the other, since the card is shared.
+It spoils one shader at a time in a copy, or leaves out an option of `shaders.json`, runs all cases, and ends with 1 unless exactly the cases fail that should. With `--formats dxbc` it builds only what the backend takes. Shaders that have no code for the backend, such as `rays` on D3D11 and OpenGL, are left out, and it says how many mistakes that were. Half a minute on WARP; without `software` one run comes after the other, since the card is shared.
 
 A shader doesn't reach uploads, copies, clears, masks, viewports or time. For those a backend was spoiled: D3D11 in 74 places, such as an offset left out or a state left as it was. A case noticed 71 of them, and the other three change nothing that can be seen on WARP. Do the same for a new backend.
 

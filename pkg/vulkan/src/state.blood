@@ -96,6 +96,7 @@ priv fn limits_of(c: Adapter) -> bgame.GpuLimits {
         max_buffer_size: most
         max_storage_size: std.num.min<u64>(c.info.storage_range.to_u64(), most)
         timestamps: c.time_bits > 0 && c.info.period > 0.0
+        rays: false
     }
 }
 

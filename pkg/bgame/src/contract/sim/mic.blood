@@ -69,10 +69,6 @@ priv fn mics_find(m: SimMics) -> Option<MicId> {
     for x in m.there { if (if m.desc.mic is .Some(id) { x.id == id } else { x.is_default }) { return .Some(x.id.clone()) } }
     .None
 }
-priv fn mics_has(all: [MicInfo], id: MicId) -> bool {
-    for x in all { if x.id == id { return true } }
-    false
-}
 priv fn as_wished(on: bool) -> Effect { if on { .On } else { .Off } }
 priv fn mics_effects(m: SimMics) -> MicEffects {
     m.granted ?? MicEffects { echo: as_wished(m.desc.echo), noise: as_wished(m.desc.noise), gain: as_wished(m.desc.gain) }
@@ -170,8 +166,7 @@ pub layer MicDriver.Sim: MicDriver, MicTape {
     fn miss(samples: u64) { st.with { mut m => m.missed += samples } }
     fn plug(mics: Vec<MicInfo>) {
         st.with { mut m =>
-            for x in mics { if !mics_has(m.there, x.id) { m.changes += 1 } }
-            for x in m.there { if !mics_has(mics, x.id) { m.changes += 1 } }
+            m.changes += mic_changes(m.there, mics)
             m.there = mics.clone()
             mics_settle(mut m)
         }

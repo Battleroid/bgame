@@ -32,8 +32,8 @@ priv service Listening {
     fn watch(bells: Bells) -> Watch fails { Fault }
     fn unwatch(move w: Watch)
     fn wait(bells: Bells, ms: u32) -> Bell
-    /// The IDs of all microphones that are there.
-    fn all(w: Watch) -> Vec<str> fails { Fault }
+    /// All microphones that are there.
+    fn all(w: Watch) -> Vec<bgame.MicInfo> fails { Fault }
 
     /// The microphone called `name`, or the default one for calls for an empty name, for a call if anything is
     /// wished for. It listens from here on.
@@ -132,7 +132,7 @@ priv layer OnMic: Listening needs { Wasapi, Capture, bgame_windows.thread.Thread
     fn watch(bells: Bells) -> Watch fails { Fault } { devices_watch(bells)? }
     fn unwatch(move w: Watch) { devices_unwatch(move w) }
     fn wait(bells: Bells, ms: u32) -> Bell { bells_wait(bells, ms) }
-    fn all(w: Watch) -> Vec<str> fails { Fault } { [id.clone() for (id, _) in mics_all(w.all, false)?] }
+    fn all(w: Watch) -> Vec<bgame.MicInfo> fails { Fault } { mics_of(w.all)? }
 
     fn open(w: Watch, name: [u16], wish: Wish, bells: Bells) -> Ear fails { Fault } {
         let d = mic_device(w, name)?
