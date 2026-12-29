@@ -24,12 +24,12 @@ What the packages agree on. The coordinator owns this file; everyone else asks. 
 | `pkg/bgame/src/assets/` | assets |
 | `.github/`, `pkg/macos/`, `docs/guide/ci.md` | CI and macOS |
 | `tools/shaders/`, `docs/guide/shaders.md` | shader tool |
-| `pkg/vulkan/` | Vulkan |
+| `pkg/vulkan/`, `examples/vulkan/` | Vulkan |
 | `pkg/windows/src/d3d12/` | D3D12 |
 | `pkg/windows/src/d3d11/` | D3D11 |
 | `pkg/windows/src/gl/` | OpenGL |
-| `pkg/windows/src/window/` | Windows: window, input, clock |
-| `pkg/windows/src/audio/` | Windows: sound |
+| `pkg/windows/src/window/`, `examples/window/` | Windows: window, input, clock |
+| `pkg/windows/src/audio/`, `examples/tone/` | Windows: sound |
 | `pkg/linux/` | Linux |
 | `examples/conformance/` | conformance |
 | `examples/triangle/` | nobody: the first backends, taken apart by the tracks that replace them |

@@ -1,0 +1,403 @@
+/// Compute: how a dispatch is cut up, what each sees of those before it, storage textures, and the ends of buffers.
+namespace conformance
+
+priv fn compute_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants(mut r, "compute.shape") { took(mut r, try compute_shape(mut r.trial))? }
+    if wants(mut r, "compute.order") { took(mut r, try compute_order(mut r.trial))? }
+    if wants(mut r, "compute.indirect") { took(mut r, try compute_indirect(mut r.trial))? }
+    if wants(mut r, "compute.lengths") { took(mut r, try compute_lengths(mut r.trial))? }
+    if wants(mut r, "compute.past_end") { took(mut r, try compute_past_end(mut r.trial))? }
+    if wants(mut r, "store.formats") { took(mut r, try store_formats(mut r.trial))? }
+    if wants(mut r, "store.views") { took(mut r, try store_views(mut r.trial))? }
+    if wants(mut r, "store.then_draw") { took(mut r, try store_then_draw(mut r.trial))? }
+}
+
+priv const STORED: u32 = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC
+
+priv fn compute(s: bgame.Shader, entry: str, groups: [bgame.BindGroupLayoutId]) -> bgame.ComputePipeline needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s.id(), entry, groups })?
+}
+
+/// 3 by 2 by 2 groups of 4 by 2, each invocation with its own numbers. Then groups of 8 that share memory, which is 0 at first.
+priv fn compute_shape(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Shape)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage), entry(1, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let number = compute(s, "number", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move number)
+    let add_up = compute(s, "add_up", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move add_up)
+    // 12 by 4 by 2 invocations, 16 bytes each.
+    let all = buffer(1536, STORED)?
+    defer bgame.Gpu.destroy_buffer(move all)
+    let sum = buffer(4, STORED)?
+    defer bgame.Gpu.destroy_buffer(move sum)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, all.whole().bound()), bgame.bind(1, sum.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_bind_group(0, g.id(), [])
+    c.set_pipeline(number.id())
+    c.dispatch(3, 2, 2)
+    c.set_pipeline(add_up.id())
+    c.dispatch(3, 1, 1)
+    // None at all.
+    c.dispatch(0, 5, 5)
+    run(c.end())?
+    words(mut t, "global, local and group", all, .Drawing) { i =>
+        let n = (i / 4).to_u32()
+        let (x, y, z) = (n % 12, n / 12 % 4, n / 48)
+        .Some(match i % 4 {
+            0 => x + 100 * y + 10000 * z
+            1 => x % 4 + 10 * (y % 2)
+            2 => x / 4 + 10 * (y / 2) + 100 * z
+            _ => 1
+        })
+    }?
+    // 0 to 23.
+    words(mut t, "the sum of 24 numbers", sum, .Drawing) { _ => .Some(276) }?
+}
+
+/// What `steps.wgsl` binds, the uniform with a dynamic offset.
+priv fn steps_layout() -> bgame.BindGroupLayout needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_bind_group_layout([
+        entry(0, bgame.STAGE_COMPUTE, .Uniform(true))
+        entry(1, bgame.STAGE_COMPUTE, .Storage)
+        entry(2, bgame.STAGE_COMPUTE, .ReadStorage)
+    ])?
+}
+
+/// `times` and `plus`, 256 bytes apart.
+priv fn steps_buffer(steps: [(u32, u32)]) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    let all: Vec<u32> = Vec.filled(steps.len() * 64, 0)
+    for i in 0..steps.len() {
+        all[i * 64] = steps[i].0
+        all[i * 64 + 1] = steps[i].1
+    }
+    filled_u32(all, bgame.BUF_UNIFORM)?
+}
+
+priv const PLACES: u64 = 64
+
+/// Sixteen steps that only give this when each sees all of the one before: two buffers that are read and written in turn, in
+/// one pass, in the next, and with a copy and a clear between.
+priv fn compute_order(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Steps)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = steps_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let advance = compute(s, "advance", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move advance)
+    let pass_on = compute(s, "pass_on", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move pass_on)
+    let steps: [(u32, u32); 4] = [(3, 1), (2, 7), (5, 2), (1, 9)]
+    let uniform = steps_buffer(steps)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let a = filled(counted(1, 64), STORED)?
+    defer bgame.Gpu.destroy_buffer(move a)
+    let b = buffer(PLACES * 4, STORED | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move b)
+    let step = uniform.slice(0, 8)?
+    let to_a = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, a.whole().bound()), bgame.bind(2, b.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move to_a)
+    let to_b = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, b.whole().bound()), bgame.bind(2, a.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move to_b)
+    let (b_half, a_half, b_end) = (b.slice(0, 128)?, a.slice(128, 128)?, b.slice(240, 16)?)
+    let e = bgame.Gpu.begin_encoder()
+    // The same again in the program, on two lists.
+    let mine = [Vec.filled<u32>(PLACES, 0), Vec.filled<u32>(PLACES, 0)]
+    for i in 0..PLACES { mine[0][i] = i.to_u32() + 1 }
+    for round in 0..2u64 {
+        let c = e.begin_compute(bgame.ComputePassDesc {})
+        for k in 0..4u32 {
+            let (times, plus) = steps[k]
+            let offset = 256 * k
+            // Twice on one buffer, then over to the other.
+            let into = (k % 2).to_u64()
+            c.set_pipeline(advance.id())
+            c.set_bind_group(0, if into == 0 { to_a.id() } else { to_b.id() }, [offset])
+            c.dispatch(16, 1, 1)
+            c.set_pipeline(pass_on.id())
+            c.set_bind_group(0, if into == 0 { to_b.id() } else { to_a.id() }, [offset])
+            c.dispatch(16, 1, 1)
+            for i in 0..PLACES {
+                mine[into][i] = mine[into][i] * times + plus + i.to_u32()
+                mine[1 - into][i] = mine[into][i] * times + plus
+            }
+        }
+        e = c.end()
+        if round == 0 {
+            e.copy_buffer(b_half, a_half)
+            e.clear_buffer(b_end)
+            for i in 0..32u64 { mine[0][i + 32] = mine[1][i] }
+            for i in 60..64u64 { mine[1][i] = 0 }
+        }
+    }
+    run(move e)?
+    words(mut t, "the first list", a, .Drawing) { i => .Some(mine[0][i]) }?
+    words(mut t, "the second list", b, .Drawing) { i => .Some(mine[1][i]) }?
+}
+
+/// The number of groups from a buffer, that the program wrote and that a dispatch wrote.
+priv fn compute_indirect(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Steps)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = steps_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let advance = compute(s, "advance", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move advance)
+    let writer = shader(t, .Arguments)?
+    defer bgame.Gpu.destroy_shader(move writer)
+    let l_writer = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_writer)
+    let write_words = compute(writer, "write_words", [l_writer.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move write_words)
+
+    let uniform = steps_buffer([(10, 1)])?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let data = buffer(PLACES * 4, STORED)?
+    defer bgame.Gpu.destroy_buffer(move data)
+    let other = buffer(256, bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move other)
+    let given = filled_u32([77, 5, 1, 1, 0, 1, 1], bgame.BUF_INDIRECT)?
+    defer bgame.Gpu.destroy_buffer(move given)
+    let made = buffer(256, bgame.BUF_STORAGE | bgame.BUF_INDIRECT)?
+    defer bgame.Gpu.destroy_buffer(move made)
+    let step = uniform.slice(0, 8)?
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, data.whole().bound()), bgame.bind(2, other.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let g_writer = bgame.Gpu.create_bind_group(l_writer, [bgame.bind(0, made.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g_writer)
+    let (five, none, two) = (given.slice(4, 12)?, given.slice(16, 12)?, made.slice(36, 12)?)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(write_words.id())
+    c.set_bind_group(0, g_writer.id(), [])
+    c.dispatch(1, 1, 1)
+    c.set_pipeline(advance.id())
+    c.set_bind_group(0, g.id(), [0])
+    c.dispatch_indirect(five)
+    c.dispatch_indirect(none)
+    c.dispatch_indirect(two)
+    run(c.end())?
+    // Each step makes n into 10 n + 1 + its place. Five groups are 20 places, two are 8.
+    words(mut t, "5, 0 and 2 groups", data, .Drawing) { i =>
+        let once = i.to_u32() + 1
+        .Some(if i < 8 { 10 * once + once } else if i < 20 { once } else { 0 })
+    }?
+}
+
+/// A list without an end is as long as what is bound, not as the buffer.
+priv fn compute_lengths(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Steps)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = bgame.Gpu.create_bind_group_layout([entry(1, bgame.STAGE_COMPUTE, .Storage), entry(2, bgame.STAGE_COMPUTE, .ReadStorage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let lengths = compute(s, "lengths", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move lengths)
+    let data = buffer(1024, STORED)?
+    defer bgame.Gpu.destroy_buffer(move data)
+    let from = buffer(1024, STORED)?
+    defer bgame.Gpu.destroy_buffer(move from)
+    let (a, b) = (data.slice(256, 64)?, from.slice(512, 100)?)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(1, a.bound()), bgame.bind(2, b.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(lengths.id())
+    c.set_bind_group(0, g.id(), [])
+    c.dispatch(1, 1, 1)
+    run(c.end())?
+    words(mut t, "16 and 25", data, .Drawing) { i => .Some(if i == 64 { 16 } else if i == 65 { 25 } else { 0 }) }?
+}
+
+/// Behind the end of what is bound a shader finds 0 or something else of the same buffer, never what belongs to another, and
+/// what it writes there reaches no other buffer. More than that Vulkan doesn't promise.
+priv fn compute_past_end(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Steps)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = steps_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let look = compute(s, "look_past", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move look)
+    let write = compute(s, "write_past", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move write)
+    // How far apart the four places are, and the first: within, over the end of the slice, over the end of the buffer, far behind
+    // it, and where a count of bytes no longer fits in 32 bits.
+    let looks: [(u32, u32); 5] = [(1, 3), (14, 1), (128, 100), (1_000_000, 1000), (1_073_741_820, 1)]
+    let uniform = steps_buffer(looks)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let before = filled(counted(0x2000_0000, 128), STORED)?
+    defer bgame.Gpu.destroy_buffer(move before)
+    let from = filled(counted(0x1000_0000, 128), STORED)?
+    defer bgame.Gpu.destroy_buffer(move from)
+    let behind = filled(counted(0x3000_0000, 128), STORED)?
+    defer bgame.Gpu.destroy_buffer(move behind)
+    // Another 256 bytes for each look, to write what it got.
+    let got = buffer(1280, STORED)?
+    defer bgame.Gpu.destroy_buffer(move got)
+    let (step, part) = (uniform.slice(0, 8)?, from.slice(0, 64)?)
+    for i in 0..5u32 {
+        let into = got.slice(256 * i.to_u64(), 16)?
+        let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, into.bound()), bgame.bind(2, part.bound())])?
+        defer bgame.Gpu.destroy_bind_group(move g)
+        let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+        c.set_pipeline(look.id())
+        c.set_bind_group(0, g.id(), [256 * i])
+        c.dispatch(1, 1, 1)
+        run(c.end())?
+    }
+    let back = buffer(1280, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(got.whole(), back.whole())
+    let bytes = finish(move e, back)?
+    if t.draws {
+        for i in 0..5u64 { for k in 0..4u64 {
+            let (times, plus) = looks[i]
+            let place = (plus.to_u64() + k * times.to_u64()) & 0xFFFF_FFFF
+            let word = std.bytes.load_u32_le(bytes, 256 * i + 4 * k)
+            let ok = if place < 16 { word == 0x1000_0000 + place.to_u32() } else { word == 0 || (word >= 0x1000_0000 && word < 0x1000_0080) }
+            expect(mut t, "word $place of 16", ok, "got $word")
+        } }
+    }
+    // Now writes, from the end of a small buffer that lies between two others.
+    let small = buffer(16, STORED)?
+    defer bgame.Gpu.destroy_buffer(move small)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, small.whole().bound()), bgame.bind(2, part.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(write.id())
+    for i in 1..5u32 {
+        c.set_bind_group(0, g.id(), [256 * i])
+        c.dispatch(1, 1, 1)
+    }
+    run(c.end())?
+    words(mut t, "a buffer made before", before, .Drawing) { i => .Some(0x2000_0000 + i.to_u32()) }?
+    words(mut t, "the buffer that was read", from, .Drawing) { i => .Some(0x1000_0000 + i.to_u32()) }?
+    words(mut t, "a buffer made behind", behind, .Drawing) { i => .Some(0x3000_0000 + i.to_u32()) }?
+}
+
+/// Each format that compute shaders write.
+priv fn store_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Store)?
+    defer bgame.Gpu.destroy_shader(move s)
+    for (fragment, format) in STORES {
+        let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .StorageTexture { format })])?
+        defer bgame.Gpu.destroy_bind_group_layout(move l)
+        let p = compute(s, fragment, [l.id()])?
+        defer bgame.Gpu.destroy_compute_pipeline(move p)
+        let to = texture(SIDE, SIDE, format, bgame.TEX_STORAGE | bgame.TEX_COPY_SRC)?
+        defer bgame.Gpu.destroy_texture(move to)
+        let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, to.view().bound())])?
+        defer bgame.Gpu.destroy_bind_group(move g)
+        let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+        c.set_pipeline(p.id())
+        c.set_bind_group(0, g.id(), [])
+        // 12 by 8 of the 16 by 16.
+        c.dispatch(3, 2, 1)
+        run(c.end())?
+        picture(mut t, "$format", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(if x < 12 && y < 8 { put(format, x, y) } else { NOTHING }) }?
+    }
+}
+
+priv const STORES: [(str, bgame.TextureFormat); 6] = [
+    ("to_unorm", .Rgba8Unorm)
+    ("to_halves", .Rgba16Float)
+    ("to_single", .R32Float)
+    ("to_floats", .Rgba32Float)
+    ("to_number", .R32Uint)
+    ("to_numbers", .Rgba32Uint)
+]
+
+/// What `store.wgsl` writes.
+priv fn put(format: bgame.TextureFormat, column: u32, row: u32) -> [f64; 4] {
+    let (x, y) = (column.to_f64(), row.to_f64())
+    match format {
+        .Rgba16Float => [x, y, -0.5, 1024.0]
+        .R32Float | .R32Uint => [x + 100.0 * y, 0.0, 0.0, 0.0]
+        .Rgba32Float => [x, y, -0.125, 1e6]
+        .Rgba32Uint => [x, y, 4_000_000_000.0, 7.0]
+        _ => [x / 255.0, y / 255.0, 1.0, 0.0]
+    }
+}
+
+/// One mip of one layer, and one mip of two layers in the middle: nothing else is written.
+priv fn store_views(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Store)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l_flat = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .StorageTexture { format: .Rgba8Unorm })])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_flat)
+    let l_layers = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .StorageTexture { format: .Rgba8Unorm, dimension: .D2Array })])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_layers)
+    let one = compute(s, "to_unorm", [l_flat.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move one)
+    let many = compute(s, "to_layers", [l_layers.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move many)
+    let to = bgame.Gpu.create_texture(bgame.TextureDesc { width: 16, height: 16, layers: 4, mips: 3, format: .Rgba8Unorm, usage: usage_of(bgame.TEX_STORAGE | bgame.TEX_COPY_SRC) })?
+    defer bgame.Gpu.destroy_texture(move to)
+    let (single, middle) = (to.mip_view(1, 3)?, to.view_with(bgame.ViewDesc { dimension: .D2Array, base_mip: 1, mips: 1, base_layer: 1, layers: 2 })?)
+    let a = bgame.Gpu.create_bind_group(l_flat, [bgame.bind(0, single.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move a)
+    let b = bgame.Gpu.create_bind_group(l_layers, [bgame.bind(0, middle.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move b)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(one.id())
+    c.set_bind_group(0, a.id(), [])
+    // Twice as many as the mip has: what is behind its edge is written nowhere.
+    c.dispatch(4, 4, 1)
+    c.set_pipeline(many.id())
+    c.set_bind_group(0, b.id(), [])
+    c.dispatch(2, 2, 2)
+    run(c.end())?
+    for layer in 0..4u32 { for mip in 0..3u32 {
+        picture(mut t, "mip $mip of layer $layer", to, bgame.TextureOrigin { mip, layer }, EXACT, .Drawing) { x, y =>
+            if mip != 1 || layer == 0 { return .Some(NOTHING) }
+            .Some(if layer == 3 { put(.Rgba8Unorm, x, y) } else { [x.to_f64() / 255.0, y.to_f64() / 255.0, (layer - 1).to_f64() / 255.0, 1.0] })
+        }?
+    } }
+}
+
+/// A texture that is written by a dispatch, read by a draw, cleared by a pass and written again, all in one list.
+priv fn store_then_draw(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Store)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l_store = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .StorageTexture { format: .Rgba32Float })])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_store)
+    let write = compute(s, "to_floats", [l_store.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move write)
+    let reader = shader(t, .Load)?
+    defer bgame.Gpu.destroy_shader(move reader)
+    let l_load = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_FRAGMENT, .Uniform(false)), entry(1, bgame.STAGE_FRAGMENT, .Texture { sample: .UnfilterableFloat })])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_load)
+    let read = covering(reader, "flat_one", [l_load.id()], .Rgba32Float)?
+    defer bgame.Gpu.destroy_render_pipeline(move read)
+    let x = texture(SIDE, SIDE, .Rgba32Float, bgame.TEX_STORAGE | bgame.TEX_SAMPLED | bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC)?
+    defer bgame.Gpu.destroy_texture(move x)
+    let first = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move first)
+    let second = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move second)
+    let uniform = load_buffer(0, 0, 0, 0)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let g_store = bgame.Gpu.create_bind_group(l_store, [bgame.bind(0, x.view().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g_store)
+    let g_load = bgame.Gpu.create_bind_group(l_load, [bgame.bind(0, uniform.whole().bound()), bgame.bind(1, x.view().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g_load)
+    let e = bgame.Gpu.begin_encoder()
+    for (groups, to) in [(4u32, first.view()), (2, second.view())] {
+        let e2 = onto(move e, x.view(), clear_to([5.0, 5.0, 5.0, 5.0])).end()
+        let c = e2.begin_compute(bgame.ComputePassDesc {})
+        c.set_pipeline(write.id())
+        c.set_bind_group(0, g_store.id(), [])
+        c.dispatch(groups, groups, 1)
+        let pass = onto(c.end(), to, bgame.ClearColor {})
+        pass.set_pipeline(read.id())
+        pass.set_bind_group(0, g_load.id(), [])
+        pass.draw(3, 1, 0, 0)
+        e = pass.end()
+    }
+    run(move e)?
+    let fives: [f64; 4] = [5.0, 5.0, 5.0, 5.0]
+    picture(mut t, "drawn from the first dispatch", first, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(put(.Rgba32Float, x, y)) }?
+    picture(mut t, "drawn from the second", second, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(if x < 8 && y < 8 { put(.Rgba32Float, x, y) } else { fives }) }?
+    picture(mut t, "what is left", x, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(if x < 8 && y < 8 { put(.Rgba32Float, x, y) } else { fives }) }?
+}

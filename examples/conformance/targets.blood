@@ -1,0 +1,328 @@
+/// What becomes of a fragment's color: formats, several targets, blending, masks, and passes that build on each other.
+namespace conformance
+
+priv fn target_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants(mut r, "target.formats") { took(mut r, try target_formats(mut r.trial))? }
+    if wants(mut r, "target.many") { took(mut r, try target_many(mut r.trial))? }
+    if wants(mut r, "target.mask") { took(mut r, try target_mask(mut r.trial))? }
+    if wants(mut r, "target.mips") { took(mut r, try target_mips(mut r.trial))? }
+    if wants(mut r, "blend.factors") { took(mut r, try blend_factors(mut r.trial))? }
+    if wants(mut r, "blend.ops") { took(mut r, try blend_ops(mut r.trial))? }
+    if wants(mut r, "blend.over") { took(mut r, try blend_over(mut r.trial))? }
+    if wants(mut r, "blend.srgb") { took(mut r, try blend_srgb(mut r.trial))? }
+}
+
+/// A color drawn to every format: cut to 0 to 1, turned into sRGB, blue and red swapped, or whole.
+priv fn target_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let n = shader(t, .Count)?
+    defer bgame.Gpu.destroy_shader(move n)
+    let colors: [[f64; 4]; 2] = [[0.25, 0.5, 0.75, 1.0], [2.0, -1.0, 0.125, 0.5]]
+    let v: Vec<f32> = []
+    rect(mut v, area(0, 0, 8, 16), 0.0, ink(colors[0]))
+    rect(mut v, area(8, 0, 16, 16), 0.0, ink(colors[1]))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    for format in COLORS {
+        let to = target(format)?
+        defer bgame.Gpu.destroy_texture(move to)
+        let p = if format.is_uint() { counting(n, "count", [], format)? } else { rects(s, Rects { target: bgame.ColorTarget { format } })? }
+        defer bgame.Gpu.destroy_render_pipeline(move p)
+        let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+        pass.set_pipeline(p.id())
+        if format.is_uint() { pass.draw(96, 16, 0, 0) } else {
+            pass.set_vertex_buffer(0, corners.whole())
+            pass.draw(12, 1, 0, 0)
+        }
+        run(pass.end())?
+        let within = if channels(format) == format.bytes_per_pixel().to_u64() { ONE_STEP } else { EXACT }
+        picture(mut t, "$format", to, bgame.TextureOrigin {}, within, .Drawing) { x, y =>
+            if format.is_uint() { .Some([x.to_f64(), y.to_f64(), 7.0, 1.0]) } else { .Some(stored(format, colors[if x < 8 { 0 } else { 1 }])) }
+        }?
+    }
+}
+
+/// Eight targets of eight formats in one pass, each with a color of its own.
+priv fn target_many(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Targets)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let formats: [bgame.TextureFormat; 8] = [.Rgba8Unorm, .Bgra8Unorm, .R8Unorm, .Rgba8UnormSrgb, .Rgba16Float, .Rg8Unorm, .R32Float, .R16Float]
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: s.id(), vertex: "cover", fragment: .Some("paint")
+        targets: [bgame.ColorTarget { format } for format in formats]
+    })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let a = target(formats[0])?
+    defer bgame.Gpu.destroy_texture(move a)
+    let b = target(formats[1])?
+    defer bgame.Gpu.destroy_texture(move b)
+    let c = target(formats[2])?
+    defer bgame.Gpu.destroy_texture(move c)
+    let d = target(formats[3])?
+    defer bgame.Gpu.destroy_texture(move d)
+    let e = target(formats[4])?
+    defer bgame.Gpu.destroy_texture(move e)
+    let f = target(formats[5])?
+    defer bgame.Gpu.destroy_texture(move f)
+    let g = target(formats[6])?
+    defer bgame.Gpu.destroy_texture(move g)
+    let h = target(formats[7])?
+    defer bgame.Gpu.destroy_texture(move h)
+    let views = [a.view(), b.view(), c.view(), d.view(), e.view(), f.view(), g.view(), h.view()]
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view } for view in views] })
+    pass.set_pipeline(p.id())
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    eighth(mut t, a, 0)?
+    eighth(mut t, b, 1)?
+    eighth(mut t, c, 2)?
+    eighth(mut t, d, 3)?
+    eighth(mut t, e, 4)?
+    eighth(mut t, f, 5)?
+    eighth(mut t, g, 6)?
+    eighth(mut t, h, 7)?
+}
+
+/// What `targets.wgsl` paints on target `n`.
+priv fn eighth(mut t: Trial, of: bgame.Texture, n: u32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let format = of.desc().format
+    let part = n.to_f64() / 8.0
+    let within = if channels(format) == format.bytes_per_pixel().to_u64() { ONE_STEP } else { EXACT }
+    picture(mut t, "target $n, $format", of, bgame.TextureOrigin {}, within, .Drawing) { _, _ => .Some(stored(format, [part, 1.0 - part, 0.25, 0.75])) }?
+}
+
+/// Only the channels in the mask change, by their names and not by their place in memory. The mask doesn't stop a clear.
+priv fn target_mask(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, [0.0, 0.0, 0.0, 0.0])
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    for format in [bgame.TextureFormat.Rgba8Unorm, .Bgra8Unorm] {
+        let to = target(format)?
+        defer bgame.Gpu.destroy_texture(move to)
+        for mask in [bgame.WRITE_RED, bgame.WRITE_GREEN, bgame.WRITE_BLUE, bgame.WRITE_ALPHA, bgame.WRITE_RED | bgame.WRITE_BLUE, 0] {
+            let p = rects(s, Rects { target: bgame.ColorTarget { format, write: mask } })?
+            defer bgame.Gpu.destroy_render_pipeline(move p)
+            let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(WHITE))
+            pass.set_pipeline(p.id())
+            pass.set_vertex_buffer(0, corners.whole())
+            pass.draw(6, 1, 0, 0)
+            run(pass.end())?
+            picture(mut t, "$format, mask $mask", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ =>
+                let left = WHITE
+                for i in 0..4u64 { if mask & (1u32 << i.to_u32()) != 0 { left[i] = 0.0 } }
+                .Some(left)
+            }?
+        }
+    }
+}
+
+/// Every mip is made from the one before in a pass of its own, all in one list: two mips of one texture at once, one to read and
+/// one to draw to.
+priv fn target_mips(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Look)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = look_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = covering(s, "at_level", [l.id()], .Rgba8Unorm)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let smooth = bgame.Gpu.create_sampler(bgame.SamplerDesc { mag: .Linear, min: .Linear })?
+    defer bgame.Gpu.destroy_sampler(move smooth)
+    let x = bgame.Gpu.create_texture(bgame.TextureDesc { width: 16, height: 16, mips: 5, format: .Rgba8Unorm, usage: usage_of(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_SAMPLED | COPIED_TEXTURE) })?
+    defer bgame.Gpu.destroy_texture(move x)
+    // Left half red. In the right half every second row is green: the first mip mixes those to half.
+    upload(x, 0, 0) { x, y => if x < 8 { RED } else if y % 2 == 0 { GREEN } else { NOTHING } }?
+    let one = look_buffer(Look { scale: [1.0 / 8.0, 1.0 / 8.0] })?
+    defer bgame.Gpu.destroy_buffer(move one)
+    let two = look_buffer(Look { scale: [1.0 / 4.0, 1.0 / 4.0] })?
+    defer bgame.Gpu.destroy_buffer(move two)
+    let three = look_buffer(Look { scale: [1.0 / 2.0, 1.0 / 2.0] })?
+    defer bgame.Gpu.destroy_buffer(move three)
+    let four = look_buffer(Look { scale: [1.0, 1.0] })?
+    defer bgame.Gpu.destroy_buffer(move four)
+    let (m0, m1, m2, m3, m4) = (x.mip_view(0, 0)?, x.mip_view(1, 0)?, x.mip_view(2, 0)?, x.mip_view(3, 0)?, x.mip_view(4, 0)?)
+    let a = bgame.Gpu.create_bind_group(l, [bgame.bind(0, one.whole().bound()), bgame.bind(1, m0.bound()), bgame.bind(2, smooth.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move a)
+    let b = bgame.Gpu.create_bind_group(l, [bgame.bind(0, two.whole().bound()), bgame.bind(1, m1.bound()), bgame.bind(2, smooth.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move b)
+    let c = bgame.Gpu.create_bind_group(l, [bgame.bind(0, three.whole().bound()), bgame.bind(1, m2.bound()), bgame.bind(2, smooth.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move c)
+    let d = bgame.Gpu.create_bind_group(l, [bgame.bind(0, four.whole().bound()), bgame.bind(1, m3.bound()), bgame.bind(2, smooth.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move d)
+    let e = bgame.Gpu.begin_encoder()
+    for (group, view) in [(a.id(), m1), (b.id(), m2), (c.id(), m3), (d.id(), m4)] {
+        let pass = onto(move e, view, bgame.ClearColor {})
+        pass.set_pipeline(p.id())
+        pass.set_bind_group(0, group, [])
+        pass.draw(3, 1, 0, 0)
+        e = pass.end()
+    }
+    run(move e)?
+    let within = Tolerance { by: 0.0079, why: "two steps of 8 bits: each mip rounds what the last one rounded" }
+    for mip in 1..5u32 {
+        picture(mut t, "mip $mip", x, bgame.TextureOrigin { mip }, within, .Drawing) { x, _ =>
+            if mip == 4 { .Some([0.5, 0.25, 0.0, 0.75]) }
+            else if x < (8u32 >> mip) { .Some(RED) }
+            else { .Some([0.0, 0.5, 0.0, 0.5]) }
+        }?
+    }
+}
+
+// --- Blending --------------------------------------------------------------------------------
+
+/// What is drawn, and what is there. No two of these numbers or their differences to 1 are close to each other.
+priv const DRAWN: [f64; 4] = [0.8125, 0.375, 0.1875, 0.625]
+priv const THERE: [f64; 4] = [0.3125, 0.5, 0.75, 0.875]
+/// Sums stay in a float of 16 bits, which has 11 of them, and a card may round after each product.
+priv fn blended() -> Tolerance { Tolerance { by: 0.002, why: "floats of 16 bits have steps of 0.001 near 1, and products are rounded, too" } }
+
+priv const FACTORS: [bgame.BlendFactor; 10] = [.Zero, .One, .Src, .OneMinusSrc, .SrcAlpha, .OneMinusSrcAlpha, .Dst, .OneMinusDst, .DstAlpha, .OneMinusDstAlpha]
+
+/// The factor for channel `i`.
+priv fn factor(f: bgame.BlendFactor, i: u64) -> f64 {
+    match f {
+        .Zero => 0.0
+        .One => 1.0
+        .Src => DRAWN[i]
+        .OneMinusSrc => 1.0 - DRAWN[i]
+        .SrcAlpha => DRAWN[3]
+        .OneMinusSrcAlpha => 1.0 - DRAWN[3]
+        .Dst => THERE[i]
+        .OneMinusDst => 1.0 - THERE[i]
+        .DstAlpha => THERE[3]
+        .OneMinusDstAlpha => 1.0 - THERE[3]
+    }
+}
+
+/// `DRAWN` over `THERE` with `blend`, on all of `to`.
+priv fn blend_onto(s: bgame.Shader, corners: bgame.Buffer, to: bgame.Texture, blend: bgame.Blend) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let p = rects(s, Rects { target: bgame.ColorTarget { format: to.desc().format, blend: .Some(blend) } })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(THERE))
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(6, 1, 0, 0)
+    run(pass.end())?
+}
+
+/// Each factor for what is drawn and for what is there. The alpha has another factor than the color each time.
+priv fn blend_factors(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, ink(DRAWN))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let to = target(.Rgba16Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    for i in 0..10u64 {
+        let (color, alpha) = (FACTORS[i], FACTORS[(i + 3) % 10])
+        blend_onto(s, corners, to, bgame.Blend { color: bgame.BlendPart { src: color, dst: .Zero }, alpha: bgame.BlendPart { src: alpha, dst: .Zero } })?
+        picture(mut t, "what is drawn times $color, its alpha times $alpha", to, bgame.TextureOrigin {}, blended(), .Drawing) { _, _ =>
+            .Some([DRAWN[0] * factor(color, 0), DRAWN[1] * factor(color, 1), DRAWN[2] * factor(color, 2), DRAWN[3] * factor(alpha, 3)])
+        }?
+        blend_onto(s, corners, to, bgame.Blend { color: bgame.BlendPart { src: .Zero, dst: color }, alpha: bgame.BlendPart { src: .Zero, dst: alpha } })?
+        picture(mut t, "what is there times $color, its alpha times $alpha", to, bgame.TextureOrigin {}, blended(), .Drawing) { _, _ =>
+            .Some([THERE[0] * factor(color, 0), THERE[1] * factor(color, 1), THERE[2] * factor(color, 2), THERE[3] * factor(alpha, 3)])
+        }?
+    }
+}
+
+priv fn joined(op: bgame.BlendOp, i: u64) -> f64 {
+    let (s, d) = (DRAWN[i], THERE[i])
+    match op {
+        .Add => s + d
+        .Subtract => s - d
+        .ReverseSubtract => d - s
+        .Min => std.num.min<f64>(s, d)
+        .Max => std.num.max<f64>(s, d)
+    }
+}
+
+/// Each way to join the two, and another one for the alpha. Results below 0 and above 1 stay in a float target.
+priv fn blend_ops(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, ink(DRAWN))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let to = target(.Rgba16Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let ops: [bgame.BlendOp; 5] = [.Add, .Subtract, .ReverseSubtract, .Min, .Max]
+    for i in 0..5u64 {
+        let (color, alpha) = (ops[i], ops[(i + 1) % 5])
+        blend_onto(s, corners, to, bgame.Blend { color: bgame.BlendPart { src: .One, dst: .One, op: color }, alpha: bgame.BlendPart { src: .One, dst: .One, op: alpha } })?
+        picture(mut t, "$color, and $alpha for the alpha", to, bgame.TextureOrigin {}, blended(), .Drawing) { _, _ =>
+            .Some([joined(color, 0), joined(color, 1), joined(color, 2), joined(alpha, 3)])
+        }?
+    }
+}
+
+/// Two targets of one pass that blend differently: light on light, and one picture over another. Drawn twice.
+priv fn blend_over(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let color: [f64; 4] = [0.125, 0.25, 0.0, 0.5]
+    let v: Vec<f32> = []
+    rect(mut v, area(0, 0, 8, 16), 0.0, ink(color))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let format = bgame.TextureFormat.Rgba8Unorm
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: s.id(), vertex: "place", fragment: .Some("paint_both")
+        buffers: [bgame.VertexLayout { stride: CORNER, attributes: CORNERS }]
+        targets: [bgame.ColorTarget { format, blend: .Some(bgame.BLEND_ADD) }, bgame.ColorTarget { format, blend: .Some(bgame.BLEND_OVER) }]
+    })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let sum = target(format)?
+    defer bgame.Gpu.destroy_texture(move sum)
+    let over = target(format)?
+    defer bgame.Gpu.destroy_texture(move over)
+    let there: [f64; 4] = [0.5, 0.0, 1.0, 0.25]
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [
+        bgame.ColorAttachment { view: sum.view(), load: .Clear(clear_to(there)) }
+        bgame.ColorAttachment { view: over.view(), load: .Clear(clear_to(there)) }
+    ] })
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(6, 1, 0, 0)
+    pass.draw(6, 1, 0, 0)
+    run(pass.end())?
+    let within = Tolerance { by: 0.0118, why: "three steps of 8 bits: the clear and both draws round" }
+    picture(mut t, "light on light", sum, bgame.TextureOrigin {}, within, .Drawing) { x, _ =>
+        if x >= 8 { return .Some(there) }
+        .Some(each { i => std.num.min<f64>(there[i] + 2.0 * color[i], 1.0) })
+    }?
+    picture(mut t, "one over the other", over, bgame.TextureOrigin {}, within, .Drawing) { x, _ =>
+        if x >= 8 { return .Some(there) }
+        // Each draw lets half through.
+        .Some(each { i => there[i] * 0.25 + color[i] * 1.5 })
+    }?
+}
+
+/// An sRGB target is mixed as light, not as what is stored.
+priv fn blend_srgb(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, [0.25, 0.0, 0.5, 0.25])
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    for format in [bgame.TextureFormat.Rgba8UnormSrgb, .Bgra8UnormSrgb] {
+        let to = target(format)?
+        defer bgame.Gpu.destroy_texture(move to)
+        let p = rects(s, Rects { target: bgame.ColorTarget { format, blend: .Some(bgame.BLEND_ADD) } })?
+        defer bgame.Gpu.destroy_render_pipeline(move p)
+        let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to([0.5, 0.25, 0.25, 0.5]))
+        pass.set_pipeline(p.id())
+        pass.set_vertex_buffer(0, corners.whole())
+        pass.draw(6, 1, 0, 0)
+        run(pass.end())?
+        let within = Tolerance { by: 0.0079, why: "two steps of 8 bits: the clear rounds, and so does the sum" }
+        picture(mut t, "$format", to, bgame.TextureOrigin {}, within, .Drawing) { _, _ => .Some(stored(format, [0.75, 0.25, 0.75, 0.75])) }?
+    }
+}
