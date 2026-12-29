@@ -225,13 +225,33 @@ priv fn pipeline_layout(mut s: State, groups: [bgame.BindGroupLayoutId]) -> Pipe
 }
 
 /// What it means that a pipeline wasn't made: memory, a lost card, or that the driver doesn't like it.
-priv fn pipeline_error(mut s: State, call: Call, layout: PipelineLayoutHandle, result: i32) -> bgame.GpuError needs { Vk } {
+priv fn pipeline_error(mut s: State, layout: PipelineLayoutHandle, r: Refused) -> bgame.GpuError needs { Vk } {
     Vk.destroy_pipeline_layout(s.d.table, s.d.handle, layout)
-    let e = told(mut s, refused(call, result))
+    let _ = told(mut s, r)
+    meaning(r)
+}
+priv fn meaning(r: Refused) -> bgame.GpuError {
+    let e = gpu_error(r.result)
     if e is .Unsupported { .PipelineRefused } else { e }
 }
 
-priv fn new_render(mut s: State, id: u32, desc: bgame.RenderPipelineDesc) needs { Vk } fails { bgame.GpuError } {
+/// All that the driver is asked with. It holds nothing of `State`, so the call can go on while others use the card.
+priv enum PipelinePlan {
+    Render {
+        vertex: ShaderHandle
+        vertex_name: Vec<u8>
+        fragment: Option<ShaderHandle>
+        fragment_name: Vec<u8>
+        state: DrawState
+        buffers: Vec<VertexBinding>
+        inputs: Vec<VertexInput>
+        formats: Vec<u32>
+        blends: Vec<BlendState>
+    }
+    Compute { code: ShaderHandle, name: Vec<u8> }
+}
+
+priv fn plan_render(s: State, desc: bgame.RenderPipelineDesc) -> PipelinePlan fails { bgame.GpuError } {
     let (at, vertex) = entry_of(s, desc.shader, desc.vertex)?
     let fragment: Option<ShaderHandle> = .None
     let fragment_at = at
@@ -247,25 +267,138 @@ priv fn new_render(mut s: State, id: u32, desc: bgame.RenderPipelineDesc) needs 
         buffers.push(VertexBinding { slot, stride: b.stride, rate: if b.step is .Vertex { VK_VERTEX_INPUT_RATE_VERTEX } else { VK_VERTEX_INPUT_RATE_INSTANCE } })
         for a in b.attributes { inputs.push(VertexInput { location: a.location, slot, format: vertex_number(a.format), offset: a.offset }) }
     }
-    let formats = [format_number(t.format) for t in desc.targets]
-    let blends = [blend_state(t) for t in desc.targets]
-    let layout = pipeline_layout(mut s, desc.groups)?
-    let r: i32 = 0
     let parts = s.shaders[desc.shader.index()].parts
-    let it = Vk.create_render_pipeline(s.d.table, s.d.handle, s.cache, layout, vertex, parts[at].function, fragment, parts[fragment_at].function, draw_state(desc), buffers, inputs, formats, blends, mut r)
-    let .Some(handle) = it else { fail pipeline_error(mut s, .CreateGraphicsPipelines, layout, r) }
+    .Render {
+        vertex
+        vertex_name: parts[at].function.clone()
+        fragment
+        fragment_name: parts[fragment_at].function.clone()
+        state: draw_state(desc)
+        buffers
+        inputs
+        formats: [format_number(t.format) for t in desc.targets]
+        blends: [blend_state(t) for t in desc.targets]
+    }
+}
+priv fn plan_compute(s: State, desc: bgame.ComputePipelineDesc) -> PipelinePlan fails { bgame.GpuError } {
+    let (at, code) = entry_of(s, desc.shader, desc.entry)?
+    .Compute { code, name: s.shaders[desc.shader.index()].parts[at].function.clone() }
+}
+
+/// What takes long. Any thread may do it, beside any other call: Vulkan looks after its cache itself.
+priv fn compile(d: Device, cache: CacheHandle, layout: PipelineLayoutHandle, p: PipelinePlan) -> PipelineHandle needs { Vk } fails { Refused } {
+    let r: i32 = 0
+    match p {
+        .Render { vertex, vertex_name, fragment, fragment_name, state, buffers, inputs, formats, blends } => {
+            let it = Vk.create_render_pipeline(d.table, d.handle, cache, layout, vertex, vertex_name, fragment, fragment_name, state, buffers, inputs, formats, blends, mut r)
+            made(.CreateGraphicsPipelines, it, r)?
+        }
+        .Compute { code, name } => {
+            let it = Vk.create_compute_pipeline(d.table, d.handle, cache, layout, code, name, mut r)
+            made(.CreateComputePipelines, it, r)?
+        }
+    }
+}
+
+priv fn new_render(mut s: State, id: u32, desc: bgame.RenderPipelineDesc) needs { Vk } fails { bgame.GpuError } {
+    let plan = plan_render(s, desc)?
+    let layout = pipeline_layout(mut s, desc.groups)?
+    let handle = try { compile(s.d, s.cache, layout, plan)? } catch { r => fail pipeline_error(mut s, layout, r) }
+    keep_render(mut s, id, PipelineFacts { handle, layout, groups: desc.groups.len().to_u32() })
+}
+priv fn keep_render(mut s: State, id: u32, facts: PipelineFacts) needs { Vk } {
     reach(mut s.renders, id, { => .None })
-    free_pipeline(s.d, std.mem.replace(mut s.renders[id], .Some(PipelineObject { facts: PipelineFacts { handle, layout, groups: desc.groups.len().to_u32() } })))
+    free_pipeline(s.d, std.mem.replace(mut s.renders[id], .Some(PipelineObject { facts })))
 }
 
 priv fn new_compute(mut s: State, id: u32, desc: bgame.ComputePipelineDesc) needs { Vk } fails { bgame.GpuError } {
-    let (at, code) = entry_of(s, desc.shader, desc.entry)?
+    let plan = plan_compute(s, desc)?
     let layout = pipeline_layout(mut s, desc.groups)?
-    let r: i32 = 0
-    let it = Vk.create_compute_pipeline(s.d.table, s.d.handle, s.cache, layout, code, s.shaders[desc.shader.index()].parts[at].function, mut r)
-    let .Some(handle) = it else { fail pipeline_error(mut s, .CreateComputePipelines, layout, r) }
+    let handle = try { compile(s.d, s.cache, layout, plan)? } catch { r => fail pipeline_error(mut s, layout, r) }
+    keep_compute(mut s, id, PipelineFacts { handle, layout, groups: desc.groups.len().to_u32() })
+}
+priv fn keep_compute(mut s: State, id: u32, facts: PipelineFacts) needs { Vk } {
     reach(mut s.computes, id, { => .None })
-    free_pipeline(s.d, std.mem.replace(mut s.computes[id], .Some(PipelineObject { facts: PipelineFacts { handle, layout, groups: desc.groups.len().to_u32() } })))
+    free_pipeline(s.d, std.mem.replace(mut s.computes[id], .Some(PipelineObject { facts })))
+}
+
+// --- Many at once -----------------------------------------------------------------------------
+
+/// One of `bgame.Gpu.begin_pipelines`, with all that a thread needs.
+priv struct Job { priv d: Device, priv cache: CacheHandle, priv layout: PipelineLayoutHandle, priv plan: PipelinePlan }
+
+/// `plan` until somebody takes it, `went` once that one is done. `groups` is how many bind groups it takes.
+priv struct Ticket {
+    priv name: bgame.PipelineName
+    priv layout: PipelineLayoutHandle
+    priv groups: u32
+    priv plan: Option<Job>
+    priv went: Option<Result<PipelineHandle, Refused>> = .None
+}
+
+/// Where `Driver` leaves plans, and threads leave what they made of them. `Compiler` gives it.
+pub shareable service Desk {
+    priv fn leave(move t: Ticket)
+    /// Whether nobody else had taken it: then it's made now.
+    priv fn make_here(name: bgame.PipelineName) -> bool
+    /// Its ticket, back for good. `None`: it isn't done, unless `anyway`.
+    priv fn collect(name: bgame.PipelineName, anyway: bool) -> Option<Ticket>
+}
+
+/// Stands before `Driver` in the same `provide`, and lets `bgame_tasks.create_pipelines` use threads.
+pub layer Compiler: bgame.PipelineMaker, Desk needs { Vk } {
+    let st: std.sync.Mutex<Vec<Ticket>> = no_tickets()
+
+    fn make(name: bgame.PipelineName) -> bool { make_ticket(st, name) ?? true }
+    fn leave(move t: Ticket) { st.with { mut all => all.push(move t) } }
+    fn make_here(name: bgame.PipelineName) -> bool { make_ticket(st, name) is .Some(_) }
+    fn collect(name: bgame.PipelineName, anyway: bool) -> Option<Ticket> {
+        st.with { mut all =>
+            let .Some(i) = all.find_index({ t => t.name == name && (anyway || t.went is .Some(_)) }) else { return .None }
+            (try all.swap_remove(i)).ok()
+        }
+    }
+}
+priv fn no_tickets() -> std.sync.Mutex<Vec<Ticket>> { std.sync.Mutex.new([]) }
+
+/// Whether the driver took it, or `None` when it is somebody else's. The lock isn't held while the driver works.
+priv fn make_ticket(st: std.sync.Mutex<Vec<Ticket>>, name: bgame.PipelineName) -> Option<bool> needs { Vk } {
+    let job = st.with { mut all =>
+        let .Some(i) = all.find_index({ t => t.name == name }) else { return Option<Job>.None }
+        std.mem.replace(mut all[i].plan, .None)
+    }
+    let .Some(j) = job else { return .None }
+    let went = try compile(j.d, j.cache, j.layout, j.plan)
+    st.with { mut all => if all.find_index({ t => t.name == name }) is .Some(i) { all[i].went = .Some(went) } }
+    .Some(went is .Ok(_))
+}
+
+priv fn do_plan(mut s: State, job: bgame.PipelineJob) needs { Vk, Desk } fails { bgame.GpuError } {
+    let (plan, groups) = match job { .Render { desc, .. } => (plan_render(s, desc)?, desc.groups), .Compute { desc, .. } => (plan_compute(s, desc)?, desc.groups) }
+    let layout = pipeline_layout(mut s, groups)?
+    Desk.leave(Ticket { name: job.name(), layout, groups: groups.len().to_u32(), plan: .Some(Job { d: s.d, cache: s.cache, layout, plan }) })
+}
+
+priv fn do_finish(st: std.sync.Mutex<State>, name: bgame.PipelineName, alone: bool) -> bgame.PipelineStep needs { Vk, Desk } fails { bgame.GpuError } {
+    let made_here = alone && Desk.make_here(name)
+    let .Some(t) = Desk.collect(name, false) else { return .Waiting }
+    st.with { mut s =>
+        match t.went {
+            .Some(.Ok(handle)) => {
+                let facts = PipelineFacts { handle, layout: t.layout, groups: t.groups }
+                match name { .Render(id) => keep_render(mut s, id.index(), facts), .Compute(id) => keep_compute(mut s, id.index(), facts) }
+            }
+            .Some(.Err(r)) => fail pipeline_error(mut s, t.layout, r)
+            .None => {}
+        }
+    }
+    if made_here { .Made } else { .Ready }
+}
+
+priv fn do_forget(d: Device, name: bgame.PipelineName) needs { Vk, Desk } {
+    let .Some(t) = Desk.collect(name, true) else { return }
+    if t.went is .Some(.Ok(handle)) { Vk.destroy_pipeline(d.table, d.handle, handle) }
+    Vk.destroy_pipeline_layout(d.table, d.handle, t.layout)
 }
 
 priv fn free_pipeline(d: Device, move p: Option<PipelineObject>) needs { Vk } {

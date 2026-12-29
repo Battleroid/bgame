@@ -3,7 +3,7 @@
 `pkg/vulkan/` is `GpuDriver` over Vulkan 1.2 or newer, the same code on Windows and Linux. What differs between them comes from `bgame.VkPlatform`.
 
 ```blood
-provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? } }
+provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? } }
 ```
 
 `.None` draws offscreen. `Options { renderer: .Software }` takes a driver that needs no card, `debug: true` switches the validation layer on. `cards()` lists what is there and the first thing that each lacks.
@@ -30,7 +30,7 @@ provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulk
 - **Barriers:** every use of a buffer or a mip is one bit of a set (`USE_*`). All that a command needs goes into one barrier for all memory; only a change of layout names its image.
 - **Memory that was used before:** a new buffer or image begins with a barrier behind what the card last did in its block. Seeing on the timeline that a submission is done proves that it ended, which is enough after a read, but it makes nobody see its writes, and those are left to a barrier (Memory Aliasing and Semaphore Signaling in the specification).
 - **`submit` that fails is `DeviceLost`.** The backend then waits for the card, so that everything can be freed at once.
-- **Pipelines are ready when they are made.** `*_pipeline_ready` is always `true`: a Blood task can't outlive the call that began it.
+- **Pipelines are ready when they are made.** `*_pipeline_ready` is always `true`: a Blood task can't outlive the call that began it. Many at once are made by the game's threads ([gpu.md](gpu.md)): `Driver` leaves plans at `Desk`, which `Compiler` gives, and threads take them there. All use one `VkPipelineCache`, which Vulkan lets them.
 - **A swapchain that is out of date** is made again by the backend when the window kept its size. When it didn't, `acquire` gives `None` until `configure_surface`. A lost surface is asked for again from `VkPlatform`.
 - **The next picture is fetched by `present` and `configure_surface`,** which wait up to 100 ms for it. `acquire` asks once more without waiting, and gives `None` when there is none, as the contract wants it (`gpu.md`). It also asks for the window's size each time, 3 us on Windows with NVIDIA's driver, since the picture may be older than a change of that.
 - **A picture that is given back** stays for the next `acquire`, since Vulkan can't take one back.

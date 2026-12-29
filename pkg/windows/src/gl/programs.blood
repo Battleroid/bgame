@@ -301,3 +301,21 @@ priv fn compute_ready(mut c: Card, id: bgame.ComputePipelineId, wait: bool) -> b
     let went = try program_ready(mut c.computes.items[at].program, c.t, c.can.parallel, wait, mut c.words)
     ready_or_lost(mut c, went)?
 }
+
+// --- Many at once ----------------------------------------------------------------------------
+
+/// OpenGL has one context, and this thread has it. So `create_render` and `create_compute` give the driver all of them, and
+/// it works on them in its own threads where it has `GL_KHR_parallel_shader_compile`. NVIDIA's says at once that it is done
+/// and does the second half when it is asked how it went, one program after another: that is the game's turn after each.
+/// More contexts on more threads are no better, for its compiler lets one in at a time and a picture waits for it, too.
+priv fn finish_pipeline(mut c: Card, name: bgame.PipelineName) -> bgame.PipelineStep needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let from = std.perf.now_ns()
+    let ready = match name { .Render(id) => render_ready(mut c, id, false)?, .Compute(id) => compute_ready(mut c, id, false)? }
+    if !ready { .Waiting } else if std.perf.now_ns() - from > WORTH_A_TURN { .Made } else { .Ready }
+}
+/// In ns. A driver that had it done answers within 0.1 ms.
+priv const WORTH_A_TURN: u64 = 1_000_000
+priv fn forget_pipeline(st: std.sync.Mutex<Card>, name: bgame.PipelineName) needs { Gl } {
+    st.with { mut c => match name { .Render(id) => destroy_render(mut c, id), .Compute(id) => destroy_compute(mut c, id) } }
+}

@@ -1,8 +1,8 @@
 /// The graphics card. `Gpu` is what a game asks for with `needs { Gpu }`; `GpuDriver` is what a
 /// backend gives. `Gpu.Hosted` stands between them:
 ///
-///     provide { bgame_vulkan.Driver(w), Gpu.Hosted } { game()? }     // the card
-///     provide { Gpu.Sim } { game()? }                                     // a test
+///     provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(w, ..), Gpu.Hosted } { game()? }     // the card
+///     provide { Gpu.Sim } { game()? }                                                         // a test
 ///
 /// `Gpu.Hosted` makes and opens every handle, checks every rule and waits to destroy what the card
 /// still uses. A backend therefore never sees a handle and couldn't make one: it gets ids that were
@@ -56,6 +56,14 @@ pub service Gpu {
     fn create_compute_pipeline(desc: ComputePipelineDesc) -> ComputePipeline fails { GpuError }
     fn destroy_compute_pipeline(move p: ComputePipeline)
     fn compute_pipeline_ready(p: ComputePipeline) -> bool fails { GpuError }
+    /// Many pipelines at once. A game calls `bgame_tasks.create_pipelines`, which does it with threads; `PipelineBatch` says
+    /// what these three are for without. Shaders and layouts that are destroyed meanwhile stay until the end.
+    fn begin_pipelines(renders: [RenderPipelineDesc], computes: [ComputePipelineDesc]) -> PipelineBatch fails { PipelinesError }
+    /// Sees what is ready by now, and never waits for a thread. `alone`: nobody makes any, so this makes one. `false`:
+    /// nothing is left to wait for.
+    fn look_pipelines(mut b: PipelineBatch, alone: bool) -> bool
+    /// All of them, or none and the first in the lists that couldn't be made. No thread may work on one any more.
+    fn end_pipelines(move b: PipelineBatch) -> Pipelines fails { PipelinesError }
 
     /// Fails `Unsupported` without `GpuLimits.timestamps`.
     fn create_timestamps(count: u32) -> TimestampSet fails { GpuError }
@@ -148,6 +156,15 @@ pub service GpuDriver {
     fn create_compute_pipeline(id: ComputePipelineId, desc: ComputePipelineDesc) fails { GpuError }
     fn destroy_compute_pipeline(id: ComputePipelineId)
     fn compute_pipeline_ready(id: ComputePipelineId) -> bool fails { GpuError }
+    /// One of many that are made at once, by `Gpu.begin_pipelines`: gets it ready for `PipelineMaker.make`, or begins it where the
+    /// API does the rest by itself. `desc` is gone after the call, its shader and layouts stay until it is finished. The game
+    /// waits for all of these in a row, so what takes long comes later.
+    fn plan_pipeline(job: PipelineJob) fails { GpuError }
+    /// Whether it can be used now. It never waits for another thread. `alone`: nobody makes any now, so one that nobody
+    /// has made is made here. When it fails, nothing of it is left.
+    fn finish_pipeline(name: PipelineName, alone: bool) -> PipelineStep fails { GpuError }
+    /// For one that was planned and never finished. No thread works on it now.
+    fn forget_pipeline(name: PipelineName)
 
     fn create_timestamps(id: TimestampSetId, count: u32) fails { GpuError }
     fn destroy_timestamps(id: TimestampSetId)

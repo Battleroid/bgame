@@ -1,7 +1,7 @@
 /// `GpuDriver` through D3D11.1, for Windows 10 and later.
 ///
 ///     provide { bgame_windows.d3d11.D3d11 } {
-///         provide { bgame_windows.d3d11.Driver(.Some(w), bgame_windows.d3d11.Options {}), bgame.Gpu.Hosted } { game(w)? }
+///         provide { bgame.PipelineMaker.Idle, bgame_windows.d3d11.Driver(.Some(w), bgame_windows.d3d11.Options {}), bgame.Gpu.Hosted } { game(w)? }
 ///     }
 ///
 /// Without a window, give `.None` and `NoWindow` for the platform.
@@ -65,6 +65,12 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver 
     fn create_compute_pipeline(id: bgame.ComputePipelineId, desc: bgame.ComputePipelineDesc) fails { bgame.GpuError } { st.with { mut c => create_compute(mut c, id.index(), desc)? } }
     fn destroy_compute_pipeline(id: bgame.ComputePipelineId) { st.with { mut c => destroy_compute(mut c, id.index()) } }
     fn compute_pipeline_ready(id: bgame.ComputePipelineId) -> bool { true }
+    /// D3D11 has finished code to take in, which is quick, and its drivers compile that in threads of their own.
+    fn plan_pipeline(job: bgame.PipelineJob) fails { bgame.GpuError } {
+        st.with { mut c => match job { .Render { id, desc } => create_render(mut c, id.index(), desc)?, .Compute { id, desc } => create_compute(mut c, id.index(), desc)? } }
+    }
+    fn finish_pipeline(name: bgame.PipelineName, alone: bool) -> bgame.PipelineStep { .Ready }
+    fn forget_pipeline(name: bgame.PipelineName) { st.with { mut c => match name { .Render(id) => destroy_render(mut c, id.index()), .Compute(id) => destroy_compute(mut c, id.index()) } } }
 
     fn create_timestamps(id: bgame.TimestampSetId, count: u32) fails { bgame.GpuError } { st.with { mut c => create_stamps(mut c, id.index(), count)? } }
     fn destroy_timestamps(id: bgame.TimestampSetId) { st.with { mut c => destroy_stamps(mut c, id.index()) } }

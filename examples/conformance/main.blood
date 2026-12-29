@@ -71,7 +71,7 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
 /// A new backend is a name in `Backend` and `BACKENDS` and a line here, for only `main` itself may provide what calls C. What
 /// only one system has stands behind `if std.os.target() is .Windows { .. }`, so that the others link.
 ///
-///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let o = try { order_of(std.os.args())? } catch { Unclear { words } => {
         std.sys.Stdio.eprintln("$words\n$USAGE")
@@ -80,18 +80,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
         let r = ready(o)?
         match o.backend {
-            .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
+            .Sim => provide { bgame.Gpu.Sim, std.tasks.PoolTasks } { all_cases(mut r)? }
             // Elsewhere nothing behind these questions is left to link.
             .Vulkan => if std.os.target() is .Windows {
-                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+                provide { std.tasks.PoolTasks, bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
             } else if std.os.target() is .Linux {
-                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+                provide { std.tasks.PoolTasks, bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d11 => if std.os.target() is .Windows {
-                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { std.tasks.PoolTasks, bgame.PipelineMaker.Idle, bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d12 => if std.os.target() is .Windows {
-                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } {
+                provide { std.tasks.PoolTasks, bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } {
                     all_cases(mut r)?
                     // D3D11 and Vulkan fail by themselves over what their checks say.
                     for words in bgame_windows.d3d12.Complaints.taken() { complain(mut r, words)? }
@@ -101,7 +101,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 provide { bgame_windows.gl.Gl, bgame_windows.window.Win } {
                     let how = bgame_windows.gl.Options { library: other_opengl(o.software), debug: o.debug }
                     if bgame_windows.gl.why_not(how) is .Some(why) { std.sys.Stdio.eprintln(why) }
-                    provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, how), bgame.Gpu.Hosted } {
+                    provide { std.tasks.PoolTasks, bgame.PipelineMaker.Idle, bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, how), bgame.Gpu.Hosted } {
                         all_cases(mut r)?
                         while bgame_windows.gl.DebugLog.next_message() is .Some(m) { if m.severity == .High { complain(mut r, m.text)? } }
                     }

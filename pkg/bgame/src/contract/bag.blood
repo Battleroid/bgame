@@ -75,6 +75,17 @@ pub fn GpuBag.bind_group(b: GpuBag, layout: BagLayout, entries: [BindGroupEntry]
 pub fn GpuBag.create_render_pipeline(mut b: GpuBag, desc: RenderPipelineDesc) -> RenderPipelineId needs { Gpu } fails { GpuError } { b.keep_render_pipeline(Gpu.create_render_pipeline(desc)?) }
 pub fn GpuBag.create_compute_pipeline(mut b: GpuBag, desc: ComputePipelineDesc) -> ComputePipelineId needs { Gpu } fails { GpuError } { b.keep_compute_pipeline(Gpu.create_compute_pipeline(desc)?) }
 
+/// All that `Gpu.end_pipelines` or `bgame_tasks.create_pipelines` made. The names come in the order of the two lists.
+pub fn GpuBag.keep_pipelines(mut b: GpuBag, move made: Pipelines) -> (Vec<RenderPipelineId>, Vec<ComputePipelineId>) {
+    let Pipelines { renders, computes } = move made
+    let ids = ([x.id() for x in renders.view_linear()], [x.id() for x in computes.view_linear()])
+    ids.0.reverse()
+    ids.1.reverse()
+    (move renders).drain_with { move x => b.renders.push_linear(move x) }
+    (move computes).drain_with { move x => b.computes.push_linear(move x) }
+    ids
+}
+
 pub fn GpuBag.keep_buffer(mut b: GpuBag, move x: Buffer) -> BagBuffer {
     let kept = BagBuffer { at: b.buffers.len_linear(), all: x.whole() }
     b.buffers.push_linear(move x)

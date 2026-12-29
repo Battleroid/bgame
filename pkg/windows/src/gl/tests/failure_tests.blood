@@ -39,6 +39,13 @@ test "code that the driver turns down is told by name, in its words, before anyt
             defer bgame.Gpu.destroy_shader(move white)
             let good = plain(white, bgame.RenderPipelineDesc { shader: white.id(), vertex: "", targets: RGBA8 })
             defer bgame.Gpu.destroy_render_pipeline(move good)
+            let none: Vec<bgame.BindGroupLayoutId> = []
+            let (fine, wrong) = (bgame.RenderPipelineDesc { shader: white.id(), vertex: "stand", fragment: .Some("paint"), groups: none, targets: RGBA8 }, bgame.RenderPipelineDesc { shader: bad.id(), vertex: "stand", fragment: .Some("paint"), groups: none, targets: RGBA8 })
+            let unlinked = bgame.RenderPipelineDesc { shader: apart.id(), vertex: "stand", fragment: .Some("paint"), groups: none, targets: RGBA8 }
+            assert many_refused([fine, fine, wrong, unlinked], []) == .Some(.Render { at: 2, error: .ShaderRefused(1) })
+            assert bgame.Gpu.message().contains("nowhere")
+            assert many_refused([fine, unlinked, wrong], []) == .Some(.Render { at: 1, error: .PipelineRefused })
+            assert many_refused([fine, fine], []) is .None
             // It is made, and only `submit` finds out.
             let p = plain(bad, bgame.RenderPipelineDesc { shader: bad.id(), vertex: "", targets: RGBA8 })
             let e = bgame.Gpu.begin_encoder()
@@ -179,5 +186,21 @@ test "two at once on a thread, and one that is lost stays lost and comes apart" 
             for x in pixels(t) { assert x == 0 }
             expect_silence()
         }
+    }
+}
+
+/// Many at once, as a program without threads does it. Gives why there are none.
+priv fn many_refused(renders: [bgame.RenderPipelineDesc], computes: [bgame.ComputePipelineDesc]) -> Option<bgame.PipelinesError> needs { bgame.Gpu } {
+    let made = try {
+        let batch = bgame.Gpu.begin_pipelines(renders, computes)?
+        while bgame.Gpu.look_pipelines(mut batch, true) {}
+        bgame.Gpu.end_pipelines(move batch)?
+    }
+    match move made {
+        .Ok(p) => {
+            p.free()
+            .None
+        }
+        .Err(e) => .Some(e)
     }
 }

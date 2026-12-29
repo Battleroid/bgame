@@ -10,7 +10,7 @@ priv fn holders() -> u32 needs { Dx12 } fails { bgame.GpuError } { close_card(op
 test "life: nothing is left behind" {
     provide { Dx12 } {
         let before = holders()?
-        provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } {
+        provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } {
             verify_paint()
             verify_look()
             verify_buffers()
@@ -78,17 +78,17 @@ priv fn verify_loss(software: bool, busy: bool) needs { bgame.Gpu, Dx12, Harm } 
 @target(os: "windows")
 test "life: a card that goes away" {
     provide { Dx12, Harm } {
-        provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_loss(true, false) }
+        provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_loss(true, false) }
         assert holders()? == 0
-        provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_count() }
+        provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_count() }
     }
 }
 @target(os: "windows")
 @tag("gpu")
 test "life: a card that goes away while it works" {
     provide { Dx12, Harm } {
-        provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_loss(false, true) }
-        provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_count() }
+        provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_loss(false, true) }
+        provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_count() }
     }
 }
 
@@ -121,7 +121,7 @@ priv fn has_debug_layer() -> bool needs { Dx12 } {
 /// Without "Graphics Tools" it can't be switched on, and says so. With it nothing may be wrong.
 priv fn verify_debug(o: Options) needs { Dx12 } fails { bgame.GpuError } {
     let ran = try {
-        provide { NoWindow, Driver(.None, Options { debug: true, ..o }), bgame.Gpu.Hosted } {
+        provide { NoWindow, Compiler, Driver(.None, Options { debug: true, ..o }), bgame.Gpu.Hosted } {
             verify_paint()
             verify_mesh()
             verify_count()

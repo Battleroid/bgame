@@ -1,0 +1,51 @@
+/// Many pipelines made beside each other, for a start with nothing in the driver's cache.
+namespace bgame_tasks
+
+/// Makes all of them, several at once where the backend can, and comes back when they are ready. If it fails, there is none,
+/// and the error says which was the first in the lists that couldn't be made.
+///
+///     let made = bgame_tasks.create_pipelines(renders, computes, { done => try draw_loading(done) })?
+///
+/// Until then it calls `between` over and over on this thread, with how many are made: draw a picture, answer the window.
+/// All of `Gpu` works in there. `false` or a failure ends it early, once those that were begun are done. Nothing waits
+/// between two calls, so `between` has to, by `present` or `Clock.wait_until`: one that comes back at once keeps a core from
+/// the driver. It may also never be called, when all are made too soon.
+///
+/// Put the longest first in its list; those that draw are begun before those that compute. The descriptions in a list
+/// borrow their parts, so each part needs a name of its own that lives as long, an empty `groups` too.
+///
+/// `PipelineMaker` comes with the backend. This has to stay `@inline`: Blood takes `between` for something that runs on other
+/// threads otherwise, and lets it call nothing. That goes for a function around this one that hands `between` on, and there
+/// `@inline` doesn't help: write the closure where this is called.
+@inline
+pub fn create_pipelines(renders: [bgame.RenderPipelineDesc], computes: [bgame.ComputePipelineDesc], between: |u64| -> Result<bool, bgame.GpuError>) -> bgame.Pipelines needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks } fails { bgame.PipelinesError } {
+    let batch = bgame.Gpu.begin_pipelines(renders, computes)?
+    let names = batch.names()
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    // This thread has `between` to call.
+    let threads = std.num.min<u64>(std.num.max<u64>(std.tasks.Tasks.width(), 2) - 1, names.len())
+    scope {
+        let work = fork { std.tasks.parallel_for(threads) { _ => make_some(names, next, stop) } }
+        while bgame.Gpu.look_pipelines(mut batch, work.is_finished()) {
+            match between(batch.made()) {
+                .Ok(true) => {}
+                .Ok(false) => batch.stop(.Stopped)
+                .Err(error) => batch.stop(.Card { error })
+            }
+        }
+        stop.store(true, .Release)
+        work.join_ok()
+    }
+    bgame.Gpu.end_pipelines(move batch)?
+}
+
+/// Numbers are taken in order. So when one fails, all before it are made to the end, and which failure is told doesn't
+/// depend on who was faster.
+priv fn make_some(names: [bgame.PipelineName], next: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) needs { bgame.PipelineMaker } {
+    while !stop.load(.Acquire) {
+        let i = next.fetch_add(1, .AcqRel)
+        if i >= names.len() { return }
+        if !bgame.PipelineMaker.make(names[i]) { stop.store(true, .Release) }
+    }
+}

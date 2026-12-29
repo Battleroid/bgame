@@ -1,0 +1,12 @@
+/// Measures the first start of a game with 31 pipelines, made one after another and all at once. Windows only.
+Package {
+    name: "start"
+    entry: "start.main"
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_tasks", caps: [.Scheduler] }
+        Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
+    ]
+}

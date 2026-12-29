@@ -276,9 +276,10 @@ pub struct SurfaceFormat { pub format: u32 = 0, pub space: u32 = 0 }
 // --- Calls ------------------------------------------------------------------------------------
 
 /// What `main` provides around `Driver`: `provide { bgame_vulkan.Vk } { .. }`. Only this package has a use for it.
+/// Any thread may call it: the lock around `State` keeps apart what Vulkan wants kept apart, and pipelines are made outside it.
 ///
 /// `result` is Vulkan's `VkResult`. A handle is `None` when the call failed.
-pub extern service Vk {
+pub shareable extern service Vk {
     fn table_new(loader: bgame.VkLoader) -> Option<Table> = "bgame_vk_table_new"
     fn table_free(t: Table) = "bgame_vk_table_free"
     fn load_global(t: Table) -> u32 = "bgame_vk_load_global"

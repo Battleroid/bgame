@@ -2,12 +2,12 @@
 /// is the same on Windows and Linux.
 ///
 ///     provide { bgame_vulkan.Vk } {
-///         provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? }
+///         provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? }
 ///     }
 namespace bgame_vulkan
 
 /// Draws to `w`, which can't be closed before the layer goes. `None`: there is no window, and `Gpu.surface_format()` is `None`.
-pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
+pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver needs { bgame.VkPlatform, Vk, Desk } fails { bgame.GpuError } {
     let st: std.sync.Mutex<State> = open_state(w, o)?
     defer close_state(move st)
 
@@ -40,6 +40,9 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver 
     fn create_compute_pipeline(id: bgame.ComputePipelineId, desc: bgame.ComputePipelineDesc) fails { bgame.GpuError } { st.with { mut s => new_compute(mut s, id.index(), desc)? } }
     fn destroy_compute_pipeline(id: bgame.ComputePipelineId) { st.with { mut s => drop_compute(mut s, id.index().to_u64()) } }
     fn compute_pipeline_ready(id: bgame.ComputePipelineId) -> bool fails { bgame.GpuError } { true }
+    fn plan_pipeline(job: bgame.PipelineJob) fails { bgame.GpuError } { st.with { mut s => do_plan(mut s, job)? } }
+    fn finish_pipeline(name: bgame.PipelineName, alone: bool) -> bgame.PipelineStep fails { bgame.GpuError } { do_finish(st, name, alone)? }
+    fn forget_pipeline(name: bgame.PipelineName) { do_forget(st.with({ mut s => s.d }), name) }
 
     fn create_timestamps(id: bgame.TimestampSetId, count: u32) fails { bgame.GpuError } { st.with { mut s => do_create_timestamps(mut s, id, count)? } }
     fn destroy_timestamps(id: bgame.TimestampSetId) { st.with { mut s => drop_stamps(mut s, id.index().to_u64()) } }

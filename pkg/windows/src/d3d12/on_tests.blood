@@ -6,71 +6,71 @@ priv const ON_WARP: Options = Options { renderer: .Software }
 
 @target(os: "windows")
 @tag("gpu")
-test "card: paint" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_paint() } } }
+test "card: paint" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_paint() } } }
 @target(os: "windows")
-test "warp: paint" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_paint() } } }
-@target(os: "windows")
-@tag("gpu")
-test "card: mesh" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_mesh() } } }
-@target(os: "windows")
-test "warp: mesh" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_mesh() } } }
+test "warp: paint" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_paint() } } }
 @target(os: "windows")
 @tag("gpu")
-test "card: count" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_count() } } }
+test "card: mesh" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_mesh() } } }
 @target(os: "windows")
-test "warp: count" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_count() } } }
-@target(os: "windows")
-@tag("gpu")
-test "card: look" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_look() } } }
-@target(os: "windows")
-test "warp: look" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_look() } } }
+test "warp: mesh" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_mesh() } } }
 @target(os: "windows")
 @tag("gpu")
-test "card: work" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_work() } } }
+test "card: count" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_count() } } }
 @target(os: "windows")
-test "warp: work" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_work() } } }
-@target(os: "windows")
-@tag("gpu")
-test "card: store" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_store() } } }
-@target(os: "windows")
-test "warp: store" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_store() } } }
+test "warp: count" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_count() } } }
 @target(os: "windows")
 @tag("gpu")
-test "card: blend" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_blend() } } }
+test "card: look" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_look() } } }
 @target(os: "windows")
-test "warp: blend" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_blend() } } }
-@target(os: "windows")
-@tag("gpu")
-test "card: formats" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_formats() } } }
-@target(os: "windows")
-test "warp: formats" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_formats() } } }
+test "warp: look" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_look() } } }
 @target(os: "windows")
 @tag("gpu")
-test "card: buffers" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_buffers() } } }
+test "card: work" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_work() } } }
 @target(os: "windows")
-test "warp: buffers" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_buffers() } } }
-@target(os: "windows")
-@tag("gpu")
-test "card: times" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_times() } } }
-@target(os: "windows")
-test "warp: times" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_times() } } }
+test "warp: work" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_work() } } }
 @target(os: "windows")
 @tag("gpu")
-test "card: many groups" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_many_groups() } } }
+test "card: store" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_store() } } }
 @target(os: "windows")
-test "warp: many groups" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_many_groups() } } }
-@target(os: "windows")
-@tag("gpu")
-test "card: warm" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_warm() } } }
-@target(os: "windows")
-test "warp: warm" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_warm() } } }
+test "warp: store" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_store() } } }
 @target(os: "windows")
 @tag("gpu")
-test "card: refusals" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_refusals() } } }
+test "card: blend" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_blend() } } }
 @target(os: "windows")
-test "warp: refusals" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_refusals() } } }
+test "warp: blend" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_blend() } } }
 @target(os: "windows")
 @tag("gpu")
-test "card: largest" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_largest() } } }
+test "card: formats" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_formats() } } }
 @target(os: "windows")
-test "warp: largest" { provide { Dx12 } { provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_largest() } } }
+test "warp: formats" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_formats() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: buffers" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_buffers() } } }
+@target(os: "windows")
+test "warp: buffers" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_buffers() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: times" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_times() } } }
+@target(os: "windows")
+test "warp: times" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_times() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: many groups" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_many_groups() } } }
+@target(os: "windows")
+test "warp: many groups" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_many_groups() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: warm" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_warm() } } }
+@target(os: "windows")
+test "warp: warm" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_warm() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: refusals" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_refusals() } } }
+@target(os: "windows")
+test "warp: refusals" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_refusals() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: largest" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_largest() } } }
+@target(os: "windows")
+test "warp: largest" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_largest() } } }
