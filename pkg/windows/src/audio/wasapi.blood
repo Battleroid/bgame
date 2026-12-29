@@ -1,0 +1,70 @@
+/// The calls into Windows, one for one: `wasapi.c` has the other side. Nothing here is safe to call in any order; that
+/// is what `OnWindows` is for.
+namespace bgame_windows.audio
+
+/// Handles and COM objects. C makes them and takes them as they are, and none is ever NULL.
+@repr(transparent) @derive(Copy) pub struct Event { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Thread { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Class { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Listener { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Enumerator { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Device { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct DeviceText { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Client { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Render { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Clock { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Room { priv raw: u64 }
+
+/// Windows itself. A program's `main` provides it under `Driver`. It isn't `shareable`, so Blood lets only one thread of
+/// the game at a time reach the driver, and `Driver` counts on that: `open` looks and acts in two steps.
+pub extern service Wasapi {
+    fn event_new() -> Option<Event> = "bgame_wasapi_event_new"
+    fn event_set(e: Event) -> i32 = "bgame_wasapi_event_set"
+    fn event_close(e: Event) -> i32 = "bgame_wasapi_handle_close"
+    fn wait_event(e: Event, ms: u32) -> u32 = "bgame_wasapi_wait_one"
+    fn wait_three(a: Event, b: Event, c: Event, ms: u32) -> u32 = "bgame_wasapi_wait_three"
+    fn last_error() -> u32 = "bgame_wasapi_last_error"
+
+    fn thread_new(job: u64) -> Option<Thread> = "bgame_wasapi_thread_new"
+    fn wait_thread(t: Thread, ms: u32) -> u32 = "bgame_wasapi_wait_one"
+    fn thread_close(t: Thread) -> i32 = "bgame_wasapi_handle_close"
+    fn class_enter() -> Option<Class> = "bgame_wasapi_class_enter"
+    fn class_leave(c: Class) -> i32 = "bgame_wasapi_class_leave"
+    fn com_enter() -> u32 = "bgame_wasapi_com_enter"
+    fn com_leave() = "bgame_wasapi_com_leave"
+
+    fn listener_new() -> Option<Listener> = "bgame_wasapi_listener_new"
+    fn listener_set(l: Listener, changed: Event) = "bgame_wasapi_listener_set"
+    fn listener_free(l: Listener) = "bgame_wasapi_listener_free"
+    fn listen(e: Enumerator, l: Listener) -> u32 = "bgame_wasapi_listen"
+    fn unlisten(e: Enumerator, l: Listener) -> u32 = "bgame_wasapi_unlisten"
+
+    fn enumerator_new(mut hr: u32) -> Option<Enumerator> = "bgame_wasapi_enumerator_new"
+    fn enumerator_free(e: Enumerator) = "bgame_wasapi_release"
+    fn device_default(e: Enumerator, mut hr: u32) -> Option<Device> = "bgame_wasapi_device_default"
+    fn device_named(e: Enumerator, @ptr id: [u16], mut hr: u32) -> Option<Device> = "bgame_wasapi_device_named"
+    fn device_free(d: Device) = "bgame_wasapi_release"
+    fn device_id(d: Device, mut hr: u32) -> Option<DeviceText> = "bgame_wasapi_device_id"
+    fn id_compare(a: DeviceText, b: DeviceText) -> i32 = "bgame_wasapi_id_compare"
+    fn id_free(t: DeviceText) = "bgame_wasapi_id_free"
+
+    fn client_new(d: Device, mut hr: u32) -> Option<Client> = "bgame_wasapi_client_new"
+    fn client_free(c: Client) = "bgame_wasapi_release"
+    fn client_init(c: Client, rate: u32, channels: u32, speakers: u32) -> u32 = "bgame_wasapi_client_init"
+    fn client_event(c: Client, ready: Event) -> u32 = "bgame_wasapi_client_event"
+    fn client_size(c: Client, mut frames: u32) -> u32 = "bgame_wasapi_client_size"
+    fn client_waiting(c: Client, mut frames: u32) -> u32 = "bgame_wasapi_client_waiting"
+    fn client_start(c: Client) -> u32 = "bgame_wasapi_client_start"
+    fn client_stop(c: Client) -> u32 = "bgame_wasapi_client_stop"
+
+    fn render_new(c: Client, mut hr: u32) -> Option<Render> = "bgame_wasapi_render_new"
+    fn render_free(r: Render) = "bgame_wasapi_release"
+    fn render_take(r: Render, frames: u32, mut hr: u32) -> Option<Room> = "bgame_wasapi_render_take"
+    fn render_fill(to: Room, from: [f32]) = "bgame_wasapi_render_fill"
+    fn render_give(r: Render, frames: u32) -> u32 = "bgame_wasapi_render_give"
+
+    fn clock_new(c: Client, mut hr: u32) -> Option<Clock> = "bgame_wasapi_clock_new"
+    fn clock_free(c: Clock) = "bgame_wasapi_release"
+    fn clock_rate(c: Clock, mut rate: u64) -> u32 = "bgame_wasapi_clock_rate"
+    fn clock_at(c: Clock, mut at: u64) -> u32 = "bgame_wasapi_clock_at"
+}

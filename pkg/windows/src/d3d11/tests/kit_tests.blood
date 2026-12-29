@@ -1,0 +1,100 @@
+/// What the tests of this backend share. Each says what comes out by arithmetic, and runs twice: on WARP everywhere,
+/// and on the card with `--tag gpu`.
+namespace bgame_windows.d3d11
+
+priv const WARP: Options = Options { renderer: .Software }
+priv const CARD: Options = Options {}
+
+/// Traps, and says why.
+priv fn never<T: ?Discard>(why: str) -> T {
+    assert dbg(why.clone()).is_empty()
+    never<T>(why)
+}
+
+/// What a test counts on. Traps instead of failing, so nothing is left behind half made.
+priv fn must<T: ?Discard>(move r: Result<T, bgame.GpuError>) -> T {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => never<T>("the card said $e")
+    }
+}
+
+priv fn buffer(size: u64, bits: u32) -> bgame.Buffer needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_buffer(bgame.BufferDesc { size, usage: bgame.BufferUsage.from_bits(bits) }))
+}
+/// With these words in it.
+priv fn buffer_of(words: [u32], bits: u32) -> bgame.Buffer needs { bgame.Gpu } {
+    let b = buffer(words.len() * 4, bits | bgame.BUF_COPY_DST)
+    put(b, 0, words)
+    b
+}
+priv fn put(b: bgame.Buffer, offset: u64, words: [u32]) needs { bgame.Gpu } {
+    let bytes = Vec.zeroed_u8(words.len() * 4)
+    bgame.put_u32s(mut bytes, 0, words)
+    must(try bgame.Gpu.write_buffer(b, offset, bytes))
+}
+priv fn part(b: bgame.Buffer, offset: u64, size: u64) -> bgame.BufferSlice { must(try b.slice(offset, size)) }
+
+priv fn texture(desc: bgame.TextureDesc) -> bgame.Texture needs { bgame.Gpu } { must(try bgame.Gpu.create_texture(desc)) }
+priv const TARGET: u32 = bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC
+priv fn target(width: u32, height: u32, format: bgame.TextureFormat) -> bgame.Texture needs { bgame.Gpu } {
+    texture(bgame.TextureDesc { width, height, format, usage: bgame.TextureUsage.from_bits(TARGET) })
+}
+
+/// Submits it and waits until it is done.
+priv fn finish(move e: bgame.Encoder) needs { bgame.Gpu } {
+    let fence = must(try bgame.Gpu.submit(move e))
+    must(try bgame.Gpu.wait_fence(fence))
+}
+
+/// All of a buffer.
+priv fn bytes_of(b: bgame.Buffer) -> Vec<u8> needs { bgame.Gpu } {
+    let back = buffer(b.size(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(b.whole(), back.whole())
+    finish(move e)
+    let out = read(back)
+    bgame.Gpu.destroy_buffer(move back)
+    out
+}
+priv fn read(back: bgame.Buffer) -> Vec<u8> needs { bgame.Gpu } {
+    let out = Vec.zeroed_u8(back.size())
+    must(try bgame.Gpu.read_buffer(back, 0, mut out))
+    out
+}
+priv fn words(bytes: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(bytes.len() / 4, 0)
+    bgame.take_u32s(bytes, 0, mut out)
+    out
+}
+priv fn words_of(b: bgame.Buffer) -> Vec<u32> needs { bgame.Gpu } { words(bytes_of(b)) }
+
+/// One layer of one mip, its rows without a gap.
+priv fn pixels_of(t: bgame.Texture, mip: u32, layer: u32) -> Vec<u8> needs { bgame.Gpu } {
+    let d = t.desc()
+    let rows = must(try d.format.copy_rows(bgame.mip_size(d.width, mip), bgame.mip_size(d.height, mip)))
+    let back = buffer(rows.total_bytes(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture_to_buffer(t.id(), bgame.TextureOrigin { mip, layer }, back.whole(), rows)
+    finish(move e)
+    let all = read(back)
+    bgame.Gpu.destroy_buffer(move back)
+    let out: Vec<u8> = []
+    for y in 0..rows.height().to_u64() { for i in 0..rows.tight_bpr() { out.push(all[y * rows.aligned_bpr() + i]) } }
+    out
+}
+
+/// A pixel of 4 bytes.
+priv fn pixel(pixels: [u8], width: u64, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * width + x) * 4
+    [pixels[at], pixels[at + 1], pixels[at + 2], pixels[at + 3]]
+}
+
+priv fn layout(entries: [bgame.LayoutEntry]) -> bgame.BindGroupLayout needs { bgame.Gpu } { must(try bgame.Gpu.create_bind_group_layout(entries)) }
+priv fn group(l: bgame.BindGroupLayout, entries: [bgame.BindGroupEntry]) -> bgame.BindGroup needs { bgame.Gpu } { must(try bgame.Gpu.create_bind_group(l, entries)) }
+
+/// Numbers that look like chance and are the same each time.
+priv fn next(mut seed: u32, below: u32) -> u32 {
+    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+    (seed >> 8) % below
+}

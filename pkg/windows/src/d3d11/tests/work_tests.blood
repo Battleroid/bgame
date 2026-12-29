@@ -1,0 +1,228 @@
+/// Compute shaders, and what shaders get out of textures.
+namespace bgame_windows.d3d11
+
+priv const WORK: bgame.ShaderStages = bgame.ShaderStages { bits: bgame.STAGE_COMPUTE }
+priv const STORED: u32 = bgame.BUF_STORAGE | COPIES
+
+priv fn compute(shader: bgame.Shader, entry: str, groups: [bgame.BindGroupLayoutId]) -> bgame.ComputePipeline needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry, groups }))
+}
+
+priv fn work_layout() -> bgame.BindGroupLayout needs { bgame.Gpu } {
+    layout([
+        bgame.LayoutEntry { binding: 0, stages: WORK, kind: .Uniform(true) }
+        bgame.LayoutEntry { binding: 1, stages: WORK, kind: .ReadStorage }
+        bgame.LayoutEntry { binding: 2, stages: WORK, kind: .Storage }
+    ])
+}
+
+priv fn step(l: bgame.BindGroupLayout, more: bgame.Buffer, from: bgame.BufferSlice, to: bgame.BufferSlice) -> bgame.BindGroup needs { bgame.Gpu } {
+    group(l, [bgame.bind(0, part(more, 0, 16).bound()), bgame.bind(1, from.bound()), bgame.bind(2, to.bound())])
+}
+
+/// Each dispatch reads what the one before wrote: what was written is read in the same slot's neighbor, and the other
+/// way around. D3D11 drops a view that is in the way without a word, and then the numbers are wrong.
+priv fn chains() needs { bgame.Gpu } {
+    let shader = work_shader()
+    let l = work_layout()
+    let pipeline = compute(shader, "count", [l.id()])
+    let more = buffer(768, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    put(more, 0, [5, 3, 0, 0])
+    put(more, 256, [1, 2, 0, 0])
+    put(more, 512, [7, 1, 0, 0])
+    let first: Vec<u32> = [i for i in 0..64u32]
+    let a = buffer_of(first, STORED)
+    // With a part of its own for each, 256 bytes in.
+    let b = buffer(1024, STORED)
+    let c = buffer(1024, STORED)
+    let ab = step(l, more, a.whole(), part(b, 256, 256))
+    let bc = step(l, more, part(b, 256, 256), part(c, 512, 256))
+    let ca = step(l, more, part(c, 512, 256), a.whole())
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_compute(bgame.ComputePassDesc {})
+    p.set_bind_group(0, ab.id(), [0])
+    p.set_pipeline(pipeline.id())
+    p.dispatch(16, 1, 1)
+    p.set_bind_group(0, bc.id(), [256])
+    p.dispatch(16, 1, 1)
+    p.set_bind_group(0, ca.id(), [512])
+    p.dispatch(16, 1, 1)
+    e = p.end()
+    finish(move e)
+    let (ga, gb, gc) = (words_of(a), words_of(b), words_of(c))
+    for i in 0..64u32 {
+        let once = i * 3 + 5
+        assert gb[64 + i] == once
+        assert gc[128 + i] == once * 2 + 1
+        assert ga[i] == once * 2 + 1 + 7
+    }
+    // Nothing outside of what was bound.
+    assert gb[63] == 0 && gb[128] == 0 && gc[127] == 0 && gc[192] == 0
+
+    // The number of groups comes from a buffer, and only some are asked for.
+    let size = buffer_of([99, 2, 1, 1], bgame.BUF_INDIRECT)
+    put(a, 0, first)
+    let e = bgame.Gpu.begin_encoder()
+    e.clear_buffer(b.whole())
+    let p = e.begin_compute(bgame.ComputePassDesc {})
+    p.set_pipeline(pipeline.id())
+    p.set_bind_group(0, ab.id(), [0])
+    p.dispatch_indirect(part(size, 4, 12))
+    p.dispatch(0, 1, 1)
+    e = p.end()
+    finish(move e)
+    let got = words_of(b)
+    for i in 0..64u32 { assert got[64 + i] == (if i < 8 { i * 3 + 5 } else { 0 }) }
+
+    bgame.Gpu.destroy_buffer(move size)
+    bgame.Gpu.destroy_bind_group(move ab)
+    bgame.Gpu.destroy_bind_group(move bc)
+    bgame.Gpu.destroy_bind_group(move ca)
+    bgame.Gpu.destroy_buffer(move a)
+    bgame.Gpu.destroy_buffer(move b)
+    bgame.Gpu.destroy_buffer(move c)
+    bgame.Gpu.destroy_buffer(move more)
+    bgame.Gpu.destroy_compute_pipeline(move pipeline)
+    bgame.Gpu.destroy_bind_group_layout(move l)
+    bgame.Gpu.destroy_shader(move shader)
+}
+
+/// Pixels from a compute shader, to a flat texture and to some layers of an array.
+priv fn stores() needs { bgame.Gpu } {
+    let shader = work_shader()
+    let numbers = work_layout()
+    let pictures = layout([
+        bgame.LayoutEntry { binding: 0, stages: WORK, kind: .StorageTexture { format: .Rgba32Uint } }
+        bgame.LayoutEntry { binding: 1, stages: WORK, kind: .StorageTexture { format: .Rgba8Unorm, dimension: .D2Array } }
+    ])
+    let pipeline = compute(shader, "store", [numbers.id(), pictures.id()])
+    let usage = bgame.TextureUsage.from_bits(bgame.TEX_STORAGE | bgame.TEX_COPY_SRC)
+    let flat = texture(bgame.TextureDesc { width: 8, height: 4, mips: 2, format: .Rgba32Uint, usage })
+    let array = texture(bgame.TextureDesc { width: 8, height: 4, layers: 4, format: .Rgba8Unorm, usage })
+    let more = buffer_of([40, 0, 0, 0], bgame.BUF_UNIFORM)
+    let (a, b) = (buffer(256, STORED), buffer(256, STORED))
+    let g0 = group(numbers, [bgame.bind(0, more.whole().bound()), bgame.bind(1, a.whole().bound()), bgame.bind(2, b.whole().bound())])
+    let g1 = group(pictures, [
+        bgame.bind(1, must(try array.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 1, layers: 2 })).bound())
+        bgame.bind(0, must(try flat.mip_view(1, 0)).bound())
+    ])
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_compute(bgame.ComputePassDesc {})
+    p.set_pipeline(pipeline.id())
+    p.set_bind_group(0, g0.id(), [0])
+    p.set_bind_group(1, g1.id(), [])
+    p.dispatch(4, 2, 2)
+    e = p.end()
+    finish(move e)
+    let got = words(pixels_of(flat, 1, 0))
+    for y in 0..2u32 { for x in 0..4u32 {
+        let at = (y * 4 + x) * 4
+        assert got[at] == x && got[at + 1] == y && got[at + 2] == 40 && got[at + 3] == 7
+    } }
+    assert pixels_of(flat, 0, 0).all { x => x == 0 }
+    for layer in 0..4u32 {
+        let got = pixels_of(array, 0, layer)
+        for y in 0..4u64 { for x in 0..8u64 {
+            let inside = x < 4 && y < 2 && (layer == 1 || layer == 2)
+            assert pixel(got, 8, x, y) == (if inside { [x.to_u8(), y.to_u8(), (layer - 1).to_u8(), 255] } else { [0u8, 0, 0, 0] })
+        } }
+    }
+    bgame.Gpu.destroy_bind_group(move g0)
+    bgame.Gpu.destroy_bind_group(move g1)
+    bgame.Gpu.destroy_buffer(move a)
+    bgame.Gpu.destroy_buffer(move b)
+    bgame.Gpu.destroy_buffer(move more)
+    bgame.Gpu.destroy_texture(move flat)
+    bgame.Gpu.destroy_texture(move array)
+    bgame.Gpu.destroy_compute_pipeline(move pipeline)
+    bgame.Gpu.destroy_bind_group_layout(move numbers)
+    bgame.Gpu.destroy_bind_group_layout(move pictures)
+    bgame.Gpu.destroy_shader(move shader)
+}
+
+priv fn upload(t: bgame.Texture, at: bgame.TextureOrigin, width: u32, height: u32, bytes: [u8]) needs { bgame.Gpu } {
+    must(try bgame.Gpu.write_texture(t, at, must(try t.desc().format.tight_rows(width, height)), bytes))
+}
+
+/// The third layer of an array stands in for the flat texture as well: there is no view of its own for that.
+priv fn reads() needs { bgame.Gpu } {
+    let shader = read_shader()
+    let l = layout([
+        bgame.LayoutEntry { binding: 0, stages: WORK, kind: .Texture { sample: .Float } }
+        bgame.LayoutEntry { binding: 1, stages: WORK, kind: .Texture { sample: .Float, dimension: .D2Array } }
+        bgame.LayoutEntry { binding: 2, stages: WORK, kind: .Texture { sample: .Depth } }
+        bgame.LayoutEntry { binding: 3, stages: WORK, kind: .Sampler(.Filtering) }
+        bgame.LayoutEntry { binding: 4, stages: WORK, kind: .Sampler(.Comparison) }
+        bgame.LayoutEntry { binding: 5, stages: WORK, kind: .Storage }
+    ])
+    let pipeline = compute(shader, "look", [l.id()])
+    let usage = bgame.TextureUsage.from_bits(bgame.TEX_SAMPLED | bgame.TEX_COPY_DST)
+    let array = texture(bgame.TextureDesc { width: 2, height: 2, layers: 3, mips: 2, format: .Rgba8Unorm, usage })
+    let alone = texture(bgame.TextureDesc { width: 2, height: 2, format: .Rgba8UnormSrgb, usage })
+    upload(array, bgame.TextureOrigin { layer: 1 }, 2, 2, [51, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    upload(array, bgame.TextureOrigin { layer: 0, mip: 1 }, 1, 1, [0, 102, 0, 255])
+    upload(array, bgame.TextureOrigin { layer: 2 }, 2, 2, [255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 0, 255, 0, 0, 0, 255])
+    // 255 is 1 in light as well, and 0 is 0.
+    upload(alone, bgame.TextureOrigin {}, 2, 2, [255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 0, 255, 0, 0, 0, 255])
+    let depth = texture(bgame.TextureDesc { width: 4, height: 4, format: .Depth32Float, usage: bgame.TextureUsage.from_bits(bgame.TEX_SAMPLED | bgame.TEX_RENDER_ATTACHMENT) })
+    let mixing = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { address_u: .Repeat, mag: .Linear, min: .Linear }))
+    let comparing = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { compare: .Some(.LessEqual) }))
+    let out = buffer(112, STORED)
+    for flat in [must(try array.view_with(bgame.ViewDesc { base_layer: 2, mips: 1 })), alone.view()] {
+        let g = group(l, [
+            bgame.bind(0, flat.bound())
+            bgame.bind(1, array.view().bound())
+            bgame.bind(2, depth.view().bound())
+            bgame.bind(3, mixing.bound())
+            bgame.bind(4, comparing.bound())
+            bgame.bind(5, out.whole().bound())
+        ])
+        let e = bgame.Gpu.begin_encoder()
+        // The depth is drawn to, then read.
+        let r = e.begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: depth.view(), load: .Clear(0.5) }) })
+        e = r.end()
+        let p = e.begin_compute(bgame.ComputePassDesc {})
+        p.set_pipeline(pipeline.id())
+        p.set_bind_group(0, g.id(), [])
+        p.dispatch(1, 1, 1)
+        e = p.end()
+        finish(move e)
+        let bytes = bytes_of(out)
+        let f: [f32; 28] = [0.0; 28]
+        bgame.take_f32s(bytes, 0, mut f)
+        assert f[0..4] == [1.0, 0.0, 0.0, 1.0]
+        // Cards mix with a few bits less than a float has.
+        assert std.f32.abs(f[4] - 0.5) < 0.0001 && std.f32.abs(f[5] - 0.5) < 0.0001 && f[6] == 0.0 && f[7] == 1.0
+        assert std.f32.abs(f[8] - 0.2) < 0.000001 && f[9] == 0.0 && f[11] == 1.0
+        assert f[12] == 0.0 && std.f32.abs(f[13] - 0.4) < 0.000001 && f[15] == 1.0
+        // 0.25 is at most 0.5, and 0.75 isn't.
+        assert f[16..20] == [1.0, 0.0, 0.5, 3.0]
+        assert f[20..24] == [0.0, 0.0, 0.0, 0.0]
+        assert f[24..28] == [1.0, 0.0, 0.0, 1.0]
+        bgame.Gpu.destroy_bind_group(move g)
+    }
+    bgame.Gpu.destroy_buffer(move out)
+    bgame.Gpu.destroy_sampler(move mixing)
+    bgame.Gpu.destroy_sampler(move comparing)
+    bgame.Gpu.destroy_texture(move array)
+    bgame.Gpu.destroy_texture(move alone)
+    bgame.Gpu.destroy_texture(move depth)
+    bgame.Gpu.destroy_compute_pipeline(move pipeline)
+    bgame.Gpu.destroy_bind_group_layout(move l)
+    bgame.Gpu.destroy_shader(move shader)
+}
+
+priv fn work_all() needs { bgame.Gpu } {
+    chains()
+    stores()
+    reads()
+}
+
+@target(os: "windows")
+test "work: compute shaders read and write what they are given, on WARP" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, WARP), bgame.Gpu.Hosted } { work_all() } }
+}
+@tag("gpu") @target(os: "windows")
+test "work: compute shaders read and write what they are given, on the card" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, CARD), bgame.Gpu.Hosted } { work_all() } }
+}

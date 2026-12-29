@@ -1,19 +1,291 @@
+/// Windows of their own, behind all others: they take neither the cursor nor the focus from whoever sits here, and
+/// get only messages that these tests send them. `desktop_tests.blood` has the one that needs the focus.
 namespace bgame_windows.window
 
+/// What only a test does with a window.
+priv service Hand {
+    fn send(m: Message)
+    fn style() -> u32
+    fn outside() -> Rect
+    fn screen() -> Rect
+    fn resize(width: i32, height: i32)
+    /// Without giving the focus to another window, as a click on the button would.
+    fn minimize()
+    fn title_length() -> u32
+}
+
+/// `Driver`, but for how the window comes up.
+priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, Hand needs { Win } {
+    let before: Option<DpiContext> = dpi_own()
+    defer dpi_back(before)
+    let st: std.sync.Mutex<Desk> = desk_new()
+    defer desk_end(move st)
+
+    fn message() -> str { desk_words(st.with { mut d => d.fault }) }
+    fn open(id: bgame.WindowId, desc: bgame.WindowDesc) fails { bgame.WindowError } { st.with { mut d => desk_open(mut d, id, desc, .Behind)? } }
+    fn close(id: bgame.WindowId) { st.with { mut d => desk_close(mut d, id) } }
+    fn poll(id: bgame.WindowId) -> Option<bgame.WindowEvent> { st.with { mut d => desk_poll(mut d, id) } }
+    fn set_title(id: bgame.WindowId, title: str) { st.with { mut d => desk_title(mut d, id, title) } }
+    fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_fullscreen(mut d, id, on)? } }
+    fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_capture(mut d, id, on)? } }
+    fn next() -> Option<bgame.InputEvent> { st.with { mut d => d.r.inputs.pop_front() } }
+    fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { st.with { mut d => desk_native(d, window) } }
+
+    fn send(m: Message) { st.with { mut d => if d.live is .Some(v) { let _ = Win.send(v.w, m.id, m.w, m.l) } } }
+    fn style() -> u32 { st.with { mut d => if d.live is .Some(v) { Win.style(v.w) } else { 0 } } }
+    fn outside() -> Rect {
+        st.with { mut d =>
+            let p = Placement {}
+            if d.live is .Some(v) { assert Win.placement(v.w, mut p) == 0 }
+            p.normal
+        }
+    }
+    fn screen() -> Rect {
+        st.with { mut d =>
+            let s = Screen {}
+            if d.live is .Some(v) { assert Win.screen(v.w, mut s) == 0 }
+            s.all
+        }
+    }
+    fn resize(width: i32, height: i32) {
+        st.with { mut d => if d.live is .Some(v) { assert Win.place(v.w, Rect { right: width, bottom: height }, NO_MOVE | NO_ORDER | NO_FOCUS) == 0 } }
+    }
+    fn minimize() {
+        st.with { mut d =>
+            let p = Placement {}
+            if d.live is .Some(v) {
+                assert Win.placement(v.w, mut p) == 0
+                // SW_SHOWMINNOACTIVE
+                p.show = 7
+                assert Win.set_placement(v.w, p) == 0
+            }
+        }
+    }
+    // WM_GETTEXTLENGTH
+    fn title_length() -> u32 { st.with { mut d => if d.live is .Some(v) { Win.send(v.w, 0x0E, 0, 0) } else { 0 } } }
+}
+
+priv fn polled(w: bgame.OpenWindow) -> Vec<bgame.WindowEvent> needs { bgame.Window } {
+    let out: Vec<bgame.WindowEvent> = []
+    while bgame.Window.poll(w) is .Some(e) { out.push(e) }
+    out
+}
+/// How often its size changed. When the window in front closes, Windows may give any other one the focus, so that isn't
+/// counted.
+priv fn sizes(w: bgame.OpenWindow) -> u32 needs { bgame.Window } {
+    let n: u32 = 0
+    for e in polled(w) { if e is .Resized { .. } { n += 1 } }
+    n
+}
+/// Without pads, for one may be plugged in here.
+priv fn typed_in() -> Vec<bgame.InputEvent> needs { bgame.InputEvents } {
+    let out: Vec<bgame.InputEvent> = []
+    while bgame.InputEvents.next() is .Some(e) { if !(e is .PadConnected(_) | .PadMoved { .. } | .PadDown { .. } | .PadUp { .. } | .PadGone(_)) { out.push(e) } }
+    out
+}
+priv fn small() -> bgame.WindowDesc { bgame.WindowDesc { title: "bgame: a test", width: 320, height: 200 } }
+
 @target(os: "windows")
-test "a window opens, says how large it is, gives its handle, and closes" {
+test "a window: its first events, its size at the scale of its screen, its handle" {
     provide { Win } {
-        provide { Driver, bgame.Window.Hosted } {
-            let w = bgame.Window.open(bgame.WindowDesc { title: "bgame: a test", width: 320, height: 200 })?
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
             defer bgame.Window.close(move w)
-            let first = bgame.Window.poll(w)
-            assert first is .Some(.Scaled(_))
-            assert bgame.Window.poll(w) is .Some(.Resized { .. })
-            while bgame.Window.poll(w) is .Some(_) {}
+            let first = polled(w)
+            assert first[0] is .Scaled(_) && first[1] is .Resized { .. }
             let s = bgame.Window.state(w)
-            assert s.width == pixels(320, (s.scale * 96.0).to_u32()).to_u32()
+            let dpi = (s.scale * 96.0).to_u32()
+            assert s.width == pixels(320, dpi).to_u32() && s.height == pixels(200, dpi).to_u32()
             assert bgame.Win32Platform.native_window(w.id()) is .Some(_)
-            assert bgame.VkPlatform.instance_extensions().len() == 2
+            // Nothing holds the cursor for a window that nobody looks at.
+            if !s.focused { assert (try bgame.Window.capture_cursor(w, true)) == .Err(.Refused) }
+        }
+    }
+}
+
+@target(os: "windows")
+test "resized, minimized, put back, asked to close" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let _ = polled(w)
+            let before = bgame.Window.state(w)
+            Hand.resize(700, 500)
+            assert sizes(w) == 1
+            assert bgame.Window.state(w).width > before.width
+            Hand.minimize()
+            assert polled(w).contains(.Resized { width: 0, height: 0 })
+            Hand.send(Message { id: 0x10 })
+            assert polled(w) == [.CloseAsked]
+            // It's still there.
+            assert Hand.style() & VISIBLE != 0
+        }
+    }
+}
+
+@target(os: "windows")
+test "over the whole screen and back to where it was" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            for at_once in [false, true] {
+                let w = bgame.Window.open(bgame.WindowDesc { fullscreen: at_once, ..small() })?
+                defer bgame.Window.close(move w)
+                let _ = polled(w)
+                let (before, style) = (Hand.outside(), Hand.style())
+                let screen = Hand.screen()
+                if !at_once {
+                    bgame.Window.set_fullscreen(w, true)?
+                    let _ = polled(w)
+                }
+                let s = bgame.Window.state(w)
+                assert s.fullscreen
+                assert s.width == wide(screen).to_u32() && s.height == high(screen).to_u32()
+                assert Hand.style() & POPUP != 0
+                bgame.Window.set_fullscreen(w, false)?
+                assert sizes(w) == 1
+                assert Hand.style() & OVERLAPPED == OVERLAPPED
+                if !at_once {
+                    assert Hand.outside() == before
+                    assert Hand.style() == style
+                }
+                assert bgame.Window.state(w).width == pixels(320, (s.scale * 96.0).to_u32()).to_u32()
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+test "a frame that can't be dragged, and a title in any script" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(bgame.WindowDesc { resizable: false, ..small() })?
+            defer bgame.Window.close(move w)
+            assert Hand.style() & STRETCHES == 0
+            assert Hand.title_length() == 13
+            bgame.Window.set_title(w, "日本 😀")
+            assert Hand.title_length() == 5
+        }
+    }
+}
+
+@target(os: "windows")
+test "input comes through the window's own procedure, in order" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let _ = polled(w)
+            // As if it had the focus. The real one stays where it is.
+            Hand.send(plain(0x7))
+            for m in [down(W), Message { id: 0x102, w: 0x77 }, plain(0x201), Message { id: 0x204, w: 1 }, Message { id: 0x202, w: 2 }, up(W), Message { id: 0x20A, w: 120 << 16 }] { Hand.send(m) }
+            assert polled(w) == [.FocusGained]
+            assert typed_in() == [.KeyDown { key: .W }, .Typed { character: 0x77 }, .ButtonDown { button: .Left }, .ButtonDown { button: .Right }, .ButtonUp { button: .Left }, .KeyUp { key: .W }, .Wheel { x: 0.0, y: 1.0 }]
+            // The right button is still down, and Alt opens no menu.
+            Hand.send(Message { id: 0x112, w: 0xF100 })
+            Hand.send(plain(0x8))
+            assert polled(w) == [.FocusLost]
+            let rest = typed_in()
+            assert rest[rest.len() - 1] == .AllReleased
+        }
+    }
+}
+
+@target(os: "windows")
+test "a key without a place is found by its name" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let _ = polled(w)
+            Hand.send(plain(0x7))
+            // VK_UP, VK_ESCAPE
+            Hand.send(Message { id: 0x100, w: 0x26 })
+            Hand.send(Message { id: 0x100, w: 0x1B })
+            // VK_NUMPAD8
+            Hand.send(Message { id: 0x100, w: 0x68 })
+            let _ = polled(w)
+    assert typed_in() == [.KeyDown { key: .Up }, .KeyDown { key: .Escape }, .KeyDown { key: .Pad8 }]
+        }
+    }
+}
+
+@target(os: "windows")
+test "more messages than there is room for: nothing stays held, and the size is right" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let _ = polled(w)
+            Hand.send(plain(0x7))
+            Hand.send(down(W))
+            for i in 0..9000 { Hand.send(Message { id: 0x200, l: (i % 100).to_i64() }) }
+            Hand.send(up(W))
+            Hand.resize(700, 500)
+            let before = bgame.Window.state(w)
+            let _ = polled(w)
+            let said = typed_in()
+            assert said.contains(.KeyDown { key: .W }) && said.contains(.AllReleased)
+            assert bgame.Window.state(w).width > before.width
+        }
+    }
+}
+
+/// One frame of a game: all events, all input.
+@budget(max_heap_allocs: 0)
+priv fn frame(w: bgame.OpenWindow) -> u32 needs { bgame.Window, bgame.InputEvents } {
+    let n: u32 = 0
+    while bgame.Window.poll(w) is .Some(_) { n += 1 }
+    while bgame.InputEvents.next() is .Some(_) { n += 1 }
+    n
+}
+
+@target(os: "windows")
+test "a frame allocates nothing, however much happens in it" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            Hand.send(plain(0x7))
+            let _ = frame(w)
+            for _ in 0..20 {
+                for _ in 0..50 {
+                    for m in [down(W), Message { id: 0x102, w: 0x77 }, up(W), plain(0x201), plain(0x202)] { Hand.send(m) }
+                }
+                Hand.send(Message { id: 0x5, l: place(300, 200) })
+                Hand.send(Message { id: 0x5, l: place(301, 200) })
+                assert frame(w) >= 250
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+test "one window at a time, and the next after it" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            for _ in 0..3 {
+                let w = bgame.Window.open(small())?
+                let _ = polled(w)
+                Hand.send(plain(0x7))
+                Hand.send(down(W))
+                let _ = polled(w)
+                // What is held when it closes is let go.
+                bgame.Window.close(move w)
+                assert typed_in() == [.KeyDown { key: .W }, .AllReleased]
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+@tag("gpu")
+test "Vulkan's loader, where there is one" {
+    provide { Win } {
+        provide { Driver } {
+            let first = bgame.VkPlatform.loader()?
+            assert bgame.VkPlatform.loader()? == first
+            assert bgame.VkPlatform.instance_extensions().contains("VK_KHR_win32_surface")
         }
     }
 }

@@ -1,0 +1,310 @@
+namespace bgame_windows.window
+
+// --- How Windows writes its messages ---
+
+priv const W: u64 = 0x11
+priv fn down(scan: u64) -> Message { Message { id: 0x100, l: (scan << 16).to_i64() } }
+priv fn down_again(scan: u64) -> Message { Message { id: 0x100, l: ((scan << 16) | 0x4000_0000).to_i64() } }
+priv fn down_at(scan: u64, time: u32) -> Message { Message { id: 0x100, time, l: (scan << 16).to_i64() } }
+priv fn up(scan: u64) -> Message { Message { id: 0x101, l: ((scan << 16) | 0xC000_0000).to_i64() } }
+priv fn plain(id: u32) -> Message { Message { id } }
+priv fn place(x: i64, y: i64) -> i64 { ((y & 0xFFFF) << 16) | (x & 0xFFFF) }
+priv fn sized(x: i64, y: i64) -> Message { Message { id: 0x5, l: place(x, y) } }
+priv fn far(x: i64, y: i64) -> i64 { ((y & 0xFFFF_FFFF) << 32) | (x & 0xFFFF_FFFF) }
+
+/// With the focus, and everything taken that says so.
+priv fn ready() -> Reader {
+    let r = reader_new()
+    read(mut r, Message { id: 0x5, l: place(800, 600) })
+    read(mut r, plain(0x7))
+    r.events.clear()
+    r.inputs.clear()
+    r
+}
+
+priv fn inputs(mut r: Reader) -> Vec<bgame.InputEvent> {
+    let out: Vec<bgame.InputEvent> = []
+    while r.inputs.pop_front() is .Some(e) { out.push(e) }
+    out
+}
+priv fn events(mut r: Reader) -> Vec<bgame.WindowEvent> {
+    let out: Vec<bgame.WindowEvent> = []
+    while r.events.pop_front() is .Some(e) { out.push(e) }
+    out
+}
+priv fn after(mut r: Reader, messages: [Message]) -> Vec<bgame.InputEvent> {
+    for m in messages { read(mut r, m) }
+    inputs(mut r)
+}
+
+test "a key goes down, repeats and goes up once each" {
+    let r = ready()
+    assert after(mut r, [down(W), down_again(W), up(W), up(W)]) == [.KeyDown { key: .W }, .KeyDown { key: .W, repeat: true }, .KeyUp { key: .W }]
+}
+
+test "a key held since before the focus says nothing until it's pressed anew" {
+    let r = ready()
+    assert after(mut r, [down_again(W), up(W), down(W)]) == [.KeyDown { key: .W }]
+}
+
+test "keys that Windows tells in a way of its own" {
+    let r = ready()
+    // Print Screen has no down, Alt gives it another number. Pause and Num Lock share one.
+    assert after(mut r, [up(0x137)]) == [.KeyDown { key: .PrintScreen }, .KeyUp { key: .PrintScreen }]
+    assert after(mut r, [Message { id: 0x105, l: 0x54 << 16 }]) == [.KeyDown { key: .PrintScreen }, .KeyUp { key: .PrintScreen }]
+    assert after(mut r, [down(0x45), up(0x45), down(0x145), up(0x145)]) == [.KeyDown { key: .Pause }, .KeyUp { key: .Pause }, .KeyDown { key: .NumLock }, .KeyUp { key: .NumLock }]
+    assert after(mut r, [down(0x146), up(0x146)]) == [.KeyDown { key: .Pause }, .KeyUp { key: .Pause }]
+    // With Alt a key comes as WM_SYSKEYDOWN.
+    assert after(mut r, [Message { id: 0x104, l: 0x3E << 16 }]) == [.KeyDown { key: .F4 }]
+}
+
+test "AltGr is one key, also when half of it was told already" {
+    let r = ready()
+    assert after(mut r, [down_at(0x1D, 7), down_at(0x138, 7), up(0x1D), up(0x138)]) == [.KeyDown { key: .AltRight }, .KeyUp { key: .AltRight }]
+    assert after(mut r, [down_at(0x1D, 9)]) == [.KeyDown { key: .ControlLeft }]
+    assert after(mut r, [down_at(0x138, 9), up(0x1D), up(0x138)]) == [.KeyUp { key: .ControlLeft }, .KeyDown { key: .AltRight }, .KeyUp { key: .AltRight }]
+    // Two fingers, one after the other.
+    assert after(mut r, [down_at(0x1D, 10), down_at(0x138, 60)]) == [.KeyDown { key: .ControlLeft }, .KeyDown { key: .AltRight }]
+}
+
+test "what is typed: any script, no control characters, no halves" {
+    let r = ready()
+    let units: [u64; 9] = [0x41, 0x0D, 0x7F, 0x85, 0xE9, 0xD83D, 0xDE00, 0xDE00, 0x3042]
+    let got = after(mut r, [Message { id: 0x102, w: u } for u in units])
+    assert got == [.Typed { character: 0x41 }, .Typed { character: 0xE9 }, .Typed { character: 0x1F600 }, .Typed { character: 0x3042 }]
+}
+
+test "text to UTF-16 and back" {
+    for text in ["", "Works", "Größe", "日本語", "😀 a 🏳"] {
+        let wide = wide_text(text)
+        assert wide[wide.len() - 1] == 0
+        assert plain_text(wide[0..wide.len() - 1]) == text
+    }
+    assert wide_text("a\u{0}b") == [0x61, 0x62, 0]
+}
+
+test "the click that brings the focus isn't one, the next is" {
+    let r = reader_new()
+    // WM_MOUSEACTIVATE over the inside, for WM_LBUTTONDOWN
+    let click = Message { id: 0x21, l: place(1, 0x201) }
+    assert after(mut r, [click, plain(0x7), plain(0x201), plain(0x202)]) == []
+    assert after(mut r, [plain(0x201), plain(0x202)]) == [.ButtonDown { button: .Left }, .ButtonUp { button: .Left }]
+    // On its title: the next click inside counts.
+    let r = reader_new()
+    assert after(mut r, [Message { id: 0x21, l: place(2, 0x201) }, plain(0x7), plain(0x201)]) == [.ButtonDown { button: .Left }]
+}
+
+test "all five buttons, and what is held when another program takes the mouse" {
+    let r = ready()
+    let downs = [plain(0x201), plain(0x204), plain(0x207), Message { id: 0x20B, w: 0x1_0000 }, Message { id: 0x20B, w: 0x2_0000 }]
+    let all: [bgame.MouseButton; 5] = [.Left, .Right, .Middle, .Back, .Forward]
+    assert after(mut r, downs) == [bgame.InputEvent.ButtonDown { button: b } for b in all]
+    assert after(mut r, [plain(0x215)]) == [bgame.InputEvent.ButtonUp { button: b } for b in all]
+}
+
+test "the wheel, both ways and in parts" {
+    let r = ready()
+    assert after(mut r, [Message { id: 0x20A, w: 120 << 16 }, Message { id: 0x20A, w: 0xFFE2_0000 }, Message { id: 0x20E, w: 60 << 16 }]) == [.Wheel { x: 0.0, y: 1.0 }, .Wheel { x: 0.0, y: -0.25 }, .Wheel { x: 0.5, y: 0.0 }]
+}
+
+test "the mouse itself only while captured, the cursor only while not" {
+    let r = ready()
+    let went = Message { id: 0xFF, l: far(3, -2) }
+    assert after(mut r, [went, Message { id: 0x200, l: place(-5, 7) }, Message { id: 0x200, l: place(9, 8) }]) == [.Pointer { x: 9.0, y: 8.0 }]
+    r.captured = true
+    assert after(mut r, [went, went, down(W), went]) == [.Motion { x: 6.0, y: -4.0 }, .KeyDown { key: .W }, .Motion { x: 3.0, y: -2.0 }]
+    // In the middle is where it's held.
+    assert after(mut r, [Message { id: 0x200, l: place(400, 300) }]) == []
+    assert !r.chores.hold
+    assert after(mut r, [Message { id: 0x200, l: place(401, 300) }]) == []
+    assert r.chores.hold
+}
+
+test "a mouse that only knows places" {
+    let r = ready()
+    r.captured = true
+    r.main = Point { x: 1000, y: 500 }
+    r.all = Point { x: 2000, y: 500 }
+    assert after(mut r, [Message { id: 0xFF, w: 1, l: far(0, 0) }]) == []
+    assert after(mut r, [Message { id: 0xFF, w: 1, l: far(65535, 65535) }]) == [.Motion { x: 1000.0, y: 500.0 }]
+    assert after(mut r, [Message { id: 0xFF, w: 3, l: far(0, 65535) }]) == [.Motion { x: -2000.0, y: 0.0 }]
+}
+
+test "the focus goes: everything is released, and nothing more comes" {
+    let r = ready()
+    r.captured = true
+    let _ = after(mut r, [down(W), plain(0x201)])
+    assert after(mut r, [plain(0x8), up(W), plain(0x202), down(W), Message { id: 0x102, w: 0x41 }, Message { id: 0x20A, w: 120 << 16 }, Message { id: 0x200 }]) == [.AllReleased]
+    assert events(mut r) == [.FocusLost]
+    assert !r.captured
+    assert r.chores.let_go
+}
+
+test "sizes: once each, the last of several, and none for a window without an inside" {
+    let r = ready()
+    for m in [sized(800, 600), sized(810, 600), sized(820, 600)] { read(mut r, m) }
+    assert events(mut r) == [.Resized { width: 820, height: 600 }]
+    read(mut r, Message { id: 0x5, w: 1 })
+    read(mut r, sized(820, 0))
+    assert events(mut r) == [.Resized { width: 0, height: 0 }]
+    read(mut r, Message { id: 0x2E0, w: 0x90_0090 })
+    read(mut r, sized(1230, 900))
+    assert events(mut r) == [.Scaled { scale: 1.5 }, .Resized { width: 1230, height: 900 }]
+}
+
+test "a pad: connected, pressed, moved, gone" {
+    let r = ready()
+    // What is down when it comes isn't pressed.
+    pad_seen(mut r, 2, PadState { buttons: 0x1000 })
+    assert inputs(mut r) == [.PadConnected { pad: 2 }]
+    pad_seen(mut r, 2, PadState {})
+    pad_seen(mut r, 2, PadState { buttons: 0x1001, left_y: 32767, right_x: -32768, trigger_right: 255 })
+    assert inputs(mut r) == [.PadDown { pad: 2, button: .South }, .PadDown { pad: 2, button: .Up }, .PadMoved { pad: 2, axis: .LeftY, value: 1.0 }, .PadMoved { pad: 2, axis: .RightX, value: -1.0 }, .PadMoved { pad: 2, axis: .TriggerRight, value: 1.0 }]
+    pad_seen(mut r, 2, PadState { buttons: 0x1, left_y: 32767, right_x: -32768, trigger_right: 255 })
+    assert inputs(mut r) == [.PadUp { pad: 2, button: .South }]
+    // Without the focus it's silent, and comes back as it is then.
+    read(mut r, plain(0x8))
+    pad_seen(mut r, 2, PadState { buttons: 0x2, left_y: 32767 })
+    read(mut r, plain(0x7))
+    pad_seen(mut r, 2, PadState { buttons: 0x2, left_y: 32767 })
+    assert inputs(mut r) == [.AllReleased, .PadMoved { pad: 2, axis: .LeftY, value: 1.0 }]
+    pad_gone(mut r, 2)
+    pad_gone(mut r, 2)
+    assert inputs(mut r) == [.PadGone { pad: 2 }]
+}
+
+test "a program that takes no input keeps the last of it, and nothing stays held" {
+    let r = ready()
+    for i in 0..5000 {
+        read(mut r, down(W))
+        read(mut r, up(W))
+    }
+    assert r.inputs.len() <= INPUT_ROOM
+    assert inputs(mut r)[0] == .AllReleased
+}
+
+/// Full up to the last place.
+priv fn full() -> Reader {
+    let r = ready()
+    while r.inputs.len() < INPUT_ROOM { say(mut r, .Wheel { x: 0.0, y: 1.0 }) }
+    r
+}
+
+test "a full queue: no half of anything, and pads are still told" {
+    let r = full()
+    read(mut r, up(0x137))
+    assert inputs(mut r) == [.AllReleased]
+
+    let r = full()
+    pad_seen(mut r, 1, PadState {})
+    pad_seen(mut r, 1, PadState { buttons: 0x3000 })
+    pad_seen(mut r, 1, PadState {})
+    pad_gone(mut r, 1)
+    assert inputs(mut r) == [.PadConnected { pad: 1 }, .AllReleased, .PadGone { pad: 1 }]
+}
+
+test "the cursor isn't held while an event still says that the focus went" {
+    let r = ready()
+    assert focus_stays(r)
+    for id in [0x8u32, 0x7] { read(mut r, plain(id)) }
+    assert r.focused && !focus_stays(r)
+    let _ = events(mut r)
+    assert focus_stays(r)
+}
+
+test "asked to close many times is asked once, and a screen at its own scale is said once" {
+    let r = reader_new()
+    scaled(mut r, 144)
+    scaled(mut r, 144)
+    for _ in 0..500 { read(mut r, plain(0x10)) }
+    assert events(mut r) == [.Scaled { scale: 1.5 }, .CloseAsked]
+}
+
+test "every key has its place, and none has two" {
+    let seen: Vec<bgame.Key> = []
+    for scan in 0..SCANS {
+        if key_at(scan) is .Some(k) {
+            assert !seen.contains(k)
+            seen.push(k)
+        }
+    }
+    // As many as `bgame.Key` has.
+    assert seen.len() == 105
+}
+
+/// What `bgame.InputEvents` promises, seen from outside.
+priv struct Promise {
+    priv keys: Vec<bgame.Key> = []
+    priv buttons: Vec<bgame.MouseButton> = []
+    priv pads: Vec<(u32, bgame.PadButton)> = []
+    priv here: Vec<u32> = []
+}
+
+priv fn keeps(mut p: Promise, e: bgame.InputEvent, focused: bool, captured: bool) {
+    match e {
+        .KeyDown { key, repeat } => {
+            assert focused && p.keys.contains(key) == repeat
+            if !repeat { p.keys.push(key) }
+        }
+        .KeyUp(key) => {
+            assert focused && p.keys.contains(key)
+            p.keys.retain { k => k != key }
+        }
+        .ButtonDown(b) => {
+            assert focused && !p.buttons.contains(b)
+            p.buttons.push(b)
+        }
+        .ButtonUp(b) => {
+            assert p.buttons.contains(b)
+            p.buttons.retain { k => k != b }
+        }
+        .Typed(c) => assert focused && c >= 32 && std.text.Char.check(c) is .Some(_)
+        .Motion { .. } => assert focused && captured
+        .Pointer { .. } => assert focused && !captured
+        .Wheel { .. } => assert focused
+        .PadConnected(pad) => {
+            assert !p.here.contains(pad)
+            p.here.push(pad)
+        }
+        .PadGone(pad) => {
+            assert p.here.contains(pad)
+            p.here.retain { k => k != pad }
+            p.pads.retain { k => k.0 != pad }
+        }
+        .PadDown { pad, button } => {
+            assert focused && p.here.contains(pad) && !p.pads.contains((pad, button))
+            p.pads.push((pad, button))
+        }
+        .PadUp { pad, button } => {
+            assert focused && p.pads.contains((pad, button))
+            p.pads.retain { k => k != (pad, button) }
+        }
+        .PadMoved { pad, value, .. } => assert focused && p.here.contains(pad) && value >= -1.0 && value <= 1.0
+        .AllReleased => {
+            assert !focused
+            p.keys.clear()
+            p.buttons.clear()
+            p.pads.clear()
+        }
+    }
+}
+
+test "any messages in any order keep what the contract promises" (seed: u64, mut t: std.Tape) {
+    let ids: [u32; 24] = [0x3, 0x5, 0x7, 0x7, 0x7, 0x8, 0x10, 0x21, 0x7E, 0xFF, 0x100, 0x100, 0x101, 0x104, 0x105, 0x102, 0x200, 0x201, 0x202, 0x20B, 0x20C, 0x20A, 0x215, 0x2E0]
+    let r = reader_new()
+    let p = Promise {}
+    for _ in 0..t.pick(120) {
+        match t.pick(8) {
+            0 => pad_gone(mut r, t.pick(4).to_u32())
+            1 => pad_seen(mut r, t.pick(4).to_u32(), PadState { buttons: t.pick(65536).to_u16(), left_x: (t.pick(65536).to_i64() - 32768).to_i16(), trigger_left: t.pick(256).to_u8() })
+            2 => if r.focused { r.captured = !r.captured }
+            3 => focus(mut r, false)
+            _ => {
+                // Few keys, so that they meet again.
+                let l = (t.pick(65536) | (t.pick(4) << 16) | (t.pick(65536) << 32) | if t.bool() { 0x1D_0000 } else { 0x11C_0000 } | if t.bool() { 0x4000_0000 } else { 0 })
+                read(mut r, Message { id: ids[t.pick(24)], time: t.pick(3).to_u32(), w: t.pick(65536) | (t.pick(65536) << 16), l: l.to_i64() })
+            }
+        }
+        for e in inputs(mut r) { keeps(mut p, e, r.focused, r.captured) }
+    }
+}

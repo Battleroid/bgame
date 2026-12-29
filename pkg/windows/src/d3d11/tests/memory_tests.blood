@@ -1,0 +1,235 @@
+/// Buffers and textures: what is written, copied and cleared, and what is read back.
+namespace bgame_windows.d3d11
+
+priv const COPIES: u32 = bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
+
+priv fn buffers() needs { bgame.Gpu } {
+    // Longer than the zeros at hand, so it is cleared in pieces.
+    let b = buffer(600_000, COPIES | bgame.BUF_STORAGE | bgame.BUF_VERTEX | bgame.BUF_INDEX | bgame.BUF_INDIRECT)
+    assert bytes_of(b).all { x => x == 0 }
+    put(b, 4, [1, 2, 3])
+    put(b, 599_996, [9])
+    let e = bgame.Gpu.begin_encoder()
+    e.clear_buffer(part(b, 8, 4))
+    finish(move e)
+    let got = words_of(b)
+    assert got[0] == 0 && got[1] == 1 && got[2] == 0 && got[3] == 3 && got[4] == 0 && got[149_999] == 9
+    bgame.Gpu.destroy_buffer(move b)
+
+    let plain = buffer(16, COPIES)
+    put(plain, 0, [5, 6, 7, 8])
+    assert words_of(plain) == [5, 6, 7, 8]
+    bgame.Gpu.destroy_buffer(move plain)
+}
+
+/// D3D11 ignores a part of a constant buffer without a word, so each way to write one is looked at.
+priv fn uniforms() needs { bgame.Gpu } {
+    let u = buffer(40, COPIES | bgame.BUF_UNIFORM)
+    assert words_of(u) == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    put(u, 0, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+    assert words_of(u) == [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    put(u, 16, [50, 60, 70, 80])
+    put(u, 32, [90, 100])
+    assert words_of(u) == [1, 2, 3, 4, 50, 60, 70, 80, 90, 100]
+    let from = buffer_of([11, 12, 13, 14, 15, 16], bgame.BUF_COPY_SRC)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(part(from, 4, 16), part(u, 0, 16))
+    // Ends where both buffers do.
+    e.copy_buffer(part(from, 16, 8), part(u, 32, 8))
+    finish(move e)
+    assert words_of(u) == [12, 13, 14, 15, 50, 60, 70, 80, 15, 16]
+    let e = bgame.Gpu.begin_encoder()
+    e.clear_buffer(part(u, 16, 24))
+    finish(move e)
+    assert words_of(u) == [12, 13, 14, 15, 0, 0, 0, 0, 0, 0]
+    bgame.Gpu.destroy_buffer(move from)
+    bgame.Gpu.destroy_buffer(move u)
+
+    // More than a shader sees at once.
+    let large = buffer(200_000, COPIES | bgame.BUF_UNIFORM)
+    put(large, 160_000, [1, 2, 3, 4])
+    let got = words_of(large)
+    assert got[39_999] == 0 && got[40_000] == 1 && got[40_003] == 4 && got[40_004] == 0
+    bgame.Gpu.destroy_buffer(move large)
+}
+
+/// An upload counts for what is submitted after it, not for what was before.
+priv fn uploads_in_order() needs { bgame.Gpu } {
+    let b = buffer_of([1], bgame.BUF_COPY_SRC)
+    let back = buffer(8, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(b.whole(), part(back, 0, 4))
+    let _ = must(try bgame.Gpu.submit(move e))
+    put(b, 0, [2])
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(b.whole(), part(back, 4, 4))
+    finish(move e)
+    assert words(read(back)) == [1, 2]
+    bgame.Gpu.destroy_buffer(move back)
+    bgame.Gpu.destroy_buffer(move b)
+}
+
+/// Copies of textures and of buffers to one buffer that is read back, in any order and over each other, against the
+/// same done in memory. The bytes between the rows of a picture stay what they were.
+priv fn landings_agree(start: u32) needs { bgame.Gpu } {
+    let seed = start
+    let (width, height) = (24u32, 12u32)
+    let pixels: Vec<u8> = []
+    for _ in 0..width * height * 4 { pixels.push((next(mut seed, 255) + 1).to_u8()) }
+    let t = texture(bgame.TextureDesc { width, height, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_COPY_DST | bgame.TEX_COPY_SRC) })
+    must(try bgame.Gpu.write_texture(t, bgame.TextureOrigin {}, must(try bgame.TextureFormat.Rgba8Unorm.tight_rows(width, height)), pixels))
+    let source: Vec<u32> = []
+    for _ in 0..1024u32 { source.push(next(mut seed, 1_000_000) + 1) }
+    let from = buffer_of(source, bgame.BUF_COPY_SRC)
+    let bytes = bytes_of(from)
+    let size: u64 = 8192
+    let back = buffer(size, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    let model = Vec.zeroed_u8(size)
+
+    for round in 0..12 {
+        let e = bgame.Gpu.begin_encoder()
+        for step in 0..=next(mut seed, 5) {
+            if next(mut seed, 3) > 0 {
+                let (x, y) = (next(mut seed, width), next(mut seed, height))
+                let (w, h) = (next(mut seed, width - x) + 1, next(mut seed, height - y) + 1)
+                let rows = must(try bgame.TextureFormat.Rgba8Unorm.copy_rows(w, h))
+                let at = next(mut seed, ((size - rows.total_bytes()) / 512 + 1).to_u32()).to_u64() * 512
+                e.copy_texture_to_buffer(t.id(), bgame.TextureOrigin { x, y }, part(back, at, size - at), rows)
+                for r in 0..h {
+                    let line = ((y + r) * width + x).to_u64() * 4
+                    model.copy_from_slice(at + r.to_u64() * 256, pixels, line, w.to_u64() * 4)
+                }
+            } else {
+                let n = (next(mut seed, 300) + 1).to_u64() * 4
+                let f = next(mut seed, ((4096 - n) / 4 + 1).to_u32()).to_u64() * 4
+                let at = next(mut seed, ((size - n) / 4 + 1).to_u32()).to_u64() * 4
+                e.copy_buffer(part(from, f, n), part(back, at, n))
+                model.copy_from_slice(at, bytes, f, n)
+            }
+        }
+        finish(move e)
+        assert read(back) == model
+        // A part may begin in the middle of a row.
+        let n = (next(mut seed, 500) + 1).to_u64() * 4
+        let at = next(mut seed, ((size - n) / 4 + 1).to_u32()).to_u64() * 4
+        let some = Vec.zeroed_u8(n)
+        must(try bgame.Gpu.read_buffer(back, at, mut some))
+        assert some.view_of() == model.view_of()[at..at + n]
+    }
+    bgame.Gpu.destroy_buffer(move back)
+    bgame.Gpu.destroy_buffer(move from)
+    bgame.Gpu.destroy_texture(move t)
+}
+
+priv const COLORS: [bgame.TextureFormat; 13] = [.R8Unorm, .Rg8Unorm, .Rgba8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .Bgra8UnormSrgb, .R16Float, .Rg16Float, .Rgba16Float, .R32Float, .Rgba32Float, .R32Uint, .Rgba32Uint]
+
+/// Every format: new ones hold zeros, an upload with a gap between its rows goes to its place in a mip of a layer, and
+/// a copy brings it to another texture.
+priv fn textures() needs { bgame.Gpu } {
+    for format in COLORS {
+        let size = format.bytes_per_pixel().to_u64()
+        let desc = bgame.TextureDesc { width: 11, height: 7, layers: 3, mips: 3, format, usage: bgame.TextureUsage.from_bits(bgame.TEX_COPY_SRC | bgame.TEX_COPY_DST | bgame.TEX_SAMPLED) }
+        let t = texture(desc)
+        let other = texture(desc)
+        assert pixels_of(t, 0, 0).all { x => x == 0 }
+        assert pixels_of(t, 2, 2).all { x => x == 0 }
+        // 3 by 2 pixels in the 5 by 3 of mip 1.
+        let rows = must(try format.copy_rows(3, 2))
+        let bytes = [(i % 100 + 1).to_u8() for i in 0..(256 + 3 * size)]
+        must(try bgame.Gpu.write_texture(t, bgame.TextureOrigin { mip: 1, layer: 2, x: 1, y: 1 }, rows, bytes))
+        let e = bgame.Gpu.begin_encoder()
+        e.copy_texture(t.id(), bgame.TextureOrigin { mip: 1, layer: 2, x: 1, y: 1 }, other.id(), bgame.TextureOrigin { mip: 0, layer: 1, x: 8, y: 5 }, 3, 2)
+        finish(move e)
+        let (a, b) = (pixels_of(t, 1, 2), pixels_of(other, 0, 1))
+        for y in 0..3u64 { for i in 0..5 * size {
+            let inside = y >= 1 && i >= size && i < 4 * size
+            assert a[y * 5 * size + i] == (if inside { bytes[(y - 1) * 256 + i - size] } else { 0 })
+        } }
+        for y in 0..7u64 { for i in 0..11 * size {
+            let inside = y >= 5 && i >= 8 * size
+            assert b[y * 11 * size + i] == (if inside { bytes[(y - 5) * 256 + i - 8 * size] } else { 0 })
+        } }
+        assert pixels_of(t, 1, 1).all { x => x == 0 }
+        bgame.Gpu.destroy_texture(move other)
+        bgame.Gpu.destroy_texture(move t)
+    }
+}
+
+/// The bytes of a pixel that a pass was cleared to, worked out from what the format says.
+priv fn cleared(f: bgame.TextureFormat) -> (bgame.ClearColor, Vec<u8>) {
+    match f {
+        .R8Unorm => (bgame.ClearColor { r: 0.2 }, [51])
+        .Rg8Unorm => (bgame.ClearColor { r: 0.2, g: 0.4 }, [51, 102])
+        .Rgba8Unorm => (bgame.ClearColor { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }, [51, 102, 153, 204])
+        .Bgra8Unorm => (bgame.ClearColor { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }, [153, 102, 51, 204])
+        // 1.055 * x^(1/2.4) - 0.055, times 255: 123.5, 169.6 and 203.4 for 0.2, 0.4 and 0.6. The first is too close to call.
+        .Rgba8UnormSrgb => (bgame.ClearColor { r: 0.21, g: 0.4, b: 0.6, a: 0.8 }, [126, 170, 203, 204])
+        .Bgra8UnormSrgb => (bgame.ClearColor { r: 0.21, g: 0.4, b: 0.6, a: 0.8 }, [203, 170, 126, 204])
+        // 0.5, 2 and -4 as halves: 0x3800, 0x4000, 0xC400.
+        .R16Float => (bgame.ClearColor { r: 0.5 }, [0, 0x38])
+        .Rg16Float => (bgame.ClearColor { r: 0.5, g: 2.0 }, [0, 0x38, 0, 0x40])
+        .Rgba16Float => (bgame.ClearColor { r: 0.5, g: 2.0, b: -4.0, a: 1.0 }, [0, 0x38, 0, 0x40, 0, 0xC4, 0, 0x3C])
+        .R32Float => (bgame.ClearColor { r: 0.5 }, [0, 0, 0, 0x3F])
+        .Rgba32Float => (bgame.ClearColor { r: 0.5, g: 2.0, b: -4.0, a: 1.0 }, [0, 0, 0, 0x3F, 0, 0, 0, 0x40, 0, 0, 0x80, 0xC0, 0, 0, 0x80, 0x3F])
+        .R32Uint => (bgame.ClearColor { r: 70_000.0 }, [0x70, 0x11, 1, 0])
+        .Rgba32Uint => (bgame.ClearColor { r: 70_000.0, g: 1.0, b: 2.0, a: 3.0 }, [0x70, 0x11, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0])
+        .Depth32Float => (bgame.ClearColor {}, [])
+    }
+}
+
+priv fn clears() needs { bgame.Gpu } {
+    for format in COLORS {
+        let t = texture(bgame.TextureDesc { width: 6, height: 6, layers: 2, mips: 2, format, usage: bgame.TextureUsage.from_bits(TARGET) })
+        let (color, want) = cleared(format)
+        let e = bgame.Gpu.begin_encoder()
+        let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: must(try t.mip_view(1, 1)), load: .Clear(color) }] })
+        e = p.end()
+        finish(move e)
+        let got = pixels_of(t, 1, 1)
+        for i in 0..got.len() { assert got[i] == want[i % want.len()] }
+        assert pixels_of(t, 0, 1).all { x => x == 0 }
+        assert pixels_of(t, 1, 0).all { x => x == 0 }
+        bgame.Gpu.destroy_texture(move t)
+    }
+}
+
+priv fn memory_all() needs { bgame.Gpu } {
+    buffers()
+    uniforms()
+    uploads_in_order()
+    for seed in 1..=6u32 { landings_agree(seed) }
+    textures()
+    clears()
+}
+
+@target(os: "windows")
+test "memory: what is written, copied and cleared can be read back, on WARP" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, WARP), bgame.Gpu.Hosted } { memory_all() } }
+}
+@tag("gpu") @target(os: "windows")
+test "memory: what is written, copied and cleared can be read back, on the card" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, CARD), bgame.Gpu.Hosted } { memory_all() } }
+}
+
+test "a region covers what lies in it, and never what lies between its rows" {
+    let rows = Region { at: 512, tight: 40, pitch: 256, rows: 3 }
+    assert covers(span(0, 2048), rows) && covers(rows, rows) && covers(rows, span(768, 40)) && covers(rows, span(780, 12))
+    assert !covers(rows, span(512, 256)) && !covers(rows, span(560, 4)) && !covers(rows, span(1280, 4)) && !covers(rows, span(508, 4))
+    assert covers(rows, Region { at: 768, tight: 8, pitch: 256, rows: 2 }) && !covers(rows, Region { at: 768, tight: 8, pitch: 256, rows: 3 })
+    assert !covers(rows, Region { at: 512, tight: 40, pitch: 512, rows: 2 }) && !covers(span(512, 551), rows) && covers(span(512, 552), rows)
+}
+
+test "answers of D3D become the errors of the contract" {
+    assert error_of(0x887A_0005u32.to_i32(), .Unsupported) == .DeviceLost
+    assert error_of(0x887A_0006u32.to_i32(), .Unsupported) == .DeviceLost
+    assert error_of(0x887A_0007u32.to_i32(), .Unsupported) == .DeviceLost
+    assert error_of(OUT_OF_MEMORY.to_i32(), .Unsupported) == .OutOfMemory
+    assert error_of(0x8007_0057u32.to_i32(), .PipelineRefused) == .PipelineRefused
+    assert hex(0x887A_0005u32.to_i32()) == "0x887A0005"
+}
+
+test "ticks become nanoseconds without running over" {
+    assert nanoseconds(5, 10) == 500_000_000
+    assert nanoseconds(0x7FFF_FFFF_FFFF_FFFF, 1_000_000_000) == 0x7FFF_FFFF_FFFF_FFFF
+    assert nanoseconds(27_000_001, 27_000_000) == 1_000_000_037
+}

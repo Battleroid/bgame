@@ -1,0 +1,131 @@
+/// What the program writes waits in memory that the card sees, and `submit` copies it to its place before anything else.
+/// That memory comes in chunks that are used again when the card is done with them.
+namespace bgame_windows.d3d12
+
+/// What most chunks have. One upload that needs more gets a chunk of its own, which goes as soon as it is done.
+priv const CHUNK: u64 = 4_194_304
+
+/// How many of those stay for later. More of them, after a loading screen for one, go when they are done.
+priv const SPARE: u32 = 16
+
+/// Memory that is written from the front. `until`: the submission that reads it, or `STILL_OPEN` while more can be added.
+priv linear struct Chunk {
+    priv own: Option<Own<Memory>>
+    priv memory: Ref<Memory>
+    priv mapped: Option<Mapped>
+    priv size: u64
+    priv used: u64
+    priv until: u64
+}
+priv const STILL_OPEN: u64 = std.u64.MAX
+
+@derive(Copy)
+priv enum Upload {
+    Buffer { chunk: u32, from: u64, to: u32, offset: u64, size: u64 }
+    Texture { chunk: u32, from: u64, pitch: u32, to: u32, at: bgame.TextureOrigin, width: u32, height: u32 }
+}
+
+priv fn no_chunk() -> Chunk { Chunk { own: .None, memory: NOWHERE, mapped: .None, size: 0, used: 0, until: 0 } }
+
+priv fn free_chunk(move k: Chunk) needs { Dx12 } {
+    let Chunk { own, .. } = move k
+    free_if(move own)
+}
+
+/// Whether an open chunk, or one that the card is done with, has room.
+priv fn chunk_fits(k: Chunk, size: u64, done: u64) -> bool {
+    let used = if k.until == STILL_OPEN { k.used } else if k.until <= done { 0 } else { return false }
+    k.own is .Some(_) && size <= k.size - used
+}
+
+/// `size` bytes from a multiple of 512 on, as textures want them: which chunk, and where in it.
+priv fn take_room(mut c: Card, size: u64) -> (u32, u64) needs { Dx12 } fails { bgame.GpuError } {
+    let whole = round_up(size, 512)
+    let at: Option<u32> = .None
+    for i in 0..c.chunks.len_linear() {
+        if chunk_fits(c.chunks.view_linear()[i], whole, c.done) {
+            at = .Some(i.to_u32())
+            break
+        }
+    }
+    let i = at ?? add_chunk(mut c, std.num.max<u64>(whole, CHUNK))?
+    if c.chunks[i].until != STILL_OPEN {
+        c.chunks[i].used = 0
+        c.chunks[i].until = STILL_OPEN
+    }
+    let from = c.chunks[i].used
+    c.chunks[i].used += whole
+    (i, from)
+}
+
+priv fn add_chunk(mut c: Card, size: u64) -> u32 needs { Dx12 } fails { bgame.GpuError } {
+    let own = make_buffer(mut c.log, c.device, HEAP_UPLOAD, size, 0)?
+    errdefer free(move own)
+    let mapped = map_buffer(mut c.log, own, false)?
+    let memory = lend(own)
+    let made = Chunk { own: .Some(own), memory, mapped: .Some(mapped), size, used: 0, until: 0 }
+    for i in 0..c.chunks.len_linear() {
+        if c.chunks[i].own is .None {
+            free_chunk(std.mem.replace(mut c.chunks[i], move made))
+            return i.to_u32()
+        }
+    }
+    c.chunks.push_linear(move made)
+    c.chunks.len_linear().to_u32() - 1
+}
+
+/// Frees the chunks that the card is done with, but for a few of the usual size.
+priv fn sweep_chunks(mut c: Card) needs { Dx12 } {
+    let kept: u32 = 0
+    for i in 0..c.chunks.len_linear() {
+        if c.chunks[i].until > c.done || c.chunks[i].own is .None { continue }
+        if c.chunks[i].size == CHUNK && kept < SPARE { kept += 1 } else { free_chunk(std.mem.replace(mut c.chunks[i], no_chunk())) }
+    }
+}
+
+priv fn write_buffer(mut c: Card, index: u32, offset: u64, bytes: [u8]) needs { Dx12 } fails { bgame.GpuError } {
+    alive(c)?
+    let (chunk, from) = take_room(mut c, bytes.len())?
+    let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
+    Dx12.put(m, from, bytes)
+    c.uploads.push(.Buffer { chunk, from, to: index, offset, size: bytes.len() })
+}
+
+priv fn write_texture(mut c: Card, index: u32, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) needs { Dx12 } fails { bgame.GpuError } {
+    alive(c)?
+    let (row, rows, apart) = (layout.tight_bpr(), layout.height().to_u64(), layout.aligned_bpr())
+    let pitch = round_up(row, 256)
+    let (chunk, from) = take_room(mut c, pitch * rows)?
+    let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
+    if apart == pitch { Dx12.put(m, from, bytes[0..pitch * (rows - 1) + row]) }
+    else { for y in 0..rows { Dx12.put(m, from + y * pitch, bytes[y * apart..y * apart + row]) } }
+    c.uploads.push(.Texture { chunk, from, pitch: pitch.to_u32(), to: index, at, width: layout.width(), height: layout.height() })
+}
+
+@inline
+priv fn part_index(c: Card, texture: u32, mip: u32, layer: u32) -> u32 { mip + layer * c.textures[texture].desc.mips }
+
+/// Records all that waits, in the order it came.
+priv fn copy_uploads(mut c: Card) needs { Dx12 } {
+    for i in 0..c.uploads.len() {
+        match c.uploads[i] {
+            .Buffer { to, .. } => want_buffer(mut c, to, IS_COPY_DST)
+            .Texture { to, at, .. } => want_texture(mut c, to, one_part(at), IS_COPY_DST)
+        }
+    }
+    flush(mut c)
+    for i in 0..c.uploads.len() {
+        match c.uploads[i] {
+            .Buffer { chunk, from, to, offset, size } => Dx12.copy_buffer(c.list, c.buffers[to].memory, offset, c.chunks[chunk].memory, from, size)
+            .Texture { chunk, from, pitch, to, at, width, height } => {
+                Dx12.copy_rows_in(c.list, c.textures[to].memory, part_index(c, to, at.mip, at.layer), at.x, at.y, c.chunks[chunk].memory, from, pitch, format_of(c.textures[to].desc.format), width, height)
+            }
+        }
+    }
+}
+
+/// The open chunks belong to the submission that was just handed over.
+priv fn close_uploads(mut c: Card) {
+    c.uploads.clear()
+    for i in 0..c.chunks.len_linear() { if c.chunks[i].until == STILL_OPEN { c.chunks[i].until = c.submitted } }
+}

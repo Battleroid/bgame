@@ -19,10 +19,13 @@ priv fn scan_plain(scan: u64) -> u64 {
     }
 }
 
-/// Extended ones come as 0xE0nn from `MapVirtualKey`, and those are the ones that messages mark with 0x100.
-priv fn scan_mapped(code: u32) -> u64 {
+/// The place of a key that came with its name only: `code` is what `MapVirtualKey` has for it. That marks extended ones
+/// with E0, but gives arrows and their neighbors the places they share with the number pad.
+priv fn scan_named(name: u64, code: u32) -> u64 {
     let low = (code & 0xFF).to_u64()
-    if code >> 8 == 0xE0 { low | 0x100 } else { low }
+    // VK_PRIOR to VK_DOWN, VK_INSERT, VK_DELETE
+    let near_arrows = (name >= 0x21 && name <= 0x28) || name == 0x2D || name == 0x2E
+    if low != 0 && (code >> 8 == 0xE0 || near_arrows) { low | 0x100 } else { low }
 }
 
 priv fn key_at(scan: u64) -> Option<bgame.Key> {

@@ -1,0 +1,103 @@
+/// What the contract's words are called in D3D12. The numbers are those of `dxgiformat.h` and `d3d12.h`.
+namespace bgame_windows.d3d12
+
+priv const R32_TYPELESS: u32 = 39
+priv const R32_FLOAT: u32 = 41
+
+priv fn format_of(f: bgame.TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => 61
+        .Rg8Unorm => 49
+        .Rgba8Unorm => 28
+        .Rgba8UnormSrgb => 29
+        .Bgra8Unorm => 87
+        .Bgra8UnormSrgb => 91
+        .R16Float => 54
+        .Rg16Float => 34
+        .Rgba16Float => 10
+        .R32Float => R32_FLOAT
+        .Rgba32Float => 2
+        .R32Uint => 42
+        .Rgba32Uint => 3
+        .Depth32Float => 40
+    }
+}
+
+/// As a shader reads it.
+priv fn read_format(f: bgame.TextureFormat) -> u32 { if f.is_depth() { R32_FLOAT } else { format_of(f) } }
+
+/// Of the memory itself: a depth that is read, too, has a format for each.
+priv fn memory_format(d: bgame.TextureDesc) -> u32 {
+    if d.format.is_depth() && d.usage.has(bgame.TEX_SAMPLED) { R32_TYPELESS } else { format_of(d.format) }
+}
+
+priv fn vertex_format(f: bgame.VertexFormat) -> u32 {
+    match f {
+        .Float32 => R32_FLOAT
+        .Float32x2 => 16
+        .Float32x3 => 6
+        .Float32x4 => 2
+        .Float16x2 => 34
+        .Float16x4 => 10
+        .Uint32 => 42
+        .Uint32x4 => 3
+        .Uint16x4 => 12
+        .Uint8x4 => 30
+        .Unorm16x2 => 35
+        .Unorm8x4 => 28
+        .Snorm8x4 => 31
+    }
+}
+
+priv fn index_format(f: bgame.IndexFormat) -> u32 { match f { .U16 => 57, .U32 => 42 } }
+
+priv fn compare_of(c: bgame.CompareOp) -> u32 {
+    match c { .Never => 1, .Less => 2, .Equal => 3, .LessEqual => 4, .Greater => 5, .NotEqual => 6, .GreaterEqual => 7, .Always => 8 }
+}
+
+/// `alpha`: D3D12 takes no factor there that means a color.
+priv fn factor_of(f: bgame.BlendFactor, alpha: bool) -> u32 {
+    match f {
+        .Zero => 1
+        .One => 2
+        .Src => if alpha { 5 } else { 3 }
+        .OneMinusSrc => if alpha { 6 } else { 4 }
+        .SrcAlpha => 5
+        .OneMinusSrcAlpha => 6
+        .DstAlpha => 7
+        .OneMinusDstAlpha => 8
+        .Dst => if alpha { 7 } else { 9 }
+        .OneMinusDst => if alpha { 8 } else { 10 }
+    }
+}
+
+priv fn blend_op(o: bgame.BlendOp) -> u32 { match o { .Add => 1, .Subtract => 2, .ReverseSubtract => 3, .Min => 4, .Max => 5 } }
+
+priv fn target_state(t: bgame.ColorTarget) -> TargetState {
+    let .Some(b) = t.blend else { return TargetState { write: t.write.to_u8() } }
+    TargetState {
+        blend: 1
+        src: factor_of(b.color.src, false)
+        dst: factor_of(b.color.dst, false)
+        op: blend_op(b.color.op)
+        src_alpha: factor_of(b.alpha.src, true)
+        dst_alpha: factor_of(b.alpha.dst, true)
+        op_alpha: blend_op(b.alpha.op)
+        write: t.write.to_u8()
+    }
+}
+
+priv fn address_of(a: bgame.AddressMode) -> u32 { match a { .Repeat => 1, .MirrorRepeat => 2, .ClampToEdge => 3 } }
+
+priv fn filter_bit(f: bgame.FilterMode) -> u32 { if f is .Linear { 1 } else { 0 } }
+
+priv fn sampler_state(d: bgame.SamplerDesc) -> SamplerState {
+    let filter = if d.anisotropy > 1 { 0x55u32 } else { filter_bit(d.min) << 4 | filter_bit(d.mag) << 2 | filter_bit(d.mip) }
+    let (compares, compare) = if d.compare is .Some(c) { (0x80u32, compare_of(c)) } else { (0u32, 1u32) }
+    SamplerState { filter: filter | compares, u: address_of(d.address_u), v: address_of(d.address_v), anisotropy: d.anisotropy, compare, lod_min: d.lod_min, lod_max: d.lod_max }
+}
+
+/// How a pipeline knows its shapes, and how a list does.
+priv fn topology_kind(t: bgame.Topology) -> u32 { if t is .LineList { 2 } else { 3 } }
+priv fn topology_of(t: bgame.Topology) -> u32 { match t { .LineList => 2, .TriangleList => 4, .TriangleStrip => 5 } }
+priv fn cull_of(c: bgame.CullMode) -> u32 { match c { .None => 1, .Front => 2, .Back => 3 } }

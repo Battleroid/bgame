@@ -1,0 +1,182 @@
+/// What the tests of OpenGL share. All of them draw on the card of this PC, with a debug context, and no message of it may
+/// be left over.
+///
+/// `BGAME_GL_LIBRARY` isn't read here: a test has no access to the environment. `LIBRARY` is the place to name another
+/// `opengl32.dll`, such as Mesa's.
+namespace bgame_windows.gl
+
+priv const LIBRARY: str = ""
+
+priv fn loud() -> Options { Options { debug: true, library: if LIBRARY.is_empty() { .None } else { .Some(LIBRARY.clone()) } } }
+
+/// Traps after saying `why`: `blood test --show-output`.
+priv fn stop<T: ?Discard>(why: str) -> T { trap_unless<T>(dbg(why.clone()) == "") }
+priv fn trap_unless<T: ?Discard>(ok: bool) -> T requires ok { trap_unless<T>(false) }
+
+/// Traps instead of failing, so that nothing half made is left behind.
+priv fn must<T: ?Discard>(move r: Result<T, bgame.GpuError>) -> T needs { bgame.Gpu } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => stop<T>("$e: ${bgame.Gpu.message()}")
+    }
+}
+
+/// Nothing that the driver had to say is left.
+priv fn expect_silence() needs { DebugLog } {
+    let count: u32 = 0
+    while DebugLog.next_message() is .Some(m) {
+        // The one exception. NVIDIA's driver compiles some shaders once more at a draw and says so, now and then: what
+        // it kept from earlier runs decides. OpenGL has no way to tell it the state beforehand, and pictures don't differ.
+        if m.id == COMPILED_AGAIN { continue }
+        let _ = dbg("${m.severity} ${m.id}: ${m.text}")
+        count += 1
+    }
+    assert count == 0
+}
+priv const COMPILED_AGAIN: u32 = 131218
+
+// --- Making things ---------------------------------------------------------------------------
+
+priv fn buffer(size: u64, bits: u32) -> bgame.Buffer needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_buffer(bgame.BufferDesc { size, usage: bgame.BufferUsage.from_bits(bits) }))
+}
+priv fn readable(size: u64) -> bgame.Buffer needs { bgame.Gpu } { buffer(size, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST) }
+/// With these numbers in it, for whatever `bits` says.
+priv fn buffer_u32(numbers: [u32], bits: u32) -> bgame.Buffer needs { bgame.Gpu } {
+    let b = buffer(numbers.len() * 4, bits | bgame.BUF_COPY_DST)
+    must(try bgame.Gpu.write_buffer(b, 0, bytes_u32(numbers)))
+    b
+}
+priv fn buffer_f32(numbers: [f32], bits: u32) -> bgame.Buffer needs { bgame.Gpu } {
+    let b = buffer(numbers.len() * 4, bits | bgame.BUF_COPY_DST)
+    must(try bgame.Gpu.write_buffer(b, 0, bytes_f32(numbers)))
+    b
+}
+priv fn bytes_u32(numbers: [u32]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(numbers.len() * 4)
+    bgame.put_u32s(mut out, 0, numbers)
+    out
+}
+priv fn bytes_f32(numbers: [f32]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(numbers.len() * 4)
+    bgame.put_f32s(mut out, 0, numbers)
+    out
+}
+
+priv const EVERY_USE: u32 = bgame.TEX_COPY_SRC | bgame.TEX_COPY_DST | bgame.TEX_SAMPLED | bgame.TEX_RENDER_ATTACHMENT
+
+priv fn texture(d: bgame.TextureDesc) -> bgame.Texture needs { bgame.Gpu } { must(try bgame.Gpu.create_texture(d)) }
+priv fn picture(width: u32, height: u32, format: bgame.TextureFormat) -> bgame.Texture needs { bgame.Gpu } {
+    texture(bgame.TextureDesc { width, height, format, usage: bgame.TextureUsage.from_bits(EVERY_USE) })
+}
+priv fn depth_picture(width: u32, height: u32) -> bgame.Texture needs { bgame.Gpu } {
+    texture(bgame.TextureDesc { width, height, format: .Depth32Float, usage: bgame.TextureUsage.from_bits(bgame.TEX_SAMPLED | bgame.TEX_RENDER_ATTACHMENT) })
+}
+
+priv fn layout(entries: [bgame.LayoutEntry]) -> bgame.BindGroupLayout needs { bgame.Gpu } { must(try bgame.Gpu.create_bind_group_layout(entries)) }
+priv const DRAWING: bgame.ShaderStages = bgame.ShaderStages { bits: bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT }
+priv const COMPUTING: bgame.ShaderStages = bgame.ShaderStages { bits: bgame.STAGE_COMPUTE }
+priv fn entry(binding: u32, stages: bgame.ShaderStages, kind: bgame.BindingKind) -> bgame.LayoutEntry { bgame.LayoutEntry { binding, stages, kind } }
+
+/// D3D's and Vulkan's numbers are of no interest here.
+priv fn slot(group: u32, binding: u32, kind: bgame.BindingKind, gl_unit: u32) -> bgame.BindingSlot {
+    bgame.BindingSlot { group, binding, kind, d3d12_register: 0, d3d12_space: 0, d3d11_register: 0, gl_unit }
+}
+priv fn pair(texture: (u32, u32), sampler: Option<(u32, u32)>, gl_unit: u32) -> bgame.SamplerPair {
+    bgame.SamplerPair { texture_group: texture.0, texture_binding: texture.1, sampler, gl_unit }
+}
+
+/// One vertex and one fragment shader, both with everything.
+priv fn drawing(vertex: str, fragment: str, slots: [bgame.BindingSlot], pairs: [bgame.SamplerPair], inputs: [bgame.ShaderLocation], outputs: [bgame.ShaderLocation]) -> bgame.Shader needs { bgame.Gpu } {
+    let uses: Vec<u32> = [i.to_u32() for i in 0..slots.len()]
+    let all: Vec<u32> = [i.to_u32() for i in 0..pairs.len()]
+    must(try bgame.Gpu.create_shader(bgame.ShaderDesc {
+        entries: [
+            bgame.ShaderEntry { name: "stand", stage: .Vertex, uses, pairs: all, inputs, glsl: std.bytes.of_str(vertex) }
+            bgame.ShaderEntry { name: "paint", stage: .Fragment, uses, pairs: all, outputs, glsl: std.bytes.of_str(fragment) }
+        ]
+        slots
+        pairs
+    }))
+}
+priv fn computing(code: str, slots: [bgame.BindingSlot], pairs: [bgame.SamplerPair]) -> bgame.Shader needs { bgame.Gpu } {
+    let uses: Vec<u32> = [i.to_u32() for i in 0..slots.len()]
+    let all: Vec<u32> = [i.to_u32() for i in 0..pairs.len()]
+    must(try bgame.Gpu.create_shader(bgame.ShaderDesc {
+        entries: [bgame.ShaderEntry { name: "work", stage: .Compute, uses, pairs: all, glsl: std.bytes.of_str(code) }]
+        slots
+        pairs
+    }))
+}
+priv fn runs(s: bgame.Shader, groups: [bgame.BindGroupLayoutId]) -> bgame.ComputePipeline needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s.id(), entry: "work", groups }))
+}
+priv const ONE_OUTPUT: [bgame.ShaderLocation; 1] = [bgame.ShaderLocation { location: 0 }]
+
+/// The first corner is the top left one of the screen, and all of it is covered.
+priv const EVERYWHERE: str = """
+    #version 460 core
+    void main() {
+        vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? -3.0 : 1.0);
+        gl_Position = vec4(p, 0.2, 1.0);
+    }
+    """
+
+// --- Looking at them -------------------------------------------------------------------------
+
+/// The pixels of one mip of one layer, without gaps.
+priv fn pixels_at(t: bgame.Texture, at: bgame.TextureOrigin) -> Vec<u8> needs { bgame.Gpu } {
+    let d = t.desc()
+    let rows = must(try d.format.copy_rows(bgame.mip_size(d.width, at.mip), bgame.mip_size(d.height, at.mip)))
+    let back = readable(rows.total_bytes())
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture_to_buffer(t.id(), at, back.whole(), rows)
+    done(move e)
+    let raw = Vec.zeroed_u8(rows.total_bytes())
+    must(try bgame.Gpu.read_buffer(back, 0, mut raw))
+    bgame.Gpu.destroy_buffer(move back)
+    let out: Vec<u8> = []
+    for y in 0..rows.height().to_u64() {
+        for b in raw.view_of()[y * rows.aligned_bpr()..y * rows.aligned_bpr() + rows.tight_bpr()] { out.push(b) }
+    }
+    out
+}
+priv fn pixels(t: bgame.Texture) -> Vec<u8> needs { bgame.Gpu } { pixels_at(t, bgame.TextureOrigin {}) }
+
+/// The four bytes of one pixel.
+priv fn pixel(all: [u8], width: u64, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * width + x) * 4
+    [all[at], all[at + 1], all[at + 2], all[at + 3]]
+}
+
+priv fn as_f32(bytes: [u8]) -> Vec<f32> {
+    let out = Vec.filled(bytes.len() / 4, 0.0f32)
+    bgame.take_f32s(bytes, 0, mut out)
+    out
+}
+priv fn as_u32(bytes: [u8]) -> Vec<u32> {
+    let out = Vec.filled(bytes.len() / 4, 0u32)
+    bgame.take_u32s(bytes, 0, mut out)
+    out
+}
+
+/// What a buffer with `BUF_COPY_SRC` holds.
+priv fn contents(b: bgame.Buffer) -> Vec<u8> needs { bgame.Gpu } {
+    let back = readable(b.size())
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(b.whole(), back.whole())
+    done(move e)
+    let out = Vec.zeroed_u8(b.size())
+    must(try bgame.Gpu.read_buffer(back, 0, mut out))
+    bgame.Gpu.destroy_buffer(move back)
+    out
+}
+
+/// Submits it and waits.
+priv fn done(move e: bgame.Encoder) needs { bgame.Gpu } {
+    let fence = must(try bgame.Gpu.submit(move e))
+    must(try bgame.Gpu.wait_fence(fence))
+}
+
+priv const BLACK: bgame.LoadColor = .Clear(bgame.ClearColor { a: 1.0 })
+priv fn onto(t: bgame.Texture, load: bgame.LoadColor) -> bgame.ColorAttachment { bgame.ColorAttachment { view: t.view(), load } }

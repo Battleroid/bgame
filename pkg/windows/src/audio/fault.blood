@@ -1,0 +1,54 @@
+/// What went wrong in Windows, and how it is said.
+namespace bgame_windows.audio
+
+@derive(Copy, Eq, Show)
+pub enum Call {
+    CreateEvent, StartThread
+    JoinThreadClass, EnterCom
+    MakeEnumerator, Listen, FindDevice, GetDeviceId
+    Activate, Initialize, SetEventHandle, GetBufferSize, GetRenderer, GetClock
+    Start, Stop, GetPadding, GetBuffer, ReleaseBuffer, GetPosition
+    /// Two seconds went by without the device asking for sound
+    Stalled
+}
+
+priv const CALLS: [Call; 21] = [
+    .CreateEvent, .StartThread, .JoinThreadClass, .EnterCom, .MakeEnumerator, .Listen, .FindDevice
+    .GetDeviceId, .Activate, .Initialize, .SetEventHandle, .GetBufferSize, .GetRenderer, .GetClock, .Start, .Stop, .GetPadding
+    .GetBuffer, .ReleaseBuffer, .GetPosition, .Stalled
+]
+
+/// Which call failed, and Windows' own number for the reason.
+@derive(Copy, Eq, Show)
+pub struct Fault { pub call: Call, pub code: u32 }
+
+/// As one number that an `Atomic` can hold. 0 is no fault.
+priv fn fault_pack(f: Fault) -> u64 {
+    for i in 0..CALLS.len() { if CALLS[i] == f.call { return (i + 1) << 32 | f.code.to_u64() } }
+    0
+}
+priv fn fault_unpack(n: u64) -> Option<Fault> {
+    let i = n >> 32
+    if i == 0 || i > CALLS.len() { .None } else { .Some(Fault { call: CALLS[i - 1], code: (n & 0xFFFF_FFFF).to_u32() }) }
+}
+
+/// There is nothing to play on: no device at all, or the one that was there has gone while it was opened.
+priv fn is_no_device(f: Fault) -> bool { f.code is 0x8007_0490 | 0x8889_0004 | 0x8889_0026 }
+
+priv fn fault_text(f: Fault) -> str {
+    let digits: str = ""
+    let code: [u8; 4] = [(f.code >> 24).to_u8(), (f.code >> 16 & 255).to_u8(), (f.code >> 8 & 255).to_u8(), (f.code & 255).to_u8()]
+    std.enc.push_hex(mut digits, code, 4)
+    let why = match f.code {
+        0x8007_0490 => ", there is no device to play on"
+        0x8889_0004 => ", the device is gone"
+        0x8889_000A => ", another program has the device for itself"
+        0x8889_0010 => ", the Windows Audio service isn't running"
+        0x8889_0026 => ", the device is being set up again"
+        0x8889_0008 => ", the device doesn't take this format"
+        _ => ""
+    }
+    let name = "${f.call}"
+    // Without the name of the enum in front.
+    "${name[5..]} failed: 0x$digits$why"
+}

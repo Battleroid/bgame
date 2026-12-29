@@ -1,0 +1,192 @@
+/// Descriptors that shaders find things by. A bind group has its place in here for as long as it lives, so a list only
+/// says where that is.
+///
+/// Views are kept twice: once where the program can copy them from, once where the card sees them. When there are more
+/// than fit, both get twice the size, every group keeps its place, and the old one goes when the card is done with it.
+/// Samplers can't grow, the card has room for 2048: groups with the same ones in the same order share them.
+namespace bgame_windows.d3d12
+
+/// Places that are given out in runs of 1, 2, 4, 8 or 16.
+priv struct Room { priv size: u32, priv next: u32 = 0, priv taken: u32 = 0, priv free: Vec<Vec<u32>> }
+
+priv const SIZES: u32 = 5
+
+priv fn room_new(size: u32) -> Room { Room { size, free: [[], [], [], [], []] } }
+
+/// The smallest run that `count` places fit in, as a power of 2.
+priv fn run_for(count: u32) -> u32 requires count >= 1 && count <= 16 {
+    for i in 0..SIZES { if 1u32 << i >= count { return i } }
+    SIZES - 1
+}
+
+/// `.None`: there is none left.
+priv fn room_take(mut r: Room, run: u32) -> Option<u32> {
+    let at = room_find(mut r, run)?
+    r.taken += 1
+    .Some(at)
+}
+priv fn room_find(mut r: Room, run: u32) -> Option<u32> {
+    if r.free[run].try_pop() is .Some(at) { return .Some(at) }
+    let count = 1u32 << run
+    if count <= r.size - r.next {
+        let at = r.next
+        r.next += count
+        return .Some(at)
+    }
+    // A longer one, cut in halves until it is right. The other halves stay free.
+    for longer in run + 1..SIZES {
+        let .Some(at) = r.free[longer].try_pop() else { continue }
+        for k in run..longer { r.free[k].push(at + (1u32 << k)) }
+        return .Some(at)
+    }
+    .None
+}
+
+/// What was cut stays cut until nobody has a place.
+priv fn room_give(mut r: Room, at: u32, run: u32) {
+    r.free[run].push(at)
+    r.taken -= 1
+    if r.taken == 0 {
+        r.next = 0
+        for i in 0..SIZES { r.free[i].clear() }
+    }
+}
+
+// --- Views -----------------------------------------------------------------------------------
+
+priv linear struct ViewHeap {
+    priv kept: Own<Heap>
+    priv shown: Own<Heap>
+    priv kept_at: CpuPlace
+    priv shown_at: CpuPlace
+    priv card_at: CardPlace
+    priv step: u32
+    priv room: Room
+    /// Heaps that an earlier submission may still look into.
+    priv old: Vec<OldHeap>
+}
+priv linear struct OldHeap { priv heap: Own<Heap>, priv until: u64 }
+
+priv const FIRST_VIEWS: u32 = 4096
+/// What every card can show at once.
+priv const MOST_VIEWS: u32 = 1_000_000
+
+@inline
+priv fn cpu_after(from: CpuPlace, step: u32, count: u32) -> CpuPlace { CpuPlace { raw: from.raw + step.to_u64() * count.to_u64() } }
+@inline
+priv fn card_after(from: CardPlace, step: u32, count: u32) -> CardPlace { CardPlace { raw: from.raw + step.to_u64() * count.to_u64() } }
+
+priv fn open_views(mut l: Log, device: Own<Device>) -> ViewHeap needs { Dx12 } fails { bgame.GpuError } {
+    let kept = make_heap(mut l, device, VIEWS, FIRST_VIEWS, false)?
+    errdefer free(move kept)
+    let shown = make_heap(mut l, device, VIEWS, FIRST_VIEWS, true)?
+    let (kept_at, shown_at, card_at) = (Dx12.heap_cpu(kept), Dx12.heap_cpu(shown), Dx12.heap_gpu(shown))
+    ViewHeap { kept: move kept, shown: move shown, kept_at, shown_at, card_at, step: Dx12.heap_step(device, VIEWS), room: room_new(FIRST_VIEWS), old: Vec.new_linear() }
+}
+
+priv fn close_views(move v: ViewHeap) needs { Dx12 } {
+    let ViewHeap { kept, shown, old, .. } = move v
+    free(move kept)
+    free(move shown)
+    old.drain_with { move o => free_old(move o) }
+}
+priv fn free_old(move o: OldHeap) needs { Dx12 } {
+    let OldHeap { heap, .. } = move o
+    free(move heap)
+}
+
+/// Lets go of the heaps that no submission after `done` looks into. They come in order.
+priv fn sweep_views(mut v: ViewHeap, done: u64) needs { Dx12 } {
+    while v.old.len_linear() > 0 {
+        if v.old.view_linear()[v.old.len_linear() - 1].until > done { return }
+        let last = try v.old.pop_linear()
+        match move last { .Ok(o) => free_old(move o), .Err(_) => return }
+    }
+}
+
+/// Places for `1 << run` views in a row. `until`: the last submission that knows the heap as it is.
+priv fn take_views(mut l: Log, device: Own<Device>, mut v: ViewHeap, run: u32, until: u64) -> u32 needs { Dx12 } fails { bgame.GpuError } {
+    if room_take(mut v.room, run) is .Some(at) { return at }
+    let size = v.room.size
+    if size >= MOST_VIEWS {
+        l.words = "$MOST_VIEWS views are bound in groups, and there is no room for more"
+        fail .OutOfMemory
+    }
+    let more = std.num.min<u32>(size * 2, MOST_VIEWS)
+    let kept = make_heap(mut l, device, VIEWS, more, false)?
+    errdefer free(move kept)
+    let shown = make_heap(mut l, device, VIEWS, more, true)?
+    errdefer free(move shown)
+    let (kept_at, shown_at) = (Dx12.heap_cpu(kept), Dx12.heap_cpu(shown))
+    Dx12.copy_descriptors(device, size, kept_at, v.kept_at, VIEWS)
+    Dx12.copy_descriptors(device, size, shown_at, v.kept_at, VIEWS)
+    v.room.size = more
+    // The new half is as long as all there was, so any run fits.
+    let .Some(at) = room_take(mut v.room, run) else { fail .OutOfMemory }
+    v.card_at = Dx12.heap_gpu(shown)
+    v.kept_at = kept_at
+    v.shown_at = shown_at
+    free(std.mem.replace(mut v.kept, move kept))
+    let before = std.mem.replace(mut v.shown, move shown)
+    v.old.push_linear(OldHeap { heap: move before, until })
+    at
+}
+
+// --- Samplers --------------------------------------------------------------------------------
+
+priv const MOST_SAMPLERS: u32 = 2048
+/// The most that one group can have.
+priv const SET_ROOM: u32 = 16
+
+/// Samplers in a row, for all groups that have exactly these. With `uses` 0 it is free.
+@derive(Copy)
+priv struct SamplerSet { priv states: [SamplerState; 16], priv count: u32, priv at: u32, priv uses: u32 }
+
+priv linear struct SamplerHeap { priv heap: Own<Heap>, priv at: CpuPlace, priv card_at: CardPlace, priv step: u32, priv room: Room, priv sets: Vec<SamplerSet> }
+
+priv const NO_SAMPLER: SamplerState = SamplerState { filter: 0, u: 3, v: 3, anisotropy: 1, compare: 1, lod_min: 0.0, lod_max: 0.0 }
+
+priv fn open_samplers(mut l: Log, device: Own<Device>) -> SamplerHeap needs { Dx12 } fails { bgame.GpuError } {
+    let heap = make_heap(mut l, device, SAMPLERS, MOST_SAMPLERS, true)?
+    let (at, card_at) = (Dx12.heap_cpu(heap), Dx12.heap_gpu(heap))
+    SamplerHeap { heap: move heap, at, card_at, step: Dx12.heap_step(device, SAMPLERS), room: room_new(MOST_SAMPLERS), sets: [] }
+}
+priv fn close_samplers(move s: SamplerHeap) needs { Dx12 } {
+    let SamplerHeap { heap, .. } = move s
+    free(move heap)
+}
+
+priv fn same_samplers(a: SamplerSet, states: [SamplerState; 16], count: u32) -> bool {
+    if a.uses == 0 || a.count != count { return false }
+    for i in 0..count { if a.states[i] != states[i] { return false } }
+    true
+}
+
+/// The set with these samplers, with one more use. `give_set` takes it back.
+priv fn take_set(mut l: Log, device: Own<Device>, mut s: SamplerHeap, states: [SamplerState; 16], count: u32) -> u32 needs { Dx12 } fails { bgame.GpuError } {
+    let empty: Option<u32> = .None
+    for i in 0..s.sets.len() {
+        if same_samplers(s.sets[i], states, count) {
+            s.sets[i].uses += 1
+            return i.to_u32()
+        }
+        if s.sets[i].uses == 0 { empty = .Some(i.to_u32()) }
+    }
+    let .Some(at) = room_take(mut s.room, run_for(count)) else {
+        l.words = "too many bind groups with samplers of their own: their sets share $MOST_SAMPLERS places"
+        fail .OutOfMemory
+    }
+    for i in 0..count { Dx12.view_sampler(device, states[i], cpu_after(s.at, s.step, at + i)) }
+    let set = SamplerSet { states, count, at, uses: 1 }
+    if empty is .Some(i) {
+        s.sets[i] = set
+        return i
+    }
+    s.sets.push(set)
+    s.sets.len().to_u32() - 1
+}
+
+priv fn give_set(mut s: SamplerHeap, set: u32) {
+    s.sets[set].uses -= 1
+    if s.sets[set].uses == 0 { room_give(mut s.room, s.sets[set].at, run_for(s.sets[set].count)) }
+}

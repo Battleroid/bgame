@@ -1,0 +1,145 @@
+namespace bgame_windows.gl
+
+/// One color for each quarter, and nothing else in the frame.
+priv fn quarters(c: Card, frame: u32, w: u32, h: u32) needs { Gl } {
+    let colors: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [0.2, 0.4, 0.6, 1.0]]
+    for i in 0..4u32 {
+        Gl.scissor(c.t, i % 2 * (w / 2), i / 2 * (h / 2), w / 2, h / 2)
+        Gl.clear_f32(c.t, frame, GL_COLOR, 0, colors[i])
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "the window has row 0 of the picture on top, byte for byte" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, bgame.Window.Hosted, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let desk = match move try bgame.Window.open(bgame.WindowDesc { title: "bgame: a test of OpenGL", width: 320, height: 200 }) { .Ok(w) => w, .Err(_) => stop<bgame.OpenWindow>("a window") }
+            defer bgame.Window.close(move desk)
+            while bgame.Window.poll(desk) is .Some(_) {}
+            let native = bgame.Win32Platform.native_window(desk.id()) ?? stop("its handle")
+            // Even numbers, so that the quarters are the same.
+            assert Gl.test_resize(native, 400, 300)
+            while bgame.Window.poll(desk) is .Some(_) {}
+            let frame = bgame.Window.state(desk)
+            assert Gl.test_resize(native, 400 + (frame.width % 2).to_i32(), 300 + (frame.height % 2).to_i32())
+            while bgame.Window.poll(desk) is .Some(_) {}
+            let (w, h) = (bgame.Window.state(desk).width, bgame.Window.state(desk).height)
+            let bytes = w.to_u64() * h.to_u64() * 4
+            // Three numbers for things of the inner card.
+            let shown = picture(1, 1, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move shown)
+            let seen = picture(w, h, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move seen)
+            let read = readable(bytes)
+            defer bgame.Gpu.destroy_buffer(move read)
+            let card = must(try open_card(.Some(native), loud()))
+            card.with { mut c => must(try configure(mut c, bgame.SurfaceDesc { width: w, height: h })) }
+            assert card.with({ mut c => (try acquire(mut c, shown.id())) == .Ok(.Some(bgame.SurfaceSize { width: w, height: h })) })
+            card.with { mut c =>
+                must(try create_texture(mut c, seen.id(), seen.desc()))
+                must(try create_buffer(mut c, read.id(), bgame.BufferDesc { size: read.size(), usage: read.usage() }))
+                let key = TargetKey { count: 1 }
+                key.colors[0] = Attached { name: texture_name(c, shown.id()).0 }
+                let frame = must(try frame_for(mut c, key, "test"))
+                quarters(c, frame, w, h)
+                must(try draw_to_window(mut c, shown.id()))
+                // The window's own picture, whose row 0 is at the bottom.
+                key.colors[0] = Attached { name: texture_name(c, seen.id()).0 }
+                let copy = must(try frame_for(mut c, key, "test"))
+                Gl.disable(c.t, GL_SCISSOR_TEST)
+                Gl.blit(c.t, 0, copy, [0, 0, w.to_i32(), h.to_i32()], [0, 0, w.to_i32(), h.to_i32()])
+                Gl.enable(c.t, GL_SCISSOR_TEST)
+                Gl.bind_buffer(c.t, GL_PIXEL_PACK_BUFFER, buffer_name(c, read.id()))
+                Gl.texture_read(c.t, texture_name(c, seen.id()).0, 0, 0, 0, 0, w, h, 0x1908, 0x1401, bytes.to_u32(), 0)
+                Gl.bind_buffer(c.t, GL_PIXEL_PACK_BUFFER, 0)
+                Gl.memory_barrier(c.t, GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT)
+                let sync = Gl.fence(c.t) ?? stop("a fence")
+                assert Gl.wait_fence(c.t, sync, GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000) != GL_TIMEOUT_EXPIRED
+                Gl.delete_fence(c.t, sync)
+                must(try check(mut c, "test"))
+            }
+            let out = Vec.zeroed_u8(bytes)
+            let from = card.with { mut c => must(try mapped_buffer(mut c, read.id())) }
+            Gl.mapped_read(from, 0, mut out)
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let want: [u8; 4] = match (x < w.to_u64() / 2, y < h.to_u64() / 2) {
+                        (true, true) => [255, 0, 0, 255]
+                        (false, true) => [0, 255, 0, 255]
+                        (true, false) => [0, 0, 255, 255]
+                        (false, false) => [51, 102, 153, 255]
+                    }
+                    let got = pixel(out, w.to_u64(), x, h.to_u64() - 1 - y)
+                    assert got[0] == want[0] && got[1] == want[1] && got[2] == want[2]
+                }
+            }
+            card.with { mut c => must(try present(mut c, shown.id())) }
+            card.with { mut c =>
+                while c.log.kept.pop_front() is .Some(m) {
+                    // That reading so much at once waits for the card is what this test wants.
+                    if m.id != 131154 { assert dbg("${m.id}: ${m.text}") == "" }
+                }
+            }
+            close_card(move card)
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lean_shown_frame(draw: bgame.RenderPipeline) -> bool needs { bgame.Gpu } fails { bgame.GpuError } { shown_frame(draw)? }
+
+/// False: the window has another size.
+priv fn shown_frame(draw: bgame.RenderPipeline) -> bool needs { bgame.Gpu } fails { bgame.GpuError } {
+    let .Some(f) = bgame.Gpu.acquire()? else { return false }
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: f.view(), load: BLACK }] })
+    p.set_pipeline(draw.id())
+    p.draw(3, 1, 0, 0)
+    match try bgame.Gpu.submit(p.end()) {
+        .Ok(_) => {}
+        .Err(e) => {
+            bgame.Gpu.discard_frame(move f)
+            fail e
+        }
+    }
+    bgame.Gpu.present(move f)?
+    true
+}
+
+@target(os: "windows") @tag("gpu")
+test "a real window: frames, another size, another Driver after the first, and nothing allocated" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, bgame.Window.Hosted } {
+            let w = match move try bgame.Window.open(bgame.WindowDesc { title: "bgame: a test of OpenGL", width: 320, height: 200 }) { .Ok(w) => w, .Err(_) => stop<bgame.OpenWindow>("a window") }
+            defer bgame.Window.close(move w)
+            let native = bgame.Win32Platform.native_window(w.id()) ?? stop("its handle")
+            for round in 0..2u32 {
+                // The second time around the window has its pixel format already.
+                provide { Driver(.Some(w), if round == 0 { loud() } else { Options { library: loud().library } }), bgame.Gpu.Hosted } {
+                    let format = bgame.Gpu.surface_format() ?? stop("a format")
+                    let s = drawing(EVERYWHERE, WHERE, [], [], [], ONE_OUTPUT)
+                    let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: [bgame.ColorTarget { format }] })
+                    while bgame.Window.poll(w) is .Some(_) {}
+                    let at = bgame.Window.state(w)
+                    must(try bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: at.width, height: at.height, present: .Immediate }))
+                    for _ in 0..4u32 { assert must(try shown_frame(draw)) }
+                    if round == 1 { for _ in 0..30u32 { assert must(try lean_shown_frame(draw)) } }
+                    // Given back undrawn, and there again.
+                    if must(try bgame.Gpu.acquire()) is .Some(f) { bgame.Gpu.discard_frame(move f) }
+                    assert must(try shown_frame(draw))
+
+                    assert Gl.test_resize(native, 400 + round.to_i32() * 40, 300)
+                    assert !must(try shown_frame(draw))
+                    while bgame.Window.poll(w) is .Some(_) {}
+                    let to = bgame.Window.state(w)
+                    assert to.width != at.width
+                    must(try bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: to.width, height: to.height }))
+                    for _ in 0..4u32 { assert must(try shown_frame(draw)) }
+                    bgame.Gpu.destroy_render_pipeline(move draw)
+                    bgame.Gpu.destroy_shader(move s)
+                    expect_silence()
+                }
+            }
+        }
+    }
+}

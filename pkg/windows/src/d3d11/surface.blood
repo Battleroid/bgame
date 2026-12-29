@@ -1,0 +1,95 @@
+/// The window's pictures: a flip swap chain. D3D11 hands out its next picture as buffer 0, always the same object.
+namespace bgame_windows.d3d11
+
+/// What a window gets. DXGI has no flip swap chain with an `Srgb` one.
+priv const SURFACE_FORMAT: bgame.TextureFormat = .Bgra8Unorm
+priv const PICTURES: u32 = 3
+
+priv linear struct Chain {
+    priv swap: Own<Swapchain>
+    priv picture: Own<Texture>
+    priv target: Own<ColorView>
+    priv size: bgame.SurfaceSize
+    priv present: bgame.PresentMode
+}
+
+/// Frees the pictures. DXGI only makes others once nobody holds the old ones.
+priv fn strip_chain(move k: Chain) -> Own<Swapchain> needs { D3d11 } {
+    let Chain { swap, picture, target, .. } = move k
+    drop_own(move target)
+    drop_own(move picture)
+    swap
+}
+
+/// The swap chain in the new size.
+priv fn resized(mut c: Card, move k: Chain, desc: bgame.SurfaceDesc, flags: u32) -> Own<Swapchain> needs { D3d11 } fails { bgame.GpuError } {
+    let swap = strip_chain(move k)
+    D3d11.flush(c.context.it)
+    let hr = D3d11.resize(swap.it, desc.width, desc.height, flags)
+    if is_bad(hr) {
+        drop_own(move swap)
+        D3d11.flush(c.context.it)
+        fail blame(mut c, "ResizeBuffers", hr, .Unsupported)
+    }
+    swap
+}
+
+priv fn configure(mut c: Card, desc: bgame.SurfaceDesc) needs { D3d11 } fails { bgame.GpuError } {
+    let .Some(window) = c.window else { fail .NoSurface }
+    let factory = held(c.factory)
+    let flags = if c.tearing { SWAP_ALLOW_TEARING } else { 0 }
+    let hr: i32 = 0
+    let swap = match move std.mem.replace(mut c.chain, .None) {
+        .Some(k) => resized(mut c, move k, desc, flags)?
+        .None => {
+            let got = D3d11.create_swapchain(factory, any(c.device.it), window, desc.width, desc.height, pixel_format(SURFACE_FORMAT), PICTURES, flags, mut hr)
+            made(mut c, "CreateSwapChainForHwnd", got, hr, .Unsupported)?
+        }
+    }
+    errdefer drop_own(move swap)
+    // Alt and Enter are the platform's to answer.
+    hr = D3d11.leave_keys_alone(factory, window)
+    if is_bad(hr) { fail blame(mut c, "MakeWindowAssociation", hr, .Unsupported) }
+    let got_picture = D3d11.get_picture(swap.it, mut hr)
+    let picture = made(mut c, "GetBuffer", got_picture, hr, .Unsupported)?
+    errdefer drop_own(move picture)
+    let got_target = D3d11.target_flat(c.device.it, memory(picture.it), pixel_format(SURFACE_FORMAT), 0, mut hr)
+    let target = made(mut c, "CreateRenderTargetView", got_target, hr, .Unsupported)?
+    let size = bgame.SurfaceSize { width: desc.width, height: desc.height }
+    match move std.mem.replace(mut c.chain, .Some(Chain { swap, picture, target, size, present: desc.present })) {
+        .Some(k) => drop_own(strip_chain(move k))
+        .None => {}
+    }
+}
+
+/// The window's inside in its own pixels: Windows gives a thread with another awareness of scale other numbers.
+/// `None` when there is no such window any more.
+priv fn inside(w: bgame.Win32Window) -> Option<bgame.SurfaceSize> needs { D3d11 } {
+    let before = D3d11.set_scale(D3d11.window_scale(w))
+    let (width, height) = (0u32, 0u32)
+    let there = D3d11.window_size(w, mut width, mut height) != 0
+    let _ = D3d11.set_scale(before)
+    if there { .Some(bgame.SurfaceSize { width, height }) } else { .None }
+}
+
+priv fn acquire(mut c: Card, index: u32) -> Option<bgame.SurfaceSize> needs { D3d11 } fails { bgame.GpuError } {
+    let .Some(window) = c.window else { fail .NoSurface }
+    let size = if c.chain is .Some(k) { k.size } else { return .None }
+    // Minimized, or of another size, for which `Resized` is on its way.
+    let .Some(now) = inside(window) else { return .None }
+    if now.width != size.width || now.height != size.height { return .None }
+    c.frame = .Some(index)
+    .Some(size)
+}
+
+priv fn present(mut c: Card) needs { D3d11 } fails { bgame.GpuError } {
+    c.frame = .None
+    let .Some(k) = c.chain else { fail .NoSurface }
+    let (interval, flags) = match k.present {
+        .Vsync => (1u32, 0u32)
+        .Immediate => (0u32, if c.tearing { PRESENT_ALLOW_TEARING } else { 0 })
+    }
+    let hr = D3d11.present(k.swap.it, interval, flags)
+    if is_bad(hr) { fail blame(mut c, "Present", hr, .DeviceLost) }
+    if hear(mut c) { fail .DeviceLost }
+}

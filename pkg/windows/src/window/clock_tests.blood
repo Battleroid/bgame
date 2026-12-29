@@ -1,0 +1,24 @@
+namespace bgame_windows.window
+
+test "ticks as nanoseconds, for a hundred years and any rate" {
+    assert nanos(10_000_000, 10_000_000) == SECOND
+    assert nanos(1, 10_000_000) == 100
+    assert nanos(100 * 365 * 86_400 * 3_579_545 + 1, 3_579_545) == 100 * 365 * 86_400 * SECOND + 279
+}
+
+@target(os: "windows")
+test "the clock goes forward, and a wait never ends early" {
+    provide { Ticks } {
+        provide { Time } {
+            let before = bgame.Clock.now()
+            for us in [0u64, 50, 900, 3000, 16667] {
+                let at = std.time.Instant { ns: bgame.Clock.now().ns + us * 1000 }
+                bgame.Clock.wait_until(at)
+                assert bgame.Clock.now().ns >= at.ns
+            }
+            // A time that has passed.
+            bgame.Clock.wait_until(before)
+            assert bgame.Clock.now().ns > before.ns
+        }
+    }
+}
