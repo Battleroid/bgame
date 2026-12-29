@@ -1,0 +1,97 @@
+namespace conformance
+
+priv const ALL_FORMATS: [bgame.TextureFormat; 14] = [
+    .R8Unorm, .Rg8Unorm, .Rgba8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .Bgra8UnormSrgb, .R16Float, .Rg16Float, .Rgba16Float
+    .R32Float, .R32Uint, .Rgba32Float, .Rgba32Uint, .Depth32Float
+]
+
+test "what is encoded is decoded as it was, in every format" {
+    // Numbers that all of them hold, and another one for each channel.
+    let pixel: [f64; 4] = [1.0, 0.0, 1.0, 1.0]
+    for f in ALL_FORMATS {
+        let bytes: Vec<u8> = []
+        encode(f, [0.0, 1.0, 0.0, 0.0], mut bytes)
+        encode(f, pixel, mut bytes)
+        assert bytes.len() == 2 * f.bytes_per_pixel().to_u64()
+        let back = decode(f, bytes, f.bytes_per_pixel().to_u64())
+        for i in 0..4u64 { assert back[i] == if i < channels(f) { pixel[i] } else { 0.0 } }
+    }
+}
+
+test "blue comes first in Bgra" {
+    let c = decode(.Bgra8Unorm, [255, 0, 51, 102], 0)
+    assert c[0] == 0.2 && c[1] == 0.0 && c[2] == 1.0 && c[3] == 0.4
+}
+
+test "half floats are what the standard says" {
+    for (bits, v) in [(0x3C00u32, 1.0f64), (0xC000, -2.0), (0x7BFF, 65504.0), (0x3555, 0.333251953125), (0x0400, 0.00006103515625), (0, 0.0)] {
+        assert half_from(bits.to_u16()) == v
+        assert half_of(v) == bits
+    }
+    // The smallest one there is.
+    assert half_from(1) == 0.000000059604644775390625
+    assert half_from(0x7C00) > 1e300 && half_from(0xFC00) < -1e300 && half_from(0x7E00) != half_from(0x7E00)
+    // A third is rounded to the nearest.
+    assert half_of(1.0 / 3.0) == 0x3555
+}
+
+test "sRGB and light are each other's way back" {
+    for i in 0..256u32 {
+        let x = i.to_f64() / 255.0
+        assert std.f64.abs(to_srgb(from_srgb(x)) - x) < 0.000001
+    }
+    // Half of the light is 188 of 255.
+    assert std.f64.round(to_srgb(0.5) * 255.0) == 188.0
+}
+
+test "what is stored is cut to 0 to 1 in 8 bits only, and alpha is no light" {
+    let color: [f64; 4] = [2.0, -1.0, 0.5, 0.5]
+    let eight = stored(.Rgba8UnormSrgb, color)
+    assert std.f64.abs(eight[0] - 1.0) < 0.000001 && eight[1] == 0.0 && eight[2] == to_srgb(0.5) && eight[3] == 0.5
+    let half = stored(.Rg16Float, color)
+    assert half[0] == 2.0 && half[1] == -1.0 && half[2] == 0.0
+    let seen = loaded(.Rg8Unorm, [0.25, 0.5, 0.0, 0.0])
+    assert seen[0] == 0.25 && seen[1] == 0.5 && seen[2] == 0.0 && seen[3] == 1.0
+}
+
+priv fn two(first: Option<[f64; 4]>, second: Option<[f64; 4]>) -> Picture { Picture { width: 2, height: 1, pixels: [first, second] } }
+
+test "a comparison finds the first pixel that is off, and counts them" {
+    let want = two(.Some([0.0; 4]), .Some([0.5; 4]))
+    let steps = Tolerance { by: 0.125, why: "" }
+    assert compare(want, want, 4, EXACT) is .None
+    // As far as allowed, and a little farther.
+    assert compare(two(.Some([0.125; 4]), .Some([0.5; 4])), want, 4, steps) is .None
+    let .Some(d) = compare(two(.Some([0.0; 4]), .Some([0.5, 0.5, 0.375, 0.6251])), want, 4, steps) else { assert false; return }
+    assert d.x == 1 && d.y == 0 && d.count == 1
+    // The channel that is off isn't one of the format's.
+    assert compare(two(.Some([0.0; 4]), .Some([0.5, 0.5, 0.375, 0.6251])), want, 3, steps) is .None
+    let .Some(all) = compare(two(.Some([1.0; 4]), .Some([1.0; 4])), want, 4, steps) else { assert false; return }
+    assert all.x == 0 && all.count == 2
+}
+
+test "a NaN is never right, and nobody looks where nothing is wanted" {
+    let nan = std.f64.sqrt(-1.0)
+    let wide = Tolerance { by: 1000.0, why: "" }
+    assert compare(two(.Some([nan; 4]), .Some([0.0; 4])), two(.Some([0.0; 4]), .Some([0.0; 4])), 4, wide) is .Some(_)
+    assert compare(two(.Some([nan; 4]), .Some([0.0; 4])), two(.None, .Some([0.0; 4])), 4, wide) is .None
+}
+
+test "light may be off by half a step of what is stored, which is less in the dark" {
+    let light = from_srgb(10.0 / 255.0)
+    let want = two(.Some([light, light, light, 1.0]), .None)
+    let near = from_srgb(10.4 / 255.0)
+    let far = from_srgb(10.6 / 255.0)
+    assert compare(two(.Some([near, near, near, 1.0]), .None), want, 4, SRGB_TABLE) is .None
+    assert compare(two(.Some([far, light, light, 1.0]), .None), want, 4, SRGB_TABLE) is .Some(_)
+}
+
+test "a saved picture is large enough to see, opaque, and gray where nothing is wanted" {
+    let p = two(.Some([4.0, 0.0, 2.0, 0.0]), .None)
+    assert most_of(p, p) == 4.0
+    let back = image.png_decode(png_of(p, 4, 4.0)?, image.Caps {}, .Libpng)?
+    assert back.w == 256 && back.h == 128
+    let at = (127u64 * 256 + 127) * 4
+    assert back.pixels[at] == 255 && back.pixels[at + 1] == 0 && back.pixels[at + 2] == 128 && back.pixels[at + 3] == 255
+    assert back.pixels[at + 4] == 128 && back.pixels[at + 7] == 255
+}

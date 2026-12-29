@@ -5,6 +5,7 @@ priv fn target_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } 
     if wants(mut r, "target.formats") { took(mut r, try target_formats(mut r.trial))? }
     if wants(mut r, "target.many") { took(mut r, try target_many(mut r.trial))? }
     if wants(mut r, "target.mask") { took(mut r, try target_mask(mut r.trial))? }
+    if wants(mut r, "target.masks") { took(mut r, try target_masks(mut r.trial))? }
     if wants(mut r, "target.mips") { took(mut r, try target_mips(mut r.trial))? }
     if wants(mut r, "blend.factors") { took(mut r, try blend_factors(mut r.trial))? }
     if wants(mut r, "blend.ops") { took(mut r, try blend_ops(mut r.trial))? }
@@ -36,12 +37,15 @@ priv fn target_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError 
             pass.draw(12, 1, 0, 0)
         }
         run(pass.end())?
-        let within = if channels(format) == format.bytes_per_pixel().to_u64() { ONE_STEP } else { EXACT }
+        let within = if channels(format) == format.bytes_per_pixel().to_u64() { ONE_STEP } else { THROUGH }
         picture(mut t, "$format", to, bgame.TextureOrigin {}, within, .Drawing) { x, y =>
             if format.is_uint() { .Some([x.to_f64(), y.to_f64(), 7.0, 1.0]) } else { .Some(stored(format, colors[if x < 8 { 0 } else { 1 }])) }
         }?
     }
 }
+
+/// A number of at most 2 that is the same at all corners.
+priv const THROUGH: Tolerance = Tolerance { by: 0.002, why: "one step of a float of 16 bits near 2: the rasterizer's weights round, and the target may cut off" }
 
 /// Eight targets of eight formats in one pass, each with a color of its own.
 priv fn target_many(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
@@ -92,7 +96,7 @@ priv fn eighth(mut t: Trial, of: bgame.Texture, n: u32) needs { bgame.Gpu } fail
     picture(mut t, "target $n, $format", of, bgame.TextureOrigin {}, within, .Drawing) { _, _ => .Some(stored(format, [part, 1.0 - part, 0.25, 0.75])) }?
 }
 
-/// Only the channels in the mask change, by their names and not by their place in memory. The mask doesn't stop a clear.
+/// Only the channels in the mask change, by their names and not by their place in memory, with blending and without. The mask doesn't stop a clear.
 priv fn target_mask(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     let s = shader(t, .Rects)?
     defer bgame.Gpu.destroy_shader(move s)
@@ -104,20 +108,55 @@ priv fn target_mask(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
         let to = target(format)?
         defer bgame.Gpu.destroy_texture(move to)
         for mask in [bgame.WRITE_RED, bgame.WRITE_GREEN, bgame.WRITE_BLUE, bgame.WRITE_ALPHA, bgame.WRITE_RED | bgame.WRITE_BLUE, 0] {
-            let p = rects(s, Rects { target: bgame.ColorTarget { format, write: mask } })?
-            defer bgame.Gpu.destroy_render_pipeline(move p)
-            let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(WHITE))
-            pass.set_pipeline(p.id())
-            pass.set_vertex_buffer(0, corners.whole())
-            pass.draw(6, 1, 0, 0)
-            run(pass.end())?
-            picture(mut t, "$format, mask $mask", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ =>
-                let left = WHITE
-                for i in 0..4u64 { if mask & (1u32 << i.to_u32()) != 0 { left[i] = 0.0 } }
-                .Some(left)
-            }?
+            for blend in [Option<bgame.Blend>.None, .Some(bgame.Blend { color: REPLACE, alpha: REPLACE })] {
+                let p = rects(s, Rects { target: bgame.ColorTarget { format, write: mask, blend } })?
+                defer bgame.Gpu.destroy_render_pipeline(move p)
+                let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(WHITE))
+                pass.set_pipeline(p.id())
+                pass.set_vertex_buffer(0, corners.whole())
+                pass.draw(6, 1, 0, 0)
+                run(pass.end())?
+                picture(mut t, "$format, mask $mask${if blend is .None { "" } else { ", blended" }}", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ =>
+                    let left = WHITE
+                    for i in 0..4u64 { if mask & (1u32 << i.to_u32()) != 0 { left[i] = 0.0 } }
+                    .Some(left)
+                }?
+            }
         }
     }
+}
+/// Blending that leaves nothing of what is there, so that it shows as if there were none.
+priv const REPLACE: bgame.BlendPart = bgame.BlendPart { src: .One, dst: .Zero }
+
+/// Two targets of one pass with a mask each, and nothing is blended.
+priv fn target_masks(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, [0.0, 0.0, 0.0, 0.0])
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let format = bgame.TextureFormat.Rgba8Unorm
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: s.id(), vertex: "place", fragment: .Some("paint_both")
+        buffers: [bgame.VertexLayout { stride: CORNER, attributes: CORNERS }]
+        targets: [bgame.ColorTarget { format, write: bgame.WRITE_RED }, bgame.ColorTarget { format, write: bgame.WRITE_GREEN | bgame.WRITE_ALPHA }]
+    })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let first = target(format)?
+    defer bgame.Gpu.destroy_texture(move first)
+    let second = target(format)?
+    defer bgame.Gpu.destroy_texture(move second)
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [
+        bgame.ColorAttachment { view: first.view(), load: .Clear(clear_to(WHITE)) }
+        bgame.ColorAttachment { view: second.view(), load: .Clear(clear_to(WHITE)) }
+    ] })
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(6, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, "only red", first, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ => .Some([0.0, 1.0, 1.0, 1.0]) }?
+    picture(mut t, "only green and alpha", second, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ => .Some([1.0, 0.0, 1.0, 0.0]) }?
 }
 
 /// Every mip is made from the one before in a pass of its own, all in one list: two mips of one texture at once, one to read and
@@ -173,7 +212,7 @@ priv fn target_mips(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
 
 // --- Blending --------------------------------------------------------------------------------
 
-/// What is drawn, and what is there. No two of these numbers or their differences to 1 are close to each other.
+/// What is drawn, and what is there. In at least one channel each factor gives something else than all the others.
 priv const DRAWN: [f64; 4] = [0.8125, 0.375, 0.1875, 0.625]
 priv const THERE: [f64; 4] = [0.3125, 0.5, 0.75, 0.875]
 /// Sums stay in a float of 16 bits, which has 11 of them, and a card may round after each product.

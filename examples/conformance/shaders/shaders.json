@@ -12,6 +12,7 @@
   { "file": "shape.wgsl" },
   { "file": "arguments.wgsl" },
   { "file": "store.wgsl" },
+  { "file": "looks.wgsl" },
   { "file": "most_fragment.wgsl" },
   { "file": "most_compute.wgsl" }
 ] }

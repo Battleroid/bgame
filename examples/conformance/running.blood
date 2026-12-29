@@ -11,7 +11,7 @@ priv fn running_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs }
     if wants(mut r, "surface.frame") { took(mut r, try surface_frame(mut r.trial))? }
 }
 
-/// Twenty submissions without a wait, each with other numbers in the same uniform buffer.
+/// Twenty submissions without a wait, and one list in the middle that is thrown away. Each with other numbers in the same uniform buffer.
 priv fn submit_order(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     let s = shader(t, .Steps)?
     defer bgame.Gpu.destroy_shader(move s)
@@ -36,10 +36,14 @@ priv fn submit_order(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } 
         c.set_pipeline(advance.id())
         c.set_bind_group(0, g.id(), [0])
         c.dispatch(1, 1, 1)
+        if n == 10 {
+            bgame.Gpu.discard_encoder(c.end())
+            continue
+        }
         bgame.Gpu.submit(c.end())?
         for i in 0..4u32 { mine[i] = mine[i] * times + plus + i }
     }
-    words(mut t, "after twenty", data, .Drawing) { i => .Some(mine[i]) }?
+    words(mut t, "after all of them", data, .Drawing) { i => .Some(mine[i]) }?
 }
 
 /// Fences count up, a wait ends with that submission done and all before it, and then nothing is in flight.
@@ -158,12 +162,18 @@ priv fn time_passes(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     defer bgame.Gpu.destroy_texture(move to)
     let (draw, work, later) = (set.writes(1, 2)?, set.writes(3, 4)?, set.writes(6, 5)?)
     let times: [u64; 8] = [0; 8]
+    let (began, ended): (u64, u64) = (0, 0)
     // D3D11 gives 0 for all when the card's clock changed on the way, so it may be asked again.
     for _ in 0..3 {
         let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to.view() }], timestamps: .Some(draw) }).end()
         let e = e.begin_compute(bgame.ComputePassDesc { timestamps: .Some(work) }).end()
+        began = std.perf.now_ns()
         run(move e)?
+        // The card has 20 ms in which it does nothing, by the program's clock.
+        let until = std.perf.now_ns() + 20_000_000
+        while std.perf.now_ns() < until {}
         run(bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to.view() }], timestamps: .Some(later) }).end())?
+        ended = std.perf.now_ns()
         bgame.Gpu.read_timestamps(set, 0, mut times)?
         if times[1] != 0 && times[5] != 0 { break }
     }
@@ -172,7 +182,12 @@ priv fn time_passes(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     expect(mut t, "written", times[1] != 0 && times[2] != 0 && times[3] != 0 && times[4] != 0 && times[5] != 0 && times[6] != 0, told)
     // The second pass may begin while the first one still draws.
     expect(mut t, "in order", times[1] <= times[2] && times[3] <= times[4] && times[1] <= times[3] && times[2] <= times[6] && times[6] <= times[5], told)
-    expect(mut t, "in nanoseconds", times[5] - std.num.min<u64>(times[1], times[5]) < 10_000_000_000, told)
+    if t.draws {
+        let idle = times[6] - std.num.min<u64>(times[4], times[6])
+        let whole = times[5] - std.num.min<u64>(times[1], times[5])
+        // Two clocks may go a little apart: a hundredth is far more than that, and far less than a wrong unit.
+        expect(mut t, "in nanoseconds", idle >= 19_800_000 && whole <= (ended - began) / 100 * 101, "$told, where the program waited 20000000 of ${ended - began}")
+    }
     let two: [u64; 2] = [0; 2]
     bgame.Gpu.read_timestamps(set, 4, mut two)?
     expect(mut t, "a part of the set", two[0] == times[4] && two[1] == times[5], "${two[0]} ${two[1]}, where all of it has $told")
@@ -182,17 +197,28 @@ priv fn time_passes(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
 priv fn surface_frame(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     let desc = bgame.SurfaceDesc { width: 32, height: 24 }
     let .Some(format) = bgame.Gpu.surface_format() else {
+        let next = try bgame.Gpu.acquire()
+        let none = next is .Err(.NoSurface)
+        match move next {
+            .Ok(.Some(frame)) => bgame.Gpu.discard_frame(move frame)
+            .Ok(.None) => {}
+            .Err(_) => {}
+        }
+        expect(mut t, "a frame without a window", none, "didn't fail with NoSurface")
         let how = try bgame.Gpu.configure_surface(desc)
         expect(mut t, "a surface without a window", how is .Err(.NoSurface), "didn't fail with NoSurface")
         return
     }
     expect(mut t, "the format", format is .Bgra8Unorm | .Rgba8Unorm, "is $format")
     bgame.Gpu.configure_surface(desc)?
+    let shown: u32 = 0
     for i in 0..3 {
         let .Some(frame) = bgame.Gpu.acquire()? else { continue }
         expect(mut t, "the size", frame.width() == 32 && frame.height() == 24, "is ${frame.width()} by ${frame.height()}")
         let sent = try bgame.Gpu.submit(onto(bgame.Gpu.begin_encoder(), frame.view(), clear_to(GREEN)).end())
         if sent is .Err(_) || i == 1 { bgame.Gpu.discard_frame(move frame) } else { bgame.Gpu.present(move frame)? }
         bgame.Gpu.wait_fence(sent?)?
+        shown += 1
     }
+    expect(mut t, "a frame to draw to", shown > 0, "there never was one")
 }
