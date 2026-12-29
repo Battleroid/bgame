@@ -20,6 +20,9 @@ priv linear struct Recorder { priv own: Own<Allocator>, priv until: u64 }
 priv linear struct Screen {
     priv window: Option<bgame.Win32Window>
     priv chain: Option<Own<Chain>>
+    /// It says when the next picture may be begun, and `begun` that it said so since the last one was shown.
+    priv turn: Option<Turn>
+    priv begun: bool
     priv pictures: Vec<Option<Own<Memory>>>
     priv size: bgame.SurfaceSize
     priv vsync: bool
@@ -63,6 +66,8 @@ priv linear struct Card {
     priv dispatches: Own<Indirect>
     priv chunks: Vec<Chunk>
     priv uploads: Vec<Upload>
+    /// Some of them were for a submission that came to nothing.
+    priv carried: bool
     priv buffers: Vec<BufferSlot>
     priv textures: Vec<TextureSlot>
     priv sampler_states: Vec<Option<SamplerState>>
@@ -130,16 +135,14 @@ priv fn make_factory(mut l: Log, debug: bool) -> Own<Factory> needs { Dx12 } fai
 priv fn memory_of(a: Own<Adapter>, software: bool) -> Option<u64> needs { Dx12 } {
     let (flags, memory, shared) = (0u32, 0u64, 0u64)
     if Dx12.about(a, mut flags, mut memory, mut shared) < 0 || !software && flags & 2 != 0 { return .None }
-    .Some(std.num.max<u64>(memory, shared))
+    // A card without any of its own uses the computer's.
+    .Some(if memory > 0 { memory } else { shared })
 }
 
-/// The device of `a`, if it can do what the contract promises, and the largest buffer it takes.
-priv fn try_device(mut l: Log, a: Own<Adapter>, software: bool) -> Option<Own<Device>> needs { Dx12 } {
+/// The device of `a`, if it can do what the contract promises. If it can't, the next one may.
+priv fn try_device(a: Own<Adapter>) -> Option<Own<Device>> needs { Dx12 } {
     let hr = NOT_FAILED
-    let .Some(d) = Dx12.device(a, mut hr) else {
-        let _ = wrong(mut l, hr, "D3D12CreateDevice", .NoDevice)
-        return .None
-    }
+    let .Some(d) = Dx12.device(a, mut hr) else { return .None }
     // The shaders are made for 6.0. All else that `desc.blood` promises, feature level 11.0 has.
     if Dx12.shader_model(d) < 0x60 {
         free(move d)
@@ -152,13 +155,13 @@ priv fn try_device(mut l: Log, a: Own<Adapter>, software: bool) -> Option<Own<De
 priv fn largest(memory: u64) -> u64 { std.num.clamp<u64>(memory / 4, 134_217_728, 2_147_483_648) & ~65_535u64 }
 
 /// The fastest card that will do, or the software one.
-priv fn make_device(mut l: Log, factory: Own<Factory>, software: bool, mut most: u64) -> Own<Device> needs { Dx12 } fails { bgame.GpuError } {
+priv fn make_device(factory: Own<Factory>, software: bool, mut most: u64) -> Own<Device> needs { Dx12 } fails { bgame.GpuError } {
     for place in 0..64u32 {
         let hr = NOT_FAILED
         let found = if software { Dx12.warp(factory, mut hr) } else { Dx12.card(factory, place, mut hr) }
         let .Some(a) = found else { break }
         let memory = memory_of(a, software)
-        let made: Option<Own<Device>> = if memory is .Some(_) { try_device(mut l, a, software) } else { .None }
+        let made: Option<Own<Device>> = if memory is .Some(_) { try_device(a) } else { .None }
         free(move a)
         if move made is .Some(d) {
             most = largest(memory ?? 0)
@@ -238,7 +241,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
     let factory = make_factory(mut log, o.debug)?
     errdefer free(move factory)
     let most: u64 = 0
-    let device = make_device(mut log, factory, software, mut most)?
+    let device = make_device(factory, software, mut most)?
     errdefer free(move device)
     let notes: Option<Own<Notes>> = .None
     errdefer free_if(move notes)
@@ -312,6 +315,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         dispatches: move dispatches
         chunks: Vec.new_linear()
         uploads: []
+        carried: false
         buffers: Vec.new_linear()
         textures: Vec.new_linear()
         sampler_states: []
@@ -323,7 +327,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         stamps: Vec.new_linear()
         barriers: []
         stamped: []
-        screen: Screen { window, chain: .None, pictures: Vec.new_linear(), size: bgame.SurfaceSize { width: 0, height: 0 }, vsync: true, tears, frame: .None }
+        screen: Screen { window, chain: .None, turn: .None, begun: false, pictures: Vec.new_linear(), size: bgame.SurfaceSize { width: 0, height: 0 }, vsync: true, tears, frame: .None }
     })
 }
 

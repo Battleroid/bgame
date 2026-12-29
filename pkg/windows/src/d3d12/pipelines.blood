@@ -150,7 +150,7 @@ priv fn plan_root(c: Card, groups: [bgame.BindGroupLayoutId], slots: [bgame.Bind
     r
 }
 
-priv fn make_layout(mut l: Log, device: Own<Device>, r: RootParts, flags: u32) -> Own<RootLayout> needs { Dx12 } fails { bgame.GpuError } {
+priv fn make_layout(mut l: Log, device: Own<Device>, r: RootParts, flags: u32) -> Own<RootLayout> needs { Dx12 } fails { bgame.GpuError } requires r.parameters.len() <= 64 {
     let hr = NOT_FAILED
     let .Some(bytes) = Dx12.layout_bytes(r.parameters, r.ranges, flags, mut hr) else { fail wrong(mut l, hr, "D3D12SerializeRootSignature", .PipelineRefused) }
     defer free(move bytes)
@@ -182,6 +182,12 @@ priv fn drawing_state(d: bgame.RenderPipelineDesc) -> Drawing {
     w
 }
 
+priv fn make_drawing(mut l: Log, device: Own<Device>, layout: Own<RootLayout>, vertex: [u8], fragment: [u8], elements: [Element], state: Drawing) -> Own<Program> needs { Dx12 } fails { bgame.GpuError } requires elements.len() <= bgame.MAX_VERTEX_ATTRIBUTES.to_u64() {
+    let hr = NOT_FAILED
+    let .Some(p) = Dx12.drawing(device, layout, vertex, fragment, elements, state, mut hr) else { fail wrong(mut l, hr, "CreateGraphicsPipelineState", .PipelineRefused) }
+    p
+}
+
 priv fn create_render_pipeline(mut c: Card, index: u32, d: bgame.RenderPipelineDesc) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
     let .Some(code) = c.shaders[d.shader.index()] else { fail .Unsupported }
@@ -206,11 +212,9 @@ priv fn create_render_pipeline(mut c: Card, index: u32, d: bgame.RenderPipelineD
     let root = plan_root(c, d.groups, slots, code.entries[vertex].reads_first)
     let layout = make_layout(mut c.log, c.device, root, DRAWING_FLAGS)?
     errdefer free(move layout)
-    let hr = NOT_FAILED
     let nothing: Vec<u8> = []
     let pixels = if fragment is .Some(at) { code.entries[at].dxil.view_of() } else { nothing.view_of() }
-    let made = Dx12.drawing(c.device, layout, code.entries[vertex].dxil, pixels, elements, drawing_state(d), mut hr)
-    let .Some(program) = made else { fail wrong(mut c.log, hr, "CreateGraphicsPipelineState", .PipelineRefused) }
+    let program = make_drawing(mut c.log, c.device, layout, code.entries[vertex].dxil, pixels, elements, drawing_state(d))?
     let (p, l) = (lend(program), lend(layout))
     put_pipeline(mut c.renders, index, PipelineSlot { own_program: .Some(program), own_layout: .Some(layout), program: p, layout: l, plan: root.plan, topology: topology_of(d.topology), strides, buffers: d.buffers.len().to_u32() })
 }

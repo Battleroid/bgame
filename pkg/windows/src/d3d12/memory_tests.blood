@@ -95,6 +95,15 @@ priv fn prove_buffers() needs { bgame.Gpu } {
     let _ = must(try bgame.Gpu.submit(move e))
     let got = read_words(large)
     assert got[99] == 297 && got[100] == 0 && got[1_000_099] == 0 && got[1_000_100] == 3_000_300 && got[count - 1] == (count.to_u32() - 1) * 3
+
+    // As a loading screen does it: more chunks at once than are kept.
+    let piece: Vec<u32> = [i.to_u32() for i in 0..1_048_576u64]
+    for turn in 0..20u32 {
+        piece[7] = turn
+        write_words(large, 0, piece)
+    }
+    assert read_words(large)[7] == 19
+    assert read_words(large)[1_048_575] == 1_048_575
 }
 
 priv fn prove_times() needs { bgame.Gpu } {
@@ -146,6 +155,11 @@ priv fn prove_many_groups() needs { bgame.Gpu } {
     let (x, y) = (read_words(a), read_words(b))
     assert y == [6u32, 7, 8, 9].to_vec() && x == [11u32, 12, 13, 14].to_vec()
     all.drain_with { move g => bgame.Gpu.destroy_bind_group(move g) }
+    let again = group(l, [bgame.bind(0, add.whole().bound()), bgame.bind(1, a.whole().bound()), bgame.bind(2, b.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move again)
+    run_once(p.id(), again.id())
+    let y = read_words(b)
+    assert y == [16u32, 17, 18, 19].to_vec()
 }
 priv fn run_once(p: bgame.ComputePipelineId, g: bgame.BindGroupId) needs { bgame.Gpu } {
     let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})

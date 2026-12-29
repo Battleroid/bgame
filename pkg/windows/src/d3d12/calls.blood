@@ -33,6 +33,9 @@ namespace bgame_windows.d3d12
 @derive(Copy, Eq) pub struct FirstChain {}
 @derive(Copy, Eq) pub struct Chain {}
 
+/// What a chain lets somebody wait for.
+@repr(transparent) pub linear struct Turn { priv raw: u64 }
+
 /// Memory of the card that the program sees, too.
 @repr(transparent) @derive(Copy, Eq) pub struct Mapped { priv raw: u64 }
 /// Where something is for the card.
@@ -193,9 +196,6 @@ pub extern service Dx12 {
     fn device(adapter: Own<Adapter>, mut hr: i32) -> Option<Own<Device>> = "bgame_d3d12_device"
     fn shader_model(device: Own<Device>) -> u32 = "bgame_d3d12_shader_model"
     fn removed(device: Own<Device>) -> i32 = "bgame_d3d12_removed"
-    fn device5(device: Own<Device>, mut hr: i32) -> Option<Own<Device5>> = "bgame_d3d12_device5"
-    /// Takes the card away from every program object of this process, for a test.
-    fn remove(device: Own<Device5>) = "bgame_d3d12_remove"
 
     fn notes(device: Own<Device>, mut hr: i32) -> Option<Own<Notes>> = "bgame_d3d12_notes"
     fn notes_leave_out(notes: Own<Notes>, ids: [i32]) -> i32 = "bgame_d3d12_notes_leave_out"
@@ -217,7 +217,7 @@ pub extern service Dx12 {
     fn list_close(list: Own<Commands>) -> i32 = "bgame_d3d12_list_close"
 
     fn buffer(device: Own<Device>, heap: u32, size: u64, flags: u32, state: u32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_buffer"
-    fn texture(device: Own<Device>, width: u32, height: u32, layers: u32, mips: u32, format: u32, flags: u32, clear_format: u32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_texture"
+    fn texture(device: Own<Device>, width: u32, height: u32, layers: u32, mips: u32, format: u32, flags: u32, clear_format: u32, clear_depth: f32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_texture"
     fn address(buffer: Own<Memory>) -> Address = "bgame_d3d12_address"
     fn map(buffer: Own<Memory>, reads: u32, mut hr: i32) -> Option<Mapped> = "bgame_d3d12_map"
 
@@ -277,6 +277,10 @@ pub extern service Dx12 {
     fn chain(factory: Own<Factory>, queue: Own<Queue>, window: bgame.Win32Window, width: u32, height: u32, format: u32, count: u32, flags: u32, mut hr: i32) -> Option<Own<FirstChain>> = "bgame_d3d12_chain"
     fn chain3(chain: Own<FirstChain>, mut hr: i32) -> Option<Own<Chain>> = "bgame_d3d12_chain3"
     fn leave_keys(factory: Own<Factory>, window: bgame.Win32Window) -> i32 = "bgame_d3d12_leave_keys"
+    fn chain_ahead(chain: Own<Chain>, pictures: u32) -> i32 = "bgame_d3d12_chain_ahead"
+    fn chain_turn(chain: Own<Chain>) -> Option<Turn> = "bgame_d3d12_chain_turn"
+    fn turn_wait(turn: Turn, milliseconds: u32) -> u32 = "bgame_d3d12_turn_wait"
+    fn turn_end(turn: Com) = "bgame_d3d12_turn_end"
     fn chain_resize(chain: Own<Chain>, count: u32, width: u32, height: u32, format: u32, flags: u32) -> i32 = "bgame_d3d12_chain_resize"
     fn chain_place(chain: Own<Chain>) -> u32 = "bgame_d3d12_chain_place"
     fn chain_picture(chain: Own<Chain>, place: u32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_chain_picture"

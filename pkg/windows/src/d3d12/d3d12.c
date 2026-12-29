@@ -141,14 +141,14 @@ ID3D12Resource* bgame_d3d12_buffer(ID3D12Device* device, uint32_t heap, uint64_t
         .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = flags};
     MAKE(ID3D12Device_CreateCommittedResource(device, &h, D3D12_HEAP_FLAG_NONE, &d, state, NULL, &IID_ID3D12Resource, &made));
 }
-// `clear_format` 0: it is never cleared. Its clear value is 0, or 1 for a depth.
+// `clear_format` 0: it is never cleared. The color it is cleared to is 0.
 ID3D12Resource* bgame_d3d12_texture(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uint32_t format, uint32_t flags,
-    uint32_t clear_format, int32_t* hr) {
+    uint32_t clear_format, float clear_depth, int32_t* hr) {
     D3D12_HEAP_PROPERTIES h = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = width, .Height = height, .DepthOrArraySize = (UINT16)layers,
         .MipLevels = (UINT16)mips, .Format = format, .SampleDesc = {1, 0}, .Flags = flags};
     D3D12_CLEAR_VALUE clear = {.Format = clear_format};
-    if (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) clear.DepthStencil.Depth = 1.0f;
+    if (flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) clear.DepthStencil.Depth = clear_depth;
     MAKE(ID3D12Device_CreateCommittedResource(device, &h, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON, clear_format ? &clear : NULL, &IID_ID3D12Resource, &made));
 }
 uint64_t bgame_d3d12_address(ID3D12Resource* buffer) { return ID3D12Resource_GetGPUVirtualAddress(buffer); }
@@ -230,10 +230,10 @@ void bgame_d3d12_view_sampler(ID3D12Device* device, const D3D12_SAMPLER_DESC* de
 
 // --- Pipelines ---
 
+// At most 64 in `list`.
 ID3DBlob* bgame_d3d12_layout_bytes(const Parameter* list, size_t count, const D3D12_DESCRIPTOR_RANGE* ranges, size_t range_count, uint32_t flags, int32_t* hr) {
     (void)range_count;
     D3D12_ROOT_PARAMETER p[64] = {0};
-    if (count > 64) { *hr = E_INVALIDARG; return NULL; }
     for (size_t i = 0; i < count; i++) {
         p[i].ParameterType = list[i].kind;
         if (list[i].kind == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) p[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE){list[i].count, ranges + list[i].first};
@@ -248,10 +248,10 @@ ID3DBlob* bgame_d3d12_layout_bytes(const Parameter* list, size_t count, const D3
 ID3D12RootSignature* bgame_d3d12_layout(ID3D12Device* device, ID3DBlob* bytes, int32_t* hr) {
     MAKE(ID3D12Device_CreateRootSignature(device, 0, ID3D10Blob_GetBufferPointer(bytes), ID3D10Blob_GetBufferSize(bytes), &IID_ID3D12RootSignature, &made));
 }
+// At most 16 in `elements`.
 ID3D12PipelineState* bgame_d3d12_drawing(ID3D12Device* device, ID3D12RootSignature* layout, const uint8_t* vertex, size_t vertex_size, const uint8_t* fragment,
     size_t fragment_size, const Element* elements, size_t element_count, const Drawing* w, int32_t* hr) {
     D3D12_INPUT_ELEMENT_DESC in[16];
-    if (element_count > 16) { *hr = E_INVALIDARG; return NULL; }
     for (size_t i = 0; i < element_count; i++) {
         const Element* e = elements + i;
         in[i] = (D3D12_INPUT_ELEMENT_DESC){"LOC", e->location, e->format, e->slot, e->offset,
@@ -404,6 +404,10 @@ IDXGISwapChain3* bgame_d3d12_chain3(IDXGISwapChain1* chain, int32_t* hr) { MAKE(
 int32_t bgame_d3d12_leave_keys(IDXGIFactory6* factory, HWND window) {
     return IDXGIFactory6_MakeWindowAssociation(factory, window, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
 }
+int32_t bgame_d3d12_chain_ahead(IDXGISwapChain3* chain, uint32_t pictures) { return IDXGISwapChain3_SetMaximumFrameLatency(chain, pictures); }
+HANDLE bgame_d3d12_chain_turn(IDXGISwapChain3* chain) { return IDXGISwapChain3_GetFrameLatencyWaitableObject(chain); }
+uint32_t bgame_d3d12_turn_wait(HANDLE turn, uint32_t milliseconds) { return WaitForSingleObjectEx(turn, milliseconds, FALSE); }
+void bgame_d3d12_turn_end(HANDLE turn) { CloseHandle(turn); }
 int32_t bgame_d3d12_chain_resize(IDXGISwapChain3* chain, uint32_t count, uint32_t width, uint32_t height, uint32_t format, uint32_t flags) {
     return IDXGISwapChain3_ResizeBuffers(chain, count, width, height, format, flags);
 }

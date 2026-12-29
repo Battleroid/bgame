@@ -25,43 +25,88 @@ test "life: nothing is left behind" {
     }
 }
 
-/// Takes WARP away from this process, as a driver that stops does.
-priv fn take_away() needs { Dx12 } fails { bgame.GpuError } {
+priv extern service Harm {
+    fn device5(device: Own<Device>, mut hr: i32) -> Option<Own<Device5>> = "bgame_d3d12_device5"
+    /// Everybody in the process who has this device loses it.
+    fn remove(device: Own<Device5>) = "bgame_d3d12_remove"
+}
+
+/// Takes the card away from this process, as a driver that stops does.
+priv fn take_away(software: bool) needs { Dx12, Harm } fails { bgame.GpuError } {
     let log = Log {}
     let factory = make_factory(mut log, false)?
     defer free(move factory)
     let most: u64 = 0
-    let device = make_device(mut log, factory, true, mut most)?
+    let device = make_device(factory, software, mut most)?
     defer free(move device)
     let hr = NOT_FAILED
-    let .Some(later) = Dx12.device5(device, mut hr) else { fail .Unsupported }
-    Dx12.remove(later)
+    let .Some(later) = Harm.device5(device, mut hr) else { fail .Unsupported }
+    Harm.remove(later)
     free(move later)
 }
 
+/// `busy`: while it still works. WARP then goes on writing to memory that is freed, for its threads don't stop as a card
+/// does, so only a card is asked that.
+priv fn prove_loss(software: bool, busy: bool) needs { bgame.Gpu, Dx12, Harm } {
+    let size: u64 = 100_000_000
+    let b = buffer(size, bgame.BUF_COPY_DST | bgame.BUF_COPY_SRC)
+    defer bgame.Gpu.destroy_buffer(move b)
+    let back = buffer(16, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move back)
+    let gone = buffer(size, bgame.BUF_COPY_DST | bgame.BUF_COPY_SRC)
+    let e = bgame.Gpu.begin_encoder()
+    for _ in 0..if busy { 200u32 } else { 1 } {
+        e.clear_buffer(b.whole())
+        e.copy_buffer(b.whole(), gone.whole())
+    }
+    let f = must(try bgame.Gpu.submit(move e))
+    if !busy { done(try bgame.Gpu.wait_fence(f)) }
+    bgame.Gpu.destroy_buffer(move gone)
+    assert bgame.Gpu.in_flight() == if busy { 1 } else { 0 }
+    let taken = try take_away(software)
+    assert taken is .Ok(_)
+    // Asking how far it is doesn't fail, and neither does it trap or wait forever.
+    assert bgame.Gpu.in_flight() == 0
+    let out: [u8; 16] = [0; 16]
+    assert (try bgame.Gpu.read_buffer(back, 0, mut out)) is .Err(.DeviceLost)
+    assert (try bgame.Gpu.submit(bgame.Gpu.begin_encoder())) is .Err(.DeviceLost)
+    assert (try bgame.Gpu.wait_fence(f)) is .Ok(_)
+    assert bgame.Gpu.message().contains("GetDeviceRemovedReason failed with 0x887A00")
+}
+
+// Without the old card a new one works, and nobody else holds that.
 @target(os: "windows")
 test "life: a card that goes away" {
-    provide { Dx12 } {
-        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } {
-            let b = buffer(16, bgame.BUF_COPY_DST | bgame.BUF_COPY_SRC)
-            defer bgame.Gpu.destroy_buffer(move b)
-            let back = buffer(16, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
-            defer bgame.Gpu.destroy_buffer(move back)
-            let e = bgame.Gpu.begin_encoder()
-            e.copy_buffer(b.whole(), back.whole())
-            let f = must(try bgame.Gpu.submit(move e))
-            done(try bgame.Gpu.wait_fence(f))
-            take_away()?
-            // Nobody has noticed yet: asking how far it is doesn't fail, and neither does it trap.
-            assert bgame.Gpu.in_flight() == 0
-            let out: [u8; 16] = [0; 16]
-            assert (try bgame.Gpu.read_buffer(back, 0, mut out)) is .Err(.DeviceLost)
-            assert (try bgame.Gpu.submit(bgame.Gpu.begin_encoder())) is .Err(.DeviceLost)
-            assert (try bgame.Gpu.wait_fence(f)) is .Ok(_)
-            assert bgame.Gpu.message().contains("GetDeviceRemovedReason failed with 0x887A00")
-        }
-        // Without the old one a new one works.
+    provide { Dx12, Harm } {
+        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_loss(true, false) }
+        assert holders()? == 0
         provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_count() }
+    }
+}
+@target(os: "windows")
+@tag("gpu")
+test "life: a card that goes away while it works" {
+    provide { Dx12, Harm } {
+        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_loss(false, true) }
+        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_count() }
+    }
+}
+
+/// `Close` that fails can't be had from outside, so this asks what `submit` does with it: the card is well and busy.
+@target(os: "windows")
+test "life: a list that never ran" {
+    provide { Dx12 } {
+        let before = holders()?
+        let m = open_card(.None, ON_WARP)?
+        let said = m.with { mut c =>
+            c.submitted = 1
+            let r = try ran(mut c, -2_147_024_882, "Close")
+            assert r is .Err(.DeviceLost)
+            assert c.log.lost && (try wait_for(mut c, 1)) is .Err(.DeviceLost)
+            c.log.words.clone()
+        }
+        assert close_card(move m) == before
+        assert said == "Close failed with 0x8007000E"
     }
 }
 
@@ -117,6 +162,10 @@ test "life: runs of descriptors never overlap" (seed: u64, mut t: std.Tape) {
             room_give(mut room, at, run)
         }
     }
+    // Whatever it was cut into, all of it is there again.
+    for (at, run) in held { room_give(mut room, at, run) }
+    for _ in 0..16u32 { assert room_take(mut room, 4) is .Some(_) }
+    assert room_take(mut room, 0) is .None
 }
 
 test "life: ticks to nanoseconds" {

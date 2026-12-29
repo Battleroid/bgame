@@ -1,4 +1,4 @@
-/// `bgame.GpuDriver` over D3D12, for Windows 10 and later.
+/// `bgame.GpuDriver` over D3D12, for Windows 10 1803 and later.
 ///
 ///     provide { bgame_windows.d3d12.Dx12 } {
 ///         provide { bgame_windows.d3d12.Driver(w, bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { game()? }
@@ -19,7 +19,8 @@ pub enum Renderer {
 pub struct Options {
     pub renderer: Renderer = .Card
     /// Has Windows check every call, for `Complaints`. That is slow, and it needs the optional feature "Graphics Tools":
-    /// without it the layer fails `Unsupported`.
+    /// without it the layer fails `Unsupported`. It is for the whole program, and stays on: a layer that is open already
+    /// loses its card, so ask for it in the first one.
     pub debug: bool = false
 }
 
@@ -203,7 +204,7 @@ priv fn complaints(c: Card, take: bool) -> Vec<str> needs { Dx12 } {
     let space: [u8; 4096] = [0; 4096]
     for i in 0..Dx12.notes_count(notes) {
         let size = Dx12.note(notes, i, mut space)
-        all.push(space[0..size].to_str() ?? "a message that isn't text")
+        all.push(if size == 0 { "a message that D3D12 doesn't give" } else { space[0..size].to_str() ?? "a message that isn't text" })
     }
     if take { Dx12.notes_clear(notes) }
     all

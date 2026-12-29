@@ -33,7 +33,7 @@ priv fn buffer_reads(u: bgame.BufferUsage) -> u32 {
 /// How a shader that reads a texture finds it. For a depth that is the state in which a pass can test against it, too.
 priv fn texture_reads(d: bgame.TextureDesc) -> u32 {
     if !d.format.is_depth() { return IS_READ }
-    if d.usage.has(bgame.TEX_SAMPLED) { IS_READ | IS_DEPTH_READ } else { IS_DEPTH_READ }
+    (if d.usage.has(bgame.TEX_SAMPLED) { IS_READ } else { 0 }) | (if d.usage.has(bgame.TEX_RENDER_ATTACHMENT) { IS_DEPTH_READ } else { 0 })
 }
 
 @inline

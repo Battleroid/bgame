@@ -7,7 +7,7 @@
 namespace bgame_windows.d3d12
 
 /// Places that are given out in runs of 1, 2, 4, 8 or 16.
-priv struct Room { priv size: u32, priv next: u32 = 0, priv free: Vec<Vec<u32>> }
+priv struct Room { priv size: u32, priv next: u32 = 0, priv taken: u32 = 0, priv free: Vec<Vec<u32>> }
 
 priv const SIZES: u32 = 5
 
@@ -21,6 +21,11 @@ priv fn run_for(count: u32) -> u32 requires count >= 1 && count <= 16 {
 
 /// `.None`: there is none left.
 priv fn room_take(mut r: Room, run: u32) -> Option<u32> {
+    let at = room_find(mut r, run)?
+    r.taken += 1
+    .Some(at)
+}
+priv fn room_find(mut r: Room, run: u32) -> Option<u32> {
     if r.free[run].try_pop() is .Some(at) { return .Some(at) }
     let count = 1u32 << run
     if count <= r.size - r.next {
@@ -37,7 +42,15 @@ priv fn room_take(mut r: Room, run: u32) -> Option<u32> {
     .None
 }
 
-priv fn room_give(mut r: Room, at: u32, run: u32) { r.free[run].push(at) }
+/// What was cut stays cut until nobody has a place.
+priv fn room_give(mut r: Room, at: u32, run: u32) {
+    r.free[run].push(at)
+    r.taken -= 1
+    if r.taken == 0 {
+        r.next = 0
+        for i in 0..SIZES { r.free[i].clear() }
+    }
+}
 
 // --- Views -----------------------------------------------------------------------------------
 
@@ -160,7 +173,7 @@ priv fn take_set(mut l: Log, device: Own<Device>, mut s: SamplerHeap, states: [S
         if s.sets[i].uses == 0 { empty = .Some(i.to_u32()) }
     }
     let .Some(at) = room_take(mut s.room, run_for(count)) else {
-        l.words = "bind groups with more than $MOST_SAMPLERS different samplers"
+        l.words = "too many bind groups with samplers of their own: their sets share $MOST_SAMPLERS places"
         fail .OutOfMemory
     }
     for i in 0..count { Dx12.view_sampler(device, states[i], cpu_after(s.at, s.step, at + i)) }

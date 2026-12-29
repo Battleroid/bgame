@@ -4,10 +4,26 @@ namespace bgame_windows.d3d12
 priv const SURFACE: bgame.TextureFormat = .Bgra8Unorm
 /// The chain can be shown without waiting, and so can one picture.
 priv const CHAIN_TEARS: u32 = 0x800
+/// Somebody can wait until the screen has caught up.
+priv const CHAIN_WAITS: u32 = 0x40
 priv const SHOW_TEARS: u32 = 0x200
 
+/// Pictures that may be ahead of the screen: one is drawn while the other waits to be shown. DXGI's own number is 3, and
+/// each more is a picture later that a key is seen to do something.
+priv const AHEAD: u32 = 2
+/// The longest that `acquire` waits, in milliseconds. A screen that shows nothing for so long isn't there.
+priv const PATIENCE: u32 = 1000
+
+priv fn end_turn(move t: Option<Turn>) needs { Dx12 } {
+    if move t is .Some(it) {
+        let Turn { raw } = move it
+        Dx12.turn_end(Com { raw })
+    }
+}
+
 priv fn close_screen(move s: Screen) needs { Dx12 } {
-    let Screen { chain, pictures, .. } = move s
+    let Screen { chain, turn, pictures, .. } = move s
+    end_turn(move turn)
     pictures.drain_with { move p => free_if(move p) }
     free_if(move chain)
 }
@@ -17,6 +33,8 @@ priv fn drop_pictures(mut c: Card) needs { Dx12 } { for i in 0..c.screen.picture
 
 /// No chain and no pictures, as before the first `configure_surface`.
 priv fn drop_chain(mut c: Card) needs { Dx12 } {
+    end_turn(std.mem.replace(mut c.screen.turn, .None))
+    c.screen.begun = false
     drop_pictures(mut c)
     free_if(std.mem.replace(mut c.screen.chain, .None))
 }
@@ -28,6 +46,17 @@ priv fn make_chain(mut l: Log, factory: Own<Factory>, queue: Own<Queue>, window:
     worked(mut l, Dx12.leave_keys(factory, window), "MakeWindowAssociation", .NoSurface)?
     let .Some(chain) = Dx12.chain3(first, mut hr) else { fail wrong(mut l, hr, "QueryInterface(IDXGISwapChain3)", .Unsupported) }
     chain
+}
+
+/// From here on `acquire` can wait for the screen.
+priv fn take_turn(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
+    let .Some(chain) = c.screen.chain else { fail .NoSurface }
+    worked(mut c.log, Dx12.chain_ahead(chain, AHEAD), "SetMaximumFrameLatency", .NoSurface)?
+    let .Some(turn) = Dx12.chain_turn(chain) else {
+        c.log.words = "GetFrameLatencyWaitableObject gave nothing"
+        fail .NoSurface
+    }
+    end_turn(std.mem.replace(mut c.screen.turn, .Some(turn)))
 }
 
 /// Takes the pictures out of the chain, all of them or none.
@@ -44,7 +73,7 @@ priv fn take_pictures(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
 priv fn configure_surface(mut c: Card, d: bgame.SurfaceDesc) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
     let .Some(window) = c.screen.window else { fail .NoSurface }
-    let flags = if c.screen.tears { CHAIN_TEARS } else { 0 }
+    let flags = CHAIN_WAITS | (if c.screen.tears { CHAIN_TEARS } else { 0 })
     // The card may still draw to the old pictures, and the screen may still show one.
     wait_until_quiet(mut c)?
     alive(c)?
@@ -62,6 +91,11 @@ priv fn configure_surface(mut c: Card, d: bgame.SurfaceDesc) needs { Dx12 } fail
     if !kept {
         let chain = make_chain(mut c.log, c.factory, c.queue, window, d, flags)?
         free_if(std.mem.replace(mut c.screen.chain, .Some(chain)))
+        let turn = try take_turn(mut c)
+        if turn is .Err(e) {
+            drop_chain(mut c)
+            fail e
+        }
     }
     let taken = try take_pictures(mut c)
     if taken is .Err(e) {
@@ -74,6 +108,16 @@ priv fn configure_surface(mut c: Card, d: bgame.SurfaceDesc) needs { Dx12 } fail
 
 priv fn acquire(mut c: Card, texture: u32) -> Option<bgame.SurfaceSize> needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
+    // Once for each picture that is shown: one that was given back has had its turn.
+    if !c.screen.begun {
+        if c.screen.turn is .Some(turn) {
+            if Dx12.turn_wait(turn, PATIENCE) == std.u32.MAX {
+                c.log.words = "WaitForSingleObjectEx failed"
+                fail .NoSurface
+            }
+            c.screen.begun = true
+        }
+    }
     let place = if c.screen.chain is .Some(chain) { Dx12.chain_place(chain) } else { fail .NoSurface }
     let size = c.screen.size
     let picture = std.mem.replace(mut c.screen.pictures[place], .None)
@@ -98,4 +142,5 @@ priv fn present(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
     let (interval, flags) = if c.screen.vsync { (1u32, 0u32) } else { (0u32, if c.screen.tears { SHOW_TEARS } else { 0 }) }
     let hr = if c.screen.chain is .Some(chain) { Dx12.present(chain, interval, flags) } else { fail .NoSurface }
     worked(mut c.log, hr, "Present1", .NoSurface)?
+    c.screen.begun = false
 }

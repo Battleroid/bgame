@@ -114,7 +114,7 @@ priv fn create_texture(mut c: Card, index: u32, d: bgame.TextureDesc) needs { Dx
         | (if d.usage.has(bgame.TEX_STORAGE) { ALLOW_WRITES } else { 0 })
         | (if target && depth && !d.usage.has(bgame.TEX_SAMPLED) { DENY_SHADERS } else { 0 })
     let hr = NOT_FAILED
-    let made = Dx12.texture(c.device, d.width, d.height, d.layers, d.mips, memory_format(d), flags, if target { format_of(d.format) } else { 0 }, mut hr)
+    let made = Dx12.texture(c.device, d.width, d.height, d.layers, d.mips, memory_format(d), flags, if target { format_of(d.format) } else { 0 }, 1.0, mut hr)
     let .Some(own) = made else { fail wrong(mut c.log, hr, "CreateCommittedResource", .OutOfMemory) }
     free_if(put_texture(mut c, index, .Some(own), d))
 }

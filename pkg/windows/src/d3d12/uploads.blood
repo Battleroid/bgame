@@ -5,6 +5,9 @@ namespace bgame_windows.d3d12
 /// What most chunks have. One upload that needs more gets a chunk of its own, which goes as soon as it is done.
 priv const CHUNK: u64 = 4_194_304
 
+/// How many of those stay for later. More of them, after a loading screen for one, go when they are done.
+priv const SPARE: u32 = 16
+
 /// Memory that is written from the front. `until`: the submission that reads it, or `STILL_OPEN` while more can be added.
 priv linear struct Chunk {
     priv own: Option<Own<Memory>>
@@ -71,10 +74,12 @@ priv fn add_chunk(mut c: Card, size: u64) -> u32 needs { Dx12 } fails { bgame.Gp
     c.chunks.len_linear().to_u32() - 1
 }
 
-/// Frees the large chunks that the card is done with.
+/// Frees the chunks that the card is done with, but for a few of the usual size.
 priv fn sweep_chunks(mut c: Card) needs { Dx12 } {
+    let kept: u32 = 0
     for i in 0..c.chunks.len_linear() {
-        if c.chunks[i].size > CHUNK && c.chunks[i].until <= c.done { free_chunk(std.mem.replace(mut c.chunks[i], no_chunk())) }
+        if c.chunks[i].until > c.done || c.chunks[i].own is .None { continue }
+        if c.chunks[i].size == CHUNK && kept < SPARE { kept += 1 } else { free_chunk(std.mem.replace(mut c.chunks[i], no_chunk())) }
     }
 }
 

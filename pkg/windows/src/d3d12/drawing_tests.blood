@@ -92,7 +92,8 @@ priv fn prove_mesh() needs { bgame.Gpu } {
     // Color, then where it goes: 4 and 8 bytes.
     let red: u32 = 0xFF00_00FF
     let green: u32 = 0xFF00_FF00
-    let instances = buffer_of(bgame.BUF_VERTEX, [0, bits(9.0), bits(9.0), red, bits(-1.0), bits(0.5), green, bits(0.0), bits(-0.5)])
+    let blue: u32 = 0xFFFF_0000
+    let instances = buffer_of(bgame.BUF_VERTEX, [0, bits(9.0), bits(9.0), red, bits(-1.0), bits(0.5), green, bits(0.0), bits(-0.5), blue, bits(0.0), bits(-0.5), blue, bits(0.5), bits(0.5)])
     defer bgame.Gpu.destroy_buffer(move instances)
     let arguments = buffer_of(bgame.BUF_INDIRECT, [0, 6, 1, 0, 0, 0])
     defer bgame.Gpu.destroy_buffer(move arguments)
@@ -125,18 +126,19 @@ priv fn prove_mesh() needs { bgame.Gpu } {
     r.set_pipeline(p.id())
     // Near and red at the top left, near and green below the middle.
     r.draw_indexed(6, 2, 2, 4, 1)
-    // The same places far away in the other color: the depth keeps them out.
-    r.set_vertex_buffer(1, must(try instances.slice(24, 12)))
+    // Far away in blue where the green one is: the depth keeps it out.
+    r.set_vertex_buffer(1, must(try instances.slice(36, 12)))
     r.draw_indexed(6, 1, 2, 8, 0)
-    // From the back nobody sees it.
+    // At the top right, where nothing is, but from the back nobody sees it.
     r.set_pipeline(turned.id())
-    r.set_vertex_buffer(1, must(try instances.slice(12, 12)))
+    r.set_vertex_buffer(1, must(try instances.slice(48, 12)))
     r.draw_indexed(6, 1, 2, 4, 0)
     let _ = must(try bgame.Gpu.submit(r.end()))
     let got = read(color)
     // -1 to -0.5 is x 0 and 1; 0.5 to 1 is y 0 and 1, for up is where y grows.
     assert pixel(got, 8, 0, 0) == [255, 0, 0, 255] && pixel(got, 8, 1, 1) == [255, 0, 0, 255]
     assert pixel(got, 8, 2, 0) == [0; 4] && pixel(got, 8, 0, 2) == [0; 4]
+    assert pixel(got, 8, 6, 0) == [0; 4] && pixel(got, 8, 7, 1) == [0; 4]
     // 0 to 0.5 is x 4 and 5; -0.5 to 0 is y 4 and 5.
     assert pixel(got, 8, 4, 4) == [0, 255, 0, 255] && pixel(got, 8, 5, 5) == [0, 255, 0, 255]
     assert pixel(got, 8, 6, 5) == [0; 4] && pixel(got, 8, 4, 3) == [0; 4]
@@ -169,7 +171,7 @@ priv fn prove_count() needs { bgame.Gpu } {
     let p = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: shader.id(), vertex: "number", fragment: .Some("tell"), targets: [bgame.ColorTarget { format: .R32Uint }] }))
     defer bgame.Gpu.destroy_render_pipeline(move p)
     let e = bgame.Gpu.begin_encoder()
-    let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: color.view() }] })
+    let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: color.view(), load: .Clear(bgame.ClearColor { r: 7.0 }) }] })
     r.set_pipeline(p.id())
     r.set_index_buffer(indices.whole(), .U32)
     r.set_scissor(area(0, 0, 4, 1))
@@ -180,10 +182,11 @@ priv fn prove_count() needs { bgame.Gpu } {
     r.draw_indirect(arguments.whole())
     let _ = must(try bgame.Gpu.submit(r.end()))
     let got = as_words(read(color))
-    // The second of the two instances is drawn last. The last row keeps the 0 it was cleared to, and so does the third.
+    // The second of the two instances is drawn last. The third begins at 0 and 0, and the last row keeps the 7
+    // it was cleared to.
     assert got[0] == 4006 && got[3] == 4006
     assert got[4] == 3009
-    assert got[8] == 0 && got[12] == 0
+    assert got[8] == 0 && got[12] == 7
 }
 
 /// A flat texture and a list through samplers, and a depth that one pass tests against, compares with and reads.
@@ -430,7 +433,6 @@ priv fn prove_blend() needs { bgame.Gpu } {
             fragment: .Some("fill")
             groups: [nothing.id(), l.id()]
             targets: [bgame.ColorTarget { format: .Rgba8Unorm, blend: .Some(blend) }]
-            topology: if turn == 0 { .TriangleStrip } else { .TriangleList }
         }))
         defer bgame.Gpu.destroy_render_pipeline(move p)
         let e = bgame.Gpu.begin_encoder()

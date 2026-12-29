@@ -56,6 +56,19 @@ priv fn open_list(mut c: Card) -> u32 needs { Dx12 } fails { bgame.GpuError } {
     r
 }
 
+/// What came of a call after recording. Barriers and uploads are noted as done by then, so if the list never ran, nothing
+/// can follow it: whatever the reason was, this card is lost.
+priv fn ran(mut c: Card, hr: i32, call: str) needs { Dx12 } fails { bgame.GpuError } {
+    if hr >= 0 { return }
+    let _ = wrong(mut c.log, hr, call, .DeviceLost)
+    let words = c.log.words.clone()
+    // It may be well and still busy, and from here on everything is freed at once. If it can't be waited for, it's gone.
+    let _ = try wait_until_quiet(mut c)
+    c.log.words = words
+    c.log.lost = true
+    fail .DeviceLost
+}
+
 priv fn submit(mut c: Card, list: bgame.CommandList, number: u64) needs { Dx12 } fails { bgame.GpuError } {
     // It counts, also when it comes to nothing.
     c.submitted = number
@@ -66,8 +79,10 @@ priv fn submit(mut c: Card, list: bgame.CommandList, number: u64) needs { Dx12 }
     let r = match opened {
         .Ok(r) => r
         .Err(e) => {
+            // `Gpu.Hosted` believes that the uploads are done with this number, and they come with the next one.
+            c.carried = c.uploads.len() > 0
             // Nothing was done yet, so this number is over when those before it are.
-            if !(e is .DeviceLost) { worked(mut c.log, Dx12.signal(c.queue, c.timeline, number), "Signal", .DeviceLost)? }
+            if !(e is .DeviceLost) { ran(mut c, Dx12.signal(c.queue, c.timeline, number), "Signal")? }
             fail e
         }
     }
@@ -78,11 +93,16 @@ priv fn submit(mut c: Card, list: bgame.CommandList, number: u64) needs { Dx12 }
     // A picture that is shown has to be in the common state, and nothing says that this was its last submission.
     if c.screen.frame is .Some(f) { want_texture(mut c, f.texture, Part { mip: 0, mips: 1, layer: 0, layers: 1 }, IS_COMMON) }
     flush(mut c)
-    worked(mut c.log, Dx12.list_close(c.list), "ID3D12GraphicsCommandList::Close", .DeviceLost)?
+    ran(mut c, Dx12.list_close(c.list), "ID3D12GraphicsCommandList::Close")?
     Dx12.execute(c.queue, c.list)
     c.recorders[r].until = number
     close_uploads(mut c)
-    worked(mut c.log, Dx12.signal(c.queue, c.timeline, number), "Signal", .DeviceLost)?
+    ran(mut c, Dx12.signal(c.queue, c.timeline, number), "Signal")?
+    // So what they go to could be destroyed too early, unless they are done now.
+    if c.carried {
+        ran(mut c, Dx12.fence_wait(c.timeline, number), "SetEventOnCompletion")?
+        c.carried = false
+    }
 }
 
 priv fn record(mut c: Card, list: bgame.CommandList) needs { Dx12 } {

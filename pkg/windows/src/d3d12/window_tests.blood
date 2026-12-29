@@ -39,6 +39,7 @@ priv fn on_window(o: Options, times: u32) needs { bgame_windows.window.Win, Dx12
         let w = bgame.Window.open(bgame.WindowDesc { title: "bgame", width: 64, height: 48 })?
         defer bgame.Window.close(move w)
         for _ in 0..times { provide { Driver(w, o), bgame.Gpu.Hosted } { prove_frames() } }
+        if o.renderer is .Software { assert holders()? == 0 }
     }
 }
 
@@ -52,23 +53,24 @@ test "warp: window" { provide { bgame_windows.window.Win, Dx12 } { on_window(ON_
 
 /// The card goes while a frame is open, so nobody gives that back and the layer has to end with it. The next one can
 /// have the window.
-priv fn prove_lost_frame() needs { bgame.Gpu, Dx12 } {
+priv fn prove_lost_frame() needs { bgame.Gpu, Dx12, Harm } {
     done(try bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: 64, height: 48 }))
     let f = next_frame()
     clear_frame(f, 1.0)
-    let taken = try take_away()
+    let taken = try take_away(true)
     assert taken is .Ok(_)
     assert (try bgame.Gpu.present(move f)) is .Err(.DeviceLost)
 }
 @target(os: "windows")
 @tag("gpu")
 test "warp: lost with a frame open" {
-    provide { bgame_windows.window.Win, Dx12 } {
+    provide { bgame_windows.window.Win, Dx12, Harm } {
         provide { bgame_windows.window.Driver, bgame.Window.Hosted } {
             let w = bgame.Window.open(bgame.WindowDesc { title: "bgame", width: 64, height: 48 })?
             defer bgame.Window.close(move w)
             provide { Driver(w, ON_WARP), bgame.Gpu.Hosted } { prove_lost_frame() }
             provide { Driver(w, ON_WARP), bgame.Gpu.Hosted } { prove_frames() }
+            assert holders()? == 0
         }
     }
 }
