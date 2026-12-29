@@ -5,7 +5,7 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: []
-    deps: [Dep { name: "bgame", caps: [] }]
+    deps: [Dep { name: "bgame", caps: [] }, Dep { name: "gpu", source: .Blood }]
     ffi: Ffi {
         // One symbol on a line, under its folder in `src/`, so that branches merge.
         symbols: [
@@ -16,6 +16,102 @@ Package {
             // d3d12
 
             // d3d11
+            "bgame_d3d11_as_context1",
+            "bgame_d3d11_as_dxgi_device2",
+            "bgame_d3d11_as_factory5",
+            "bgame_d3d11_as_info_queue",
+            "bgame_d3d11_begin_query",
+            "bgame_d3d11_blend_size",
+            "bgame_d3d11_can_offset_constants",
+            "bgame_d3d11_can_tear",
+            "bgame_d3d11_clear_color",
+            "bgame_d3d11_clear_depth",
+            "bgame_d3d11_clear_messages",
+            "bgame_d3d11_clear_state",
+            "bgame_d3d11_close_event",
+            "bgame_d3d11_compute_constants",
+            "bgame_d3d11_compute_samplers",
+            "bgame_d3d11_compute_views",
+            "bgame_d3d11_compute_writes",
+            "bgame_d3d11_copy_bytes",
+            "bgame_d3d11_copy_out",
+            "bgame_d3d11_copy_pixels",
+            "bgame_d3d11_create_blend",
+            "bgame_d3d11_create_buffer",
+            "bgame_d3d11_create_compute_shader",
+            "bgame_d3d11_create_depth_state",
+            "bgame_d3d11_create_device",
+            "bgame_d3d11_create_event",
+            "bgame_d3d11_create_input_layout",
+            "bgame_d3d11_create_pixel_shader",
+            "bgame_d3d11_create_query",
+            "bgame_d3d11_create_raster",
+            "bgame_d3d11_create_sampler",
+            "bgame_d3d11_create_swapchain",
+            "bgame_d3d11_create_texture",
+            "bgame_d3d11_create_vertex_shader",
+            "bgame_d3d11_depth_flat",
+            "bgame_d3d11_depth_layer",
+            "bgame_d3d11_discard_color",
+            "bgame_d3d11_discard_depth",
+            "bgame_d3d11_dispatch",
+            "bgame_d3d11_dispatch_indirect",
+            "bgame_d3d11_draw",
+            "bgame_d3d11_draw_indexed",
+            "bgame_d3d11_draw_indexed_indirect",
+            "bgame_d3d11_draw_indirect",
+            "bgame_d3d11_end_query",
+            "bgame_d3d11_enqueue_event",
+            "bgame_d3d11_flush",
+            "bgame_d3d11_frequency",
+            "bgame_d3d11_get_adapter",
+            "bgame_d3d11_get_context",
+            "bgame_d3d11_get_factory2",
+            "bgame_d3d11_get_picture",
+            "bgame_d3d11_leave_keys_alone",
+            "bgame_d3d11_map",
+            "bgame_d3d11_message",
+            "bgame_d3d11_messages",
+            "bgame_d3d11_own_memory",
+            "bgame_d3d11_pixel_constants",
+            "bgame_d3d11_pixel_samplers",
+            "bgame_d3d11_pixel_views",
+            "bgame_d3d11_present",
+            "bgame_d3d11_release",
+            "bgame_d3d11_removed_reason",
+            "bgame_d3d11_resize",
+            "bgame_d3d11_set_blend",
+            "bgame_d3d11_set_compute_shader",
+            "bgame_d3d11_set_depth_state",
+            "bgame_d3d11_set_index_buffer",
+            "bgame_d3d11_set_input_layout",
+            "bgame_d3d11_set_latency",
+            "bgame_d3d11_set_pixel_shader",
+            "bgame_d3d11_set_raster",
+            "bgame_d3d11_set_scissor",
+            "bgame_d3d11_set_targets",
+            "bgame_d3d11_set_topology",
+            "bgame_d3d11_set_vertex_buffer",
+            "bgame_d3d11_set_vertex_shader",
+            "bgame_d3d11_set_viewport",
+            "bgame_d3d11_target_flat",
+            "bgame_d3d11_target_layer",
+            "bgame_d3d11_ticks",
+            "bgame_d3d11_unmap",
+            "bgame_d3d11_update_all",
+            "bgame_d3d11_update_bytes",
+            "bgame_d3d11_update_pixels",
+            "bgame_d3d11_vertex_constants",
+            "bgame_d3d11_vertex_samplers",
+            "bgame_d3d11_vertex_views",
+            "bgame_d3d11_view_flat",
+            "bgame_d3d11_view_layers",
+            "bgame_d3d11_view_words",
+            "bgame_d3d11_wait_event",
+            "bgame_d3d11_window_size",
+            "bgame_d3d11_write_flat",
+            "bgame_d3d11_write_layers",
+            "bgame_d3d11_write_words",
 
             // gl
 
@@ -30,6 +126,7 @@ Package {
                 // d3d12
 
                 // d3d11
+                "src/d3d11/d3d11.c",
 
                 // gl
 
@@ -42,6 +139,7 @@ Package {
                 // d3d12
 
                 // d3d11
+                "d3d11", "user32",
 
                 // gl
 

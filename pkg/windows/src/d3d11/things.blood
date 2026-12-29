@@ -1,0 +1,523 @@
+/// Buffers, textures, samplers, bind groups and timestamps. Each kind has a table with a place for every id; an empty
+/// place holds nothing of the card's.
+namespace bgame_windows.d3d11
+
+/// Makes room for `index`.
+priv fn reach<T: ?Discard>(mut table: Vec<T>, index: u32, empty: () -> T) { while table.len() <= index { table.push(empty()) } }
+
+/// What a place holds. An empty one traps in the call that gets it: the rules don't let it come to that.
+@inline
+priv fn held<T>(o: Option<Own<T>>) -> Com<T> { if o is .Some(x) { x.it } else { nothing() } }
+
+@inline
+priv fn up(n: u64, step: u64) -> u64 { (n + step - 1) / step * step }
+
+// --- Buffers ---------------------------------------------------------------------------------
+
+/// Bytes in rows: `rows` times `tight`, `pitch` apart. A row alone is a plain range.
+@derive(Copy, Eq)
+priv struct Region { priv at: u64, priv tight: u64, priv pitch: u64, priv rows: u64 = 1 }
+
+@inline
+priv fn span(at: u64, size: u64) -> Region { Region { at, tight: size, pitch: size } }
+
+/// Whether `a` has every byte that `b` has. It may say no when it has: then a landing is only kept longer.
+priv fn covers(a: Region, b: Region) -> bool {
+    if b.at < a.at { return false }
+    let into = b.at - a.at
+    if a.rows == 1 || a.tight == a.pitch {
+        return into + b.pitch * (b.rows - 1) + b.tight <= a.pitch * (a.rows - 1) + a.tight
+    }
+    if b.rows > 1 && b.pitch != a.pitch { return false }
+    into % a.pitch + b.tight <= a.tight && into / a.pitch + b.rows <= a.rows
+}
+
+/// Something was copied to a buffer that is read back. D3D11 can't copy a texture to a buffer, so its pixels stay in
+/// `pixels` until somebody reads them. Without `pixels` the bytes are in the buffer itself.
+priv linear struct Landing {
+    priv where: Region
+    priv pixels: Option<Own<Texture>>
+    priv width: u32
+    priv height: u32
+    priv format: u32
+}
+
+priv linear struct BufferObj {
+    priv it: Option<Own<Buffer>> = .None
+    /// As the program knows it. A uniform buffer has more on the card: up to a multiple of 256.
+    priv size: u64 = 0
+    priv uniform: bool = false
+    /// In the order they came, the first of them with `pixels`: before that, all is in the buffer. What a later one
+    /// covers is gone from here.
+    priv landings: Vec<Landing>
+}
+
+priv fn no_buffer() -> BufferObj { BufferObj { landings: Vec.new_linear() } }
+
+priv fn drop_landing(move l: Landing) needs { D3d11 } {
+    let Landing { pixels, .. } = move l
+    drop_some(move pixels)
+}
+priv fn drop_buffer(move b: BufferObj) needs { D3d11 } {
+    let BufferObj { it, landings, .. } = move b
+    drop_some(move it)
+    landings.drain_with { move l => drop_landing(move l) }
+}
+
+priv fn create_buffer(mut c: Card, index: u32, desc: bgame.BufferDesc) needs { D3d11 } fails { bgame.GpuError } {
+    let u = desc.usage
+    let uniform = u.has(bgame.BUF_UNIFORM)
+    let staging = u.has(bgame.BUF_MAP_READ)
+    let size = if uniform { up(desc.size, 256) } else { desc.size }
+    let bind: u32 = 0
+    if u.has(bgame.BUF_VERTEX) { bind |= BIND_VERTEX }
+    if u.has(bgame.BUF_INDEX) { bind |= BIND_INDEX }
+    if uniform { bind |= BIND_CONSTANT }
+    let misc: u32 = 0
+    if u.has(bgame.BUF_STORAGE) {
+        bind |= BIND_READ | BIND_WRITE
+        misc |= MISC_RAW
+    }
+    if u.has(bgame.BUF_INDIRECT) { misc |= MISC_INDIRECT }
+    let (usage, cpu) = if staging { (USAGE_STAGING, CPU_READ) } else { (USAGE_DEFAULT, 0u32) }
+    let hr: i32 = 0
+    let got = D3d11.create_buffer(c.device.it, size.to_u32(), usage, bind, cpu, misc, mut hr)
+    let b = made(mut c, "CreateBuffer", got, hr, .Unsupported)?
+    clear_bytes(c, b.it, 0, size)
+    reach(mut c.buffers, index) { => no_buffer() }
+    drop_buffer(std.mem.replace(mut c.buffers[index], BufferObj { it: .Some(b), size: desc.size, uniform, landings: Vec.new_linear() }))
+}
+
+priv fn destroy_buffer(mut c: Card, index: u32) needs { D3d11 } { drop_buffer(std.mem.replace(mut c.buffers[index], no_buffer())) }
+
+/// Copies zeros over it.
+priv fn clear_bytes(c: Card, to: Com<Buffer>, at: u64, size: u64) needs { D3d11 } {
+    let done: u64 = 0
+    while done < size {
+        let n = std.num.min<u64>(ZEROS, size - done)
+        D3d11.copy_bytes(c.context.it, memory(to), (at + done).to_u32(), memory(c.zeros.it), 0, n.to_u32())
+        done += n
+    }
+}
+
+/// A buffer of the card to go through, with at least `size` bytes.
+priv fn scratch(mut c: Card, size: u64) -> Com<Buffer> needs { D3d11 } fails { bgame.GpuError } {
+    if c.scratch_size < size {
+        let room = up(size, 65_536)
+        let hr: i32 = 0
+        let got = D3d11.create_buffer(c.device.it, room.to_u32(), USAGE_DEFAULT, 0, 0, 0, mut hr)
+        let b = made(mut c, "CreateBuffer", got, hr, .OutOfMemory)?
+        drop_some(std.mem.replace(mut c.scratch, .Some(b)))
+        c.scratch_size = room
+    }
+    held(c.scratch)
+}
+
+/// Goes to the card at once: all that was submitted before is ahead of it.
+priv fn write_buffer(mut c: Card, index: u32, offset: u64, bytes: [u8]) needs { D3d11 } fails { bgame.GpuError } {
+    let to = memory(held(c.buffers[index].it))
+    let size = bytes.len()
+    if !c.buffers[index].uniform {
+        D3d11.update_bytes(c.context.it, to, offset.to_u32(), bytes)
+        return
+    }
+    if offset == 0 && size == c.buffers[index].size {
+        // D3D reads as much as the buffer has on the card.
+        c.padded.clear()
+        c.padded.resize_u8(up(size, 256), 0)
+        c.padded.copy_from_slice(0, bytes, 0, size)
+        D3d11.update_all(c.context.it, to, c.padded)
+        return
+    }
+    // `UpdateSubresource` leaves a constant buffer as it is when it gets a part, and says nothing. A copy works, in
+    // whole constants: what is behind a shorter last one belongs to nobody.
+    let whole = up(size, 16)
+    let way = memory(scratch(mut c, whole)?)
+    D3d11.update_bytes(c.context.it, way, 0, bytes)
+    D3d11.copy_bytes(c.context.it, to, offset.to_u32(), way, 0, whole.to_u32())
+}
+
+priv fn copy_buffer(mut c: Card, from: bgame.BufferSlice, to: bgame.BufferSlice) needs { D3d11 } fails { bgame.GpuError } {
+    let source = memory(held(c.buffers[from.buffer().index()].it))
+    let index = to.buffer().index()
+    let target = memory(held(c.buffers[index].it))
+    let (at, size) = (to.offset().to_u32(), from.size())
+    if c.buffers[index].uniform && size % 16 != 0 {
+        // Whole constants again, and `from` may end before the last one does.
+        let way = memory(scratch(mut c, up(size, 16))?)
+        D3d11.copy_bytes(c.context.it, way, 0, source, from.offset().to_u32(), size.to_u32())
+        D3d11.copy_bytes(c.context.it, target, at, way, 0, up(size, 16).to_u32())
+        return
+    }
+    D3d11.copy_bytes(c.context.it, target, at, source, from.offset().to_u32(), size.to_u32())
+    if c.buffers[index].landings.is_empty() { return }
+    let where = span(to.offset(), size)
+    drop_some(make_way(mut c.buffers[index].landings, where, 0, 0, 0))
+    if !c.buffers[index].landings.is_empty() {
+        c.buffers[index].landings.push(Landing { where, pixels: .None, width: 0, height: 0, format: 0 })
+    }
+}
+
+/// Drops the landings that `where` covers. Gives the texture of one that had this size and format.
+priv fn make_way(mut landings: Vec<Landing>, where: Region, width: u32, height: u32, format: u32) -> Option<Own<Texture>> needs { D3d11 } {
+    let again: Option<Own<Texture>> = .None
+    let at = landings.len()
+    while at > 0 {
+        at -= 1
+        if !covers(where, landings[at].where) { continue }
+        let .Some(gone) = landings.try_remove(at) else { continue }
+        let Landing { pixels, width: w, height: h, format: f, .. } = move gone
+        if again is .None && pixels is .Some(_) && w == width && h == height && f == format {
+            drop_some(std.mem.replace(mut again, move pixels))
+        } else { drop_some(move pixels) }
+    }
+    // Before the first with `pixels`, all is in the buffer.
+    while landings.len() > 0 && landings[0].pixels is .None {
+        if landings.try_remove(0) is .Some(first) { drop_landing(move first) }
+    }
+    again
+}
+
+priv fn copy_texture_to_buffer(mut c: Card, from: bgame.TextureId, at: bgame.TextureOrigin, to: bgame.BufferSlice, layout: gpu.RowLayout) needs { D3d11 } fails { bgame.GpuError } {
+    let index = to.buffer().index()
+    let desc = c.textures[from.index()].desc
+    let (width, height, format) = (layout.width(), layout.height(), pixel_format(desc.format))
+    let where = Region { at: to.offset(), tight: layout.tight_bpr(), pitch: layout.aligned_bpr(), rows: height.to_u64() }
+    let pixels = match move make_way(mut c.buffers[index].landings, where, width, height, format) {
+        .Some(t) => t
+        .None => {
+            let hr: i32 = 0
+            let got = D3d11.create_texture(c.device.it, width, height, 1, 1, format, USAGE_STAGING, 0, CPU_READ, mut hr)
+            made(mut c, "CreateTexture2D", got, hr, .OutOfMemory)?
+        }
+    }
+    let sub = at.mip + at.layer * desc.mips
+    D3d11.copy_pixels(c.context.it, memory(pixels.it), 0, 0, 0, memory(held(c.textures[from.index()].it)), sub, at.x, at.y, width, height)
+    c.buffers[index].landings.push(Landing { where, pixels: .Some(pixels), width, height, format })
+}
+
+/// Lays what `m` holds of `where` over `out`, which begins at `offset` of the same buffer. Rows of `m` are `pitch` apart.
+priv fn lay_over(m: Mapped, pitch: u64, where: Region, offset: u64, mut out: [u8]) needs { D3d11 } {
+    let end = offset + out.len()
+    let first = if offset > where.at { (offset - where.at) / where.pitch } else { 0 }
+    for row in first..where.rows {
+        let begin = where.at + row * where.pitch
+        if begin >= end { return }
+        let from = std.num.max<u64>(begin, offset)
+        let to = std.num.min<u64>(begin + where.tight, end)
+        if from < to { take(m, row * pitch + (from - begin), mut out, from - offset, to - from) }
+    }
+}
+
+/// The later of two that wrote to the same byte wins: they are gone through in order.
+priv fn read_buffer(mut c: Card, index: u32, offset: u64, mut out: [u8]) needs { D3d11 } fails { bgame.GpuError } {
+    let cx = c.context.it
+    let r = memory(held(c.buffers[index].it))
+    let (pitch, hr) = (0u32, 0i32)
+    let got = D3d11.map(cx, r, mut pitch, mut hr)
+    let .Some(whole) = got else { fail blame(mut c, "Map", hr, .DeviceLost) }
+    defer D3d11.unmap(cx, r)
+    take(whole, offset, mut out, 0, out.len())
+    for i in 0..c.buffers[index].landings.len() {
+        let where = c.buffers[index].landings[i].where
+        if where.at >= offset + out.len() || where.at + where.pitch * (where.rows - 1) + where.tight <= offset { continue }
+        if c.buffers[index].landings[i].pixels is .None {
+            let from = std.num.max<u64>(where.at, offset)
+            let to = std.num.min<u64>(where.at + where.tight, offset + out.len())
+            take(whole, from, mut out, from - offset, to - from)
+            continue
+        }
+        let p = memory(held(c.buffers[index].landings[i].pixels))
+        let got = D3d11.map(cx, p, mut pitch, mut hr)
+        let .Some(pixels) = got else { fail blame(mut c, "Map", hr, .DeviceLost) }
+        defer D3d11.unmap(cx, p)
+        lay_over(pixels, pitch.to_u64(), where, offset, mut out)
+    }
+}
+
+/// The same in a list, which is the card's and has to come back.
+priv fn read_bytes(mut c: Card, index: u32, offset: u64, size: u64) -> Vec<u8> needs { D3d11 } fails { bgame.GpuError } {
+    let bytes = std.mem.replace(mut c.read, [])
+    bytes.resize_u8(size, 0)
+    read_buffer(mut c, index, offset, mut bytes)?
+    bytes
+}
+
+// --- Textures --------------------------------------------------------------------------------
+
+/// To draw to one layer of one mip. Made when a pass first asks for it.
+priv linear struct ColorPart { priv mip: u32, priv layer: u32, priv it: Own<ColorView> }
+priv linear struct DepthPart { priv mip: u32, priv layer: u32, priv read_only: bool, priv it: Own<DepthView> }
+
+priv const NO_TEXTURE: bgame.TextureDesc = bgame.TextureDesc { width: 0, height: 0, format: .R8Unorm, usage: bgame.TextureUsage { bits: 0 } }
+
+priv linear struct TextureObj {
+    priv it: Option<Own<Texture>> = .None
+    priv desc: bgame.TextureDesc = NO_TEXTURE
+    priv colors: Vec<ColorPart>
+    priv depths: Vec<DepthPart>
+}
+
+priv fn no_texture() -> TextureObj { TextureObj { colors: Vec.new_linear(), depths: Vec.new_linear() } }
+
+priv fn drop_color(move p: ColorPart) needs { D3d11 } {
+    let ColorPart { it, .. } = move p
+    drop_own(move it)
+}
+priv fn drop_depth(move p: DepthPart) needs { D3d11 } {
+    let DepthPart { it, .. } = move p
+    drop_own(move it)
+}
+priv fn drop_texture(move t: TextureObj) needs { D3d11 } {
+    let TextureObj { it, colors, depths, .. } = move t
+    colors.drain_with { move p => drop_color(move p) }
+    depths.drain_with { move p => drop_depth(move p) }
+    drop_some(move it)
+}
+
+priv fn create_texture(mut c: Card, index: u32, desc: bgame.TextureDesc) needs { D3d11 } fails { bgame.GpuError } {
+    let u = desc.usage
+    let depth = desc.format.is_depth()
+    let bind: u32 = 0
+    if u.has(bgame.TEX_SAMPLED) { bind |= BIND_READ }
+    if u.has(bgame.TEX_STORAGE) { bind |= BIND_WRITE }
+    // There is no other way to put zeros in a depth texture.
+    if depth { bind |= BIND_DEPTH } else if u.has(bgame.TEX_RENDER_ATTACHMENT) { bind |= BIND_TARGET }
+    // Depth that is read as well has one name to draw to it and another to read it.
+    let format = if depth { FORMAT_R32_TYPELESS } else { pixel_format(desc.format) }
+    let hr: i32 = 0
+    let got = D3d11.create_texture(c.device.it, desc.width, desc.height, desc.mips, desc.layers, format, USAGE_DEFAULT, bind, 0, mut hr)
+    let it = made(mut c, "CreateTexture2D", got, hr, .Unsupported)?
+    reach(mut c.textures, index) { => no_texture() }
+    drop_texture(std.mem.replace(mut c.textures[index], TextureObj { it: .Some(it), desc, colors: Vec.new_linear(), depths: Vec.new_linear() }))
+    try { clear_texture(mut c, index)? } catch { e => {
+        destroy_texture(mut c, index)
+        fail e
+    } }
+}
+
+priv fn destroy_texture(mut c: Card, index: u32) needs { D3d11 } { drop_texture(std.mem.replace(mut c.textures[index], no_texture())) }
+
+priv fn clear_texture(mut c: Card, index: u32) needs { D3d11 } fails { bgame.GpuError } {
+    let desc = c.textures[index].desc
+    let r = memory(held(c.textures[index].it))
+    for layer in 0..desc.layers {
+        for mip in 0..desc.mips {
+            if desc.format.is_depth() {
+                D3d11.clear_depth(c.context.it, depth_view(mut c, index, mip, layer, false)?, 0.0)
+                continue
+            }
+            let (width, height) = (bgame.mip_size(desc.width, mip), bgame.mip_size(desc.height, mip))
+            let pitch = width * desc.format.bytes_per_pixel()
+            let strip = ZEROS.to_u32() / pitch
+            let y: u32 = 0
+            while y < height {
+                let rows = std.num.min<u32>(strip, height - y)
+                D3d11.update_pixels(c.context.it, r, mip + layer * desc.mips, 0, y, width, rows, pitch, c.blank)
+                y += rows
+            }
+        }
+    }
+}
+
+priv fn write_texture(c: Card, index: u32, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) needs { D3d11 } {
+    let t = memory(held(c.textures[index].it))
+    let sub = at.mip + at.layer * c.textures[index].desc.mips
+    D3d11.update_pixels(c.context.it, t, sub, at.x, at.y, layout.width(), layout.height(), layout.aligned_bpr().to_u32(), bytes)
+}
+
+/// Flat textures have views of their own kind. Of an array, one layer is an array of one: D3D11 has no other view for
+/// it, and gives it to a shader that wants a flat texture.
+priv fn color_view(mut c: Card, v: bgame.TextureView) -> Com<ColorView> needs { D3d11 } fails { bgame.GpuError } {
+    let index = v.texture().index()
+    if c.frame == .Some(index) && c.chain is .Some(chain) { return chain.target.it }
+    let (mip, layer) = (v.part().base_mip, v.part().base_layer)
+    for p in c.textures[index].colors { if p.mip == mip && p.layer == layer { return p.it.it } }
+    let r = memory(held(c.textures[index].it))
+    let format = pixel_format(v.format())
+    let hr: i32 = 0
+    let got = if v.desc().layers == 1 { D3d11.target_flat(c.device.it, r, format, mip, mut hr) } else { D3d11.target_layer(c.device.it, r, format, mip, layer, mut hr) }
+    let it = made(mut c, "CreateRenderTargetView", got, hr, .OutOfMemory)?
+    let view = it.it
+    c.textures[index].colors.push(ColorPart { mip, layer, it })
+    view
+}
+
+priv fn depth_view(mut c: Card, index: u32, mip: u32, layer: u32, read_only: bool) -> Com<DepthView> needs { D3d11 } fails { bgame.GpuError } {
+    for p in c.textures[index].depths { if p.mip == mip && p.layer == layer && p.read_only == read_only { return p.it.it } }
+    let r = memory(held(c.textures[index].it))
+    let flags = if read_only { DEPTH_READ_ONLY } else { 0 }
+    let hr: i32 = 0
+    let got = if c.textures[index].desc.layers == 1 { D3d11.depth_flat(c.device.it, r, flags, mip, mut hr) } else { D3d11.depth_layer(c.device.it, r, flags, mip, layer, mut hr) }
+    let it = made(mut c, "CreateDepthStencilView", got, hr, .OutOfMemory)?
+    let view = it.it
+    c.textures[index].depths.push(DepthPart { mip, layer, read_only, it })
+    view
+}
+
+// --- Samplers --------------------------------------------------------------------------------
+
+@inline
+priv fn linear_bit(m: bgame.FilterMode) -> u32 { if m is .Linear { 1 } else { 0 } }
+
+priv fn create_sampler(mut c: Card, index: u32, desc: bgame.SamplerDesc) needs { D3d11 } fails { bgame.GpuError } {
+    let filter = if desc.anisotropy > 1 { 0x55 } else { linear_bit(desc.min) << 4 | linear_bit(desc.mag) << 2 | linear_bit(desc.mip) }
+    let compare: u32 = 1
+    if desc.compare is .Some(op) {
+        filter |= 0x80
+        compare = compare_number(op)
+    }
+    let hr: i32 = 0
+    let got = D3d11.create_sampler(c.device.it, filter, address_number(desc.address_u), address_number(desc.address_v), desc.anisotropy, compare, desc.lod_min, desc.lod_max, mut hr)
+    let it = made(mut c, "CreateSamplerState", got, hr, .Unsupported)?
+    reach(mut c.samplers, index) { => .None }
+    drop_some(std.mem.replace(mut c.samplers[index], .Some(it)))
+}
+
+priv fn destroy_sampler(mut c: Card, index: u32) needs { D3d11 } { drop_some(std.mem.replace(mut c.samplers[index], .None)) }
+
+// --- Bind groups -----------------------------------------------------------------------------
+
+priv const NOT_DYNAMIC: u32 = std.u32.MAX
+
+/// One binding of a group, in the order of the layout. Views are the group's own. Buffers and samplers are looked up
+/// when they are bound, so nothing here can outlive them.
+priv linear enum Item {
+    /// In constants of 16 bytes. `turn`: which of the dynamic offsets is its own.
+    Uniform { buffer: u32, first: u32, count: u32, turn: u32 }
+    Read { it: Own<ReadView> }
+    Write { it: Own<WriteView> }
+    Sampler { index: u32 }
+}
+
+priv linear struct GroupObj { priv items: Vec<Item> }
+
+priv fn drop_item(move i: Item) needs { D3d11 } {
+    match move i {
+        .Read(it) => drop_own(move it)
+        .Write(it) => drop_own(move it)
+        .Uniform { .. } | .Sampler(_) => {}
+    }
+}
+priv fn drop_group(move g: GroupObj) needs { D3d11 } {
+    let GroupObj { items } = move g
+    items.drain_with { move i => drop_item(move i) }
+}
+
+/// The room of its list stays, for the next group with this place.
+priv fn destroy_group(mut c: Card, index: u32) needs { D3d11 } {
+    while c.groups[index].items.try_pop() is .Some(i) { drop_item(move i) }
+}
+
+priv fn create_group(mut c: Card, index: u32, layout: u32, entries: [bgame.BindGroupEntry]) needs { D3d11 } fails { bgame.GpuError } {
+    reach(mut c.groups, index) { => GroupObj { items: Vec.new_linear() } }
+    let turn: u32 = 0
+    for i in 0..entries.len() {
+        let kind = c.layouts[layout][i].kind
+        let moves = kind is .Uniform(true)
+        let item = try { make_item(mut c, kind, entries[i].resource, if moves { turn } else { NOT_DYNAMIC })? } catch { e => {
+            destroy_group(mut c, index)
+            fail e
+        } }
+        c.groups[index].items.push(item)
+        if moves { turn += 1 }
+    }
+}
+
+priv fn make_item(mut c: Card, kind: bgame.BindingKind, r: bgame.Binding, turn: u32) -> Item needs { D3d11 } fails { bgame.GpuError } {
+    let d = c.device.it
+    let hr: i32 = 0
+    match r {
+        .Sampler { id, .. } => .Sampler { index: id.index() }
+        .Buffer(b) => {
+            if kind is .Uniform(_) {
+                return .Uniform { buffer: b.buffer().index(), first: (b.offset() / 16).to_u32(), count: (up(b.size(), 256) / 16).to_u32(), turn }
+            }
+            let m = memory(held(c.buffers[b.buffer().index()].it))
+            let (first, count) = ((b.offset() / 4).to_u32(), (b.size() / 4).to_u32())
+            if kind is .Storage {
+                let got = D3d11.write_words(d, m, first, count, mut hr)
+                return .Write { it: made(mut c, "CreateUnorderedAccessView", got, hr, .Unsupported)? }
+            }
+            let got = D3d11.view_words(d, m, first, count, mut hr)
+            .Read { it: made(mut c, "CreateShaderResourceView", got, hr, .Unsupported)? }
+        }
+        .Texture(v) => {
+            let m = memory(held(c.textures[v.texture().index()].it))
+            let p = v.part()
+            let flat = p.dimension is .D2 && v.desc().layers == 1
+            if kind is .StorageTexture { .. } {
+                let format = pixel_format(v.format())
+                let got = if flat { D3d11.write_flat(d, m, format, p.base_mip, mut hr) } else { D3d11.write_layers(d, m, format, p.base_mip, p.base_layer, p.layers, mut hr) }
+                return .Write { it: made(mut c, "CreateUnorderedAccessView", got, hr, .Unsupported)? }
+            }
+            let format = if v.format().is_depth() { FORMAT_R32_FLOAT } else { pixel_format(v.format()) }
+            let got = if flat { D3d11.view_flat(d, m, format, p.base_mip, p.mips, mut hr) } else { D3d11.view_layers(d, m, format, p.base_mip, p.mips, p.base_layer, p.layers, mut hr) }
+            .Read { it: made(mut c, "CreateShaderResourceView", got, hr, .Unsupported)? }
+        }
+    }
+}
+
+// --- Timestamps ------------------------------------------------------------------------------
+
+/// A set, with the clock's own question: how fast it ran, and whether it ran evenly.
+priv linear struct StampObj {
+    priv clock: Option<Own<Query>> = .None
+    priv queries: Vec<Own<Query>>
+    priv times: Vec<u64> = []
+    /// Whether the last list noted a time that isn't in `times` yet.
+    priv coming: Vec<bool> = []
+    priv open: bool = false
+    priv waits: bool = false
+}
+
+priv fn no_stamps() -> StampObj { StampObj { queries: Vec.new_linear() } }
+
+priv fn drop_stamps(move s: StampObj) needs { D3d11 } {
+    let StampObj { clock, queries, .. } = move s
+    drop_some(move clock)
+    queries.drain_with { move q => drop_own(move q) }
+}
+
+priv fn create_stamps(mut c: Card, index: u32, count: u32) needs { D3d11 } fails { bgame.GpuError } {
+    let s = no_stamps()
+    errdefer drop_stamps(move s)
+    let hr: i32 = 0
+    let clock = D3d11.create_query(c.device.it, QUERY_TIMESTAMP_DISJOINT, mut hr)
+    drop_some(std.mem.replace(mut s.clock, .Some(made(mut c, "CreateQuery", clock, hr, .Unsupported)?)))
+    for i in 0..count {
+        let got = D3d11.create_query(c.device.it, QUERY_TIMESTAMP, mut hr)
+        s.queries.push(made(mut c, "CreateQuery", got, hr, .Unsupported)?)
+        s.times.push(0)
+        s.coming.push(false)
+    }
+    reach(mut c.stamps, index) { => no_stamps() }
+    drop_stamps(std.mem.replace(mut c.stamps[index], move s))
+}
+
+priv fn destroy_stamps(mut c: Card, index: u32) needs { D3d11 } { drop_stamps(std.mem.replace(mut c.stamps[index], no_stamps())) }
+
+/// Ticks as nanoseconds, without a product that is too large.
+priv fn nanoseconds(ticks: u64, frequency: u64) -> u64 requires frequency > 0 {
+    ticks / frequency * 1_000_000_000 + ticks % frequency * 1_000_000_000 / frequency
+}
+
+/// Takes in the times of the last list that wrote to the set. The card is done with it.
+priv fn settle_stamps(mut c: Card, index: u32) needs { D3d11 } fails { bgame.GpuError } {
+    if !c.stamps[index].waits { return }
+    let cx = c.context.it
+    let (frequency, uneven) = (0u64, 0u32)
+    let hr = STILL_COMING
+    while hr == STILL_COMING { hr = D3d11.frequency(cx, held(c.stamps[index].clock), mut frequency, mut uneven) }
+    if is_bad(hr) { fail blame(mut c, "GetData", hr, .DeviceLost) }
+    for i in 0..c.stamps[index].queries.len() {
+        if !c.stamps[index].coming[i] { continue }
+        let ticks: u64 = 0
+        hr = STILL_COMING
+        while hr == STILL_COMING { hr = D3d11.ticks(cx, c.stamps[index].queries[i].it, mut ticks) }
+        if is_bad(hr) { fail blame(mut c, "GetData", hr, .DeviceLost) }
+        c.stamps[index].times[i] = if uneven != 0 || frequency == 0 { 0 } else { nanoseconds(ticks, frequency) }
+        c.stamps[index].coming[i] = false
+    }
+    c.stamps[index].waits = false
+}

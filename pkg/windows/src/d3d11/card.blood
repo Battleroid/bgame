@@ -1,0 +1,320 @@
+/// The card: opening and closing it, what it said, and how far it is.
+namespace bgame_windows.d3d11
+
+@derive(Copy, Eq, Show)
+pub enum Renderer {
+    /// The one that drives the main screen.
+    Card
+    /// WARP: a part of Windows that draws with the processor. For machines without a card, and to compare.
+    Software
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub renderer: Renderer = .Card
+    /// Turns on D3D's debug layer. It has to be installed ("Graphics Tools", an optional part of Windows), or the
+    /// driver fails `Unsupported`. Whatever it has to say, from a warning up, ends the submission in which it
+    /// was found with `DeviceLost`, and `Gpu.message` has its words.
+    pub debug: bool = false
+}
+
+/// Bytes of zeros at hand, to clear with. A row of the widest pixels is as long.
+priv const ZEROS: u64 = 262_144
+/// Pictures that wait for the screen, at most, before `present` waits.
+priv const LATENCY: u32 = 2
+
+/// What a shader is told, for D3D counts from 0 in every draw.
+@derive(Copy, Eq)
+priv struct FirstNumbers { priv vertex: u32 = 0, priv instance: u32 = 0 }
+
+priv linear struct Card {
+    priv device: Own<Device>
+    priv context: Own<Context>
+    priv dxgi: Own<DxgiDevice>
+    priv info: Option<Own<InfoQueue>>
+    priv limits: bgame.GpuLimits
+    priv words: str = ""
+
+    priv buffers: Vec<BufferObj>
+    priv textures: Vec<TextureObj>
+    priv samplers: Vec<Option<Own<Sampler>>>
+    priv shaders: Vec<ShaderCopy> = []
+    priv layouts: Vec<Vec<bgame.LayoutEntry>> = []
+    priv groups: Vec<GroupObj>
+    priv renders: Vec<RenderObj>
+    priv computes: Vec<ComputeObj>
+    priv stamps: Vec<StampObj>
+    /// Sets of timestamps that the list being played writes to.
+    priv open_stamps: Vec<u32> = []
+
+    /// On the card, and never written to.
+    priv zeros: Own<Buffer>
+    /// The same here.
+    priv blank: Vec<u8>
+    /// On the card, for parts of uniform buffers on their way.
+    priv scratch: Option<Own<Buffer>> = .None
+    priv scratch_size: u64 = 0
+    /// Here, for whole ones.
+    priv padded: Vec<u8> = []
+    /// Bytes that are read back, on their way: Blood doesn't let a block write to its function's `mut` parameter.
+    priv read: Vec<u8> = []
+    /// First vertex and first instance for a shader that asks for them, and what is in it.
+    priv first: Own<Buffer>
+    priv first_now: FirstNumbers = FirstNumbers {}
+    priv bound: Bound = Bound {}
+
+    /// Of the last submission, whatever became of it.
+    priv submitted: u64 = 0
+    /// Submissions that the card isn't done with, in order: the number, and the place of its event.
+    priv flying: std.VecDeque<(u64, u32)>
+    priv events: Vec<OwnEvent>
+    priv idle_events: Vec<u32> = []
+
+    priv window: Option<bgame.Win32Window>
+    priv factory: Option<Own<Factory>>
+    priv tearing: bool
+    priv chain: Option<Chain> = .None
+    /// The place in `textures` that names the window's picture now.
+    priv frame: Option<u32> = .None
+}
+
+// --- What it said ----------------------------------------------------------------------------
+
+/// Takes in what the debug layer has said since the last time. Whether there was anything from a warning up.
+priv fn hear(mut c: Card) -> bool needs { D3d11 } {
+    let .Some(queue) = c.info else { return false }
+    let q = queue.it
+    let bad = false
+    for i in 0..D3d11.messages(q) {
+        let severity: u32 = 0
+        let text: [u8; 1024] = [0; 1024]
+        let length: u64 = 0
+        // Corruption, error, warning, info.
+        if is_bad(D3d11.message(q, i, mut severity, mut text, mut length)) || severity > 2 || length == 0 { continue }
+        if !bad { c.words = "" }
+        bad = true
+        // It ends with a zero.
+        c.words.push(std.text.from_utf8_lossy(text[0..length - 1]))
+        c.words.push("\n")
+    }
+    D3d11.clear_messages(q)
+    bad
+}
+
+/// Notes why `what` failed, and says what that means.
+priv fn blame(mut c: Card, what: str, hr: i32, otherwise: bgame.GpuError) -> bgame.GpuError needs { D3d11 } {
+    let said = "$what: ${hex(hr)}"
+    if hear(mut c) {
+        said.push("\n")
+        said.push(c.words)
+    }
+    c.words = move said
+    error_of(hr, otherwise)
+}
+
+/// What `what` made.
+priv fn made<T>(mut c: Card, what: str, got: Option<Com<T>>, hr: i32, otherwise: bgame.GpuError) -> Own<T> needs { D3d11 } fails { bgame.GpuError } {
+    let .Some(it) = got else { fail blame(mut c, what, hr, otherwise) }
+    Own { it }
+}
+
+/// Fails when the card is gone.
+priv fn still_there(mut c: Card) needs { D3d11 } fails { bgame.GpuError } {
+    let hr = D3d11.removed_reason(c.device.it)
+    if is_bad(hr) {
+        let _ = blame(mut c, "The card is gone", hr, .DeviceLost)
+        fail .DeviceLost
+    }
+}
+
+// --- Opening ---------------------------------------------------------------------------------
+
+/// Before there is a `Card` to keep words in.
+priv fn own<T>(got: Option<Com<T>>, hr: i32, otherwise: bgame.GpuError) -> Own<T> fails { bgame.GpuError } {
+    let .Some(it) = got else { fail error_of(hr, otherwise) }
+    Own { it }
+}
+
+priv fn open_device(o: Options) -> Own<Device> needs { D3d11 } fails { bgame.GpuError } {
+    let hr: i32 = 0
+    let driver = if o.renderer is .Card { DRIVER_HARDWARE } else { DRIVER_WARP }
+    let flags = DEVICE_SINGLETHREADED | (if o.debug { DEVICE_DEBUG } else { 0 })
+    let got = D3d11.create_device(driver, flags, mut hr)
+    own(got, hr, if hr.to_u32() == NO_DEBUG_LAYER { .Unsupported } else { .NoDevice })?
+}
+
+priv fn open_context(d: Com<Device>) -> Own<Context> needs { D3d11 } fails { bgame.GpuError } {
+    let hr: i32 = 0
+    let base = own(D3d11.get_context(d), 0, .NoDevice)?
+    defer drop_own(move base)
+    let got = D3d11.as_context1(any(base.it), mut hr)
+    own(got, hr, .NoDevice)?
+}
+
+priv fn open_buffer(d: Com<Device>, size: u64, bind: u32) -> Own<Buffer> needs { D3d11 } fails { bgame.GpuError } {
+    let hr: i32 = 0
+    let got = D3d11.create_buffer(d, size.to_u32(), USAGE_DEFAULT, bind, 0, 0, mut hr)
+    own(got, hr, .NoDevice)?
+}
+
+priv fn open_info(d: Com<Device>) -> Own<InfoQueue> needs { D3d11 } fails { bgame.GpuError } {
+    let hr: i32 = 0
+    let got = D3d11.as_info_queue(any(d), mut hr)
+    own(got, hr, .Unsupported)?
+}
+
+/// What D3D11 promises for every card, and a quarter of the card's own memory if that is more.
+priv fn read_limits(a: Com<Adapter>) -> bgame.GpuLimits needs { D3d11 } fails { bgame.GpuError } {
+    let bytes: u64 = 0
+    let hr = D3d11.own_memory(a, mut bytes)
+    if is_bad(hr) { fail error_of(hr, .NoDevice) }
+    let most = std.num.clamp<u64>(bytes / 4, 128 * 1024 * 1024, 2048 * 1024 * 1024) / 256 * 256
+    bgame.GpuLimits {
+        api: .D3d11
+        max_texture_size: 16_384
+        max_texture_layers: 2048
+        max_buffer_size: most
+        // 2^27 words for one view.
+        max_storage_size: std.num.min<u64>(most, 512 * 1024 * 1024)
+        timestamps: true
+    }
+}
+
+/// What makes the swap chain. Vertical sync then lets a few pictures wait, and no more.
+priv fn open_factory(d: Com<DxgiDevice>, a: Com<Adapter>) -> Own<Factory> needs { D3d11 } fails { bgame.GpuError } {
+    let hr = D3d11.set_latency(d, LATENCY)
+    if is_bad(hr) { fail error_of(hr, .NoSurface) }
+    let got = D3d11.get_factory2(a, mut hr)
+    own(got, hr, .NoSurface)?
+}
+
+priv fn can_tear(f: Com<Factory>) -> bool needs { D3d11 } {
+    let hr: i32 = 0
+    // Windows 10 before its first update has no such interface, and doesn't tear.
+    let .Some(it) = D3d11.as_factory5(any(f), mut hr) else { return false }
+    let f5 = Own { it }
+    defer drop_own(move f5)
+    let yes: u32 = 0
+    !is_bad(D3d11.can_tear(f5.it, mut yes)) && yes != 0
+}
+
+priv fn open_card(o: Options, window: Option<bgame.Win32Window>) -> Card needs { D3d11 } fails { bgame.GpuError } {
+    let device = open_device(o)?
+    errdefer drop_own(move device)
+    let offsets: u32 = 0
+    // Dynamic bindings need it.
+    if is_bad(D3d11.can_offset_constants(device.it, mut offsets)) || offsets == 0 { fail .NoDevice }
+    let context = open_context(device.it)?
+    errdefer drop_own(move context)
+    let hr: i32 = 0
+    let got_dxgi = D3d11.as_dxgi_device2(any(device.it), mut hr)
+    let dxgi = own(got_dxgi, hr, .NoDevice)?
+    errdefer drop_own(move dxgi)
+    let got_adapter = D3d11.get_adapter(dxgi.it, mut hr)
+    let adapter = own(got_adapter, hr, .NoDevice)?
+    defer drop_own(move adapter)
+    let limits = read_limits(adapter.it)?
+
+    let info: Option<Own<InfoQueue>> = if o.debug { .Some(open_info(device.it)?) } else { .None }
+    errdefer drop_some(move info)
+    let factory: Option<Own<Factory>> = if window is .Some(_) { .Some(open_factory(dxgi.it, adapter.it)?) } else { .None }
+    errdefer drop_some(move factory)
+    let tearing = if factory is .Some(f) { can_tear(f.it) } else { false }
+
+    let zeros = open_buffer(device.it, ZEROS, 0)?
+    errdefer drop_own(move zeros)
+    let first = open_buffer(device.it, 256, BIND_CONSTANT)?
+    errdefer drop_own(move first)
+    let blank: Vec<u8> = Vec.zeroed_u8(ZEROS)
+    D3d11.update_all(context.it, memory(zeros.it), blank)
+    D3d11.update_all(context.it, memory(first.it), blank)
+    Card {
+        device
+        context
+        dxgi
+        info
+        limits
+        buffers: Vec.new_linear()
+        textures: Vec.new_linear()
+        samplers: Vec.new_linear()
+        groups: Vec.new_linear()
+        renders: Vec.new_linear()
+        computes: Vec.new_linear()
+        stamps: Vec.new_linear()
+        zeros
+        blank
+        first
+        flying: std.VecDeque.with_capacity(8)
+        events: Vec.new_linear()
+        window
+        factory
+        tearing
+    }
+}
+
+/// Waits for the card and frees all there is. Gives how many still hold the device: 0, unless another program has
+/// put itself between.
+priv fn close_card(move c: Card) -> u32 needs { D3d11 } {
+    // A card that is gone has nothing left to wait for, and its events are set.
+    let _ = try land(mut c, c.submitted)
+    D3d11.clear_state(c.context.it)
+    let Card { device, context, dxgi, info, buffers, textures, samplers, groups, renders, computes, stamps, zeros, scratch, first, events, factory, chain, .. } = move c
+    groups.drain_with { move g => drop_group(move g) }
+    renders.drain_with { move p => drop_render(move p) }
+    computes.drain_with { move p => drop_compute(move p) }
+    stamps.drain_with { move s => drop_stamps(move s) }
+    samplers.drain_with { move s => drop_some(move s) }
+    textures.drain_with { move t => drop_texture(move t) }
+    buffers.drain_with { move b => drop_buffer(move b) }
+    events.drain_with { move e => drop_event(move e) }
+    match move chain {
+        .Some(k) => drop_own(strip_chain(move k))
+        .None => {}
+    }
+    drop_some(move scratch)
+    drop_own(move zeros)
+    drop_own(move first)
+    D3d11.flush(context.it)
+    drop_own(move context)
+    drop_some(move factory)
+    drop_own(move dxgi)
+    drop_some(move info)
+    free(move device)
+}
+
+priv fn close_driver(move st: std.sync.Mutex<Card>) needs { D3d11 } { let _ = close_card(std.sync.Mutex.into_inner(move st)) }
+
+// --- How far it is ---------------------------------------------------------------------------
+
+/// Makes sure that there is an event for the next submission. Its place.
+priv fn next_event(mut c: Card) -> u32 needs { D3d11 } fails { bgame.GpuError } {
+    if c.idle_events.try_pop() is .Some(at) { return at }
+    let .Some(it) = D3d11.create_event() else { fail blame(mut c, "CreateEvent", OUT_OF_MEMORY.to_i32(), .OutOfMemory) }
+    c.events.push_linear(OwnEvent { it })
+    c.events.len().to_u32() - 1
+}
+
+/// Whether the oldest submission in flight is done within that time. Then it isn't in flight any more.
+priv fn oldest_done(mut c: Card, milliseconds: u32) -> bool needs { D3d11 } {
+    let .Some(f) = c.flying.front() else { return true }
+    let at = f.1
+    if D3d11.wait_event(c.events[at].it, milliseconds) != WAIT_DONE { return false }
+    let _ = c.flying.pop_front()
+    c.idle_events.push(at)
+    true
+}
+
+priv fn completed(mut c: Card) -> u64 needs { D3d11 } {
+    while !c.flying.is_empty() && oldest_done(mut c, 0) {}
+    // One that failed never flew, and is done with those before it.
+    if c.flying.front() is .Some(f) { f.0 - 1 } else { c.submitted }
+}
+
+/// Waits until submission `number` is done.
+priv fn land(mut c: Card, number: u64) needs { D3d11 } fails { bgame.GpuError } {
+    while c.flying.front() is .Some(f) && f.0 <= number {
+        // The event is set when the card is gone, too. Asking now and then costs nothing and never hangs.
+        if !oldest_done(mut c, 1000) { still_there(mut c)? }
+    }
+    still_there(mut c)?
+}

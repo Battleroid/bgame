@@ -1,0 +1,334 @@
+/// Render passes. Everything is drawn so that each pixel is either wholly covered or not at all.
+namespace bgame_windows.d3d11
+
+priv const DRAWN: bgame.ShaderStages = bgame.ShaderStages { bits: bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT }
+
+/// The first vertex and instance reach the shader in every kind of draw, which D3D doesn't do by itself. Each draw
+/// has a column of its own.
+priv fn numbers() needs { bgame.Gpu } {
+    let shader = numbers_shader()
+    let pipeline = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: shader.id(), vertex: "whole", fragment: .Some("tell"), targets: [bgame.ColorTarget { format: .Rgba32Uint }]
+    }))
+    // Pipelines keep what they need of it.
+    bgame.Gpu.destroy_shader(move shader)
+    let t = target(6, 2, .Rgba32Uint)
+    let long = buffer_of([7, 7, 0, 1, 2, 3, 4, 5], bgame.BUF_INDEX)
+    // 0, 1, 2, 0 and 3, 4, 5, 0 in halves.
+    let short = buffer_of([0x0001_0000, 0x0000_0002, 0x0004_0003, 0x0000_0005], bgame.BUF_INDEX)
+    let sizes = buffer_of([99, 3, 1, 0, 0, 3, 1, 4, 0, 0], bgame.BUF_INDIRECT)
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: t.view() }] })
+    // Set before the pipeline, and still good after it.
+    p.set_index_buffer(part(long, 8, 24), .U32)
+    p.set_scissor(must_box(0, 1, 2))
+    p.set_pipeline(pipeline.id())
+    p.draw(3, 1, 6, 5)
+    p.set_scissor(must_box(1, 1, 2))
+    p.draw_indexed(3, 1, 3, 9, 2)
+    p.set_scissor(must_box(2, 1, 2))
+    p.draw_indirect(part(sizes, 4, 16))
+    p.set_index_buffer(short.whole(), .U16)
+    p.set_scissor(must_box(3, 1, 2))
+    p.draw_indexed_indirect(part(sizes, 20, 20))
+    p.set_scissor(must_box(4, 1, 1))
+    p.draw(3, 2, 0, 7)
+    p.draw(0, 1, 0, 0)
+    e = p.end()
+    finish(move e)
+    let got = words(pixels_of(t, 0, 0))
+    let want: [(u32, u32); 6] = [(6, 5), (12, 2), (0, 0), (3, 0), (0, 8), (0, 0)]
+    for y in 0..2u32 { for x in 0..6u32 {
+        let at = (y * 6 + x) * 4
+        if x == 5 || (x == 4 && y == 1) {
+            assert got[at] == 0 && got[at + 2] == 0
+            continue
+        }
+        assert got[at] == want[x].0 && got[at + 1] == want[x].1 && got[at + 2] == x && got[at + 3] == y
+    } }
+    bgame.Gpu.destroy_buffer(move long)
+    bgame.Gpu.destroy_buffer(move short)
+    bgame.Gpu.destroy_buffer(move sizes)
+    bgame.Gpu.destroy_texture(move t)
+    bgame.Gpu.destroy_render_pipeline(move pipeline)
+}
+/// `width` columns from `x` on, `height` rows.
+priv fn must_box(x: u32, width: u32, height: u32) -> gpu.DeviceBox {
+    if gpu.DeviceBox.new(x, 0, x + width, height) is .Some(b) { b } else { never("an empty box") }
+}
+
+// --- Quads -----------------------------------------------------------------------------------
+
+/// A strip of 4 corners, then one of `size` in the middle; then what each instance has.
+priv linear struct Quads {
+    priv shader: bgame.Shader
+    priv looks: bgame.BindGroupLayout
+    priv seen: bgame.BindGroupLayout
+    priv corners: bgame.Buffer
+    priv each: bgame.Buffer
+    priv tints: bgame.Buffer
+    priv look: bgame.BindGroup
+}
+
+priv const F1: u32 = 0x3F80_0000
+priv const M1: u32 = 0xBF80_0000
+/// 0.5 and 0.25.
+priv const F05: u32 = 0x3F00_0000
+priv const F025: u32 = 0x3E80_0000
+
+priv fn quads() -> Quads needs { bgame.Gpu } {
+    let shader = mesh_shader()
+    let looks = layout([bgame.LayoutEntry { binding: 0, stages: DRAWN, kind: .Uniform(true) }])
+    let seen = layout([bgame.LayoutEntry { binding: 0, stages: DRAWN, kind: .Texture { sample: .Depth } }])
+    let corners: Vec<u32> = []
+    // The left half at depth 0.5, the whole at 0.25, and the whole at 0.5. As strips, their triangles run left and right in turn.
+    for (right, z) in [(0u32, F05), (F1, F025), (F1, F05)] { for (x, y) in [(M1, M1), (right, M1), (M1, F1), (right, F1)] { corners.append_copy([x, y, z]) } }
+    // A line along the middle of row 2 of 8: y is 1 - 2.5 / 4.
+    corners.append_copy([M1, std.f32.to_bits(0.375), F05, F1, std.f32.to_bits(0.375), F05])
+    let each: Vec<u32> = [99, 99, 0x0000_00FF, 41, 0x8000_FF00, 42, 0xFFFF_FFFF, 43]
+    let tints = buffer(768, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    put(tints, 0, [F1, F1, F1, F1])
+    put(tints, 256, [F1, F1, F05, F05])
+    let look = group(looks, [bgame.bind(0, part(tints, 0, 16).bound())])
+    Quads { shader, looks, seen, corners: buffer_of(corners, bgame.BUF_VERTEX), each: buffer_of(each, bgame.BUF_VERTEX), tints, look }
+}
+
+priv fn drop_quads(move q: Quads) needs { bgame.Gpu } {
+    let Quads { shader, looks, seen, corners, each, tints, look } = move q
+    bgame.Gpu.destroy_bind_group(move look)
+    bgame.Gpu.destroy_buffer(move corners)
+    bgame.Gpu.destroy_buffer(move each)
+    bgame.Gpu.destroy_buffer(move tints)
+    bgame.Gpu.destroy_bind_group_layout(move looks)
+    bgame.Gpu.destroy_bind_group_layout(move seen)
+    bgame.Gpu.destroy_shader(move shader)
+}
+
+priv const LEFT: u32 = 0
+priv const NEAR: u32 = 4
+priv const WHOLE: u32 = 8
+priv const LINE: u32 = 12
+
+/// What a test changes about a pipeline.
+@derive(Copy)
+priv struct How {
+    priv fragment: view str = "paint"
+    priv targets: [bgame.ColorTarget] = [bgame.ColorTarget { format: .Rgba8Unorm }]
+    priv depth: Option<bgame.DepthState> = .None
+    priv topology: bgame.Topology = .TriangleStrip
+    priv cull: bgame.CullMode = .None
+    priv front: bgame.FrontFace = .Ccw
+}
+
+priv fn quad_pipeline(q: Quads, h: How) -> bgame.RenderPipeline needs { bgame.Gpu } {
+    let fragment: Option<view str> = if h.fragment.is_empty() { .None } else { .Some(h.fragment) }
+    must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: q.shader.id()
+        vertex: "stand"
+        fragment
+        groups: [q.looks.id(), q.seen.id()][0..(if h.fragment == "see" { 2u64 } else { 1u64 })]
+        buffers: [
+            bgame.VertexLayout { stride: 12, attributes: [bgame.VertexAttribute { location: 0, format: .Float32x3, offset: 0 }] }
+            bgame.VertexLayout { stride: 8, step: .Instance, attributes: [
+                bgame.VertexAttribute { location: 1, format: .Unorm8x4, offset: 0 }
+                bgame.VertexAttribute { location: 2, format: .Uint32, offset: 4 }
+            ] }
+        ]
+        targets: h.targets
+        depth: h.depth
+        topology: h.topology
+        cull: h.cull
+        front: h.front
+    }))
+}
+
+/// Sets all that a quad needs. The instances begin 8 bytes in.
+priv fn set_quads(mut p: bgame.RenderPass, q: Quads, pipeline: bgame.RenderPipeline, offset: u32) {
+    p.set_pipeline(pipeline.id())
+    p.set_vertex_buffer(0, q.corners.whole())
+    p.set_vertex_buffer(1, part(q.each, 8, 24))
+    p.set_bind_group(0, q.look.id(), [offset])
+}
+
+priv fn color(v: bgame.TextureView, r: f32, g: f32, b: f32, a: f32) -> bgame.ColorAttachment {
+    bgame.ColorAttachment { view: v, load: .Clear(bgame.ClearColor { r, g, b, a }) }
+}
+
+/// Vertices and instances from buffers, two targets of other formats, blending for each, and what isn't written.
+priv fn colors(q: Quads) needs { bgame.Gpu } {
+    let both = quad_pipeline(q, How { fragment: "both", targets: [bgame.ColorTarget { format: .Rgba8Unorm }, bgame.ColorTarget { format: .R32Uint }] })
+    let (a, b) = (target(8, 4, .Rgba8Unorm), target(8, 4, .R32Uint))
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [color(a.view(), 0.0, 0.0, 0.0, 0.2), color(b.view(), 9.0, 0.0, 0.0, 0.0)] })
+    set_quads(mut p, q, both, 256)
+    p.draw(4, 1, LEFT, 1)
+    e = p.end()
+    finish(move e)
+    let (ga, gb) = (pixels_of(a, 0, 0), words(pixels_of(b, 0, 0)))
+    for y in 0..4u64 { for x in 0..8u64 {
+        // Green with an alpha of 128, half of it by the uniform.
+        assert pixel(ga, 8, x, y) == (if x < 4 { [0u8, 255, 0, 64] } else { [0u8, 0, 0, 51] })
+        assert gb[y * 8 + x] == (if x < 4 { 42 } else { 9 })
+    } }
+
+    let part_of = bgame.Blend { color: bgame.BlendPart { src: .Dst, dst: .OneMinusSrcAlpha, op: .Subtract }, alpha: bgame.BlendPart { src: .One, dst: .One, op: .Max } }
+    // Same draw, another way to mix: (blend, write, what is there, what comes out).
+    let cases: [(Option<bgame.Blend>, u32, [u8; 4]); 5] = [
+        (.Some(bgame.BLEND_ADD), bgame.WRITE_ALL, [51, 255, 102, 179])
+        (.Some(bgame.BLEND_OVER), bgame.WRITE_ALL, [25, 255, 51, 153])
+        // 1 * 0.4 - 0.4 * (1 - 128/255), and the larger alpha.
+        (.Some(part_of), bgame.WRITE_ALL, [0, 51, 0, 128])
+        (.None, bgame.WRITE_GREEN | bgame.WRITE_ALPHA, [51, 255, 102, 128])
+        (.None, 0, [51, 102, 102, 51])
+    ]
+    for (blend, write, want) in cases {
+        let pipeline = quad_pipeline(q, How { targets: [bgame.ColorTarget { format: .Rgba8Unorm, blend, write }] })
+        let e = bgame.Gpu.begin_encoder()
+        let p = e.begin_render(bgame.RenderPassDesc { colors: [color(a.view(), 0.2, 0.4, 0.4, 0.2)] })
+        set_quads(mut p, q, pipeline, 0)
+        p.draw(4, 1, LEFT, 1)
+        e = p.end()
+        finish(move e)
+        let got = pixel(pixels_of(a, 0, 0), 8, 1, 1)
+        for i in 0..4u64 { assert near(got[i], want[i]) }
+        bgame.Gpu.destroy_render_pipeline(move pipeline)
+    }
+    bgame.Gpu.destroy_texture(move a)
+    bgame.Gpu.destroy_texture(move b)
+    bgame.Gpu.destroy_render_pipeline(move both)
+}
+/// The last bit of a blend may go either way: D3D allows it, and so does WebGPU.
+priv fn near(a: u8, b: u8) -> bool { a == b || a.to_u32() + 1 == b || b.to_u32() + 1 == a }
+
+/// Which side is the front, where the viewport puts things, and that a line is one pixel high.
+priv fn places(q: Quads) needs { bgame.Gpu } {
+    let t = target(8, 8, .Rgba8Unorm)
+    // The corners go left bottom, right bottom, left top: against the clock, with y up.
+    for (cull, front, drawn) in [(bgame.CullMode.Back, bgame.FrontFace.Ccw, true), (bgame.CullMode.Front, bgame.FrontFace.Ccw, false), (bgame.CullMode.Back, bgame.FrontFace.Cw, false), (bgame.CullMode.Front, bgame.FrontFace.Cw, true)] {
+        let pipeline = quad_pipeline(q, How { cull, front })
+        let e = bgame.Gpu.begin_encoder()
+        let p = e.begin_render(bgame.RenderPassDesc { colors: [color(t.view(), 0.0, 0.0, 0.0, 0.0)] })
+        p.set_viewport(2.0, 1.0, 4.0, 2.0)
+        set_quads(mut p, q, pipeline, 0)
+        p.draw(4, 1, WHOLE, 0)
+        e = p.end()
+        finish(move e)
+        let got = pixels_of(t, 0, 0)
+        for y in 0..8u64 { for x in 0..8u64 {
+            let inside = drawn && x >= 2 && x < 6 && y >= 1 && y < 3
+            assert pixel(got, 8, x, y) == (if inside { [255u8, 0, 0, 0] } else { [0u8, 0, 0, 0] })
+        } }
+        bgame.Gpu.destroy_render_pipeline(move pipeline)
+    }
+    let lines = quad_pipeline(q, How { topology: .LineList })
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [color(t.view(), 0.0, 0.0, 0.0, 0.0)] })
+    set_quads(mut p, q, lines, 0)
+    p.draw(2, 1, LINE, 0)
+    e = p.end()
+    finish(move e)
+    let got = pixels_of(t, 0, 0)
+    for y in 0..8u64 { for x in 1..7u64 { assert (pixel(got, 8, x, y)[0] == 255) == (y == 2) } }
+    bgame.Gpu.destroy_render_pipeline(move lines)
+    bgame.Gpu.destroy_texture(move t)
+}
+
+/// Testing and writing depth, a bias, a pass with depth alone, and reading the depth that is tested against. The depth
+/// is one layer of an array.
+priv fn depths(q: Quads) needs { bgame.Gpu } {
+    let t = target(8, 8, .Rgba8Unorm)
+    let z = texture(bgame.TextureDesc { width: 8, height: 8, layers: 2, format: .Depth32Float, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_SAMPLED) })
+    let layer = must(try z.mip_view(0, 1))
+    let alone = quad_pipeline(q, How { fragment: "", targets: [], depth: .Some(bgame.DepthState {}) })
+    let less = quad_pipeline(q, How { depth: .Some(bgame.DepthState { write: false }) })
+    let nearer = quad_pipeline(q, How { depth: .Some(bgame.DepthState { write: false, bias: -4 }) })
+    let same = quad_pipeline(q, How { depth: .Some(bgame.DepthState { write: false, compare: .Equal }) })
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: layer }) })
+    set_quads(mut p, q, alone, 0)
+    p.draw(4, 1, LEFT, 0)
+    e = p.end()
+    finish(move e)
+    // Drawn at 0.5 over everything: 0.5 is on the left, 1 on the right.
+    for (pipeline, from, left, right) in [(less.id(), WHOLE, false, true), (nearer.id(), WHOLE, true, true), (same.id(), WHOLE, true, false), (less.id(), NEAR, true, true)] {
+        let e = bgame.Gpu.begin_encoder()
+        let p = e.begin_render(bgame.RenderPassDesc { colors: [color(t.view(), 0.0, 0.0, 0.0, 0.0)], depth: .Some(bgame.DepthAttachment { view: layer, load: .Load }) })
+        set_quads(mut p, q, less, 0)
+        p.set_pipeline(pipeline)
+        p.draw(4, 1, from, 0)
+        e = p.end()
+        finish(move e)
+        let got = pixels_of(t, 0, 0)
+        for y in 0..8u64 { for x in 0..8u64 { assert (pixel(got, 8, x, y)[0] == 255) == (if x < 4 { left } else { right }) } }
+    }
+
+    let see = quad_pipeline(q, How { fragment: "see", depth: .Some(bgame.DepthState { write: false }) })
+    let seen = group(q.seen, [bgame.bind(0, layer.bound())])
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [color(t.view(), 0.0, 0.0, 1.0, 1.0)], depth: .Some(layer.read_only_depth()) })
+    set_quads(mut p, q, see, 0)
+    p.set_bind_group(1, seen.id(), [])
+    p.draw(4, 1, WHOLE, 0)
+    e = p.end()
+    finish(move e)
+    let got = pixels_of(t, 0, 0)
+    // On the left it isn't less than what is there. On the right the shader sees the 1 and its own 0.5.
+    for y in 0..8u64 {
+        assert pixel(got, 8, 1, y) == [0, 0, 255, 255]
+        let there = pixel(got, 8, 6, y)
+        assert there[0] == 255 && near(there[1], 128) && there[2] == 0
+    }
+    bgame.Gpu.destroy_bind_group(move seen)
+    bgame.Gpu.destroy_render_pipeline(move see)
+    bgame.Gpu.destroy_render_pipeline(move alone)
+    bgame.Gpu.destroy_render_pipeline(move less)
+    bgame.Gpu.destroy_render_pipeline(move nearer)
+    bgame.Gpu.destroy_render_pipeline(move same)
+    bgame.Gpu.destroy_texture(move z)
+    bgame.Gpu.destroy_texture(move t)
+}
+
+/// A pass that throws one target away keeps the other, and the next pass finds what the last one left.
+priv fn keeps(q: Quads) needs { bgame.Gpu } {
+    let paint = quad_pipeline(q, How {})
+    let two = quad_pipeline(q, How { fragment: "both", targets: [bgame.ColorTarget { format: .Rgba8Unorm }, bgame.ColorTarget { format: .R32Uint }] })
+    let (a, b) = (target(8, 8, .Rgba8Unorm), target(8, 8, .R32Uint))
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [color(a.view(), 0.0, 0.0, 1.0, 1.0), bgame.ColorAttachment { view: b.view(), store: .Discard }] })
+    set_quads(mut p, q, two, 0)
+    p.draw(4, 1, LEFT, 0)
+    e = p.end()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: a.view(), load: .Load }] })
+    set_quads(mut p, q, paint, 0)
+    p.set_viewport(0.0, 0.0, 8.0, 4.0)
+    p.draw(4, 1, LEFT, 2)
+    e = p.end()
+    finish(move e)
+    let got = pixels_of(a, 0, 0)
+    for y in 0..8u64 { for x in 0..8u64 {
+        assert pixel(got, 8, x, y) == (if x >= 4 { [0u8, 0, 255, 255] } else if y < 4 { [255u8, 255, 255, 255] } else { [255u8, 0, 0, 0] })
+    } }
+    bgame.Gpu.destroy_texture(move a)
+    bgame.Gpu.destroy_texture(move b)
+    bgame.Gpu.destroy_render_pipeline(move paint)
+    bgame.Gpu.destroy_render_pipeline(move two)
+}
+
+priv fn draw_all() needs { bgame.Gpu } {
+    numbers()
+    let q = quads()
+    colors(q)
+    places(q)
+    depths(q)
+    keeps(q)
+    drop_quads(move q)
+}
+
+@target(os: "windows")
+test "draw: every pixel is what the numbers say, on WARP" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, WARP), bgame.Gpu.Hosted } { draw_all() } }
+}
+@tag("gpu") @target(os: "windows")
+test "draw: every pixel is what the numbers say, on the card" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, CARD), bgame.Gpu.Hosted } { draw_all() } }
+}
