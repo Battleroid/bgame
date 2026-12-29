@@ -1,0 +1,179 @@
+namespace bgame_windows.gl
+
+/// Why it wasn't made. Traps if it was.
+priv fn render_refusal(s: bgame.Shader, d: bgame.RenderPipelineDesc) -> bgame.GpuError needs { bgame.Gpu } {
+    match move try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "stand", fragment: .Some("paint"), ..d }) {
+        .Ok(p) => {
+            // The driver links behind the program's back, so it may take until somebody asks.
+            let why: Option<bgame.GpuError> = .None
+            while why is .None {
+                match try bgame.Gpu.render_pipeline_ready(p) {
+                    .Ok(ready) => assert !ready
+                    .Err(e) => why = .Some(e)
+                }
+            }
+            bgame.Gpu.destroy_render_pipeline(move p)
+            why ?? stop("a reason")
+        }
+        .Err(e) => e
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "code that the driver turns down is told by name, in its words, before anything of the list is done" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let bad = drawing(EVERYWHERE, "#version 460 core\nlayout(location = 0) out vec4 color;\nvoid main() { color = nowhere; }\n", [], [], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move bad)
+            assert render_refusal(bad, bgame.RenderPipelineDesc { shader: bad.id(), vertex: "", targets: RGBA8 }) == .ShaderRefused(1)
+            assert bgame.Gpu.message().contains("nowhere")
+            // Each of the two is good by itself.
+            let apart = drawing("#version 460 core\nlayout(location = 0) out vec2 a;\nvoid main() { a = vec2(1.0); gl_Position = vec4(1.0); }\n", "#version 460 core\nlayout(location = 0) flat in ivec4 a;\nlayout(location = 0) out vec4 color;\nvoid main() { color = vec4(a); }\n", [], [], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move apart)
+            assert render_refusal(apart, bgame.RenderPipelineDesc { shader: apart.id(), vertex: "", targets: RGBA8 }) == .PipelineRefused
+            assert !bgame.Gpu.message().is_empty()
+
+            let t = picture(2, 2, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            let white = drawing(EVERYWHERE, WHITE, [], [], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move white)
+            let good = plain(white, bgame.RenderPipelineDesc { shader: white.id(), vertex: "", targets: RGBA8 })
+            defer bgame.Gpu.destroy_render_pipeline(move good)
+            if (move try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: bad.id(), vertex: "stand", fragment: .Some("paint"), targets: RGBA8 })) is .Ok(p) {
+                let e = bgame.Gpu.begin_encoder()
+                let a = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+                a.set_pipeline(good.id())
+                a.draw(3, 1, 0, 0)
+                a.set_pipeline(p.id())
+                a.draw(3, 1, 0, 0)
+                assert (try bgame.Gpu.submit(a.end())) == .Err(.ShaderRefused(1))
+                bgame.Gpu.destroy_render_pipeline(move p)
+            }
+            for b in pixels(t) { assert b == 0 }
+
+            // More than OpenGL can count: nothing is done either, and what comes after is.
+            let e = bgame.Gpu.begin_encoder()
+            let a = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+            a.set_pipeline(good.id())
+            a.draw(3_000_000_000, 1, 0, 0)
+            assert (try bgame.Gpu.submit(a.end())) == .Err(.Unsupported)
+            for b in pixels(t) { assert b == 0 }
+            let e = bgame.Gpu.begin_encoder()
+            let a = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+            a.set_pipeline(good.id())
+            a.draw(3, 1, 0, 0)
+            done(a.end())
+            for b in pixels(t) { assert b == 255 }
+            assert bgame.Gpu.in_flight() == 0
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "a shader without GLSL, and one that counts further than the card" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let other = must(try bgame.Gpu.create_shader(bgame.ShaderDesc { entries: [
+                bgame.ShaderEntry { name: "stand", stage: .Vertex, glsl: std.bytes.of_str(EVERYWHERE) }
+                bgame.ShaderEntry { name: "paint", stage: .Fragment, outputs: ONE_OUTPUT, spirv: [0, 0, 0, 0] }
+            ] }))
+            defer bgame.Gpu.destroy_shader(move other)
+            assert render_refusal(other, bgame.RenderPipelineDesc { shader: other.id(), vertex: "", targets: RGBA8 }) == .MissingBlob(1)
+
+            let l = layout([entry(0, DRAWING, .Uniform(false))])
+            defer bgame.Gpu.destroy_bind_group_layout(move l)
+            let far = drawing(EVERYWHERE, WHITE, [slot(0, 0, .Uniform(false), 5000)], [], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move far)
+            assert render_refusal(far, bgame.RenderPipelineDesc { shader: far.id(), vertex: "", groups: [l.id()], targets: RGBA8 }) == .Unsupported
+            assert bgame.Gpu.message().contains("uniform blocks up to 5000")
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "more targets than are kept, and things destroyed while the card is at them" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let all: Vec<bgame.Texture> = Vec.new_linear()
+            for _ in 0..70u32 { all.push(picture(2, 1, .Rgba8Unorm)) }
+            let back = readable(70 * 512)
+            // One list with more passes than there are framebuffers, twice around.
+            let e = bgame.Gpu.begin_encoder()
+            for round in 0..2u32 {
+                for i in 0..70u32 {
+                    let k: bgame.LoadColor = .Clear(bgame.ClearColor { r: (i + round).to_f32() / 255.0, a: 1.0 })
+                    e = e.begin_render(bgame.RenderPassDesc { colors: [onto(all[i], k)] }).end()
+                }
+            }
+            let row = must(try bgame.TextureFormat.Rgba8Unorm.copy_rows(2, 1))
+            for i in 0..70u64 { e.copy_texture_to_buffer(all[i].id(), bgame.TextureOrigin {}, must(try back.slice(i * 512, row.total_bytes())), row) }
+            let fence = must(try bgame.Gpu.submit(move e))
+            all.drain_with { move t => bgame.Gpu.destroy_texture(move t) }
+            must(try bgame.Gpu.wait_fence(fence))
+            for i in 0..70u64 {
+                let out: [u8; 4] = [0; 4]
+                must(try bgame.Gpu.read_buffer(back, i * 512 + 4, mut out))
+                assert out == [i.to_u8() + 1, 0, 0, 255]
+            }
+            // The same numbers come again, for others.
+            let t = picture(1, 1, .Rgba8Unorm)
+            for b in pixels(t) { assert b == 0 }
+            bgame.Gpu.destroy_texture(move t)
+            bgame.Gpu.destroy_buffer(move back)
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "a start that fails halfway says why and leaves nothing open" {
+    provide { Gl } {
+        for _ in 0..3u32 {
+            assert (why_not(Options { library: .Some("C:\\nowhere\\opengl32.dll") }) ?? "").contains("doesn't load")
+            assert (why_not(Options { library: .Some("C:\\Windows\\System32\\kernel32.dll") }) ?? "").contains("the OpenGL library has no ")
+        }
+        provide { TestDesk(false) } {
+            assert (try open_and_leave(Options { library: .Some("C:\\nowhere\\opengl32.dll") })) == .Err(.NoDevice)
+            assert (try open_and_leave(loud())) == .Ok(())
+        }
+    }
+}
+
+priv fn open_and_leave(o: Options) needs { Gl, bgame.Win32Platform } fails { bgame.GpuError } {
+    provide { Driver(.None, o), bgame.Gpu.Hosted } { assert bgame.Gpu.limits().api == .OpenGl }
+}
+
+@target(os: "windows") @tag("gpu")
+test "two at once on a thread, and one that is lost stays lost and comes apart" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            // The ids are the outer one's, but to the inner card they are only numbers.
+            let b = readable(16)
+            defer bgame.Gpu.destroy_buffer(move b)
+            let t = picture(2, 2, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            let s = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc {}))
+            defer bgame.Gpu.destroy_sampler(move s)
+            let inner = must(try open_card(.None, loud()))
+            inner.with { mut c => must(try create_buffer(mut c, b.id(), bgame.BufferDesc { size: b.size(), usage: b.usage() })) }
+            inner.with { mut c => must(try create_texture(mut c, t.id(), t.desc())) }
+            // Back to the outer one and in again.
+            for x in pixels(t) { assert x == 0 }
+            inner.with { mut c => must(try write_texture(mut c, t.id(), bgame.TextureOrigin {}, must(try bgame.TextureFormat.Rgba8Unorm.tight_rows(2, 2)), [7; 16])) }
+            for x in pixels(t) { assert x == 0 }
+            inner.with { mut c =>
+                assert c.log.kept.len() == 0
+                lose(mut c, "for a test")
+            }
+            assert inner.with({ mut c => (try create_sampler(mut c, s.id(), bgame.SamplerDesc {})) == .Err(.DeviceLost) })
+            assert inner.with({ mut c => (try write_buffer(mut c, b.id(), 0, [0; 4])) == .Err(.DeviceLost) })
+            // Nothing is on its way any more, and what is there can be freed or left to the end.
+            assert inner.with({ mut c => completed(mut c) }) == 0
+            inner.with { mut c => destroy_buffer(mut c, b.id()) }
+            close_card(move inner)
+            for x in pixels(t) { assert x == 0 }
+            expect_silence()
+        }
+    }
+}

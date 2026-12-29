@@ -179,6 +179,7 @@ priv fn check_reset(mut c: Card) needs { Gl } {
 
 /// What OpenGL has against anything since the last check, as the failure of `call`.
 priv fn check(mut c: Card, call: str) needs { Gl } fails { bgame.GpuError } {
+    let before = c.log.kept.len()
     listen(mut c)
     let first: u32 = 0
     let memory = false
@@ -197,7 +198,7 @@ priv fn check(mut c: Card, call: str) needs { Gl } fails { bgame.GpuError } {
     if c.lost { fail .DeviceLost }
     if first == 0 { return }
     c.words = "$call: ${error_name(first)}"
-    if c.log.kept.back() is .Some(m) { c.words = "${c.words}: ${m.text}" }
+    if c.log.kept.len() > before && c.log.kept.back() is .Some(m) { c.words = "${c.words}: ${m.text}" }
     if memory { fail .OutOfMemory }
     fail .Unsupported
 }

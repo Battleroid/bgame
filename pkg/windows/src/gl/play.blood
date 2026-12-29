@@ -46,7 +46,7 @@ priv fn attach(t: Table, frame: u32, point: u32, a: Attached) needs { Gl } {
     }
 }
 
-/// The framebuffer for a pass, made when there is none yet.
+/// The framebuffer for a pass.
 priv fn target_of(mut c: Card, list: bgame.CommandList, pass: u32) -> u32 needs { Gl } fails { bgame.GpuError } {
     let key = TargetKey {}
     for a in list.colors(pass) {
@@ -54,6 +54,11 @@ priv fn target_of(mut c: Card, list: bgame.CommandList, pass: u32) -> u32 needs 
         key.count += 1
     }
     if list.pass(pass).depth is .Some(z) { key.depth = attached(c, z.view) }
+    frame_for(mut c, key, "begin_render")?
+}
+
+/// Made when there is none yet.
+priv fn frame_for(mut c: Card, key: TargetKey, call: str) -> u32 needs { Gl } fails { bgame.GpuError } {
     for i in 0..c.targets.len() {
         if c.targets[i].key == key {
             c.targets[i].used = c.handed
@@ -74,7 +79,7 @@ priv fn target_of(mut c: Card, list: bgame.CommandList, pass: u32) -> u32 needs 
     Gl.draw_buffers(t, name, points[0..key.count.to_u64()])
     Gl.read_buffer(t, name, if key.count > 0 { GL_COLOR_ATTACHMENT0 } else { GL_NONE })
     let status = Gl.framebuffer_status(t, name)
-    check(mut c, "begin_render")?
+    check(mut c, call)?
     if status != GL_FRAMEBUFFER_COMPLETE {
         c.words = "the driver can't draw to these targets together, status $status"
         fail .Unsupported
@@ -116,7 +121,19 @@ priv fn prepare(mut c: Card, list: bgame.CommandList) needs { Gl } fails { bgame
             .SetRenderPipeline { pipeline } => { let _ = render_ready(mut c, pipeline, true)? }
             .SetComputePipeline { pipeline } => { let _ = compute_ready(mut c, pipeline, true)? }
             .BeginRender { pass } => { let _ = target_of(mut c, list, pass)? }
+            .Draw { vertices, instances, first_vertex, .. } => countable(mut c, [vertices, instances, first_vertex])?
+            .DrawIndexed { indices, instances, .. } => countable(mut c, [indices, instances, 0])?
             _ => {}
+        }
+    }
+}
+
+/// OpenGL counts these with a sign.
+priv fn countable(mut c: Card, numbers: [u32; 3]) fails { bgame.GpuError } {
+    for n in numbers {
+        if n > std.i32.MAX.to_u32() {
+            c.words = "a draw counts up to $n, and OpenGL can't beyond ${std.i32.MAX}"
+            fail .Unsupported
         }
     }
 }

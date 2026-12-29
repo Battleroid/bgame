@@ -32,7 +32,6 @@ typedef struct SyncObject *Sync;
 #define FROM_CONTEXT(X) \
     X(Enum, glGetError, (void)) \
     X(Enum, glGetGraphicsResetStatus, (void)) \
-    X(const char *, glGetString, (Enum)) \
     X(const char *, glGetStringi, (Enum, uint32_t)) \
     X(void, glGetIntegerv, (Enum, int32_t *)) \
     X(void, glGetIntegeri_v, (Enum, uint32_t, int32_t *)) \
@@ -140,15 +139,12 @@ typedef struct SyncObject *Sync;
     X(void, glDeleteSync, (Sync)) \
     X(Enum, glClientWaitSync, (Sync, uint32_t, uint64_t))
 
-// May be missing: GL_KHR_parallel_shader_compile.
-#define FROM_EXTENSION(X) \
-    X(void, glMaxShaderCompilerThreadsKHR, (uint32_t))
 
 #define FIELD(R, N, P) R(WINAPI *N) P;
 #define TEXT_OF(R, N, P) #N,
 #define PLUS_ONE(R, N, P) +1
-typedef struct Table { FROM_LIBRARY(FIELD) FROM_FIRST_CONTEXT(FIELD) FROM_CONTEXT(FIELD) FROM_EXTENSION(FIELD) } Table;
-static const char *const names[] = { FROM_LIBRARY(TEXT_OF) FROM_FIRST_CONTEXT(TEXT_OF) FROM_CONTEXT(TEXT_OF) FROM_EXTENSION(TEXT_OF) };
+typedef struct Table { FROM_LIBRARY(FIELD) FROM_FIRST_CONTEXT(FIELD) FROM_CONTEXT(FIELD) } Table;
+static const char *const names[] = { FROM_LIBRARY(TEXT_OF) FROM_FIRST_CONTEXT(TEXT_OF) FROM_CONTEXT(TEXT_OF) };
 static_assert(sizeof(Table) == sizeof(names), "a name for each pointer, in the same order");
 
 // --- The library and its functions ---
@@ -156,7 +152,6 @@ static_assert(sizeof(Table) == sizeof(names), "a name for each pointer, in the s
 uint32_t bgame_gl_count_library(void) { return 0 FROM_LIBRARY(PLUS_ONE); }
 uint32_t bgame_gl_count_first(void) { return 0 FROM_FIRST_CONTEXT(PLUS_ONE); }
 uint32_t bgame_gl_count_context(void) { return 0 FROM_CONTEXT(PLUS_ONE); }
-uint32_t bgame_gl_count_extension(void) { return 0 FROM_EXTENSION(PLUS_ONE); }
 const char *bgame_gl_function_name(uint32_t i) { return names[i]; }
 Table *bgame_gl_table_new(void) { return calloc(1, sizeof(Table)); }
 void bgame_gl_table_free(Table *t) { free(t); }
@@ -199,7 +194,6 @@ bool bgame_gl_swap_buffers(HDC dc) { return SwapBuffers(dc); }
 
 uint32_t bgame_gl_get_error(const Table *t) { return t->glGetError(); }
 uint32_t bgame_gl_reset_status(const Table *t) { return t->glGetGraphicsResetStatus(); }
-const char *bgame_gl_get_string(const Table *t, Enum what) { return t->glGetString(what); }
 const char *bgame_gl_get_extension(const Table *t, uint32_t i) { return t->glGetStringi(0x1F03, i); }
 // Some of them are up to four numbers.
 int32_t bgame_gl_get_i32(const Table *t, Enum what, uint32_t which) { int32_t v[4] = {0}; t->glGetIntegerv(what, v); return v[which & 3]; }
@@ -289,7 +283,6 @@ void bgame_gl_link(const Table *t, Name p) { t->glLinkProgram(p); }
 int32_t bgame_gl_program_i32(const Table *t, Name p, Enum what) { int32_t v = 0; t->glGetProgramiv(p, what, &v); return v; }
 int32_t bgame_gl_program_log(const Table *t, Name p, uint8_t *text, size_t room) { int32_t n = 0; t->glGetProgramInfoLog(p, (int32_t)room, &n, (char *)text); return n; }
 void bgame_gl_use_program(const Table *t, Name p) { t->glUseProgram(p); }
-void bgame_gl_compiler_threads(const Table *t, uint32_t most) { t->glMaxShaderCompilerThreadsKHR(most); }
 
 // --- Vertices ---
 

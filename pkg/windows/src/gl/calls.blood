@@ -33,7 +33,6 @@ pub extern service Gl {
     fn count_library() -> u32 = "bgame_gl_count_library"
     fn count_first() -> u32 = "bgame_gl_count_first"
     fn count_context() -> u32 = "bgame_gl_count_context"
-    fn count_extension() -> u32 = "bgame_gl_count_extension"
     fn function_name(i: u32) -> Option<std.ffi.CStr> = "bgame_gl_function_name"
     fn table_new() -> Option<Table> = "bgame_gl_table_new"
     fn table_free(t: Table) = "bgame_gl_table_free"
@@ -69,7 +68,6 @@ pub extern service Gl {
     // --- What the context is, and what it says ---
     fn get_error(t: Table) -> u32 = "bgame_gl_get_error"
     fn reset_status(t: Table) -> u32 = "bgame_gl_reset_status"
-    fn get_string(t: Table, what: u32) -> Option<std.ffi.CStr> = "bgame_gl_get_string"
     fn get_extension(t: Table, i: u32) -> Option<std.ffi.CStr> = "bgame_gl_get_extension"
     fn get_i32(t: Table, what: u32, which: u32) -> i32 = "bgame_gl_get_i32"
     fn get_i32_at(t: Table, what: u32, i: u32) -> i32 = "bgame_gl_get_i32_at"
@@ -149,7 +147,6 @@ pub extern service Gl {
     fn program_i32(t: Table, p: u32, what: u32) -> i32 = "bgame_gl_program_i32"
     fn program_log(t: Table, p: u32, mut text: [u8]) -> i32 = "bgame_gl_program_log"
     fn use_program(t: Table, p: u32) = "bgame_gl_use_program"
-    fn compiler_threads(t: Table, most: u32) = "bgame_gl_compiler_threads"
 
     // --- Vertices ---
     fn create_vertex_array(t: Table) -> u32 = "bgame_gl_create_vertex_array"

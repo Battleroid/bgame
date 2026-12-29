@@ -29,8 +29,6 @@ priv const GL_DEBUG_SEVERITY_MEDIUM: u32 = 0x9147
 priv const GL_DEBUG_SEVERITY_NOTIFICATION: u32 = 0x826B
 
 // --- What a context can do ---
-priv const GL_RENDERER: u32 = 0x1F01
-priv const GL_VERSION: u32 = 0x1F02
 priv const GL_NUM_EXTENSIONS: u32 = 0x821D
 priv const GL_MAX_TEXTURE_SIZE: u32 = 0x0D33
 priv const GL_MAX_VIEWPORT_DIMS: u32 = 0x0D3A

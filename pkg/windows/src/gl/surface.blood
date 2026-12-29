@@ -78,8 +78,10 @@ priv fn draw_to_window(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bg
     let t = c.t
     let x = held_texture(c, id)
     let (w, h) = (x.desc.width.to_i32(), x.desc.height.to_i32())
-    let name = x.texture.name
-    let frame = frame_of(mut c, name)?
+    let key = TargetKey { count: 1 }
+    key.colors[0] = Attached { name: x.texture.name }
+    // The one that the pass drew to, most often.
+    let frame = frame_for(mut c, key, "present")?
     // It may have been resized since, and its top left stays where it is.
     let (_, high) = window_size(c)
     Gl.disable(t, GL_FRAMEBUFFER_SRGB)
@@ -88,13 +90,6 @@ priv fn draw_to_window(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bg
     Gl.enable(t, GL_SCISSOR_TEST)
     Gl.enable(t, GL_FRAMEBUFFER_SRGB)
 }
-/// A pass drew to it, so there is one.
-priv fn frame_of(mut c: Card, texture: u32) -> u32 fails { bgame.GpuError } {
-    for x in c.targets { if key_has(x.key, texture) { return x.frame.name } }
-    c.words = "nothing was drawn to the window's picture"
-    fail .Unsupported
-}
-
 priv fn present(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bgame.GpuError } {
     let went = try show(mut c, id)
     put_back(mut c, id)

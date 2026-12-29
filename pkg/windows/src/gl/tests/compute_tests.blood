@@ -1,0 +1,224 @@
+namespace bgame_windows.gl
+
+@target(os: "windows") @tag("gpu")
+test "each dispatch sees what the one before wrote, and so does all that follows" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            // Doubles what is there and adds one, and says how long the list is.
+            let double = """
+                #version 460 core
+                layout(local_size_x = 4) in;
+                layout(std430, binding = 3) readonly buffer From { uint from[]; };
+                layout(std430, binding = 1) buffer To { uint to[]; };
+                void main() {
+                    uint i = gl_GlobalInvocationID.x;
+                    to[i] = i == 15u ? uint(from.length()) : from[i] * 2u + 1u;
+                }
+                """
+            let s = computing(double, [slot(0, 0, .ReadStorage, 3), slot(0, 1, .Storage, 1)], [])
+            defer bgame.Gpu.destroy_shader(move s)
+            let l = layout([entry(0, COMPUTING, .ReadStorage), entry(1, COMPUTING, .Storage)])
+            defer bgame.Gpu.destroy_bind_group_layout(move l)
+            let run = runs(s, [l.id()])
+            defer bgame.Gpu.destroy_compute_pipeline(move run)
+            let every = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST | bgame.BUF_INDIRECT
+            let a = buffer(512, every)
+            defer bgame.Gpu.destroy_buffer(move a)
+            let b = buffer(512, every)
+            defer bgame.Gpu.destroy_buffer(move b)
+            let there = must(try bgame.Gpu.create_bind_group(l, [bgame.bind(0, must(try a.slice(256, 64)).bound()), bgame.bind(1, b.whole().bound())]))
+            defer bgame.Gpu.destroy_bind_group(move there)
+            let back = must(try bgame.Gpu.create_bind_group(l, [bgame.bind(1, must(try a.slice(256, 64)).bound()), bgame.bind(0, must(try b.slice(0, 64)).bound())]))
+            defer bgame.Gpu.destroy_bind_group(move back)
+            let how_many = buffer_u32([77, 4, 1, 1], bgame.BUF_INDIRECT)
+            defer bgame.Gpu.destroy_buffer(move how_many)
+            let read = readable(512)
+            defer bgame.Gpu.destroy_buffer(move read)
+
+            // Nothing was written yet: it holds zeros.
+            assert as_u32(contents(a)) == Vec.filled(128, 0u32)
+            let e = bgame.Gpu.begin_encoder()
+            let p = e.begin_compute(bgame.ComputePassDesc {})
+            p.set_bind_group(0, there.id(), [])
+            p.set_pipeline(run.id())
+            for i in 0..5u32 {
+                p.set_bind_group(0, if i % 2 == 0 { there.id() } else { back.id() }, [])
+                p.dispatch(4, 1, 1)
+            }
+            p.dispatch(0, 1, 1)
+            let e = p.end()
+            let p = e.begin_compute(bgame.ComputePassDesc {})
+            p.set_pipeline(run.id())
+            p.set_bind_group(0, back.id(), [])
+            p.dispatch_indirect(must(try how_many.slice(4, 12)))
+            let e = p.end()
+            e.copy_buffer(a.whole(), read.whole())
+            e.clear_buffer(must(try a.slice(260, 8)))
+            done(move e)
+            // Six times: 1, 3, 7, 15, 31, 63.
+            let out: [u8; 512] = [0; 512]
+            must(try bgame.Gpu.read_buffer(read, 0, mut out))
+            let got = as_u32(out)
+            for i in 0..128u64 { assert got[i] == (if i < 64 || i >= 80 { 0 } else if i == 79 { 16 } else { 63 }) }
+            let after = as_u32(contents(a))
+            assert after.view_of()[64..68].to_vec() == [63, 0, 0, 63]
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "compute writes textures, one layer or all, and a draw takes its numbers from a shader" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let fill = """
+                #version 460 core
+                layout(local_size_x = 1) in;
+                layout(binding = 1, rgba8) writeonly uniform image2D one;
+                layout(binding = 0, r32ui) writeonly uniform uimage2DArray all;
+                layout(std430, binding = 0) buffer To { uint to[]; };
+                void main() {
+                    ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+                    imageStore(one, at, vec4(vec2(at) / 255.0, 1.0, 1.0));
+                    for (int i = 0; i < imageSize(all).z; i++) imageStore(all, ivec3(at, i), uvec4(100 * i + 10 * at.y + at.x));
+                    if (at == ivec2(0)) { to[0] = 3u; to[1] = 1u; to[4] = 3u; to[5] = 1u; to[6] = 1u; }
+                }
+                """
+            let s = computing(fill, [slot(0, 5, .StorageTexture { format: .Rgba8Unorm }, 1), slot(0, 7, .StorageTexture { format: .R32Uint, dimension: .D2Array }, 0), slot(0, 9, .Storage, 0)], [])
+            defer bgame.Gpu.destroy_shader(move s)
+            let l = layout([entry(9, COMPUTING, .Storage), entry(5, COMPUTING, .StorageTexture { format: .Rgba8Unorm }), entry(7, COMPUTING, .StorageTexture { format: .R32Uint, dimension: .D2Array })])
+            defer bgame.Gpu.destroy_bind_group_layout(move l)
+            let run = runs(s, [l.id()])
+            defer bgame.Gpu.destroy_compute_pipeline(move run)
+            let both = bgame.TextureUsage.from_bits(bgame.TEX_STORAGE | bgame.TEX_COPY_SRC)
+            let one = texture(bgame.TextureDesc { width: 8, height: 4, layers: 3, mips: 2, format: .Rgba8Unorm, usage: both })
+            defer bgame.Gpu.destroy_texture(move one)
+            let all = texture(bgame.TextureDesc { width: 4, height: 2, layers: 4, format: .R32Uint, usage: both })
+            defer bgame.Gpu.destroy_texture(move all)
+            let draws = buffer(36, bgame.BUF_STORAGE | bgame.BUF_INDIRECT | bgame.BUF_COPY_SRC)
+            defer bgame.Gpu.destroy_buffer(move draws)
+            let g = must(try bgame.Gpu.create_bind_group(l, [
+                bgame.bind(5, must(try one.mip_view(1, 2)).bound())
+                bgame.bind(7, must(try all.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 1, layers: 2 })).bound())
+                bgame.bind(9, draws.whole().bound())
+            ]))
+            defer bgame.Gpu.destroy_bind_group(move g)
+
+            let white = drawing(EVERYWHERE, WHITE, [], [], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move white)
+            let draw = plain(white, bgame.RenderPipelineDesc { shader: white.id(), vertex: "", targets: RGBA8 })
+            defer bgame.Gpu.destroy_render_pipeline(move draw)
+            let index = buffer_u32([9, 0, 1, 2], bgame.BUF_INDEX)
+            defer bgame.Gpu.destroy_buffer(move index)
+            let t = picture(4, 1, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+
+            let e = bgame.Gpu.begin_encoder()
+            let p = e.begin_compute(bgame.ComputePassDesc {})
+            p.set_pipeline(run.id())
+            p.set_bind_group(0, g.id(), [])
+            p.dispatch(4, 2, 1)
+            let e = p.end()
+            let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+            p.set_pipeline(draw.id())
+            p.set_scissor(gpu.DeviceBox.new(0, 0, 1, 1) ?? stop("a box"))
+            p.draw_indirect(must(try draws.slice(0, 16)))
+            p.set_scissor(gpu.DeviceBox.new(2, 0, 3, 1) ?? stop("a box"))
+            p.set_index_buffer(index.whole(), .U32)
+            p.draw_indexed_indirect(must(try draws.slice(16, 20)))
+            done(p.end())
+            assert as_u32(pixels(t)) == [0xFFFF_FFFF, 0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000]
+            let small = pixels_at(one, bgame.TextureOrigin { mip: 1, layer: 2 })
+            for y in 0..2u64 { for x in 0..4u64 { assert pixel(small, 4, x, y) == [x.to_u8(), y.to_u8(), 255, 255] } }
+            for b in pixels_at(one, bgame.TextureOrigin { mip: 1, layer: 1 }) { assert b == 0 }
+            for b in pixels_at(one, bgame.TextureOrigin { layer: 2 }) { assert b == 0 }
+            assert as_u32(pixels_at(all, bgame.TextureOrigin { layer: 0 })) == Vec.filled(8, 0u32)
+            assert as_u32(pixels_at(all, bgame.TextureOrigin { layer: 1 })) == [0, 1, 2, 3, 10, 11, 12, 13]
+            assert as_u32(pixels_at(all, bgame.TextureOrigin { layer: 2 })) == [100, 101, 102, 103, 110, 111, 112, 113]
+            assert as_u32(pixels_at(all, bgame.TextureOrigin { layer: 3 })) == Vec.filled(8, 0u32)
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "uniforms: dynamic offsets, the last short piece, and buffers written between submissions" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            // Two dynamic bindings and one that isn't, bound with 16 and 20 bytes of a block of 32.
+            let sum = """
+                #version 460 core
+                layout(local_size_x = 1) in;
+                struct Eight { uvec4 a; uint b; uint c; uint d; uint e; };
+                layout(std140, binding = 0) uniform A { uvec4 a; };
+                layout(std140, binding = 2) uniform B { Eight b; };
+                layout(std140, binding = 1) uniform C { uvec4 c; };
+                layout(std430, binding = 0) buffer To { uint to[]; };
+                void main() { to[c.y] = a.x + b.b * 100u + c.x * 10000u; }
+                """
+            let s = computing(sum, [slot(0, 0, .Uniform(false), 0), slot(0, 1, .Uniform(false), 1), slot(0, 2, .Uniform(false), 2), slot(1, 0, .Storage, 0)], [])
+            defer bgame.Gpu.destroy_shader(move s)
+            let l = layout([entry(0, COMPUTING, .Uniform(true)), entry(1, COMPUTING, .Uniform(false)), entry(2, COMPUTING, .Uniform(true))])
+            defer bgame.Gpu.destroy_bind_group_layout(move l)
+            let o = layout([entry(0, COMPUTING, .Storage)])
+            defer bgame.Gpu.destroy_bind_group_layout(move o)
+            let run = runs(s, [l.id(), o.id()])
+            defer bgame.Gpu.destroy_compute_pipeline(move run)
+            // The last piece begins at 768 and has 20 bytes: the buffer ends there.
+            let u = buffer(788, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+            defer bgame.Gpu.destroy_buffer(move u)
+            for i in 0..3u64 { must(try bgame.Gpu.write_buffer(u, i * 256, bytes_u32([i.to_u32() + 1, 0, 0, 0, i.to_u32() + 11, 0, 0, 0]))) }
+            must(try bgame.Gpu.write_buffer(u, 768, bytes_u32([4, 0, 0, 0, 14])))
+            let c = buffer(16, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+            defer bgame.Gpu.destroy_buffer(move c)
+            let to = buffer(16, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)
+            defer bgame.Gpu.destroy_buffer(move to)
+            let g = must(try bgame.Gpu.create_bind_group(l, [bgame.bind(2, must(try u.slice(256, 20)).bound()), bgame.bind(0, must(try u.slice(0, 16)).bound()), bgame.bind(1, c.whole().bound())]))
+            defer bgame.Gpu.destroy_bind_group(move g)
+            let w = must(try bgame.Gpu.create_bind_group(o, [bgame.bind(0, to.whole().bound())]))
+            defer bgame.Gpu.destroy_bind_group(move w)
+            let offsets: [[u32; 2]; 4] = [[0, 0], [256, 512], [512, 256], [768, 0]]
+            let last: Option<bgame.Fence> = .None
+            for i in 0..4u32 {
+                // The same buffer each time, while the card may still be at the last one.
+                must(try bgame.Gpu.write_buffer(c, 0, bytes_u32([i + 1, i, 0, 0])))
+                let e = bgame.Gpu.begin_encoder()
+                let p = e.begin_compute(bgame.ComputePassDesc {})
+                p.set_pipeline(run.id())
+                p.set_bind_group(1, w.id(), [])
+                p.set_bind_group(0, g.id(), offsets[i])
+                p.dispatch(1, 1, 1)
+                last = .Some(must(try bgame.Gpu.submit(p.end())))
+            }
+            assert as_u32(contents(to)) == [11201, 21402, 31303, 41204]
+            assert last is .Some(f) && bgame.Gpu.poll_fence(f)
+            assert bgame.Gpu.in_flight() == 0
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "times go forward, and one that was never noted is 0" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            assert bgame.Gpu.limits().timestamps
+            let set = must(try bgame.Gpu.create_timestamps(6))
+            defer bgame.Gpu.destroy_timestamps(move set)
+            let t = picture(64, 64, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            let e = bgame.Gpu.begin_encoder()
+            let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)], timestamps: .Some(must(try set.writes(0, 1))) })
+            let e = p.end()
+            let p = e.begin_compute(bgame.ComputePassDesc { timestamps: .Some(must(try set.writes(4, 3))) })
+            done(p.end())
+            let out: [u64; 6] = [1; 6]
+            must(try bgame.Gpu.read_timestamps(set, 0, mut out))
+            assert out[2] == 0 && out[5] == 0
+            assert out[0] > 0 && out[0] <= out[1] && out[1] <= out[4] && out[4] <= out[3]
+            // Nanoseconds: all of that takes less than a second.
+            assert out[3] - out[0] < 1_000_000_000
+            expect_silence()
+        }
+    }
+}

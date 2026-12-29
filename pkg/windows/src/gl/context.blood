@@ -207,11 +207,11 @@ priv fn open_link(window: Option<bgame.Win32Window>, o: Options) -> Link needs {
 /// The rest of the table, now that the context it is for is there. What OpenGL 1.1 had is in the library alone.
 priv fn find_functions(l: OpenLibrary, t: Table) needs { Gl } fails { Refusal } {
     let from = Gl.count_library() + Gl.count_first()
-    let sure = from + Gl.count_context()
-    for i in from..sure + Gl.count_extension() {
+    for i in from..from + Gl.count_context() {
         let pointer = Gl.ask_driver(t, i)
         if !is_function(pointer) { pointer = Gl.ask_library(l.library, i) }
-        if pointer != 0 { Gl.keep(t, i, pointer) } else if i < sure { fail no_device("the driver has no ${function_name(i)}") }
+        if pointer == 0 { fail no_device("the driver has no ${function_name(i)}") }
+        Gl.keep(t, i, pointer)
     }
 }
 
