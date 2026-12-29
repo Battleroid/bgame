@@ -1,0 +1,161 @@
+/// Lines of text from an atlas: how wide they are, where to break them, and a quad for each letter. Nothing here fails and
+/// nothing allocates, but for `quads` while it grows.
+///
+/// Letters go from left to right, one glyph for each, with their pairs. There are no ligatures, no marks put on letters, and
+/// no scripts whose letters change with their neighbors.
+namespace bgame
+
+/// One letter to draw: `width` by `height` pixels at `x`, `y` on the screen, y down, from as many at `u`, `v` in the atlas.
+/// `x` and `y` are whole, so each pixel of the atlas meets one of the screen, and it is as sharp as it was drawn.
+@derive(Copy, Eq, Show)
+pub struct TextQuad { pub x: f32, pub y: f32, pub width: u32, pub height: u32, pub u: u32, pub v: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct TextMeasure {
+    /// From the first letter to where a next one would go. Not rounded.
+    pub width: f32
+    /// How far the ink reaches from the pen and the baseline, each as canvas counts it: positive to the left, to the right,
+    /// up and down. All 0 without ink.
+    pub left: f32
+    pub right: f32
+    pub ascent: f32
+    pub descent: f32
+    /// Letters that the atlas doesn't have, drawn as the font's sign for that
+    pub missing: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct TextBreak {
+    /// Bytes of the text that go into this line, without the space it ends with
+    pub end: u64
+    /// Where the next line begins. It is the end of the text after the last line.
+    pub next: u64
+    /// Of the line, without that space
+    pub width: f32
+}
+
+/// The place of a letter in `letters`, 0 when it isn't there.
+@inline
+priv fn letter_at(a: FontAtlas, letter: u32) -> u32 {
+    if letter < 128 {
+        let c: u32 = if blank(letter) { ' ' } else { letter }
+        return a.ascii[c]
+    }
+    let (low, high) = (1u64, a.letters.len())
+    while low < high {
+        let middle = (low + high) / 2
+        let is = a.letters[middle].letter
+        if is == letter { return middle.to_u32() }
+        if is < letter { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+/// How much closer or further apart two letters stand.
+@inline
+priv fn pair_of(a: FontAtlas, left: u32, right: u32) -> i32 {
+    let (low, high) = (a.pair_rows[left], a.pair_rows[left + 1])
+    while low < high {
+        let middle = (low + high) / 2
+        let p = a.pairs[middle]
+        if p.right == right { return p.by }
+        if p.right < right { low = middle + 1 } else { high = middle }
+    }
+    0
+}
+
+/// Goes from letter to letter. `at` is where the pen is, in font units.
+@derive(Copy)
+priv struct LetterPen { at: i64 = 0, last: u32 = 0 }
+
+/// Moves the pen to where the letter goes, says where, and moves on behind it.
+@inline
+priv fn LetterPen.put(mut p: LetterPen, a: FontAtlas, i: u32) -> i64 {
+    p.at += pair_of(a, p.last, i).to_i64()
+    p.last = i
+    let here = p.at
+    p.at += a.letters[i].advance.to_i64()
+    here
+}
+
+/// Adds a quad to `quads` for each letter that has ink, and gives the width of the line. `y` is the baseline. The whole text
+/// is one line: `break_line` says where to cut it.
+pub fn FontAtlas.line(a: FontAtlas, text: str, size: FontSizeId, x: f32, y: f32, mut quads: Vec<TextQuad>) -> f32 requires size.i.to_u64() < a.sizes.len() {
+    let (count, steps) = (a.letters.len(), a.steps.to_f64())
+    let first = size.i.to_u64() * a.steps.to_u64() * count
+    let baseline = std.f64.floor(y.to_f64() + 0.5)
+    let pen = LetterPen {}
+    for c in text.chars() {
+        let i = letter_at(a, c)
+        // The nearest of the places within a pixel that letters were drawn at.
+        let place = std.f64.floor((x.to_f64() + atlas_pixels(a, size, pen.put(a, i).to_f64())) * steps + 0.5)
+        let whole = std.f64.floor(place / steps)
+        let step = std.num.min((place - whole * steps).to_u32(), a.steps - 1)
+        let s = a.spots[first + step.to_u64() * count + i.to_u64()]
+        if s.pixels.width == 0 { continue }
+        quads.push(TextQuad { x: (whole + s.pixels.left.to_f64()).to_f32(), y: (baseline + s.pixels.top.to_f64()).to_f32(), width: s.pixels.width, height: s.pixels.height, u: s.u, v: s.v })
+    }
+    atlas_pixels(a, size, pen.at.to_f64()).to_f32()
+}
+
+pub fn FontAtlas.measure(a: FontAtlas, text: str, size: FontSizeId) -> TextMeasure requires size.i.to_u64() < a.sizes.len() {
+    let pen = LetterPen {}
+    let missing: u32 = 0
+    let ink: Option<InkBox> = .None
+    for c in text.chars() {
+        let i = letter_at(a, c)
+        if i == 0 { missing = missing.saturating_add(1) }
+        let at = pen.put(a, i).to_f64()
+        let .Some(b) = a.letters[i].ink else { continue }
+        let sofar = ink ?? InkBox { left: at + b.left, right: at + b.right, ..b }
+        ink = .Some(InkBox { left: std.f64.min(sofar.left, at + b.left), right: std.f64.max(sofar.right, at + b.right), bottom: std.f64.min(sofar.bottom, b.bottom), top: std.f64.max(sofar.top, b.top) })
+    }
+    let b = ink ?? InkBox { left: 0.0, bottom: 0.0, right: 0.0, top: 0.0 }
+    TextMeasure { width: atlas_pixels(a, size, pen.at.to_f64()).to_f32(), left: (0.0 - atlas_pixels(a, size, b.left)).to_f32(), right: atlas_pixels(a, size, b.right).to_f32(), ascent: atlas_pixels(a, size, b.top).to_f32(), descent: (0.0 - atlas_pixels(a, size, b.bottom)).to_f32(), missing }
+}
+
+/// The first line of `text` when lines may be `most` pixels wide. It ends at a line feed, else behind the last space or
+/// hyphen that fits, else, in a word that is too long by itself, before the letter that doesn't. There is always at least one
+/// letter or space in it, so going on at `next` comes to the end:
+///
+///     while !rest.is_empty() {
+///         let b = atlas.break_line(rest, size, 300.0)
+///         let _ = atlas.line(rest[..b.end], size, x, y, mut quads)
+///         rest = rest[b.next..]
+///         y += heights.line
+///     }
+pub fn FontAtlas.break_line(a: FontAtlas, text: str, size: FontSizeId, most: f32) -> TextBreak requires size.i.to_u64() < a.sizes.len() {
+    let pen = LetterPen {}
+    // The last place where it could end, and the end and width of what is there without the spaces it ends with.
+    let good: Option<TextBreak> = .None
+    let (inked, inked_width): (u64, i64) = (0, 0)
+    let (at, space): (u64, bool) = (0, false)
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let letter: u32 = c.c
+        let next = at + c.len
+        if letter == '\n' || letter == '\r' {
+            let two = letter == '\r' && next < text.len() && text.byte(next) == '\n'
+            return TextBreak { end: inked, next: if two { next + 1 } else { next }, width: atlas_pixels(a, size, inked_width.to_f64()).to_f32() }
+        }
+        let _ = pen.put(a, letter_at(a, letter))
+        if letter == ' ' || letter == '\t' {
+            good = .Some(TextBreak { end: inked, next, width: atlas_pixels(a, size, inked_width.to_f64()).to_f32() })
+            space = true
+            at = next
+            continue
+        }
+        let width = atlas_pixels(a, size, pen.at.to_f64()).to_f32()
+        if !(width <= most) && (inked > 0 || good.is_some()) {
+            return good ?? TextBreak { end: inked, next: at, width: atlas_pixels(a, size, inked_width.to_f64()).to_f32() }
+        }
+        // Not one that begins a word, nor before a digit: those are minus signs and numbers.
+        let hyphen = letter == '-' && inked > 0 && !space && next < text.len() && !(text.byte(next) >= '0' && text.byte(next) <= '9')
+        space = false
+        inked = next
+        inked_width = pen.at
+        if hyphen { good = .Some(TextBreak { end: inked, next, width }) }
+        at = next
+    }
+    TextBreak { end: inked, next: text.len(), width: atlas_pixels(a, size, inked_width.to_f64()).to_f32() }
+}

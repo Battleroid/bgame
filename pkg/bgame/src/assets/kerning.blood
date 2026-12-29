@@ -1,0 +1,285 @@
+/// Pairs of letters that stand closer or further apart, from `GPOS` or from the older `kern`.
+namespace bgame
+
+/// Which letters a list of lookups is for. A font may treat a letter that looks the same differently.
+@derive(Copy, Eq)
+priv enum KernScript { Latin, Greek, Cyrillic }
+
+priv const KERN_SCRIPTS: [KernScript; 3] = [.Latin, .Greek, .Cyrillic]
+
+/// One table of pairs and where it begins.
+@derive(Copy)
+priv struct KernTable {
+    at: u64
+    kind: KernKind
+    /// Tables of one lookup: the first that knows the pair ends the search. Different lookups add up.
+    lookup: u32
+}
+
+@derive(Copy, Eq)
+priv enum KernKind { Kern, Gpos }
+
+/// By script. `kern` has one list for all.
+priv struct Kerning { tables: [Vec<KernTable>; 3] }
+
+/// `.None` for what all scripts share, such as digits and punctuation, and for scripts that aren't told apart here.
+priv fn script_of(letter: u32) -> Option<KernScript> {
+    let latin = letter >= 'A' && letter <= 'Z' || letter >= 'a' && letter <= 'z' || letter >= 0xC0 && letter <= 0x24F && letter != 0xD7 && letter != 0xF7 || letter >= 0x1E00 && letter < 0x1F00
+    if latin { return .Some(.Latin) }
+    if letter >= 0x370 && letter < 0x400 || letter >= 0x1F00 && letter < 0x2000 { return .Some(.Greek) }
+    if letter >= 0x400 && letter < 0x530 { .Some(.Cyrillic) } else { .None }
+}
+
+/// Whose pairs count for two letters. `.None` for letters of two scripts, which have none, as in browsers.
+priv fn pair_script(left: u32, right: u32) -> Option<KernScript> {
+    match (script_of(left), script_of(right)) {
+        (.Some(a), .Some(b)) => if a == b { .Some(a) } else { .None }
+        (.Some(a), .None) => .Some(a)
+        (.None, .Some(b)) => .Some(b)
+        // Browsers go by the word around them, which a list of pairs doesn't know.
+        (.None, .None) => .Some(.Latin)
+    }
+}
+
+/// As browsers do, for each script by itself: `GPOS` when it has pairs, else `kern`.
+priv fn read_kerning(f: Typeface) -> Kerning fails { FontError } {
+    let k = Kerning { tables: [[], [], []] }
+    for i in 0..3u64 {
+        if !f.gpos.is_empty() { read_gpos(f.gpos, KERN_SCRIPTS[i], f.kern_tables, mut k.tables[i])? }
+        if k.tables[i].is_empty() && !f.kern.is_empty() { read_kern(f.kern, f.kern_tables, mut k.tables[i])? }
+    }
+    k
+}
+
+priv fn add_table(mut out: Vec<KernTable>, t: KernTable, limit: u32) fails { FontError } {
+    if out.len() >= limit.to_u64() { fail .TooMuch { of: .KernTable, limit: limit.to_u64() } }
+    out.push(t)
+}
+
+priv fn gpos_span(f: Typeface) -> FontSpan { FontSpan { table: .Gpos, from: 0, len: f.gpos.len() } }
+priv fn kern_span(f: Typeface) -> FontSpan { FontSpan { table: .Kern, from: 0, len: f.kern.len() } }
+
+/// How much closer (below 0) or further apart each of `letters` stands behind the one at `left`, in font units. `out` has a
+/// place for each and gets the distance added.
+priv fn kern_row(f: Typeface, k: Kerning, letters: [u32], glyphs: [u16], left: u64, mut out: [i32]) fails { FontError } {
+    // For each letter the lookup after the one that last knew the pair.
+    let done: Vec<u32> = Vec.filled(letters.len(), 0)
+    for i in 0..3u64 {
+        for t in k.tables[i] {
+            let (file, s) = match t.kind {
+                .Kern => (f.kern.view_of(), kern_span(f))
+                .Gpos => (f.gpos.view_of(), gpos_span(f))
+            }
+            let row = match t.kind {
+                .Kern => PairRow.Sorted { from: t.at, count: font_u16(file, s, t.at - 8)?.to_u64(), size: 6, left: true, value_at: 4 }
+                .Gpos => gpos_row(file, s, t.at, glyphs[left])? ?? continue
+            }
+            for right in 0..letters.len() {
+                if done[right] == t.lookup + 1 || pair_script(letters[left], letters[right]) != .Some(KERN_SCRIPTS[i]) { continue }
+                if find_pair(file, s, row, glyphs[left], glyphs[right])? is .Some(by) {
+                    out[right] += by.to_i32()
+                    done[right] = t.lookup + 1
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GPOS
+// ---------------------------------------------------------------------------
+
+/// The pairs that begin with one letter.
+@derive(Copy)
+priv enum PairRow {
+    /// `count` entries of `size` bytes in order of the right letter, or of both when `left` is there, too. `value_at` is the
+    /// place of the distance in an entry, or `NO_VALUE`.
+    Sorted { from: u64, count: u64, size: u64, left: bool, value_at: u64 }
+    /// One entry for each class of the right letter.
+    Classes { from: u64, count: u64, size: u64, classes: u64, value_at: u64 }
+}
+
+priv const NO_VALUE: u64 = std.u64.MAX
+
+/// The pairs of the feature `kern` in the script's own list, or in the one for all scripts.
+priv fn read_gpos(file: [u8], script: KernScript, limit: u32, mut out: Vec<KernTable>) fails { FontError } {
+    let s = FontSpan { table: .Gpos, from: 0, len: file.len() }
+    let (scripts, features, lookups) = (font_u16(file, s, 4)?.to_u64(), font_u16(file, s, 6)?.to_u64(), font_u16(file, s, 8)?.to_u64())
+    let own: u32 = match script {
+        .Latin => 0x6C61_746E
+        .Greek => 0x6772_656B
+        .Cyrillic => 0x6379_726C
+    }
+    let (rank, chosen): (u32, u64) = (0, 0)
+    for i in 0..font_u16(file, s, scripts)?.to_u64() {
+        let entry = scripts + 2 + i * 6
+        let tag = font_u32(file, s, entry)?
+        // "DFLT" is for all scripts that have no list, and many fonts have only one for Latin.
+        let r: u32 = if tag == own { 3 } else if tag == 0x4446_4C54 { 2 } else if tag == 0x6C61_746E { 1 } else { 0 }
+        if r <= rank { continue }
+        rank = r
+        chosen = scripts + font_u16(file, s, entry + 4)?.to_u64()
+    }
+    if rank == 0 { return }
+    let language = font_u16(file, s, chosen)?.to_u64()
+    if language == 0 { return }
+    let list = chosen + language
+    let wanted: Vec<u32> = []
+    for i in 0..font_u16(file, s, list + 4)?.to_u64() {
+        let entry = features + 2 + font_u16(file, s, list + 6 + i * 2)?.to_u64() * 6
+        if font_u32(file, s, entry)? != 0x6B65_726E { continue }
+        let feature = features + font_u16(file, s, entry + 4)?.to_u64()
+        for k in 0..font_u16(file, s, feature + 2)?.to_u64() { wanted.push(font_u16(file, s, feature + 4 + k * 2)?.to_u32()) }
+        if wanted.len() > limit.to_u64() { fail .TooMuch { of: .KernTable, limit: limit.to_u64() } }
+    }
+    // They work in the order of the font's list, each once.
+    wanted.sort()
+    wanted.dedup()
+    for lookup in wanted {
+        let table = lookups + font_u16(file, s, lookups + 2 + lookup.to_u64() * 2)?.to_u64()
+        let kind = font_u16(file, s, table)?
+        if kind != 2 && kind != 9 { continue }
+        let count = font_u16(file, s, table + 4)?.to_u64()
+        // Before they are looked through, since many lookups may share a long list.
+        if count > limit.to_u64() { fail .TooMuch { of: .KernTable, limit: limit.to_u64() } }
+        for i in 0..count {
+            let at = table + font_u16(file, s, table + 6 + i * 2)?.to_u64()
+            if kind == 2 {
+                add_table(mut out, KernTable { at, kind: .Gpos, lookup }, limit)?
+            } else if font_u16(file, s, at + 2)? == 2 {
+                // Only the way to a table that is further off than 65535 bytes.
+                add_table(mut out, KernTable { at: at + font_u32(file, s, at + 4)?.to_u64(), kind: .Gpos, lookup }, limit)?
+            }
+        }
+    }
+}
+
+/// `.None`: the table has nothing that begins with `left`.
+priv fn gpos_row(file: [u8], s: FontSpan, table: u64, left: u16) -> Option<PairRow> fails { FontError } {
+    let format = font_u16(file, s, table)?
+    let .Some(covered) = coverage_of(file, s, table + font_u16(file, s, table + 2)?.to_u64(), left)? else { return .None }
+    let (first, second) = (font_u16(file, s, table + 4)?, font_u16(file, s, table + 6)?)
+    // Each bit is a number of two bytes. The third is the advance of the left letter.
+    let size = (first.popcount() + second.popcount()).to_u64() * 2
+    let advance = if first & 4 != 0 { (first & 3).popcount().to_u64() * 2 } else { NO_VALUE }
+    match format {
+        1 => {
+            if covered >= font_u16(file, s, table + 8)?.to_u64() { fail .Invalid { table: .Gpos, at: table + 8, expected: "a set of pairs for each letter" } }
+            let set = table + font_u16(file, s, table + 10 + covered * 2)?.to_u64()
+            .Some(.Sorted { from: set + 2, count: font_u16(file, s, set)?.to_u64(), size: 2 + size, left: false, value_at: if advance == NO_VALUE { advance } else { 2 + advance } })
+        }
+        2 => {
+            let class = class_of(file, s, table + font_u16(file, s, table + 8)?.to_u64(), left)?
+            let (lefts, rights) = (font_u16(file, s, table + 12)?.to_u64(), font_u16(file, s, table + 14)?.to_u64())
+            if class >= lefts { return .None }
+            .Some(.Classes { from: table + 16 + class * rights * size, count: rights, size, classes: table + font_u16(file, s, table + 10)?.to_u64(), value_at: advance })
+        }
+        _ => fail .Unsupported { feature: "pairs of GPOS in format $format" }
+    }
+}
+
+/// `.None`: the row doesn't know the pair, and the next table is asked.
+priv fn find_pair(file: [u8], s: FontSpan, row: PairRow, left: u16, right: u16) -> Option<i16> fails { FontError } {
+    match row {
+        .Sorted { from: begin, count, size, left: both, value_at } => {
+            let want = if both { (left.to_u32() << 16) | right.to_u32() } else { right.to_u32() }
+            let (low, high) = (0u64, count)
+            while low < high {
+                let middle = (low + high) / 2
+                let at = begin + middle * size
+                let is = if both { font_u32(file, s, at)? } else { font_u16(file, s, at)?.to_u32() }
+                if is == want { return .Some(if value_at == NO_VALUE { 0 } else { font_i16(file, s, at + value_at)? }) }
+                if is < want { low = middle + 1 } else { high = middle }
+            }
+            .None
+        }
+        .Classes { from: begin, count, size, classes, value_at } => {
+            let class = class_of(file, s, classes, right)?
+            if class >= count { return .None }
+            .Some(if value_at == NO_VALUE { 0 } else { font_i16(file, s, begin + class * size + value_at)? })
+        }
+    }
+}
+
+/// The place of a glyph in a list of those that a table is about.
+priv fn coverage_of(file: [u8], s: FontSpan, at: u64, glyph: u16) -> Option<u64> fails { FontError } {
+    match font_u16(file, s, at)? {
+        1 => {
+            let (low, high) = (0u64, font_u16(file, s, at + 2)?.to_u64())
+            while low < high {
+                let middle = (low + high) / 2
+                let is = font_u16(file, s, at + 4 + middle * 2)?
+                if is == glyph { return .Some(middle) }
+                if is < glyph { low = middle + 1 } else { high = middle }
+            }
+            .None
+        }
+        2 => {
+            let .Some(entry) = range_of(file, s, at + 4, font_u16(file, s, at + 2)?.to_u64(), glyph)? else { return .None }
+            .Some(font_u16(file, s, entry + 4)?.to_u64() + (glyph - font_u16(file, s, entry)?).to_u64())
+        }
+        format => fail .Unsupported { feature: "a coverage table in format $format" }
+    }
+}
+
+/// The class of a glyph, 0 for those that aren't in the table.
+priv fn class_of(file: [u8], s: FontSpan, at: u64, glyph: u16) -> u64 fails { FontError } {
+    match font_u16(file, s, at)? {
+        1 => {
+            let first = font_u16(file, s, at + 2)?
+            if glyph < first || glyph - first >= font_u16(file, s, at + 4)? { return 0 }
+            font_u16(file, s, at + 6 + (glyph - first).to_u64() * 2)?.to_u64()
+        }
+        2 => {
+            let .Some(entry) = range_of(file, s, at + 4, font_u16(file, s, at + 2)?.to_u64(), glyph)? else { return 0 }
+            font_u16(file, s, entry + 4)?.to_u64()
+        }
+        format => fail .Unsupported { feature: "a table of classes in format $format" }
+    }
+}
+
+/// The entry of 6 bytes, first glyph, last glyph and a number, that `glyph` lies in.
+priv fn range_of(file: [u8], s: FontSpan, from_: u64, count: u64, glyph: u16) -> Option<u64> fails { FontError } {
+    let (low, high) = (0u64, count)
+    while low < high {
+        let middle = (low + high) / 2
+        let entry = from_ + middle * 6
+        if glyph < font_u16(file, s, entry)? {
+            high = middle
+        } else if glyph > font_u16(file, s, entry + 2)? {
+            low = middle + 1
+        } else {
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// kern
+// ---------------------------------------------------------------------------
+
+/// Lists of pairs for lines that go across. Microsoft's and Apple's headers differ, the lists don't.
+priv fn read_kern(file: [u8], limit: u32, mut out: Vec<KernTable>) fails { FontError } {
+    let s = FontSpan { table: .Kern, from: 0, len: file.len() }
+    let apple = font_u32(file, s, 0)? == 0x0001_0000
+    let count = if apple { font_u32(file, s, 4)?.to_u64() } else { font_u16(file, s, 2)?.to_u64() }
+    let at: u64 = if apple { 8 } else { 4 }
+    for i in 0..count {
+        let (len, coverage, header) = if apple { (font_u32(file, s, at)?.to_u64(), font_u16(file, s, at + 4)?, 8u64) } else { (font_u16(file, s, at + 2)?.to_u64(), font_u16(file, s, at + 4)?, 6u64) }
+        // Pairs in order, for lines across, that move letters along the line. Others are for other things.
+        let plain = if apple { coverage & 0xE0FF == 0 } else { coverage & 0xFF07 == 1 }
+        let pairs = at + header + 8
+        let whole = len
+        if plain {
+            let many = font_u16(file, s, pairs - 8)?.to_u64()
+            // From 10,920 pairs on, the older header has no room for the length.
+            if !apple && header + 8 + many * 6 > 0xFFFF { whole = header + 8 + many * 6 }
+            if many > 0 { let _ = font_u16(file, s, pairs + many * 6 - 2)? }
+            add_table(mut out, KernTable { at: pairs, kind: .Kern, lookup: i.to_u32() }, limit)?
+        }
+        if i + 1 == count { return }
+        if whole < header { fail .Invalid { table: .Kern, at, expected: "the length of the list" } }
+        at += whole
+    }
+}

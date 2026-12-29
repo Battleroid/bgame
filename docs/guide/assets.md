@@ -11,7 +11,7 @@ Bytes in, data out: nothing in `pkg/bgame/src/assets/` opens a file, starts a ta
 | `picture.blood` | `Picture`: PNG and JPEG through Blood's `image`, mip chains, rows for upload |
 | `shader.blood` | `ShaderMap`, `ShaderModule`: what `tools/shaders` built, for `Gpu.create_shader` (`docs/guide/shaders.md`) |
 | `sound.blood`, `mixer.blood` | `Sound.from_wav`; `Voice` plays one into a stereo block |
-| `font.blood`, `glyph.blood` | `Typeface`: letters from a TrueType file as coverage (`docs/guide/text.md`) |
+| `font.blood`, `glyph.blood`, `kerning.blood`, `atlas.blood`, `text.blood` | letters from a TrueType file, as coverage and as lines of quads (`docs/guide/text.md`) |
 | `config.blood`, `hotreload.blood` | settings as text, `Config.only` finds misspelled keys; which files changed |
 
 ## A figure, from the file to the GPU

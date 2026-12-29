@@ -1,10 +1,12 @@
-/// Fonts and drawings of letters. `fixtures/font.py` has what they are compared with.
+/// Fonts, drawings of letters, and lines of text. `fixtures/font.py` has what they are compared with.
 namespace bgame
 
 @derive(Copy)
 priv struct KnownGlyph { odd: bool, letter: u32, px: f32, shift: f32, exact: KnownDrawing, freetype: KnownDrawing }
 @derive(Copy)
 priv struct KnownDrawing { left: i32, top: i32, width: u32, height: u32, at: u64 }
+
+priv struct KnownLine { odd: bool, gpos: bool, text: str, places: str }
 
 priv fn test_font(odd: bool) -> Typeface fails { FontError } { Typeface.from_ttf(fixture(if odd { ODD } else { LETTERS }), FontLimits {})? }
 
@@ -35,7 +37,7 @@ priv fn drawn(f: Typeface, letter: u32, size: f32, shift: f32) -> Vec<u8> {
     let place = placing(f, size, shift.to_f64())
     let b = glyph_box(outline_of(f, letter), place)
     let out: Vec<u8> = Vec.filled(b.width.to_u64() * b.height.to_u64(), 77)
-    draw_placed(f, letter, place, mut out, b.width.to_u64())
+    draw_placed(f, outline_of(f, letter), place, mut out, b.width.to_u64())
     out
 }
 
@@ -215,17 +217,238 @@ test "drawing takes no memory" {
 }
 
 // ---------------------------------------------------------------------------
-// Bytes from outside
+// Pairs
+// ---------------------------------------------------------------------------
+
+test "distances are those of HarfBuzz, from GPOS and from kern" {
+    for k in KNOWN_LINES {
+        let file = fixture(if k.odd { ODD } else { LETTERS })
+        let f = Typeface.from_ttf(if k.gpos { file } else { without(file, b"GPOS") }, FontLimits {})?
+        assert places_of(f, k.text)? == k.places
+    }
+}
+
+/// Where each letter begins and the last one ends, in font units.
+priv fn places_of(f: Typeface, text: str) -> str fails { AtlasError } {
+    let em = f.metrics.units_per_em.to_f32()
+    let a = FontAtlas.bake(f, text, [em / 16.0], AtlasOptions { steps: 1 })?
+    let out: Vec<str> = []
+    let before = ""
+    for c in text.chars() {
+        // Without this letter's own width.
+        std.text.push_char(mut before, c)
+        out.push("${(a.measure(before, FontSizeId { i: 0 }).width * 16.0 - f.advance(c, em)).to_i32()}")
+    }
+    out.push("${(a.measure(before, FontSizeId { i: 0 }).width * 16.0).to_i32()}")
+    std.text.join(out, " ")
+}
+
+test "each script has GPOS or kern by itself, and two scripts have no pair" {
+    let file = fixture(ODD)
+    // Without a list for Latin, nor one for all.
+    let gpos = place_in(file, b"GPOS")
+    for i in gpos..gpos + 40 { if file[i..i + 4].eq(b"latn") || file[i..i + 4].eq(b"DFLT") { file[i] = 'x' } }
+    let f = Typeface.from_ttf(file, FontLimits {})?
+    // 'A' and 'B' are 122 closer in `kern`, and 70 in `GPOS`. Cyrillic keeps the pair of its own.
+    assert places_of(f, "AB")? == "0 450 1100"
+    assert places_of(f, "ЖА")? == "0 644 1194"
+    assert places_of(f, "ЖA")? == "0 600 1150"
+}
+
+test "a kern table with more pairs than its length can say" {
+    let many: u64 = 10_921
+    let t: Vec<u8> = Vec.zeroed_u8(4 + 14 + many * 6 + 14 + 6)
+    put_u16(mut t, 2, 2)
+    let second = 18 + many * 6
+    for (at, pairs, len) in [(4u64, many, 14 + many * 6), (second, 1, 20)] {
+        put_u16(mut t, at + 2, (len & 0xFFFF).to_u16())
+        put_u16(mut t, at + 4, 1)
+        put_u16(mut t, at + 6, pairs.to_u16())
+    }
+    let tables: Vec<KernTable> = []
+    read_kern(t, 10, mut tables)?
+    assert tables.len() == 2 && tables[1].at == second + 14
+    assert (try read_kern(t, 3, mut tables)) is .Err(.TooMuch { of: .KernTable, limit: 3 })
+}
+
+// ---------------------------------------------------------------------------
+// The atlas
+// ---------------------------------------------------------------------------
+
+priv const SOME: str = "AVTWaoy.,-—“”АТУГ0123 fl"
+
+priv fn some_atlas(steps: u32) -> FontAtlas fails { FontError, AtlasError } { FontAtlas.bake(test_font(false)?, SOME, [12.0, 31.5], AtlasOptions { steps: PixelSteps(steps) })? }
+
+test "an atlas has each letter as it is drawn alone, with a free pixel around it" {
+    let f = test_font(false)?
+    let a = some_atlas(2)?
+    assert a.coverage.len() == a.width.to_u64() * a.height.to_u64()
+    let taken: Vec<u8> = Vec.zeroed_u8(a.coverage.len())
+    let quads: Vec<TextQuad> = []
+    for px in [12.0f32, 31.5] {
+        let size = a.size(px) ?? fail AtlasError.BadSize { px }
+        for c in SOME.chars() {
+            for x in [100.0f32, 100.5] {
+                quads.clear()
+                let word: str = ""
+                std.text.push_char(mut word, c)
+                let width = a.line(word, size, x, 50.0, mut quads)
+                let g = glyph_box(outline_of(f, c), placing(f, px, x.to_f64() - 100.0))
+                let alone = drawn(f, c, px, x - 100.0)
+                assert std.f32.abs(width - f.advance(c, px)) < 0.001
+                assert quads.len() == (if g.width == 0 { 0u64 } else { 1 })
+                for q in quads {
+                    assert q.width == g.width && q.height == g.height && q.x == 100.0 + g.left.to_f32() && q.y == 50.0 + g.top.to_f32()
+                    for y in 0..q.height.to_u64() {
+                        let row = (q.v.to_u64() + y) * a.width.to_u64() + q.u.to_u64()
+                        assert a.coverage.view_of()[row..row + q.width.to_u64()].eq(alone.view_of()[y * g.width.to_u64()..(y + 1) * g.width.to_u64()])
+                    }
+                    mark(mut taken, a, q)
+                }
+            }
+        }
+    }
+    assert a.image().pixels.len() == a.coverage.len() * 4
+}
+
+/// Notes the pixels of a quad and the one right of and below them, which nobody else may have.
+priv fn mark(mut taken: Vec<u8>, a: FontAtlas, q: TextQuad) {
+    // The same letter may come again.
+    let own = (1 + (q.u * 31 + q.v * 17) % 250).to_u8()
+    for y in q.v..std.num.min(q.v + q.height + 1, a.height) {
+        for x in q.u..std.num.min(q.u + q.width + 1, a.width) {
+            let at = y.to_u64() * a.width.to_u64() + x.to_u64()
+            assert taken[at] == 0 || taken[at] == own
+            taken[at] = own
+        }
+    }
+}
+
+test "what can't be baked says why" {
+    let f = test_font(false)?
+    let options = AtlasOptions {}
+    assert (try FontAtlas.bake(f, "A一", [12.0], options)) is .Err(AtlasError.NoLetter { letter: 0x4E00 })
+    assert (try FontAtlas.bake(f, "A", [0.0], options)) is .Err(AtlasError.BadSize { .. })
+    assert (try FontAtlas.bake(f, "A", [std.f32.NAN], options)) is .Err(AtlasError.BadSize { .. })
+    // Texts as they are, with ends of lines.
+    assert (try FontAtlas.bake(f, "A\r\n\tB", [12.0], options)).is_ok()
+    assert (try FontAtlas.bake(f, SOME, [30.0], AtlasOptions { most_side: 100, ..options })) is .Err(AtlasError.Full { most_side: 100 })
+    // Neither letters nor sizes are needed.
+    let a = FontAtlas.bake(f, "", [], options)?
+    assert a.size(12.0).is_none()
+}
+
+// ---------------------------------------------------------------------------
+// Lines
+// ---------------------------------------------------------------------------
+
+test "a line is as wide and stands as HarfBuzz says" {
+    for k in KNOWN_LINES {
+        if !k.gpos { continue }
+        let f = test_font(k.odd)?
+        let em = f.metrics.units_per_em.to_f64()
+        let a = FontAtlas.bake(f, k.text, [24.0], AtlasOptions {})?
+        let size = a.size(24.0) ?? fail AtlasError.BadSize { px: 24.0 }
+        let places: Vec<f64> = [std.num.parse_f64(w)? * 24.0 / em for w in k.places.split(" ")]
+        let quads: Vec<TextQuad> = []
+        let width = a.line(k.text, size, 7.3, 40.4, mut quads)
+        assert std.f64.abs(width.to_f64() - places[places.len() - 1]) < 0.001 && width == a.measure(k.text, size).width
+        let (i, seen) = (0u64, 0u64)
+        for c in k.text.chars() {
+            // To the nearest quarter of a pixel.
+            let at = std.f64.floor((7.3f32.to_f64() + places[i]) * 4.0 + 0.5) / 4.0
+            let g = glyph_box(outline_of(f, c), placing(f, 24.0, at - std.f64.floor(at)))
+            i += 1
+            if g.width == 0 { continue }
+            assert quads[seen].x == (std.f64.floor(at) + g.left.to_f64()).to_f32() && quads[seen].y == 40.0 + g.top.to_f32() && quads[seen].width == g.width
+            seen += 1
+        }
+        assert seen == quads.len()
+    }
+}
+
+test "measures of ink, heights, and letters that aren't there" {
+    let a = FontAtlas.bake(test_font(true)?, "ABCDEFG", [100.0], AtlasOptions {})?
+    let size = a.size(100.0) ?? fail AtlasError.BadSize { px: 100.0 }
+    // The square is 0 to 500 each way, the diamond 0 to 600 and -100 to 500, behind an advance of 550 and 9 less.
+    assert a.measure("AD", size) == TextMeasure { width: 114.1, left: 0.0, right: 114.1, ascent: 50.0, descent: 10.0, missing: 0 }
+    assert a.measure("", size) == TextMeasure { width: 0.0, left: 0.0, right: 0.0, ascent: 0.0, descent: 0.0, missing: 0 }
+    assert a.measure("  ", size) == TextMeasure { width: 50.0, left: 0.0, right: 0.0, ascent: 0.0, descent: 0.0, missing: 0 }
+    // The blob turns at 175 and 525, halfway to its points.
+    let blob = a.measure("C", size)
+    assert blob.left == 0.0 && blob.right == 70.0 && blob.ascent == 70.0 && blob.descent == 0.0
+    // An empty box for each.
+    assert a.measure("x一", size) == TextMeasure { width: 100.0, left: -5.0, right: 95.0, ascent: 70.0, descent: 0.0, missing: 2 }
+    assert a.heights(size) == LineHeights { ascent: 91.0, descent: 24.0, line: 118.0 }
+    // A tab and the end of a line are as wide as a space.
+    assert a.measure("A\tA\nA", size).width == a.measure("A A A", size).width
+}
+
+priv fn lines_of(a: FontAtlas, text: str, most: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let size = FontSizeId { i: 0 }
+    let at: u64 = 0
+    while at < text.len() {
+        let b = a.break_line(text[at..], size, most)
+        assert b.next > 0 && b.end <= b.next
+        let line = text[at..at + b.end]
+        assert std.f32.abs(b.width - a.measure(line, size).width) < 0.001
+        out.push(line.clone())
+        at += b.next
+    }
+    out
+}
+
+test "where lines break" {
+    let a = FontAtlas.bake(test_font(false)?, "abcdefghijklmnopqrstuvwxyz -0123456789é", [20.0], AtlasOptions {})?
+    let wide = a.measure("one two", FontSizeId { i: 0 }).width
+    assert lines_of(a, "one two three", wide) == ["one two", "three"]
+    // The space behind doesn't count, nor do more of them.
+    assert lines_of(a, "one two   three  ", wide) == ["one two", "three"]
+    assert lines_of(a, "one two three", wide - 0.1) == ["one", "two", "three"]
+    // Spaces in front are a line by themselves before a word that fits is cut.
+    assert lines_of(a, "  fill", a.measure("  fil", FontSizeId { i: 0 }).width) == ["", "fill"]
+    assert lines_of(a, "one two three", 10_000.0) == ["one two three"]
+    assert lines_of(a, "one\ntwo\r\n\nthree\n", wide) == ["one", "two", "", "three"]
+    let word = a.measure("well-", FontSizeId { i: 0 }).width
+    assert lines_of(a, "well-do", word) == ["well-", "do"]
+    // Neither a minus nor a number.
+    assert lines_of(a, "ab -12", a.measure("ab -", FontSizeId { i: 0 }).width) == ["ab", "-12"]
+    // A letter at a time when nothing fits, and none cut in two.
+    assert lines_of(a, "éa é", 0.0) == ["é", "a", "é"]
+    assert lines_of(a, "ab", std.f32.NAN) == ["a", "b"]
+}
+
+priv fn some_lines(a: FontAtlas, size: FontSizeId, mut quads: Vec<TextQuad>) -> f32 {
+    quads.clear()
+    let text = "AVATAR — Тo.\n“fly” 0123"
+    let b = a.break_line(text, size, 90.0)
+    a.line(text[..b.end], size, 10.25, 20.0, mut quads) + a.line(text[b.next..], size, 10.0, 40.0, mut quads) + a.measure(text, size).width
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lines_again(a: FontAtlas, size: FontSizeId, mut quads: Vec<TextQuad>) -> f32 { some_lines(a, size, mut quads) }
+
+test "a line takes no memory once there is room for its quads" {
+    let a = some_atlas(4)?
+    let size = a.size(31.5) ?? fail AtlasError.BadSize { px: 31.5 }
+    let quads: Vec<TextQuad> = []
+    let first = some_lines(a, size, mut quads)
+    for _ in 0..3 { assert lines_again(a, size, mut quads) == first }
+}
+
+// ---------------------------------------------------------------------------
+// Bytes and words from outside
 // ---------------------------------------------------------------------------
 
 test "a mangled font is a font or a typed failure" (seed: u64, mut t: std.Tape) {
-    let limits = FontLimits { glyph_points: 500, points: 20_000, components: 20 }
+    let limits = FontLimits { glyph_points: 500, points: 20_000, components: 20, kern_tables: 30 }
     let file = fixture(if t.bool() { ODD } else { LETTERS })
     assert (try Typeface.from_ttf(file, limits)).is_ok()
     // The list of tables is short, and what is in them matters more than the outlines.
-    let tags: [[u8]; 8] = [b"head", b"maxp", b"hhea", b"hmtx", b"cmap", b"loca", b"glyf", b"OS/2"]
+    let tags: [[u8]; 10] = [b"head", b"maxp", b"hhea", b"hmtx", b"cmap", b"loca", b"glyf", b"OS/2", b"GPOS", b"kern"]
     for _ in 0..t.pick(4) + 1 {
-        let at = if t.pick(8) == 0 { t.pick(200) } else { begin_of(file, tags[t.pick(8)]) + t.pick(if t.bool() { 120 } else { 1500 }) }
+        let at = if t.pick(8) == 0 { t.pick(200) } else { begin_of(file, tags[t.pick(10)]) + t.pick(if t.bool() { 120 } else { 1500 }) }
         if at >= file.len() { continue }
         file[at] = match t.pick(4) {
             0 => 0
@@ -242,10 +465,38 @@ test "a mangled font is a font or a typed failure" (seed: u64, mut t: std.Tape) 
         if b.width.to_u64() * b.height.to_u64() < 100_000 { assert drawn(f, letter, 13.0, 0.5).len() < 110_000 }
         assert f.advance(letter, 13.0) >= 0.0
     }
+    for letters in ["AÄVo", "ABCDEFG", "ЖА!"] {
+        let .Ok(a) = try FontAtlas.bake(f, letters, [9.0], AtlasOptions { most_side: 256 }) else { continue }
+        let quads: Vec<TextQuad> = []
+        let _ = a.line(letters, FontSizeId { i: 0 }, 3.0, 4.0, mut quads)
+        for q in quads { assert q.u + q.width <= a.width && q.v + q.height <= a.height }
+    }
 }
 
 /// 12 for a table that isn't there: tags may have been mangled before.
 priv fn begin_of(file: [u8], tag: [u8]) -> u64 {
     for i in 0..20u64 { if file.len() >= 28 + i * 16 && file[12 + i * 16..16 + i * 16].eq(tag) { return std.bytes.load_u32_be(file, 20 + i * 16).to_u64() } }
     12
+}
+
+test "any text in any place is a line, and lines of it hold all of it" (seed: u64, mut t: std.Tape) {
+    let a = FontAtlas.bake(test_font(true)?, "ABCG", [10.0], AtlasOptions { steps: PixelSteps(1 + t.pick(8).to_u32()) })?
+    let size = FontSizeId { i: 0 }
+    let text = ""
+    for _ in 0..t.pick(40) { std.text.push_char(mut text, [std.text.Char(0x41), 0x42, 0x43, 0x47, ' ', ' ', '-', '\n', '\r', 0x1F600, 0xE9, '5'][t.pick(12)]) }
+    let place = [0.0f32, -3.7, 1e30, std.f32.INFINITY, std.f32.NAN, 5.99][t.pick(6)]
+    let quads: Vec<TextQuad> = []
+    let width = a.line(text, size, place, place, mut quads)
+    assert width == a.measure(text, size).width && quads.len() <= text.len()
+    let most = t.pick(60).to_f32()
+    let (at, inked) = (0u64, 0u64)
+    while at < text.len() {
+        let b = a.break_line(text[at..], size, most)
+        assert b.next > 0 && b.end <= b.next && at + b.next <= text.len()
+        // What isn't in the line is only space.
+        for c in text[at + b.end..at + b.next].chars() { assert c == ' ' || c == '\n' || c == '\r' }
+        inked += b.end
+        at += b.next
+    }
+    assert at == text.len()
 }

@@ -16,7 +16,7 @@ pub fn Typeface.cover(f: Typeface, letter: u32, size: f32) -> GlyphBox requires 
 /// and what lies between them stays as it is. Allocates nothing. Traps when `stride` is less than the width, or `out` ends
 /// before the last pixel.
 pub fn Typeface.draw(f: Typeface, letter: u32, size: f32, mut out: [u8], stride: u64) requires size > 0.0 && size <= 8192.0 {
-    draw_placed(f, letter, placing(f, size, 0.0), mut out, stride)
+    draw_placed(f, outline_of(f, letter), placing(f, size, 0.0), mut out, stride)
 }
 
 /// From font units to pixels. `shift` is how far the pen is from a whole pixel.
@@ -29,8 +29,7 @@ priv fn placing(f: Typeface, size: f32, shift: f64) -> Placing { Placing { size:
 @inline
 priv fn Placing.px(p: Placing, units: f64) -> f64 { units * p.size / p.em }
 
-priv fn draw_placed(f: Typeface, letter: u32, place: Placing, mut out: [u8], stride: u64) {
-    let g = outline_of(f, letter)
+priv fn draw_placed(f: Typeface, g: GlyphOutline, place: Placing, mut out: [u8], stride: u64) {
     draw_outline(f.points.view_of()[g.first.to_u64()..g.first.to_u64() + g.count.to_u64()], place, glyph_box(g, place), mut out, stride)
 }
 
