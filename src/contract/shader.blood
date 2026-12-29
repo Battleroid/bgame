@@ -1,8 +1,8 @@
 /// Shaders, as `tools/shaders` makes them from WGSL: the same module in the format of each API, and
 /// where each API finds what `@group` and `@binding` name.
 ///
-/// No format has its clip space changed: x and y from -1 to 1 with y up, z from 0 to 1, and a
-/// framebuffer or texture begins at its top left, as in WebGPU. The backends see to that.
+/// Clip space is WebGPU's in every format: +X right, +Y up, depth 0 to 1. A framebuffer or texture begins
+/// at its top left. A backend whose API differs corrects it itself, and a game never knows.
 namespace bgame
 
 @derive(Copy, Eq, Show)

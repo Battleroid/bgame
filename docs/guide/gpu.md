@@ -139,7 +139,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 ## For who writes a backend
 
 **All**
-- Coordinates are WebGPU's: y up, depth 0 to 1, textures and the screen from the top left. Vulkan: a viewport of negative height, and front faces stay what they were. OpenGL: `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`, row 0 of a texture on top, and the last blit turns the picture over.
+- Clip space is WebGPU's: +X right, +Y up, depth 0 to 1, with textures and the screen from the top left. A backend whose API differs corrects it itself; a game never knows. D3D11 and D3D12 have it so already. Vulkan: a viewport of negative height, and front faces stay what they were. OpenGL: `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`, row 0 of a texture on top, and the last blit turns the picture over.
 - New buffers and textures hold zeros. After `Discard` anything goes.
 - Each dispatch sees what those before it wrote, and each pass what the passes before it did. The rules say that nothing within one dispatch or render pass conflicts.
 - Everything set in a pass stays set when the pipeline changes, and may be set before there is one: groups, also those past the new pipeline's last one, vertex and index buffers, viewport, scissor. D3D11 and OpenGL can only bind groups once they know the pipeline, for its shader has the slots: note what is set, and bind before the draw. Vulkan and D3D12 drop bindings when the layout or root signature changes, so set all the pipeline's groups again before the next draw.
