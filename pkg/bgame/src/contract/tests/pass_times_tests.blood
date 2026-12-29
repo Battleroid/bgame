@@ -38,6 +38,26 @@ test "each part's time, of the last picture that the card has finished" {
     }
 }
 
+test "a section of the picture: from its first pass to its last, with what lies between" {
+    provide { Gpu.Sim } {
+        let t = PassTimes<Part>.new(8)?
+        defer t.free()
+        assert t.span([.Near]) == 0.0
+        let _ = picture_of(mut t, [.Near, .Far, .Near, .Rest])?
+        t.look()?
+        let one = t.of(.Far)
+        assert one > 0.0 && t.span([.Far]) == one
+        // The passes of `Near` stand around the one of `Far`, so that counts with them.
+        assert t.span([.Near]) > 3.0 * one
+        assert t.span([.Far, .Near]) == t.span([.Near]) && t.span([.Near, .Far]) < t.all()
+        assert t.span([.Near, .Far, .Rest]) == t.all() && t.span([]) == 0.0
+        // `Near` isn't in the next one.
+        let _ = picture_of(mut t, [.Rest])?
+        t.look()?
+        assert t.span([.Near]) == 0.0 && t.span([.Near, .Rest]) == t.all()
+    }
+}
+
 test "a card that is far behind: pictures aren't measured, and nothing waits or breaks a rule" {
     provide { Gpu.Sim } {
         GpuTape.finish_at_once(false)

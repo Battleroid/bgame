@@ -60,8 +60,8 @@ They only call `Gpu`, so no backend knows of them, and nothing in them allocates
 | What | For |
 |---|---|
 | `Frames` | what the card may still be busy with, once for each frame in flight |
-| `GpuBag` | things that go all at once: make them in the bag, keep the ids and views, free the bag. A bag for what depends on the window's size, another for what stays |
-| `PassTimes<S>` | milliseconds on the card for each part of a picture, read some pictures later without a wait |
+| `GpuBag` | things that go all at once: make them in the bag, keep the ids and views, free the bag. A bag for what depends on the window's size, another for what stays, whose `bind_group` makes groups for the first |
+| `PassTimes<S>` | milliseconds on the card for each part of a picture (`of`), a section of it (`span`) or all of it, read some pictures later without a wait |
 
 - **`PassTimes` is one for the whole picture.** Where several layers record it, one service of the game owns it and hands out `stamp`.
 - **All timed passes of a picture go into one submission,** and that is handed in before the next `begin`. Otherwise `submit` says `Rule.StillInUse`.
