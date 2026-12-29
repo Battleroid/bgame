@@ -147,9 +147,9 @@ priv fn png_of(p: Picture, count: u64, most: f64) -> Vec<u8> fails { image.Error
     let bytes: Vec<u8> = []
     for y in 0..p.height * zoom {
         for x in 0..p.width * zoom {
-            let c = pixel_at(p, x / zoom, y / zoom) ?? [0.5, 0.5, 0.5, 1.0]
+            let c = pixel_at(p, x / zoom, y / zoom)
             for i in 0..3u64 {
-                let v = if i < count { c[i] / most } else { 0.0 }
+                let v = if c is .Some(k) { if i < count { k[i] / most } else { 0.0 } } else { 0.5 }
                 bytes.push(std.f64.round(std.num.clamp<f64>(v, 0.0, 1.0) * 255.0).to_u8())
             }
             // Always opaque: alpha is told in words, and a picture that can't be seen helps nobody.
