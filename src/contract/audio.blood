@@ -1,0 +1,217 @@
+/// Sound to the speakers. A stream has two ends. The game keeps the `AudioFeed`, which can go to a
+/// thread of its own, and writes samples into it; the platform keeps the `AudioTap`, and its sound thread
+/// takes them out. Between the two is a ring without a lock: neither ever waits for the other, and
+/// neither allocates.
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum AudioError {
+    /// Nothing to play on.
+    NoDevice
+    /// The system said no. `Audio.message()` has its words.
+    Refused
+    /// A rate, count of channels or room that no stream can have.
+    BadDesc
+}
+
+/// Samples are `f32` from -1 to 1, a frame's channels side by side, left first. The platform turns
+/// them into what the device wants, also when that has another rate.
+@derive(Copy, Eq, Show)
+pub struct AudioDesc {
+    pub rate: u32 = 48_000
+    pub channels: u32 = 2
+    /// Frames that can wait in the ring, a power of 2. More is safer, less is sooner heard: 2048 are 43 ms.
+    pub room: u32 = 2048
+}
+
+pub fn AudioDesc.validate(d: AudioDesc) fails { AudioError } {
+    if d.rate < 8000 || d.rate > 192_000 || d.channels == 0 || d.channels > 8 { fail .BadDesc }
+    if d.room < 64 || d.room > 65_536 || !gpu.is_pow2_u32(d.room) { fail .BadDesc }
+}
+
+@derive(Copy, Eq, Show)
+pub enum AudioState {
+    Paused
+    Playing
+    /// The device is gone and there is no other. The platform goes on by itself when there is.
+    Lost
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioId { priv raw: ObjectId }
+@inline
+pub fn AudioId.index(id: AudioId) -> u32 { id.raw.index }
+
+// --- The ring --------------------------------------------------------------------------------
+
+/// Samples are stored as their bits. `written` and `taken` count samples since the start: the feed alone
+/// writes the one, the tap alone the other.
+priv struct SampleRing {
+    priv data: Vec<std.sync.Atomic<u32>>
+    priv written: std.sync.Atomic<u64>
+    priv taken: std.sync.Atomic<u64>
+    /// Frames that were silent because nothing was there.
+    priv starved: std.sync.Atomic<u64>
+    /// The feed is closed: what is in it is the last.
+    priv over: std.sync.Atomic<bool>
+}
+
+/// The end that is written to. A worker gets it through a `std.sync.Channel`, and must close it.
+pub linear struct AudioFeed { priv ring: std.sync.Shared<SampleRing>, priv channels: u64, priv size: u64 }
+/// The end that is played from. For platform packages.
+pub linear struct AudioTap { priv ring: std.sync.Shared<SampleRing>, priv channels: u64, priv size: u64 }
+
+priv fn audio_ring(d: AudioDesc) -> (AudioFeed, AudioTap) {
+    let channels = d.channels.to_u64()
+    let size = d.room.to_u64() * channels
+    let ring = std.sync.Shared.new(SampleRing {
+        data: Vec.zeroed_atomic_u32(size)
+        written: std.sync.Atomic.new(0u64)
+        taken: std.sync.Atomic.new(0u64)
+        starved: std.sync.Atomic.new(0u64)
+        over: std.sync.Atomic.new(false)
+    })
+    let other = ring.share()
+    (AudioFeed { ring, channels, size }, AudioTap { ring: other, channels, size })
+}
+
+/// Frames that fit in right now.
+pub fn AudioFeed.room(f: AudioFeed) -> u64 {
+    f.ring.with { r => (f.size - (r.written.load(.Relaxed) - r.taken.load(.Acquire))) / f.channels }
+}
+
+/// Puts in whole frames from the start of `samples` until it is full, and says how many frames that were.
+/// It never waits.
+pub fn AudioFeed.write(mut f: AudioFeed, samples: [f32]) -> u64 {
+    f.ring.with { r =>
+        let at = r.written.load(.Relaxed)
+        let free = f.size - (at - r.taken.load(.Acquire))
+        let frames = std.num.min<u64>(free, samples.len()) / f.channels
+        let count = frames * f.channels
+        let place = at % f.size
+        for i in 0..count {
+            r.data[place].store(std.f32.to_bits(samples[i]), .Relaxed)
+            place += 1
+            if place == f.size { place = 0 }
+        }
+        // All samples are there before the tap can see that they are.
+        r.written.store(at + count, .Release)
+        frames
+    }
+}
+
+/// Frames that have been taken to be played.
+pub fn AudioFeed.played(f: AudioFeed) -> u64 { f.ring.with { r => r.taken.load(.Relaxed) / f.channels } }
+/// Frames of silence there were because the game came too late.
+pub fn AudioFeed.starved(f: AudioFeed) -> u64 { f.ring.with { r => r.starved.load(.Relaxed) } }
+
+/// What was written is still played.
+pub fn AudioFeed.close(move f: AudioFeed) {
+    let AudioFeed { ring, .. } = move f
+    ring.with { r => r.over.store(true, .Release) }
+    std.sync.Shared.release(move ring)
+}
+
+/// Fills `out`, whole frames, with what comes next, and with silence where there is no more. Says how many
+/// frames were not silence. It never waits, locks or allocates, so a sound thread may call it.
+pub fn AudioTap.read(mut t: AudioTap, mut out: [f32]) -> u64 {
+    t.ring.with { r =>
+        // Before the count: what comes after `over` is nothing.
+        let over = r.over.load(.Acquire)
+        let at = r.taken.load(.Relaxed)
+        let there = r.written.load(.Acquire) - at
+        let count = std.num.min<u64>(there, out.len()) / t.channels * t.channels
+        let place = at % t.size
+        for i in 0..count {
+            out[i] = std.f32.from_bits(r.data[place].load(.Relaxed))
+            place += 1
+            if place == t.size { place = 0 }
+        }
+        for i in count..out.len() { out[i] = 0.0 }
+        r.taken.store(at + count, .Release)
+        if !over && count < out.len() {
+            let _ = r.starved.fetch_add((out.len() - count) / t.channels, .Relaxed)
+        }
+        count / t.channels
+    }
+}
+
+/// The feed is closed and all that was in it has been read.
+pub fn AudioTap.is_over(t: AudioTap) -> bool {
+    t.ring.with { r => r.over.load(.Acquire) && r.written.load(.Acquire) == r.taken.load(.Relaxed) }
+}
+
+pub fn AudioTap.close(move t: AudioTap) {
+    let AudioTap { ring, .. } = move t
+    std.sync.Shared.release(move ring)
+}
+
+// --- The services ----------------------------------------------------------------------------
+
+/// Closing it ends the sound at once. Close the feed first and wait to let it play out.
+pub linear struct AudioStream { priv id: AudioId }
+
+pub service Audio {
+    /// Paused. One stream at a time: `Refused` while another is open. The two are closed apart from each other, in any order.
+    fn open(desc: AudioDesc) -> (AudioStream, AudioFeed) fails { AudioError }
+    fn close(move s: AudioStream)
+    /// What the system said about the last failure, for a log.
+    fn message() -> str
+    fn start(s: AudioStream) fails { AudioError }
+    /// Keeps what is in the ring.
+    fn pause(s: AudioStream) fails { AudioError }
+    fn state(s: AudioStream) -> AudioState
+}
+
+/// A platform's sound. It follows the system's default device when that changes.
+pub service AudioDriver {
+    fn message() -> str
+    /// Paused. `tap` goes to the sound thread, and is closed by `close`, or here when this fails.
+    fn open(id: AudioId, desc: AudioDesc, move tap: AudioTap) fails { AudioError }
+    /// When it comes back nothing reads the tap any more.
+    fn close(id: AudioId)
+    fn start(id: AudioId) fails { AudioError }
+    fn pause(id: AudioId) fails { AudioError }
+    fn state(id: AudioId) -> AudioState
+}
+
+priv struct AudioHost { priv scope: u64, priv slots: Slots = Slots {}, priv open: bool = false }
+priv fn audio_host() -> std.sync.Mutex<AudioHost> { std.sync.Mutex.new(AudioHost { scope: std.sync.next_unique_id() }) }
+/// A stream of another `Audio` traps.
+priv fn audio_at(st: std.sync.Mutex<AudioHost>, id: AudioId) -> AudioId {
+    same_gpu(st.with { mut h => h.scope == id.raw.scope })
+    id
+}
+priv fn audio_gone(mut h: AudioHost, id: AudioId) {
+    slots_free(mut h.slots, id.raw.index)
+    h.open = false
+}
+
+pub layer Audio.Hosted: Audio needs { AudioDriver } {
+    let st: std.sync.Mutex<AudioHost> = audio_host()
+
+    fn open(desc: AudioDesc) -> (AudioStream, AudioFeed) fails { AudioError } {
+        desc.validate()?
+        let id = st.with { mut h =>
+            if h.open { fail .Refused }
+            h.open = true
+            AudioId { raw: slots_add(mut h.slots, h.scope) }
+        }
+        let (feed, tap) = audio_ring(desc)
+        try { AudioDriver.open(id, desc, move tap)? } catch { e => {
+            feed.close()
+            st.with { mut h => audio_gone(mut h, id) }
+            fail e
+        } }
+        (AudioStream { id }, feed)
+    }
+    fn close(move s: AudioStream) {
+        let AudioStream { id } = move s
+        AudioDriver.close(audio_at(st, id))
+        st.with { mut h => audio_gone(mut h, id) }
+    }
+    fn message() -> str { AudioDriver.message() }
+    fn start(s: AudioStream) fails { AudioError } { AudioDriver.start(audio_at(st, s.id))? }
+    fn pause(s: AudioStream) fails { AudioError } { AudioDriver.pause(audio_at(st, s.id))? }
+    fn state(s: AudioStream) -> AudioState { AudioDriver.state(audio_at(st, s.id)) }
+}

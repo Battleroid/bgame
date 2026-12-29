@@ -1,0 +1,154 @@
+/// From events to the `Input` record of one step. Pure, so a test or a replay needs no keyboard.
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum BindSource { Key(Key), Mouse(MouseButton), Pad(PadButton) }
+
+@derive(Copy, Eq, Show)
+pub enum BindAction {
+    /// Bits of `Input.held` and `Input.pressed`.
+    Buttons(u32)
+    /// Added to `Input.move_x` while it's held.
+    MoveX(f32)
+    MoveY(f32)
+    /// `Input.choice`, 1 to 9.
+    Choice(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bind { pub source: BindSource, pub action: BindAction }
+
+@derive(Copy)
+priv struct Held { priv bind: Bind, priv down: bool = false, priv tapped: bool = false }
+
+@derive(Copy)
+priv struct Two { priv x: f32 = 0.0, priv y: f32 = 0.0 }
+
+/// Gathers what one player does until the next step takes it.
+pub struct Controls {
+    priv binds: Vec<Held>
+    priv pressed: u32 = 0
+    priv choice: u32 = 0
+    priv look: Two = Two {}
+    priv wheel: f32 = 0.0
+    priv point: Two = Two {}
+    priv area: Two = Two { x: 1.0, y: 1.0 }
+    priv left: Two = Two {}
+    priv right: Two = Two {}
+    /// Radians for each step of the mouse.
+    pub turn: f32 = 0.0018
+    /// Radians in one step of the game, with the right stick all the way over.
+    pub pad_turn: f32 = 0.05
+    /// Both by so much slower, for a lens that is zoomed.
+    pub slow: f32 = 1.0
+    /// How far a stick has to go before it counts.
+    pub dead: f32 = 0.15
+}
+
+pub fn Controls.new(binds: [Bind]) -> Controls { Controls { binds: [Held { bind: b } for b in binds] } }
+
+/// Lets go of everything and forgets what was gathered: another screen has the keys now.
+pub fn Controls.release(mut c: Controls) {
+    for h in mut c.binds {
+        h.down = false
+        h.tapped = false
+    }
+    c.pressed = 0
+    c.choice = 0
+    c.look = Two {}
+    c.wheel = 0.0
+    c.left = Two {}
+    c.right = Two {}
+}
+
+/// The window has so many pixels now, for `Input.point_x` and `point_y`.
+pub fn Controls.resized(mut c: Controls, width: u32, height: u32) {
+    if width > 0 && height > 0 { c.area = Two { x: width.to_f32(), y: height.to_f32() } }
+}
+
+priv fn go_down(mut c: Controls, source: BindSource) {
+    for h in mut c.binds {
+        if h.bind.source != source { continue }
+        h.down = true
+        h.tapped = true
+        match h.bind.action {
+            .Buttons(bits) => c.pressed |= bits
+            .Choice(n) => c.choice = n
+            .MoveX(_) | .MoveY(_) => {}
+        }
+    }
+}
+
+priv fn go_up(mut c: Controls, source: BindSource) { for h in mut c.binds { if h.bind.source == source { h.down = false } } }
+
+pub fn Controls.feed(mut c: Controls, event: InputEvent) {
+    match event {
+        .KeyDown { key, repeat } => if !repeat { go_down(mut c, .Key(key)) }
+        .KeyUp(key) => go_up(mut c, .Key(key))
+        .ButtonDown(button) => go_down(mut c, .Mouse(button))
+        .ButtonUp(button) => go_up(mut c, .Mouse(button))
+        .PadDown { button, .. } => go_down(mut c, .Pad(button))
+        .PadUp { button, .. } => go_up(mut c, .Pad(button))
+        // Left and up are positive in the record, right and down for the mouse.
+        .Motion { x, y } => c.look = Two { x: c.look.x - x * c.turn * c.slow, y: c.look.y - y * c.turn * c.slow }
+        .Pointer { x, y } => c.point = Two { x: x / c.area.x * 2.0 - 1.0, y: 1.0 - y / c.area.y * 2.0 }
+        .Wheel { y, .. } => c.wheel += y
+        .PadMoved { axis, value, .. } => match axis {
+            .LeftX => c.left.x = value
+            .LeftY => c.left.y = value
+            .RightX => c.right.x = value
+            .RightY => c.right.y = value
+            .TriggerLeft | .TriggerRight => {}
+        }
+        .PadGone(_) => {
+            for h in mut c.binds { if h.bind.source is .Pad(_) { h.down = false } }
+            c.left = Two {}
+            c.right = Two {}
+        }
+        .AllReleased => {
+            for h in mut c.binds { h.down = false }
+            c.left = Two {}
+            c.right = Two {}
+        }
+        .Typed(_) | .PadConnected(_) => {}
+    }
+}
+
+/// A stick without its dead middle: 0 there, and from its edge on up to 1.
+priv fn past_dead(s: Two, dead: f32) -> Two {
+    let long = std.f32.sqrt(s.x * s.x + s.y * s.y)
+    if long <= dead || dead >= 1.0 { return Two {} }
+    let k = std.num.min<f32>(1.0, (long - dead) / (1.0 - dead)) / long
+    Two { x: s.x * k, y: s.y * k }
+}
+
+/// The record of the next step. A tap counts for one step even when it was shorter than that, and a turn
+/// or a notch of the wheel counts once.
+pub fn Controls.take(mut c: Controls) -> Input {
+    let (left, right) = (past_dead(c.left, c.dead), past_dead(c.right, c.dead))
+    let i = Input { pressed: c.pressed, held: 0, choice: c.choice, move_x: left.x, move_y: left.y }
+    for h in mut c.binds {
+        if h.down || h.tapped {
+            match h.bind.action {
+                .Buttons(bits) => i.held |= bits
+                .MoveX(by) => i.move_x += by
+                .MoveY(by) => i.move_y += by
+                .Choice(_) => {}
+            }
+        }
+        h.tapped = false
+    }
+    // The limits that `Input.from_words` holds a record to.
+    i.move_x = std.num.clamp<f32>(i.move_x, -1.0, 1.0)
+    i.move_y = std.num.clamp<f32>(i.move_y, -1.0, 1.0)
+    i.look_x = std.num.clamp<f32>(c.look.x - right.x * c.pad_turn * c.slow, -3.0, 3.0)
+    i.look_y = std.num.clamp<f32>(c.look.y + right.y * c.pad_turn * c.slow, -3.0, 3.0)
+    i.wheel = std.num.clamp<f32>(c.wheel, -12.0, 12.0)
+    i.point_x = std.num.clamp<f32>(c.point.x, -1.0, 1.0)
+    i.point_y = std.num.clamp<f32>(c.point.y, -1.0, 1.0)
+    c.pressed = 0
+    c.choice = 0
+    c.look = Two {}
+    c.wheel = 0.0
+    i
+}

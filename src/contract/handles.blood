@@ -1,0 +1,186 @@
+/// What a game owns on the card. Every one of these is `linear`: a program that forgets to destroy
+/// one, or destroys it twice, doesn't compile. `Gpu.Hosted` alone makes them.
+///
+/// Two small values stand for a part of one and own nothing: `BufferSlice` and `TextureView`. One
+/// that outlives its buffer or texture is found out when it is used (`Rule.StaleHandle`).
+namespace bgame
+
+pub linear struct Buffer { priv id: BufferId, priv desc: BufferDesc }
+
+@inline
+pub fn Buffer.id(b: Buffer) -> BufferId { b.id }
+@inline
+pub fn Buffer.size(b: Buffer) -> u64 { b.desc.size }
+@inline
+pub fn Buffer.usage(b: Buffer) -> BufferUsage { b.desc.usage }
+
+/// Bytes `offset` to `offset + size` of a buffer.
+@derive(Copy, Eq, Show)
+pub struct BufferSlice {
+    priv buffer: BufferId
+    priv offset: u64
+    priv size: u64
+    /// Of the whole buffer.
+    priv desc: BufferDesc
+}
+
+/// All of it.
+@inline
+pub fn Buffer.whole(b: Buffer) -> BufferSlice { BufferSlice { buffer: b.id, offset: 0, size: b.desc.size, desc: b.desc } }
+
+/// `offset` is a multiple of 4, and of `BINDING_ALIGN` for a bind group.
+pub fn Buffer.slice(b: Buffer, offset: u64, size: u64) -> BufferSlice fails { GpuError } {
+    if size == 0 { fail misuse(.Empty) }
+    if offset % 4 != 0 { fail misuse(.Unaligned) }
+    if !fits(offset, size, b.desc.size) { fail misuse(.OutOfBounds) }
+    BufferSlice { buffer: b.id, offset, size, desc: b.desc }
+}
+
+@inline
+pub fn BufferSlice.buffer(s: BufferSlice) -> BufferId { s.buffer }
+@inline
+pub fn BufferSlice.offset(s: BufferSlice) -> u64 { s.offset }
+@inline
+pub fn BufferSlice.size(s: BufferSlice) -> u64 { s.size }
+
+/// Whether `size` bytes from `offset` on lie in `total`.
+@inline
+priv fn fits(offset: u64, size: u64, total: u64) -> bool { offset <= total && size <= total - offset }
+
+pub linear struct Texture { priv id: TextureId, priv desc: TextureDesc }
+
+@inline
+pub fn Texture.id(t: Texture) -> TextureId { t.id }
+@inline
+pub fn Texture.desc(t: Texture) -> TextureDesc { t.desc }
+
+/// Some mips and layers of a texture, as a shader or a pass sees them.
+@derive(Copy, Eq, Show)
+pub struct TextureView {
+    priv texture: TextureId
+    /// Of the whole texture.
+    priv of: TextureDesc
+    /// `mips` and `layers` are counts here, never `REST`.
+    priv part: ViewDesc
+}
+
+/// All of it: `D2` when it has one layer, `D2Array` otherwise.
+pub fn Texture.view(t: Texture) -> TextureView { whole_view(t.id, t.desc) }
+
+priv fn whole_view(texture: TextureId, of: TextureDesc) -> TextureView {
+    TextureView {
+        texture
+        of
+        part: ViewDesc { dimension: if of.layers == 1 { .D2 } else { .D2Array }, mips: of.mips, layers: of.layers }
+    }
+}
+
+/// A part of it. `D2` shows one layer.
+pub fn Texture.view_with(t: Texture, desc: ViewDesc) -> TextureView fails { GpuError } {
+    if desc.base_mip >= t.desc.mips || desc.base_layer >= t.desc.layers { fail misuse(.OutOfBounds) }
+    let mips = if desc.mips == REST { t.desc.mips - desc.base_mip } else { desc.mips }
+    let layers = if desc.layers == REST { if desc.dimension is .D2 { 1 } else { t.desc.layers - desc.base_layer } } else { desc.layers }
+    if mips == 0 || layers == 0 { fail misuse(.Empty) }
+    if mips > t.desc.mips - desc.base_mip || layers > t.desc.layers - desc.base_layer { fail misuse(.OutOfBounds) }
+    if desc.dimension is .D2 && layers != 1 { fail misuse(.TooMany) }
+    TextureView { texture: t.id, of: t.desc, part: ViewDesc { mips, layers, ..desc } }
+}
+
+/// One mip of one layer, to draw to or to make the next smaller one from.
+@inline
+pub fn Texture.mip_view(t: Texture, mip: u32, layer: u32) -> TextureView fails { GpuError } {
+    t.view_with(ViewDesc { base_mip: mip, mips: 1, base_layer: layer, layers: 1 })?
+}
+
+@inline
+pub fn TextureView.texture(v: TextureView) -> TextureId { v.texture }
+/// Of the whole texture.
+@inline
+pub fn TextureView.desc(v: TextureView) -> TextureDesc { v.of }
+/// Which part it is. `mips` and `layers` are counts here, never `REST`.
+@inline
+pub fn TextureView.part(v: TextureView) -> ViewDesc { v.part }
+@inline
+pub fn TextureView.format(v: TextureView) -> TextureFormat { v.of.format }
+/// Of its first mip.
+@inline
+pub fn TextureView.width(v: TextureView) -> u32 { mip_size(v.of.width, v.part.base_mip) }
+@inline
+pub fn TextureView.height(v: TextureView) -> u32 { mip_size(v.of.height, v.part.base_mip) }
+
+priv fn views_overlap(a: TextureView, b: TextureView) -> bool {
+    a.texture == b.texture
+        && a.part.base_mip < b.part.base_mip + b.part.mips && b.part.base_mip < a.part.base_mip + a.part.mips
+        && a.part.base_layer < b.part.base_layer + b.part.layers && b.part.base_layer < a.part.base_layer + a.part.layers
+}
+
+pub linear struct Sampler { priv id: SamplerId, priv kind: SamplerKind }
+@inline
+pub fn Sampler.id(s: Sampler) -> SamplerId { s.id }
+
+/// A pipeline keeps what it needs of it, so it may go once the pipelines are made.
+pub linear struct Shader { priv id: ShaderId }
+@inline
+pub fn Shader.id(s: Shader) -> ShaderId { s.id }
+
+/// Pipelines and bind groups made with it stay good when it goes.
+pub linear struct BindGroupLayout { priv id: BindGroupLayoutId }
+@inline
+pub fn BindGroupLayout.id(l: BindGroupLayout) -> BindGroupLayoutId { l.id }
+
+/// One thing in a bind group.
+@derive(Copy, Eq, Show)
+pub enum Binding {
+    Buffer(BufferSlice)
+    Texture(TextureView)
+    Sampler { id: SamplerId, kind: SamplerKind }
+}
+
+@derive(Copy, Eq, Show)
+pub struct BindGroupEntry { pub binding: u32, pub resource: Binding }
+
+/// `Gpu.create_bind_group(layout, [bind(0, frame.whole().bound()), bind(1, view.bound())])`
+@inline
+pub fn bind(binding: u32, resource: Binding) -> BindGroupEntry { BindGroupEntry { binding, resource } }
+@inline
+pub fn BufferSlice.bound(s: BufferSlice) -> Binding { .Buffer(s) }
+@inline
+pub fn TextureView.bound(v: TextureView) -> Binding { .Texture(v) }
+@inline
+pub fn Sampler.bound(s: Sampler) -> Binding { .Sampler { id: s.id, kind: s.kind } }
+
+/// It doesn't own what is in it. After one of those is destroyed it can't be used any more.
+pub linear struct BindGroup { priv id: BindGroupId }
+@inline
+pub fn BindGroup.id(g: BindGroup) -> BindGroupId { g.id }
+
+/// It may still be on its way: `Gpu.render_pipeline_ready`.
+pub linear struct RenderPipeline { priv id: RenderPipelineId }
+@inline
+pub fn RenderPipeline.id(p: RenderPipeline) -> RenderPipelineId { p.id }
+
+pub linear struct ComputePipeline { priv id: ComputePipelineId }
+@inline
+pub fn ComputePipeline.id(p: ComputePipeline) -> ComputePipelineId { p.id }
+
+/// Places for the card to note the time in.
+pub linear struct TimestampSet { priv id: TimestampSetId, priv count: u32 }
+@inline
+pub fn TimestampSet.id(t: TimestampSet) -> TimestampSetId { t.id }
+
+/// Times for a pass to note at `begin` and `end`.
+@inline
+pub fn TimestampSet.writes(t: TimestampSet, begin: u32, end: u32) -> TimestampWrites fails { GpuError } {
+    if begin >= t.count || end >= t.count { fail misuse(.OutOfBounds) }
+    if begin == end { fail misuse(.Duplicate) }
+    TimestampWrites { set: t.id, begin, end }
+}
+
+/// The window's next picture, from `Gpu.acquire` until `Gpu.present`. It can only be drawn to.
+pub linear struct SurfaceFrame { priv id: TextureId, priv desc: TextureDesc }
+@inline
+pub fn SurfaceFrame.view(f: SurfaceFrame) -> TextureView { whole_view(f.id, f.desc) }
+@inline
+pub fn SurfaceFrame.width(f: SurfaceFrame) -> u32 { f.desc.width }
+@inline
+pub fn SurfaceFrame.height(f: SurfaceFrame) -> u32 { f.desc.height }

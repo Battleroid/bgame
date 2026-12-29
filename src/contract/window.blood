@@ -1,0 +1,181 @@
+/// The window. `Window` is the game's side, `WindowDriver` the platform package's, and `Window.Hosted`
+/// makes the handles, as `Gpu.Hosted` does: a platform only sees a `WindowId`.
+///
+/// A backend for the card borrows the window, so that Blood refuses to close it first:
+///
+///     let w = Window.open(WindowDesc { title: "Works" })?
+///     defer Window.close(move w)
+///     provide { bgame_vulkan.Driver(w), Gpu.Hosted } { game(w)? }
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum WindowError {
+    /// There is no screen to open it on.
+    NoDisplay
+    /// The system said no. `Window.message()` has its words.
+    Refused
+    /// This system can't do it.
+    Unsupported
+}
+
+@derive(Copy, Eq, Show)
+pub struct WindowId { priv raw: ObjectId }
+/// Small and dense, for a table of the platform's own.
+@inline
+pub fn WindowId.index(id: WindowId) -> u32 { id.raw.index }
+
+/// `width` and `height` are pixels at scale 1. A screen with another scale gets more of them.
+@derive(Copy)
+pub struct WindowDesc {
+    pub title: view str
+    pub width: u32 = 1280
+    pub height: u32 = 720
+    pub resizable: bool = true
+    pub fullscreen: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowEvent {
+    /// Somebody wants it closed. It stays open until the program closes it.
+    CloseAsked
+    /// Pixels to draw, for `Gpu.configure_surface`. 0 by 0: minimized.
+    Resized { width: u32, height: u32 }
+    /// 1 at 96 dots an inch. A `Resized` follows if that changed the size.
+    Scaled { scale: f32 }
+    FocusGained
+    /// It ends the capture of the cursor, too, and `InputEvents` says `AllReleased`.
+    FocusLost
+}
+
+/// It has to be closed: `Window.close`.
+pub linear struct OpenWindow { priv id: WindowId }
+@inline
+pub fn OpenWindow.id(w: OpenWindow) -> WindowId { w.id }
+
+/// How it stands after the last event that `poll` gave.
+@derive(Copy, Eq, Show)
+pub struct WindowState {
+    /// Pixels to draw. 0 by 0: minimized.
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub scale: f32 = 1.0
+    pub focused: bool = false
+    pub fullscreen: bool = false
+    pub captured: bool = false
+}
+
+pub service Window {
+    /// One at a time: `Refused` while another is open.
+    fn open(desc: WindowDesc) -> OpenWindow fails { WindowError }
+    fn close(move w: OpenWindow)
+    /// What the system said about the last failure, for a log.
+    fn message() -> str
+    /// What happened next, or `None` when nothing more has. Ask until there is none, once for each frame:
+    /// this is what keeps the window alive, and what `InputEvents` gets its events from.
+    fn poll(w: OpenWindow) -> Option<WindowEvent>
+    fn state(w: OpenWindow) -> WindowState
+    fn set_title(w: OpenWindow, title: str)
+    /// Over the whole screen the window is on, without a change of its resolution. `Resized` follows.
+    fn set_fullscreen(w: OpenWindow, on: bool) fails { WindowError }
+    /// Hides the cursor and holds it, so that the mouse can move on without end: `InputEvent.Motion`.
+    /// Fails `Refused` while the window has no focus.
+    fn capture_cursor(w: OpenWindow, on: bool) fails { WindowError }
+}
+
+/// A platform's windows. All calls come from the thread that provided the layer.
+pub service WindowDriver {
+    fn message() -> str
+    fn open(id: WindowId, desc: WindowDesc) fails { WindowError }
+    fn close(id: WindowId)
+    /// Takes in what the system has, when it has nothing left to give. The first events of a new window
+    /// are `Scaled` and `Resized`, and `FocusGained` when it has that.
+    fn poll(id: WindowId) -> Option<WindowEvent>
+    fn set_title(id: WindowId, title: str)
+    fn set_fullscreen(id: WindowId, on: bool) fails { WindowError }
+    /// The window has the focus when `on`.
+    fn capture_cursor(id: WindowId, on: bool) fails { WindowError }
+}
+
+priv struct WindowHost { priv scope: u64, priv slots: Slots = Slots {}, priv open: bool = false, priv state: WindowState = WindowState {} }
+
+priv fn window_host() -> std.sync.Mutex<WindowHost> { std.sync.Mutex.new(WindowHost { scope: std.sync.next_unique_id() }) }
+
+/// A handle of another `Window` traps.
+priv fn window_here(h: WindowHost, id: WindowId) requires id.raw.scope == h.scope {}
+
+priv fn window_gone(mut h: WindowHost, id: WindowId) {
+    slots_free(mut h.slots, id.raw.index)
+    h.open = false
+}
+
+priv fn window_now(st: std.sync.Mutex<WindowHost>, id: WindowId) -> WindowState {
+    st.with { mut h =>
+        window_here(h, id)
+        h.state
+    }
+}
+
+pub layer Window.Hosted: Window needs { WindowDriver } {
+    let st: std.sync.Mutex<WindowHost> = window_host()
+
+    fn open(desc: WindowDesc) -> OpenWindow fails { WindowError } {
+        let id = st.with { mut h =>
+            if h.open { fail .Refused }
+            h.open = true
+            h.state = WindowState { fullscreen: desc.fullscreen }
+            WindowId { raw: slots_add(mut h.slots, h.scope) }
+        }
+        try { WindowDriver.open(id, desc)? } catch { e => {
+            st.with { mut h => window_gone(mut h, id) }
+            fail e
+        } }
+        OpenWindow { id }
+    }
+    fn close(move w: OpenWindow) {
+        let OpenWindow { id } = move w
+        st.with { mut h => window_here(h, id) }
+        WindowDriver.close(id)
+        st.with { mut h => window_gone(mut h, id) }
+    }
+    fn message() -> str { WindowDriver.message() }
+    fn poll(w: OpenWindow) -> Option<WindowEvent> {
+        st.with { mut h => window_here(h, w.id) }
+        let got = WindowDriver.poll(w.id)
+        if got is .Some(e) {
+            st.with { mut h =>
+                match e {
+                    .CloseAsked => {}
+                    .Resized { width, height } => {
+                        h.state.width = width
+                        h.state.height = height
+                    }
+                    .Scaled(scale) => h.state.scale = scale
+                    .FocusGained => h.state.focused = true
+                    .FocusLost => {
+                        h.state.focused = false
+                        h.state.captured = false
+                    }
+                }
+            }
+        }
+        got
+    }
+    fn state(w: OpenWindow) -> WindowState { window_now(st, w.id) }
+    fn set_title(w: OpenWindow, title: str) {
+        st.with { mut h => window_here(h, w.id) }
+        WindowDriver.set_title(w.id, title)
+    }
+    fn set_fullscreen(w: OpenWindow, on: bool) fails { WindowError } {
+        let is = window_now(st, w.id)
+        if is.fullscreen == on { return }
+        WindowDriver.set_fullscreen(w.id, on)?
+        st.with { mut h => h.state.fullscreen = on }
+    }
+    fn capture_cursor(w: OpenWindow, on: bool) fails { WindowError } {
+        let is = window_now(st, w.id)
+        if is.captured == on { return }
+        if on && !is.focused { fail .Refused }
+        WindowDriver.capture_cursor(w.id, on)?
+        st.with { mut h => h.state.captured = on }
+    }
+}

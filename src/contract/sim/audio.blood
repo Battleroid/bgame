@@ -1,0 +1,83 @@
+/// `Audio.Sim`: speakers that play when the test says so, and give it what was heard.
+namespace bgame
+
+pub bundle Audio.Sim = { AudioDriver.Sim, Audio.Hosted }
+
+pub service AudioTape {
+    /// The device plays so many frames: all channels, as they were heard. Silence while it is paused, and
+    /// then nothing is taken from the ring.
+    fn play(frames: u32) -> Vec<f32>
+    fn fail_open(error: AudioError)
+    /// The headphones are pulled out with nothing else to play on, or are back.
+    fn set_lost(on: bool)
+    fn is_open() -> bool
+}
+
+priv linear struct SimSpeaker {
+    priv tap: Option<AudioTap>
+    priv channels: u32
+    priv playing: bool
+    priv lost: bool
+    priv fault: Option<AudioError>
+}
+
+priv fn speaker_new() -> std.sync.Mutex<SimSpeaker> {
+    std.sync.Mutex.new(SimSpeaker { tap: .None, channels: 2, playing: false, lost: false, fault: .None })
+}
+
+priv fn speaker_take(mut s: SimSpeaker) -> Option<AudioTap> { std.mem.replace(mut s.tap, .None) }
+
+priv fn tap_drop(move tap: Option<AudioTap>) { match move tap { .Some(t) => t.close(), .None => {} } }
+
+/// The stream is linear, so nothing is open any more.
+priv fn speaker_close(move st: std.sync.Mutex<SimSpeaker>) {
+    let SimSpeaker { tap, .. } = std.sync.Mutex.into_inner(move st)
+    assert tap is .None
+    tap_drop(move tap)
+}
+
+pub layer AudioDriver.Sim: AudioDriver, AudioTape {
+    let st: std.sync.Mutex<SimSpeaker> = speaker_new()
+    defer speaker_close(move st)
+
+    fn message() -> str { "simulated" }
+    fn open(id: AudioId, desc: AudioDesc, move tap: AudioTap) fails { AudioError } {
+        let fault = st.with { mut s => std.mem.replace(mut s.fault, .None) }
+        if fault is .Some(e) {
+            tap.close()
+            fail e
+        }
+        let old = st.with { mut s =>
+            s.channels = desc.channels
+            s.playing = false
+            std.mem.replace(mut s.tap, .Some(move tap))
+        }
+        tap_drop(move old)
+    }
+    fn close(id: AudioId) { tap_drop(st.with { mut s => speaker_take(mut s) }) }
+    fn start(id: AudioId) fails { AudioError } { st.with { mut s => s.playing = true } }
+    fn pause(id: AudioId) fails { AudioError } { st.with { mut s => s.playing = false } }
+    fn state(id: AudioId) -> AudioState {
+        st.with { mut s => if s.lost { .Lost } else if s.playing { .Playing } else { .Paused } }
+    }
+
+    fn play(frames: u32) -> Vec<f32> {
+        st.with { mut s =>
+            let out: Vec<f32> = Vec.filled(frames.to_u64() * s.channels.to_u64(), 0.0f32)
+            if s.playing && !s.lost {
+                let tap = speaker_take(mut s)
+                match move tap {
+                    .Some(t) => {
+                        let _ = t.read(mut out)
+                        tap_drop(std.mem.replace(mut s.tap, .Some(move t)))
+                    }
+                    .None => {}
+                }
+            }
+            out
+        }
+    }
+    fn fail_open(error: AudioError) { st.with { mut s => s.fault = .Some(error) } }
+    fn set_lost(on: bool) { st.with { mut s => s.lost = on } }
+    fn is_open() -> bool { st.with { mut s => s.tap is .Some(_) } }
+}

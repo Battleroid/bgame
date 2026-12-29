@@ -1,0 +1,58 @@
+/// Names of the things a `Gpu` keeps. A game owns a thing through its linear handle (`handles.blood`)
+/// and refers to it through one of these: small values that can be copied and own nothing.
+///
+/// Only `Gpu.Hosted` makes them, so neither a game nor a backend can invent one. A backend keeps its
+/// own objects in tables under `index()`: numbers are small, dense and used again after
+/// `GpuDriver.destroy_*`, so a table grows to the most there ever was at once and no further.
+namespace bgame
+
+/// `scope` says which `Gpu` made it, `gen` how often its place has been used.
+@derive(Copy, Eq, Show)
+priv struct ObjectId { priv scope: u64 = 0, priv index: u32 = 0, priv gen: u32 = 0 }
+
+@derive(Copy, Eq, Show)
+pub struct BufferId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct TextureId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct SamplerId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct ShaderId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct BindGroupLayoutId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct BindGroupId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct RenderPipelineId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct ComputePipelineId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct TimestampSetId { priv raw: ObjectId = ObjectId {} }
+
+@inline
+pub fn BufferId.index(id: BufferId) -> u32 { id.raw.index }
+@inline
+pub fn TextureId.index(id: TextureId) -> u32 { id.raw.index }
+@inline
+pub fn SamplerId.index(id: SamplerId) -> u32 { id.raw.index }
+@inline
+pub fn ShaderId.index(id: ShaderId) -> u32 { id.raw.index }
+@inline
+pub fn BindGroupLayoutId.index(id: BindGroupLayoutId) -> u32 { id.raw.index }
+@inline
+pub fn BindGroupId.index(id: BindGroupId) -> u32 { id.raw.index }
+@inline
+pub fn RenderPipelineId.index(id: RenderPipelineId) -> u32 { id.raw.index }
+@inline
+pub fn ComputePipelineId.index(id: ComputePipelineId) -> u32 { id.raw.index }
+@inline
+pub fn TimestampSetId.index(id: TimestampSetId) -> u32 { id.raw.index }
+
+/// One `Gpu.submit`. The card finishes them in the order they were handed in.
+@derive(Copy, Eq, Show)
+pub struct Fence { priv scope: u64, priv number: u64 }
+
+/// Submissions of one `Gpu` are numbered 1, 2, 3 and so on: the value a backend signals on a
+/// timeline semaphore or an `ID3D12Fence`.
+@inline
+pub fn Fence.number(f: Fence) -> u64 { f.number }

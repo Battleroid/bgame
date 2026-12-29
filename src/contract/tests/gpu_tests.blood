@@ -1,0 +1,569 @@
+namespace bgame
+
+test "a frame: upload, compute, draw, read back" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let bytes: [u8; 256] = [7; 256]
+        Gpu.write_buffer(k.from, 0, bytes)?
+        let layout = TextureFormat.Rgba8Unorm.copy_rows(8, 4)?
+        let e = Gpu.begin_encoder()
+        let c = e.begin_compute(ComputePassDesc {})
+        c.set_pipeline(k.run.id())
+        c.set_bind_group(0, k.work.id(), [])
+        c.dispatch(4, 1, 1)
+        let e = c.end()
+        let p = kit_pass(k, move e, ClearColor { r: 1.0, g: 0.5, b: 0.0 })
+        kit_ready(k, mut p)
+        p.draw(3, 1, 0, 0)
+        p.draw_indexed(6, 2, 0, 0, 0)
+        let e = p.end()
+        e.copy_texture_to_buffer(k.color.id(), TextureOrigin {}, must(try k.back.slice(512, 1024)), layout)
+        let fence = Gpu.submit(move e)?
+        Gpu.wait_fence(fence)?
+        let out: [u8; 256] = [0; 256]
+        Gpu.read_buffer(k.back, 512, mut out)?
+        assert out[0] == 255
+        assert out[1] == 128
+        assert out[2] == 0
+        assert out[3] == 255
+        assert out[31] == 255
+        assert out[32] == 0
+    }
+}
+
+/// What a pass that only clears leaves in the kit's target, as its first pixel.
+priv fn first_pixel(k: Kit, store: StoreOp) -> [u8; 4] needs { Gpu } fails { GpuError } {
+    let layout = TextureFormat.Rgba8Unorm.copy_rows(8, 4)?
+    let e = Gpu.begin_encoder()
+    let p = e.begin_render(RenderPassDesc { colors: [ColorAttachment { view: k.color.view(), load: .Clear(ClearColor { g: 1.0 }), store }] })
+    let e = p.end()
+    e.copy_texture_to_buffer(k.color.id(), TextureOrigin {}, k.back.whole(), layout)
+    Gpu.wait_fence(Gpu.submit(move e)?)?
+    let out: [u8; 4] = [0; 4]
+    Gpu.read_buffer(k.back, 0, mut out)?
+    out
+}
+
+test "a discarded target holds rubbish, a stored one what was drawn" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let kept: [u8; 4] = [0, 255, 0, 255]
+        let lost: [u8; 4] = [0xCD; 4]
+        assert first_pixel(k, .Store)? == kept
+        assert first_pixel(k, .Discard)? == lost
+    }
+}
+
+test "new buffers and textures hold zeros" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let layout = TextureFormat.Rgba8Unorm.copy_rows(8, 4)?
+        let filled: [u8; 48] = [9; 48]
+        Gpu.write_buffer(k.from, 0, filled)?
+        let e = Gpu.begin_encoder()
+        e.copy_texture_to_buffer(k.color.id(), TextureOrigin {}, k.back.whole(), layout)
+        e.copy_buffer(must(try k.from.slice(0, 64)), must(try k.to.slice(64, 64)))
+        Gpu.wait_fence(Gpu.submit(move e)?)?
+        let out: [u8; 4] = [1; 4]
+        Gpu.read_buffer(k.back, 0, mut out)?
+        let zeros: [u8; 4] = [0; 4]
+        assert out == zeros
+    }
+}
+
+test "an upload to a mip of a layer goes there and nowhere else" {
+    provide { Gpu.Sim } {
+        let t = must(try Gpu.create_texture(TextureDesc {
+            width: 8, height: 8, layers: 3, mips: 4, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_COPY_DST | TEX_COPY_SRC)
+        }))
+        defer Gpu.destroy_texture(move t)
+        let back = buffer(2048, BUF_MAP_READ | BUF_COPY_DST)
+        defer Gpu.destroy_buffer(move back)
+        let pixels: [u8; 64] = [5; 64]
+        let rows = TextureFormat.Rgba8Unorm.tight_rows(4, 4)?
+        Gpu.write_texture(t, TextureOrigin { mip: 1, layer: 2 }, rows, pixels)?
+        let layout = TextureFormat.Rgba8Unorm.copy_rows(4, 4)?
+        let e = Gpu.begin_encoder()
+        e.copy_texture_to_buffer(t.id(), TextureOrigin { mip: 1, layer: 2 }, back.whole(), layout)
+        e.copy_texture_to_buffer(t.id(), TextureOrigin { mip: 1, layer: 1 }, must(try back.slice(1024, 1024)), layout)
+        Gpu.wait_fence(Gpu.submit(move e)?)?
+        let out: [u8; 2048] = [1; 2048]
+        Gpu.read_buffer(back, 0, mut out)?
+        assert out[0] == 5
+        assert out[3 * 256 + 15] == 5
+        assert out[1024] == 0
+        assert rule_of(try Gpu.write_texture(t, TextureOrigin { mip: 1, x: 1 }, rows, pixels)) == .Some(.OutOfBounds)
+        assert rule_of(try Gpu.write_texture(t, TextureOrigin { mip: 4 }, rows, pixels)) == .Some(.OutOfBounds)
+        assert rule_of(try Gpu.write_texture(t, TextureOrigin {}, rows, pixels[0..60])) == .Some(.OutOfBounds)
+    }
+}
+
+test "what the card still uses is destroyed when it is done, and not before" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let a = buffer(16, BUF_COPY_SRC)
+        let b = buffer(16, BUF_COPY_DST)
+        let idle = buffer(16, BUF_COPY_DST)
+        let e = Gpu.begin_encoder()
+        e.copy_buffer(a.whole(), b.whole())
+        let sent = try Gpu.submit(move e)
+        Gpu.destroy_buffer(move a)
+        Gpu.destroy_buffer(move b)
+        assert GpuTape.live().buffers == 3
+        assert Gpu.in_flight() == 1
+        let fence = must(move sent)
+        assert !Gpu.poll_fence(fence)
+        GpuTape.finish(fence.number())
+        assert Gpu.poll_fence(fence)
+        Gpu.destroy_buffer(move idle)
+        assert GpuTape.live().buffers == 0
+        assert Gpu.in_flight() == 0
+    }
+}
+
+test "a buffer can't be read while the card writes it" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let a = buffer(16, BUF_COPY_SRC)
+        defer Gpu.destroy_buffer(move a)
+        let b = buffer(16, BUF_COPY_DST | BUF_MAP_READ)
+        defer Gpu.destroy_buffer(move b)
+        let e = Gpu.begin_encoder()
+        e.copy_buffer(a.whole(), b.whole())
+        let fence = Gpu.submit(move e)?
+        let out: [u8; 16] = [1; 16]
+        assert (try Gpu.read_buffer(b, 0, mut out)) == .Err(.Busy)
+        Gpu.wait_fence(fence)?
+        Gpu.read_buffer(b, 0, mut out)?
+        assert out[0] == 0
+    }
+}
+
+test "a bind group with something destroyed in it is found out each time, and nothing leaks" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let short = buffer(256, BUF_STORAGE)
+        let group = must(try Gpu.create_bind_group(k.stores, [bind(1, k.from.whole().bound()), bind(2, short.whole().bound())]))
+        Gpu.destroy_buffer(move short)
+        for _ in 0..3 {
+            let c = Gpu.begin_encoder().begin_compute(ComputePassDesc {})
+            c.set_pipeline(k.run.id())
+            c.set_bind_group(0, group.id(), [])
+            c.dispatch(1, 1, 1)
+            assert broken(c.end()) == .Some((.StaleHandle, 2))
+        }
+        Gpu.destroy_bind_group(move group)
+        assert GpuTape.live().groups == 2
+    }
+}
+
+test "a bind group that was fine once is looked at anew each time" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let short = buffer(256, BUF_STORAGE)
+        let group = must(try Gpu.create_bind_group(k.stores, [bind(1, k.from.whole().bound()), bind(2, short.whole().bound())]))
+        let first = broken(use_group(k, group.id()))
+        Gpu.destroy_buffer(move short)
+        let second = broken(use_group(k, group.id()))
+        Gpu.destroy_bind_group(move group)
+        assert first == .None
+        assert second == .Some((.StaleHandle, 2))
+    }
+}
+
+priv fn use_group(k: Kit, group: BindGroupId) -> Encoder needs { Gpu } {
+    let c = Gpu.begin_encoder().begin_compute(ComputePassDesc {})
+    c.set_pipeline(k.run.id())
+    c.set_bind_group(0, group, [])
+    c.dispatch(1, 1, 1)
+    c.end()
+}
+
+test "the last vertex may end where its attributes do" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let wide = Gpu.create_render_pipeline(RenderPipelineDesc {
+            shader: k.shader.id(), vertex: "stand", groups: [k.moves.id()], depth: .Some(DepthState {})
+            buffers: [VertexLayout { stride: 16, attributes: [VertexAttribute { location: 0, format: .Float32x3, offset: 0 }] }]
+        })?
+        defer Gpu.destroy_render_pipeline(move wide)
+        for (size, want) in [(28u64, Option<(Rule, u32)>.None), (24, .Some((.OutOfBounds, 4)))] {
+            let p = Gpu.begin_encoder().begin_render(RenderPassDesc { depth: .Some(DepthAttachment { view: k.depth.view() }) })
+            p.set_pipeline(wide.id())
+            p.set_bind_group(0, k.look.id(), [0])
+            p.set_vertex_buffer(0, must(try k.corners.slice(0, size)))
+            p.draw(2, 1, 0, 0)
+            assert broken(p.end()) == want
+        }
+    }
+}
+
+test "a slice that outlives its buffer is found out, also when its place was taken" {
+    provide { Gpu.Sim } {
+        let a = buffer(16, BUF_COPY_SRC)
+        let slice = a.whole()
+        Gpu.destroy_buffer(move a)
+        let b = buffer(16, BUF_COPY_SRC)
+        defer Gpu.destroy_buffer(move b)
+        let to = buffer(16, BUF_COPY_DST)
+        defer Gpu.destroy_buffer(move to)
+        assert b.id().index() == slice.buffer().index()
+        let e = Gpu.begin_encoder()
+        e.copy_buffer(slice, to.whole())
+        assert broken(move e) == .Some((.StaleHandle, 0))
+    }
+}
+
+test "what another Gpu made is turned down" {
+    provide { Gpu.Sim } {
+        let a = buffer(16, BUF_COPY_SRC)
+        defer Gpu.destroy_buffer(move a)
+        let slice = a.whole()
+        provide { Gpu.Sim } {
+            let to = buffer(16, BUF_COPY_DST)
+            defer Gpu.destroy_buffer(move to)
+            let e = Gpu.begin_encoder()
+            e.copy_buffer(slice, to.whole())
+            assert broken(move e) == .Some((.ForeignHandle, 0))
+        }
+    }
+}
+
+test "the first broken rule is told, with its command, and nothing reaches the card" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        GpuTape.clear()
+
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        p.draw(3, 1, 0, 0)
+        p.set_vertex_buffer(9, k.corners.whole())
+        assert broken(p.end()) == .Some((.NoPipeline, 1))
+
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        p.set_pipeline(k.draw.id())
+        p.draw(3, 1, 0, 0)
+        assert broken(p.end()) == .Some((.MissingBindGroup, 2))
+
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        p.set_pipeline(k.draw.id())
+        p.set_bind_group(0, k.look.id(), [0])
+        p.draw(3, 1, 0, 0)
+        assert broken(p.end()) == .Some((.MissingVertexBuffer, 3))
+
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        kit_ready(k, mut p)
+        p.draw(5, 1, 0, 0)
+        assert broken(p.end()) == .Some((.OutOfBounds, 5))
+
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        p.set_bind_group(0, k.look.id(), [128])
+        assert broken(p.end()) == .Some((.Unaligned, 1))
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        p.set_bind_group(0, k.look.id(), [1024])
+        assert broken(p.end()) == .Some((.OutOfBounds, 1))
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        p.set_bind_group(0, k.look.id(), [])
+        assert broken(p.end()) == .Some((.LayoutMismatch, 1))
+
+        let p = Gpu.begin_encoder().begin_render(RenderPassDesc { colors: [ColorAttachment { view: k.color.view() }] })
+        p.set_pipeline(k.draw.id())
+        assert broken(p.end()) == .Some((.AttachmentMismatch, 1))
+
+        let e = Gpu.begin_encoder()
+        e.copy_buffer(k.corners.whole(), k.to.whole())
+        assert broken(move e) == .Some((.MissingUsage, 0))
+
+        for c in GpuTape.calls() { assert !(c is .Submit(_) | .Command(_)) }
+    }
+}
+
+test "an index that points past the vertices is found by the simulated card" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let bytes: [u8; 24] = [0; 24]
+        put_u32s(mut bytes, 0, [0, 1, 2, 2, 3, 4])
+        Gpu.write_buffer(k.indices, 0, bytes)?
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        kit_ready(k, mut p)
+        p.draw_indexed(5, 1, 0, 0, 0)
+        let e = p.end()
+        Gpu.wait_fence(Gpu.submit(move e)?)?
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        kit_ready(k, mut p)
+        p.draw_indexed(6, 1, 0, 0, 0)
+        assert broken(p.end()) == .Some((.OutOfBounds, 5))
+    }
+}
+
+test "indirect arguments can't have what D3D doesn't tell a shader" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        for first in 0..2u32 {
+            let bytes: [u8; 16] = [0; 16]
+            put_u32s(mut bytes, 0, [3, 1, first, 0])
+            Gpu.write_buffer(k.from, 0, bytes)?
+            let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+            kit_ready(k, mut p)
+            p.draw_indirect(k.from.whole())
+            let want = if first == 0 { Option<(Rule, u32)>.None } else { Option<(Rule, u32)>.Some((Rule.IndirectBase, 5u32)) }
+            assert broken(p.end()) == want
+        }
+    }
+}
+
+test "nothing is written and also used otherwise" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let one = must(try Gpu.create_bind_group(k.stores, [bind(1, k.to.whole().bound()), bind(2, k.to.whole().bound())]))
+        defer Gpu.destroy_bind_group(move one)
+        let c = Gpu.begin_encoder().begin_compute(ComputePassDesc {})
+        c.set_pipeline(k.run.id())
+        c.set_bind_group(0, one.id(), [])
+        c.dispatch(1, 1, 1)
+        assert broken(c.end()) == .Some((.ReadWriteConflict, 3))
+        let c = Gpu.begin_encoder().begin_compute(ComputePassDesc {})
+        c.set_pipeline(k.run.id())
+        c.set_bind_group(0, k.work.id(), [])
+        c.dispatch_indirect(k.from.whole())
+        assert broken(c.end()) == .None
+
+        let sees = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: BOTH, kind: .Texture { sample: .Depth } }]))
+        defer Gpu.destroy_bind_group_layout(move sees)
+        let seen = must(try Gpu.create_bind_group(sees, [bind(0, k.depth.view().bound())]))
+        defer Gpu.destroy_bind_group(move seen)
+        for read_only in [false, true] {
+            let p = Gpu.begin_encoder().begin_render(RenderPassDesc {
+                depth: .Some(DepthAttachment { view: k.depth.view(), load: .Load, read_only })
+            })
+            p.set_bind_group(0, seen.id(), [])
+            let want = if read_only { Option<(Rule, u32)>.None } else { Option<(Rule, u32)>.Some((Rule.ReadWriteConflict, 1u32)) }
+            assert broken(p.end()) == want
+        }
+    }
+}
+
+test "a buffer that is smaller than the shader thinks, and a group with nothing in it" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let short = must(try Gpu.create_bind_group(k.moves, [bind(0, must(try k.uniform.slice(0, 64)).bound())]))
+        defer Gpu.destroy_bind_group(move short)
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        kit_ready(k, mut p)
+        p.set_bind_group(0, short.id(), [0])
+        p.draw(3, 1, 0, 0)
+        assert broken(p.end()) == .Some((.OutOfBounds, 6))
+
+        let nothing = Gpu.create_bind_group_layout([])?
+        defer Gpu.destroy_bind_group_layout(move nothing)
+        let empty = Gpu.create_bind_group(nothing, [])?
+        defer Gpu.destroy_bind_group(move empty)
+        let run = Gpu.create_compute_pipeline(ComputePipelineDesc { shader: k.shader.id(), entry: "work", groups: [k.stores.id(), nothing.id()] })?
+        defer Gpu.destroy_compute_pipeline(move run)
+        for set in [false, true] {
+            let c = Gpu.begin_encoder().begin_compute(ComputePassDesc {})
+            c.set_pipeline(run.id())
+            c.set_bind_group(0, k.work.id(), [])
+            if set { c.set_bind_group(1, empty.id(), []) }
+            c.dispatch(1, 1, 1)
+            assert broken(c.end()) == (if set { Option<(Rule, u32)>.None } else { Option<(Rule, u32)>.Some((.MissingBindGroup, 3)) })
+        }
+    }
+}
+
+test "passes note the time, and it is Busy until they are done" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let set = Gpu.create_timestamps(4)?
+        defer Gpu.destroy_timestamps(move set)
+        let e = Gpu.begin_encoder()
+        let c = e.begin_compute(ComputePassDesc { timestamps: .Some(TimestampWrites { set: set.id(), begin: 0, end: 1 }) })
+        let c = c.end().begin_compute(ComputePassDesc { timestamps: .Some(TimestampWrites { set: set.id(), begin: 2, end: 3 }) })
+        let fence = Gpu.submit(c.end())?
+        let out: [u64; 4] = [0; 4]
+        assert (try Gpu.read_timestamps(set, 0, mut out)) == .Err(.Busy)
+        Gpu.wait_fence(fence)?
+        Gpu.read_timestamps(set, 0, mut out)?
+        assert out[0] < out[1]
+        assert out[1] < out[2]
+        assert out[2] < out[3]
+        assert rule_of(try Gpu.read_timestamps(set, 1, mut out)) == .Some(.OutOfBounds)
+        let c = Gpu.begin_encoder().begin_compute(ComputePassDesc { timestamps: .Some(TimestampWrites { set: set.id(), begin: 1, end: 1 }) })
+        assert broken(c.end()) == .Some((.Duplicate, 0))
+    }
+}
+
+/// Clears the window's next picture and shows it. `false`: there was none.
+priv fn show(color: ClearColor) -> bool needs { Gpu } fails { GpuError } {
+    let .Some(f) = Gpu.acquire()? else { return false }
+    let p = Gpu.begin_encoder().begin_render(RenderPassDesc { colors: [ColorAttachment { view: f.view(), load: .Clear(color) }] })
+    match try Gpu.submit(p.end()) {
+        .Ok(_) => Gpu.present(move f)?
+        .Err(e) => {
+            Gpu.discard_frame(move f)
+            fail e
+        }
+    }
+    true
+}
+
+test "the window's picture: shown, resized, minimized" {
+    provide { Gpu.Sim } {
+        assert rule_of(try show(ClearColor {})) == .Some(.NotConfigured)
+        Gpu.configure_surface(SurfaceDesc { width: 4, height: 2 })?
+        assert show(ClearColor { r: 1.0 })?
+        let red: [u8; 4] = [0, 0, 255, 255]
+        assert GpuTape.shown().len() == 32
+        assert GpuTape.shown().view_of()[0..4] == red
+        GpuTape.move_edges(8, 8)
+        assert !show(ClearColor {})?
+        Gpu.configure_surface(SurfaceDesc { width: 8, height: 8 })?
+        assert show(ClearColor {})?
+        assert GpuTape.shown().len() == 256
+        Gpu.configure_surface(SurfaceDesc { width: 0, height: 0 })?
+        assert !show(ClearColor {})?
+
+        Gpu.configure_surface(SurfaceDesc { width: 8, height: 8 })?
+        let .Some(f) = Gpu.acquire()? else { return }
+        let again = try Gpu.configure_surface(SurfaceDesc { width: 8, height: 8 })
+        Gpu.discard_frame(move f)
+        assert rule_of(again) == .Some(.FrameOpen)
+        GpuTape.fail(.Submit, 0, .OutOfMemory)
+        assert (try show(ClearColor {})) == .Err(.OutOfMemory)
+        assert show(ClearColor {})?
+    }
+}
+
+test "when the device is lost all fails, and all can still be freed" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        GpuTape.finish_at_once(false)
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        let sent = try Gpu.submit(p.end())
+        assert sent is .Ok(_)
+        GpuTape.lose_device()
+        let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+        assert (try Gpu.submit(p.end())) == .Err(.DeviceLost)
+        let made = try Gpu.create_timestamps(1)
+        assert made is .Err(.DeviceLost)
+        match move made { .Ok(t) => Gpu.destroy_timestamps(move t), .Err(_) => {} }
+        assert Gpu.in_flight() == 0
+        kit_free(move k)
+        assert GpuTape.live() == GpuLive {}
+    }
+}
+
+test "whatever the driver turns down leaves nothing behind" {
+    provide { Gpu.Sim } {
+        for kind in [GpuCallKind.CreateBuffer, .CreateTexture, .CreateShader, .Submit] {
+            GpuTape.fail(kind, 0, .OutOfMemory)
+            let hit = match kind {
+                .CreateBuffer => {
+                    let r = try Gpu.create_buffer(BufferDesc { size: 4, usage: usage(BUF_COPY_DST) })
+                    let e = r is .Err(.OutOfMemory)
+                    match move r { .Ok(b) => Gpu.destroy_buffer(move b), .Err(_) => {} }
+                    e
+                }
+                .CreateTexture => {
+                    let r = try Gpu.create_texture(TextureDesc { width: 1, height: 1, format: .R8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED) })
+                    let e = r is .Err(.OutOfMemory)
+                    match move r { .Ok(t) => Gpu.destroy_texture(move t), .Err(_) => {} }
+                    e
+                }
+                .CreateShader => {
+                    let r = try Gpu.create_shader(ShaderDesc { entries: [ShaderEntry { name: "x", stage: .Compute, glsl: CODE }] })
+                    let e = r is .Err(.OutOfMemory)
+                    match move r { .Ok(s) => Gpu.destroy_shader(move s), .Err(_) => {} }
+                    e
+                }
+                _ => (try Gpu.submit(Gpu.begin_encoder())) == .Err(.OutOfMemory)
+            }
+            assert hit
+        }
+        // The number of the submission that failed is not waited for.
+        assert Gpu.in_flight() == 0
+        assert GpuTape.live() == GpuLive {}
+        assert Gpu.message() == "simulated: GpuError.OutOfMemory"
+    }
+}
+
+test "frames in flight: the third waits for the first" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let frames = Frames.new(2)
+        for i in 0..5u32 {
+            assert frames.is_behind() == (i >= 2)
+            assert frames.begin()? == i % 2
+            frames.end(Gpu.submit(Gpu.begin_encoder())?)
+            assert Gpu.in_flight() <= 2
+        }
+    }
+}
+
+/// The kit by its names: what a worker can have, for a handle can't be shared.
+@derive(Copy)
+priv struct Names {
+    priv run: ComputePipelineId
+    priv work: BindGroupId
+    priv draw: RenderPipelineId
+    priv look: BindGroupId
+    priv corners: BufferSlice
+    priv color: TextureView
+    priv depth: TextureView
+}
+
+priv fn names(k: Kit) -> Names {
+    Names { run: k.run.id(), work: k.work.id(), draw: k.draw.id(), look: k.look.id(), corners: k.corners.whole(), color: k.color.view(), depth: k.depth.view() }
+}
+
+priv fn record(k: Names, move e: Encoder, frame: u32) -> Encoder {
+    let c = e.begin_compute(ComputePassDesc {})
+    c.set_pipeline(k.run)
+    c.set_bind_group(0, k.work, [])
+    c.dispatch(4, 1, 1)
+    let p = c.end().begin_render(RenderPassDesc { colors: [ColorAttachment { view: k.color }], depth: .Some(DepthAttachment { view: k.depth }) })
+    p.set_pipeline(k.draw)
+    p.set_vertex_buffer(0, k.corners)
+    for i in 0..50u32 {
+        p.set_bind_group(0, k.look, [(frame + i) % 4 * 256])
+        p.draw(3, 1, 0, i)
+    }
+    p.end()
+}
+
+/// Everything a frame does: uploads, a group of its own, a recording, the wait for an older frame.
+priv fn frame(k: Kit, mut frames: Frames, n: u32) needs { Gpu, GpuTape } fails { GpuError } {
+    let _ = frames.begin()?
+    let bytes: [u8; 256] = [n.to_u8(); 256]
+    Gpu.write_buffer(k.uniform, 256, bytes)?
+    let group = Gpu.create_bind_group(k.stores, [bind(1, k.from.whole().bound()), bind(2, k.to.whole().bound())])?
+    let sent = try Gpu.submit(record(names(k), Gpu.begin_encoder(), n))
+    Gpu.destroy_bind_group(move group)
+    match sent { .Ok(fence) => frames.end(fence), .Err(e) => fail e }
+    GpuTape.clear()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lean_frame(k: Kit, mut frames: Frames, n: u32) needs { Gpu, GpuTape } fails { GpuError } { frame(k, mut frames, n)? }
+
+test "after the first few, a frame allocates nothing" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        GpuTape.finish_at_once(false)
+        let frames = Frames.new(3)
+        for n in 0..4u32 { frame(k, mut frames, n)? }
+        for n in 4..40u32 { lean_frame(k, mut frames, n)? }
+        assert Gpu.in_flight() == 3
+    }
+}

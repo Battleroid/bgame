@@ -1,0 +1,227 @@
+/// The rules of descriptions, one by one, and those between a layout, a group, a shader and a pipeline.
+namespace bgame
+
+priv fn buffer_rule(size: u64, bits: u32) -> Option<Rule> { rule_of(try BufferDesc { size, usage: usage(bits) }.validate()) }
+
+test "buffers" {
+    assert buffer_rule(16, BUF_VERTEX | BUF_INDEX | BUF_STORAGE | BUF_INDIRECT | BUF_COPY_SRC | BUF_COPY_DST) == .None
+    assert buffer_rule(0, BUF_VERTEX) == .Some(.Empty)
+    assert buffer_rule(16, 0) == .Some(.Empty)
+    assert buffer_rule(6, BUF_VERTEX) == .Some(.Unaligned)
+    assert buffer_rule(16, 0x1000) == .Some(.ConflictingUsage)
+    assert buffer_rule(16, BUF_MAP_READ | BUF_COPY_SRC) == .Some(.ConflictingUsage)
+    assert buffer_rule(16, BUF_UNIFORM | BUF_STORAGE) == .Some(.ConflictingUsage)
+    assert buffer_rule(16, BUF_UNIFORM | BUF_COPY_SRC | BUF_COPY_DST) == .None
+}
+
+priv const PLAIN: TextureDesc = TextureDesc { width: 16, height: 4, format: .Rgba8Unorm, usage: TextureUsage { bits: TEX_SAMPLED } }
+
+test "textures" {
+    assert rule_of(try PLAIN.validate()) == .None
+    assert max_mips(16, 4) == 5
+    assert rule_of(try TextureDesc { mips: 5, ..PLAIN }.validate()) == .None
+    assert rule_of(try TextureDesc { mips: 6, ..PLAIN }.validate()) == .Some(.TooMany)
+    assert rule_of(try TextureDesc { width: 0, ..PLAIN }.validate()) == .Some(.Empty)
+    assert rule_of(try TextureDesc { layers: 0, ..PLAIN }.validate()) == .Some(.Empty)
+    let store = TextureUsage.from_bits(TEX_STORAGE)
+    assert rule_of(try TextureDesc { usage: store, ..PLAIN }.validate()) == .None
+    assert rule_of(try TextureDesc { usage: store, format: .Rgba8UnormSrgb, ..PLAIN }.validate()) == .Some(.WrongFormat)
+    assert rule_of(try TextureDesc { usage: TextureUsage.from_bits(TEX_COPY_DST), format: .Depth32Float, ..PLAIN }.validate()) == .Some(.WrongFormat)
+    assert mip_size(16, 2) == 4
+    assert mip_size(16, 9) == 1
+}
+
+test "samplers" {
+    let all = SamplerDesc { mag: .Linear, min: .Linear, mip: .Linear }
+    assert rule_of(try SamplerDesc { anisotropy: 16, ..all }.validate()) == .None
+    assert rule_of(try SamplerDesc { anisotropy: 17, ..all }.validate()) == .Some(.TooMany)
+    assert rule_of(try SamplerDesc { anisotropy: 0 }.validate()) == .Some(.Empty)
+    assert rule_of(try SamplerDesc { anisotropy: 2 }.validate()) == .Some(.ConflictingUsage)
+    assert rule_of(try SamplerDesc { lod_min: 2.0, lod_max: 1.0 }.validate()) == .Some(.OutOfBounds)
+}
+
+test "bind group layouts" {
+    let a = LayoutEntry { binding: 0, stages: BOTH, kind: .Uniform(false) }
+    assert rule_of(try validate_layout([a, LayoutEntry { binding: 1, ..a }])) == .None
+    assert rule_of(try validate_layout([a, a])) == .Some(.Duplicate)
+    assert rule_of(try validate_layout([LayoutEntry { stages: ShaderStages.from_bits(0), ..a }])) == .Some(.Empty)
+    assert rule_of(try validate_layout([LayoutEntry { kind: .Storage, ..a }])) == .Some(.ConflictingUsage)
+    assert rule_of(try validate_layout([LayoutEntry { kind: .StorageTexture { format: .Rgba16Float }, ..a }])) == .Some(.ConflictingUsage)
+    assert rule_of(try validate_layout([LayoutEntry { kind: .StorageTexture { format: .Rgba8UnormSrgb }, stages: WORK, ..a }])) == .Some(.WrongFormat)
+    let many: Vec<LayoutEntry> = [LayoutEntry { binding: i, ..a } for i in 0..17u32]
+    assert rule_of(try validate_layout(many)) == .Some(.TooMany)
+    let moving: Vec<LayoutEntry> = [LayoutEntry { binding: i, kind: .Uniform(true), ..a } for i in 0..5u32]
+    assert rule_of(try validate_layout(moving)) == .Some(.TooMany)
+}
+
+/// Tries to make a group of one binding.
+priv fn group_rule(kind: BindingKind, resource: Binding) -> Option<Rule> needs { Gpu } {
+    let stages = if kind is .Storage | .StorageTexture { .. } { WORK } else { BOTH }
+    let layout = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 3, stages, kind }]))
+    let made = try Gpu.create_bind_group(layout, [bind(3, resource)])
+    let rule = rule_of(made)
+    match move made { .Ok(g) => Gpu.destroy_bind_group(move g), .Err(_) => {} }
+    Gpu.destroy_bind_group_layout(move layout)
+    rule
+}
+
+test "what goes in a bind group" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let sampler = Gpu.create_sampler(SamplerDesc { mag: .Linear })?
+        defer Gpu.destroy_sampler(move sampler)
+        let compares = Gpu.create_sampler(SamplerDesc { compare: .Some(.LessEqual) })?
+        defer Gpu.destroy_sampler(move compares)
+        let many = Gpu.create_texture(TextureDesc { width: 4, height: 4, layers: 4, mips: 2, format: .Rgba16Float, usage: TextureUsage.from_bits(TEX_SAMPLED | TEX_STORAGE) })?
+        defer Gpu.destroy_texture(move many)
+        let color = k.color.view().bound()
+        let depth = k.depth.view().bound()
+        assert group_rule(.Uniform(false), k.uniform.whole().bound()) == .None
+        assert group_rule(.Uniform(false), k.from.whole().bound()) == .Some(.MissingUsage)
+        assert group_rule(.Uniform(false), must(try k.uniform.slice(128, 64)).bound()) == .Some(.Unaligned)
+        assert group_rule(.Uniform(false), color) == .Some(.LayoutMismatch)
+        assert group_rule(.ReadStorage, k.from.whole().bound()) == .None
+        assert group_rule(.Texture { sample: .Float }, color) == .None
+        assert group_rule(.Texture { sample: .Uint }, color) == .Some(.WrongFormat)
+        assert group_rule(.Texture { sample: .Float }, depth) == .Some(.WrongFormat)
+        assert group_rule(.Texture { sample: .UnfilterableFloat }, depth) == .None
+        assert group_rule(.Texture { sample: .Depth }, depth) == .None
+        assert group_rule(.Texture { sample: .Float, dimension: .D2Array }, color) == .Some(.LayoutMismatch)
+        assert group_rule(.Texture { sample: .Float, dimension: .D2Array }, many.view().bound()) == .None
+        assert group_rule(.StorageTexture { format: .Rgba16Float }, color) == .Some(.MissingUsage)
+        assert group_rule(.StorageTexture { format: .Rgba16Float }, must(try many.mip_view(1, 2)).bound()) == .None
+        assert group_rule(.StorageTexture { format: .Rgba16Float, dimension: .D2Array }, many.view().bound()) == .Some(.LayoutMismatch)
+        assert group_rule(.StorageTexture { format: .Rgba32Float }, must(try many.mip_view(0, 0)).bound()) == .Some(.WrongFormat)
+        assert group_rule(.Sampler { kind: .Filtering }, sampler.bound()) == .None
+        assert group_rule(.Sampler { kind: .NonFiltering }, sampler.bound()) == .Some(.LayoutMismatch)
+        assert group_rule(.Sampler { kind: .Comparison }, compares.bound()) == .None
+        assert group_rule(.Sampler { kind: .Filtering }, compares.bound()) == .Some(.LayoutMismatch)
+        let lone = try Gpu.create_bind_group(k.stores, [bind(1, k.from.whole().bound())])
+        assert rule_of(lone) == .Some(.LayoutMismatch)
+        match move lone { .Ok(g) => Gpu.destroy_bind_group(move g), .Err(_) => {} }
+    }
+}
+
+test "parts of a texture" {
+    provide { Gpu.Sim } {
+        let t = Gpu.create_texture(TextureDesc { width: 16, height: 8, layers: 3, mips: 3, format: .R8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED) })?
+        defer Gpu.destroy_texture(move t)
+        assert t.view().part() == ViewDesc { dimension: .D2Array, mips: 3, layers: 3 }
+        let v = t.mip_view(1, 2)?
+        assert v.width() == 8 && v.height() == 4
+        assert t.view_with(ViewDesc { dimension: .D2Array, base_layer: 1 })?.part().layers == 2
+        assert rule_of(try t.mip_view(3, 0)) == .Some(.OutOfBounds)
+        assert rule_of(try t.view_with(ViewDesc { layers: 2 })) == .Some(.TooMany)
+        assert rule_of(try t.view_with(ViewDesc { mips: 0 })) == .Some(.Empty)
+    }
+}
+
+/// Tries to make the kit's render pipeline with something else about it.
+priv fn draw_with(desc: RenderPipelineDesc) -> Option<Rule> needs { Gpu } {
+    let made = try Gpu.create_render_pipeline(desc)
+    let rule = rule_of(made)
+    match move made { .Ok(p) => Gpu.destroy_render_pipeline(move p), .Err(_) => {} }
+    rule
+}
+
+test "pipelines" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let (shader, group, other) = (k.shader.id(), k.moves.id(), k.stores.id())
+        let color = ColorTarget { format: .Rgba8Unorm }
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [color] }) == .None
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", groups: [group], depth: .Some(DepthState {}) }) == .None
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", groups: [group] }) == .Some(.Empty)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", groups: [group], targets: [color] }) == .Some(.NoSuchEntry)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "paint", fragment: .Some("paint"), groups: [group], targets: [color] }) == .Some(.NoSuchEntry)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [], targets: [color] }) == .Some(.LayoutMismatch)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [other], targets: [color] }) == .Some(.LayoutMismatch)
+        let ints = VertexLayout { stride: 4, attributes: [VertexAttribute { location: 0, format: .Uint8x4, offset: 0 }] }
+        assert draw_with(RenderPipelineDesc { shader, vertex: "stand", groups: [group], depth: .Some(DepthState {}) }) == .Some(.LayoutMismatch)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "stand", groups: [group], depth: .Some(DepthState {}), buffers: [ints] }) == .Some(.LayoutMismatch)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [color, color] }) == .Some(.LayoutMismatch)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [color, ColorTarget { write: 0, ..color }] }) == .None
+        let wide = ColorTarget { format: .Rgba32Float, blend: .Some(BLEND_ADD) }
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [wide] }) == .Some(.WrongFormat)
+        let a = VertexAttribute { location: 0, format: .Float32x3, offset: 0 }
+        for (stride, second, want) in [
+            (16u32, VertexAttribute { location: 1, format: .Unorm8x4, offset: 12 }, Option<Rule>.None)
+            (12, VertexAttribute { location: 1, format: .Unorm8x4, offset: 12 }, .Some(.OutOfBounds))
+            (16, VertexAttribute { location: 0, format: .Unorm8x4, offset: 12 }, .Some(.Duplicate))
+            (18, VertexAttribute { location: 1, format: .Unorm8x4, offset: 12 }, .Some(.Unaligned))
+            (4096, VertexAttribute { location: 1, format: .Unorm8x4, offset: 12 }, .Some(.TooMany))
+        ] {
+            assert draw_with(RenderPipelineDesc {
+                shader, vertex: "draw", groups: [group], depth: .Some(DepthState {}), buffers: [VertexLayout { stride, attributes: [a, second] }]
+            }) == want
+        }
+    }
+}
+
+test "shaders" {
+    let slot = BindingSlot { group: 0, binding: 0, kind: .Texture { sample: .Float }, d3d12_register: 0, d3d12_space: 0, d3d11_register: 0, gl_unit: 0 }
+    let e = ShaderEntry { name: "a", stage: .Compute, spirv: CODE }
+    assert rule_of(try ShaderDesc { entries: [e], slots: [slot] }.validate()) == .None
+    assert rule_of(try ShaderDesc { entries: [] }.validate()) == .Some(.Empty)
+    assert rule_of(try ShaderDesc { entries: [e, e] }.validate()) == .Some(.Duplicate)
+    assert rule_of(try ShaderDesc { entries: [e], slots: [slot, slot] }.validate()) == .Some(.Duplicate)
+    assert (try ShaderDesc { entries: [ShaderEntry { name: "a", stage: .Compute }] }.validate()) == .Err(.MissingBlob { entry: 0 })
+    assert rule_of(try ShaderDesc { entries: [ShaderEntry { name: "a", stage: .Compute, spirv: CODE, uses: [1] }], slots: [slot] }.validate()) == .Some(.OutOfBounds)
+    let pair = SamplerPair { texture_group: 0, texture_binding: 0, gl_unit: 0 }
+    assert rule_of(try ShaderDesc { entries: [e], slots: [slot], pairs: [pair] }.validate()) == .None
+    assert rule_of(try ShaderDesc { entries: [e], slots: [slot], pairs: [SamplerPair { sampler: .Some((0, 1)), ..pair }] }.validate()) == .Some(.LayoutMismatch)
+}
+
+test "numbers as bytes, and back" {
+    let bytes: [u8; 12] = [0; 12]
+    put_f32s(mut bytes, 4, [1.5, -2.0])
+    put_u32s(mut bytes, 0, [0x01020304])
+    assert bytes[0] == 4 && bytes[3] == 1
+    let out: [f32; 2] = [0.0; 2]
+    take_f32s(bytes, 4, mut out)
+    assert out[0] == 1.5 && out[1] == -2.0
+    let word: [u32; 1] = [0]
+    take_u32s(bytes, 0, mut word)
+    assert word[0] == 0x01020304
+}
+
+test "copies between textures" {
+    provide { Gpu.Sim } {
+        let bits = TEX_COPY_SRC | TEX_COPY_DST
+        let a = texture(8, 8, .R32Uint, bits)
+        defer Gpu.destroy_texture(move a)
+        let b = texture(8, 8, .R32Uint, bits)
+        defer Gpu.destroy_texture(move b)
+        let other = texture(8, 8, .R8Unorm, bits)
+        defer Gpu.destroy_texture(move other)
+        let back = buffer(2048, BUF_MAP_READ | BUF_COPY_DST)
+        defer Gpu.destroy_buffer(move back)
+        let bytes: [u8; 16] = [0; 16]
+        put_u32s(mut bytes, 0, [11, 12, 13, 14])
+        Gpu.write_texture(a, TextureOrigin { x: 2, y: 3 }, TextureFormat.R32Uint.tight_rows(2, 2)?, bytes)?
+        let layout = TextureFormat.R32Uint.copy_rows(8, 8)?
+        let e = Gpu.begin_encoder()
+        e.copy_texture(a.id(), TextureOrigin { x: 3, y: 3 }, b.id(), TextureOrigin { x: 7, y: 6 }, 1, 2)
+        e.copy_texture_to_buffer(b.id(), TextureOrigin {}, back.whole(), layout)
+        Gpu.wait_fence(Gpu.submit(move e)?)?
+        let out: [u8; 2048] = [0; 2048]
+        Gpu.read_buffer(back, 0, mut out)?
+        let word: [u32; 1] = [0]
+        take_u32s(out, 6 * 256 + 28, mut word)
+        assert word[0] == 12
+        take_u32s(out, 7 * 256 + 28, mut word)
+        assert word[0] == 14
+
+        let e = Gpu.begin_encoder()
+        e.copy_texture(a.id(), TextureOrigin {}, other.id(), TextureOrigin {}, 1, 1)
+        assert broken(move e) == .Some((.WrongFormat, 0))
+        let e = Gpu.begin_encoder()
+        e.copy_texture(a.id(), TextureOrigin { x: 4 }, b.id(), TextureOrigin {}, 5, 1)
+        assert broken(move e) == .Some((.OutOfBounds, 0))
+        let e = Gpu.begin_encoder()
+        e.copy_texture(a.id(), TextureOrigin {}, a.id(), TextureOrigin { x: 4 }, 1, 1)
+        assert broken(move e) == .Some((.ReadWriteConflict, 0))
+    }
+}

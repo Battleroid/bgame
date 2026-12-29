@@ -1,0 +1,86 @@
+/// What a `GpuDriver` gets to do: everything that one `Encoder` recorded, checked and in order. All
+/// of it is plain data, so a backend can go through it as often as it likes: once to find out what
+/// changes from written to read, say, and once more to hand it to the driver.
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum GpuCommand {
+    /// `list.pass(pass)` says into what. The viewport and the scissor are the whole target, and no
+    /// pipeline, group or buffer is set.
+    BeginRender { pass: u32 }
+    EndRender
+    SetRenderPipeline { pipeline: RenderPipelineId }
+    SetVertexBuffer { slot: u32, slice: BufferSlice }
+    SetIndexBuffer { slice: BufferSlice, format: IndexFormat }
+    /// Pixels from the top left, depth 0 to 1.
+    SetViewport { x: f32, y: f32, width: f32, height: f32 }
+    SetScissor { x: u32, y: u32, width: u32, height: u32 }
+    Draw { vertices: u32, instances: u32, first_vertex: u32, first_instance: u32 }
+    DrawIndexed { indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32 }
+    /// `slice` has the arguments of one draw.
+    DrawIndirect { slice: BufferSlice }
+    DrawIndexedIndirect { slice: BufferSlice }
+    /// In a render pass and in a compute pass. It stays set when the pipeline changes. The offsets are
+    /// `list.offsets(at, count)`, for the group's dynamic bindings from the lowest number up.
+    SetBindGroup { index: u32, group: BindGroupId, at: u32, count: u32 }
+    BeginCompute { timestamps: Option<TimestampWrites> }
+    EndCompute
+    SetComputePipeline { pipeline: ComputePipelineId }
+    /// It sees all that the dispatches before it wrote.
+    Dispatch { x: u32, y: u32, z: u32 }
+    DispatchIndirect { slice: BufferSlice }
+    /// Both have the same size.
+    CopyBuffer { from: BufferSlice, to: BufferSlice }
+    CopyTexture { from: TextureId, from_at: TextureOrigin, to: TextureId, to_at: TextureOrigin, width: u32, height: u32 }
+    /// `to` is a `BUF_MAP_READ` buffer. Its rows are `layout.aligned_bpr()` bytes apart.
+    CopyTextureToBuffer { from: TextureId, at: TextureOrigin, to: BufferSlice, layout: gpu.RowLayout }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderPassInfo {
+    /// Where its color targets begin in the list, and how many: `list.colors(pass)`.
+    priv at: u32
+    priv count: u32
+    pub depth: Option<DepthAttachment>
+    pub timestamps: Option<TimestampWrites>
+    /// Of every target.
+    pub width: u32
+    pub height: u32
+}
+
+pub struct CommandList {
+    priv commands: Vec<GpuCommand>
+    priv passes: Vec<RenderPassInfo>
+    priv colors: Vec<ColorAttachment>
+    priv offsets: Vec<u32>
+}
+
+@inline
+pub fn CommandList.commands(l: CommandList) -> [GpuCommand] { l.commands.view_of() }
+@inline
+pub fn CommandList.pass(l: CommandList, pass: u32) -> RenderPassInfo { l.passes[pass] }
+/// The color targets of `pass`, in the order of the shader's `@location`.
+@inline
+pub fn CommandList.colors(l: CommandList, pass: u32) -> [ColorAttachment] {
+    let p = l.passes[pass]
+    l.colors.view_of()[p.at..p.at + p.count]
+}
+/// Each a multiple of `BINDING_ALIGN`.
+@inline
+pub fn CommandList.offsets(l: CommandList, at: u32, count: u32) -> [u32] { l.offsets.view_of()[at..at + count] }
+
+priv fn list_new() -> CommandList {
+    CommandList {
+        commands: Vec.with_capacity(256)
+        passes: Vec.with_capacity(16)
+        colors: Vec.with_capacity(16)
+        offsets: Vec.with_capacity(16)
+    }
+}
+
+priv fn list_clear(mut l: CommandList) {
+    l.commands.clear()
+    l.passes.clear()
+    l.colors.clear()
+    l.offsets.clear()
+}

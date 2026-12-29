@@ -1,0 +1,267 @@
+namespace bgame
+
+test "a window: opened, resized, unfocused, closed" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "Works", width: 640, height: 480 })?
+        defer Window.close(move w)
+        assert WindowTape.title() == "Works"
+        assert Window.poll(w) == .Some(.Scaled { scale: 1.0 })
+        assert Window.poll(w) == .Some(.Resized { width: 640, height: 480 })
+        assert Window.poll(w) == .Some(.FocusGained)
+        assert Window.poll(w) == .None
+        assert Window.state(w) == WindowState { width: 640, height: 480, focused: true }
+
+        Window.capture_cursor(w, true)?
+        WindowTape.act(.KeyDown { key: .W })
+        WindowTape.act(.KeyDown { key: .W })
+        WindowTape.act(.KeyDown { key: .W, repeat: true })
+        WindowTape.act(.Motion { x: 3.0, y: -1.0 })
+        WindowTape.act(.Pointer { x: 3.0, y: 1.0 })
+        WindowTape.happen(.FocusLost)
+        WindowTape.act(.KeyUp { key: .W })
+        WindowTape.happen(.CloseAsked)
+        assert InputEvents.next() == .None
+        assert Window.poll(w) == .Some(.FocusLost)
+        assert Window.poll(w) == .Some(.CloseAsked)
+        assert Window.poll(w) == .None
+        assert InputEvents.next() == .Some(.KeyDown { key: .W })
+        assert InputEvents.next() == .Some(.KeyDown { key: .W, repeat: true })
+        assert InputEvents.next() == .Some(.Motion { x: 3.0, y: -1.0 })
+        assert InputEvents.next() == .Some(.AllReleased)
+        assert InputEvents.next() == .None
+        assert !Window.state(w).captured
+        assert (try Window.capture_cursor(w, true)) == .Err(.Refused)
+        Window.set_fullscreen(w, true)?
+        assert Window.poll(w) == .Some(.Resized { width: 1920, height: 1080 })
+        assert Window.state(w).fullscreen
+    }
+}
+
+test "one window at a time, and one that didn't open leaves room for the next" {
+    provide { Window.Sim } {
+        WindowTape.fail_open(.NoDisplay)
+        for want in [Option<WindowError>.Some(.NoDisplay), .None] {
+            match try Window.open(WindowDesc { title: "a" }) {
+                .Ok(w) => {
+                    let second = try Window.open(WindowDesc { title: "b" })
+                    assert second is .Err(.Refused)
+                    match move second { .Ok(x) => Window.close(move x), .Err(_) => {} }
+                    Window.close(move w)
+                    assert want is .None
+                }
+                .Err(e) => assert want == .Some(e)
+            }
+        }
+        assert !WindowTape.is_open()
+    }
+}
+
+test "a surface for Vulkan needs an open window" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a" })?
+        let id = w.id()
+        let instance = VkInstance { raw: 7 }
+        assert Win32Platform.native_window(id) is .Some(_)
+        let made = try VkPlatform.create_surface(instance, id)
+        assert made is .Ok(_)
+        Window.close(move w)
+        assert (try VkPlatform.create_surface(instance, id)) == .Err(.SurfaceRefused)
+        assert Win32Platform.native_window(id) is .None
+        assert VkPlatform.instance_extensions().contains("VK_KHR_surface")
+    }
+}
+
+priv fn fake_surface(w: OpenWindow) -> VkSurface needs { VkPlatform } fails { VkPlatformError } {
+    VkPlatform.create_surface(VkInstance { raw: 7 }, w.id())?
+}
+
+/// A card that only draws to the window it was opened for.
+priv service FakeCard { fn surface() -> VkSurface }
+
+priv layer Fake(w: OpenWindow): FakeCard needs { VkPlatform } fails { VkPlatformError } {
+    let made: VkSurface = fake_surface(w)?
+    fn surface() -> VkSurface { made }
+}
+
+test "a backend can hold on to the window it draws to" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a" })?
+        defer Window.close(move w)
+        provide { Fake(w) } { assert FakeCard.surface().raw == 1 }
+    }
+}
+
+// --- Controls --------------------------------------------------------------------------------
+
+priv fn controls() -> Controls {
+    Controls.new([
+        Bind { source: .Key(.W), action: .MoveY(1.0) }
+        Bind { source: .Key(.S), action: .MoveY(-1.0) }
+        Bind { source: .Key(.Up), action: .MoveY(1.0) }
+        Bind { source: .Key(.Space), action: .Buttons(1) }
+        Bind { source: .Mouse(.Left), action: .Buttons(2) }
+        Bind { source: .Pad(.South), action: .Buttons(1) }
+        Bind { source: .Key(.Digit3), action: .Choice(3) }
+    ])
+}
+
+test "a tap shorter than a step counts for one step" {
+    let c = controls()
+    c.feed(.KeyDown { key: .Space })
+    c.feed(.KeyUp { key: .Space })
+    c.feed(.KeyDown { key: .W })
+    c.feed(.KeyDown { key: .Digit3 })
+    let a = c.take()
+    assert a.held == 1 && a.pressed == 1 && a.choice == 3 && a.move_y == 1.0
+    let b = c.take()
+    assert b.held == 0 && b.pressed == 0 && b.choice == 0 && b.move_y == 1.0
+}
+
+test "two keys for one thing, and two against each other" {
+    let c = controls()
+    c.feed(.KeyDown { key: .W })
+    c.feed(.KeyDown { key: .Up })
+    assert c.take().move_y == 1.0
+    c.feed(.KeyUp { key: .Up })
+    assert c.take().move_y == 1.0
+    c.feed(.KeyDown { key: .S })
+    assert c.take().move_y == 0.0
+}
+
+test "a repeat isn't a press, and what is held ends with the focus" {
+    let c = controls()
+    c.feed(.ButtonDown { button: .Left })
+    assert c.take().held == 2
+    c.feed(.KeyDown { key: .Space, repeat: true })
+    assert c.take().pressed == 0
+    c.feed(.AllReleased)
+    assert c.take().held == 0
+}
+
+test "the mouse turns the head once: left and up are positive" {
+    let c = controls()
+    c.slow = 0.5
+    c.feed(.Motion { x: 100.0, y: 0.0 })
+    c.feed(.Motion { x: 100.0, y: -50.0 })
+    c.feed(.Wheel { x: 0.0, y: 1.0 })
+    c.feed(.Wheel { x: 0.0, y: 1.0 })
+    let i = c.take()
+    assert std.f32.abs(i.look_x + 0.18) < 0.0001
+    assert std.f32.abs(i.look_y - 0.045) < 0.0001
+    assert i.wheel == 2.0
+    assert c.take() == Input {}
+}
+
+test "a stick has a dead middle and reaches the edge" {
+    let c = controls()
+    c.feed(.PadMoved { pad: 0, axis: .LeftX, value: 0.1 })
+    assert c.take().move_x == 0.0
+    c.feed(.PadMoved { pad: 0, axis: .LeftX, value: 1.0 })
+    assert std.f32.abs(c.take().move_x - 1.0) < 0.0001
+    c.feed(.PadGone { pad: 0 })
+    assert c.take().move_x == 0.0
+}
+
+test "the pointer is -1 to 1 with up positive" {
+    let c = controls()
+    c.resized(200, 100)
+    c.feed(.Pointer { x: 200.0, y: 0.0 })
+    let i = c.take()
+    assert i.point_x == 1.0 && i.point_y == 1.0
+}
+
+// --- Clock -----------------------------------------------------------------------------------
+
+test "the clock stands still until somebody waits" {
+    provide { Clock.Sim } {
+        let start = Clock.now()
+        ClockTape.advance(std.time.millis(5))
+        assert Clock.now().ns - start.ns == 5_000_000
+        Clock.wait_until(start)
+        assert ClockTape.waits() == 0
+        Clock.wait_until(std.time.Instant { ns: start.ns + 16_000_000 })
+        assert Clock.now().ns - start.ns == 16_000_000
+        assert ClockTape.waits() == 1
+    }
+}
+
+// --- Audio -----------------------------------------------------------------------------------
+
+test "what is fed is heard, in order, and silence when nothing is left" {
+    provide { Audio.Sim } {
+        let (s, feed) = Audio.open(AudioDesc { room: 64 })?
+        defer Audio.close(move s)
+        defer feed.close()
+        assert feed.room() == 64
+        let tone: [f32; 6] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+        assert feed.write(tone) == 3
+        assert AudioTape.play(1) == [0.0f32, 0.0]
+        assert Audio.state(s) == .Paused
+        Audio.start(s)?
+        assert AudioTape.play(2) == [0.1f32, 0.2, 0.3, 0.4]
+        assert AudioTape.play(2) == [0.5f32, 0.6, 0.0, 0.0]
+        assert feed.starved() == 1
+        assert feed.played() == 3
+        AudioTape.set_lost(true)
+        assert Audio.state(s) == .Lost
+    }
+}
+
+test "a full ring takes no more, and goes round" {
+    let (feed, tap) = audio_ring(AudioDesc { room: 64 })
+    defer feed.close()
+    defer tap.close()
+    let out: [f32; 60] = [0.0; 60]
+    let next: f32 = 0.0
+    let heard: f32 = 0.0
+    for _ in 0..20 {
+        let some: [f32; 100] = [0.0; 100]
+        for i in 0..100u64 { some[i] = next + i.to_f32() }
+        let took = feed.write(some)
+        assert took <= feed.room() + 64
+        next += (took * 2).to_f32()
+        let got = tap.read(mut out)
+        for i in 0..got * 2 {
+            assert out[i] == heard
+            heard += 1.0
+        }
+    }
+    assert feed.room() < 64
+    let odd: [f32; 1] = [1.0]
+    assert feed.write(odd) == 0
+}
+
+test "after the feed is closed the rest is played and nothing counts as too late" {
+    let (feed, tap) = audio_ring(AudioDesc { room: 64 })
+    defer tap.close()
+    let tone: [f32; 4] = [1.0; 4]
+    let took = feed.write(tone)
+    feed.close()
+    assert took == 2
+    assert !tap.is_over()
+    let out: [f32; 8] = [9.0; 8]
+    assert tap.read(mut out) == 2
+    assert out[3] == 1.0 && out[4] == 0.0
+    assert tap.is_over()
+}
+
+test "a stream that can't be is turned down, and a driver's no leaves nothing open" {
+    provide { Audio.Sim } {
+        for (desc, fault, want) in [
+            (AudioDesc { room: 100 }, Option<AudioError>.None, AudioError.BadDesc)
+            (AudioDesc { channels: 0 }, .None, .BadDesc)
+            (AudioDesc {}, .Some(.NoDevice), .NoDevice)
+        ] {
+            if fault is .Some(f) { AudioTape.fail_open(f) }
+            match try Audio.open(desc) {
+                .Ok((s, feed)) => {
+                    feed.close()
+                    Audio.close(move s)
+                    assert false
+                }
+                .Err(e) => assert e == want
+            }
+        }
+        assert !AudioTape.is_open()
+    }
+}

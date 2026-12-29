@@ -1,0 +1,486 @@
+/// The rules that need more than one object: a bind group and its layout, a pipeline, its shader and
+/// its layouts, and what one submission uses together.
+namespace bgame
+
+priv fn shader_record(desc: ShaderDesc) -> ShaderRecord {
+    let r = ShaderRecord { slots: desc.slots.to_vec() }
+    for e in desc.entries { r.entries.push(EntryRecord { name: e.name.to_owned(), stage: e.stage, uses: e.uses.to_vec(), inputs: e.inputs.to_vec(), outputs: e.outputs.to_vec() }) }
+    r
+}
+
+// --- Bind groups -----------------------------------------------------------------------------
+
+/// Whether `r` can be bound as `kind`.
+priv fn check_binding(s: HostState, kind: BindingKind, r: Binding) fails { GpuError } {
+    match (kind, r) {
+        (.Uniform(_), .Buffer(b)) => {
+            known(s, s.buffers, b.buffer.raw)?
+            if !b.desc.usage.has(BUF_UNIFORM) { fail misuse(.MissingUsage) }
+            if b.offset % BINDING_ALIGN != 0 { fail misuse(.Unaligned) }
+            if b.size > MAX_UNIFORM_SIZE { fail misuse(.TooMany) }
+        }
+        (.ReadStorage, .Buffer(b)) | (.Storage, .Buffer(b)) => {
+            known(s, s.buffers, b.buffer.raw)?
+            if !b.desc.usage.has(BUF_STORAGE) { fail misuse(.MissingUsage) }
+            if b.offset % BINDING_ALIGN != 0 || b.size % 4 != 0 { fail misuse(.Unaligned) }
+            if b.size > s.limits.max_storage_size { fail misuse(.TooMany) }
+        }
+        (.Texture { sample, dimension }, .Texture(v)) => {
+            known(s, s.textures, v.texture.raw)?
+            if !v.of.usage.has(TEX_SAMPLED) { fail misuse(.MissingUsage) }
+            let f = v.of.format
+            let ok = match sample {
+                .Float => f.is_filterable()
+                .UnfilterableFloat => !f.is_uint()
+                .Depth => f.is_depth()
+                .Uint => f.is_uint()
+            }
+            if !ok { fail misuse(.WrongFormat) }
+            if v.part.dimension != dimension { fail misuse(.LayoutMismatch) }
+        }
+        (.StorageTexture { format, dimension }, .Texture(v)) => {
+            known(s, s.textures, v.texture.raw)?
+            if !v.of.usage.has(TEX_STORAGE) { fail misuse(.MissingUsage) }
+            if v.of.format != format { fail misuse(.WrongFormat) }
+            if v.part.dimension != dimension || v.part.mips != 1 { fail misuse(.LayoutMismatch) }
+        }
+        (.Sampler(want), .Sampler { id, kind: is }) => {
+            known(s, s.samplers, id.raw)?
+            if is != want && !(want is .Filtering && is is .NonFiltering) { fail misuse(.LayoutMismatch) }
+        }
+        _ => fail misuse(.LayoutMismatch)
+    }
+}
+
+/// Checks `entries` against the layout and gives the group its place and record.
+priv fn new_group(mut s: HostState, layout: BindGroupLayoutId, entries: [BindGroupEntry]) -> BindGroupId fails { GpuError } {
+    known(s, s.layouts, layout.raw)?
+    let count = s.layout_records[layout.raw.index].len()
+    if entries.len() != count { fail misuse(.LayoutMismatch) }
+    let info = BindGroupInfo { layout }
+    for i in 0..count {
+        let want = s.layout_records[layout.raw.index][i]
+        let .Some(got) = find_entry(entries, want.binding) else { fail misuse(.LayoutMismatch) }
+        check_binding(s, want.kind, got.resource)?
+        if want.kind is .Uniform(true) && got.resource is .Buffer(b) {
+            info.room[info.dynamic] = b.desc.size - b.offset - b.size
+            info.dynamic += 1
+        }
+    }
+    let id = BindGroupId { raw: slots_add(mut s.groups, s.scope) }
+    let at = id.raw.index
+    if at.to_u64() == s.group_records.len() { s.group_records.push(GroupRecord {}) }
+    s.group_records[at].entries.clear()
+    s.group_records[at].kinds.clear()
+    s.group_records[at].checked = 0
+    s.group_records[at].info = info
+    for i in 0..count {
+        let want = s.layout_records[layout.raw.index][i]
+        let .Some(got) = find_entry(entries, want.binding) else { continue }
+        s.group_records[at].entries.push(got)
+        s.group_records[at].kinds.push(want.kind)
+    }
+    id
+}
+
+priv fn find_entry(entries: [BindGroupEntry], binding: u32) -> Option<BindGroupEntry> {
+    for e in entries { if e.binding == binding { return .Some(e) } }
+    .None
+}
+
+// --- Pipelines -------------------------------------------------------------------------------
+
+/// The layouts are there, and no stage has more over all of them than every card can take.
+priv fn check_groups(s: HostState, groups: [BindGroupLayoutId]) fails { GpuError } {
+    alive(s)?
+    if groups.len() > MAX_BIND_GROUPS.to_u64() { fail misuse(.TooMany) }
+    for g in groups { known(s, s.layouts, g.raw)? }
+    for stage in [STAGE_VERTEX, STAGE_FRAGMENT, STAGE_COMPUTE] {
+        let (uniforms, buffers, images, textures, samplers) = (0u32, 0u32, 0u32, 0u32, 0u32)
+        for g in groups {
+            for e in s.layout_records[g.raw.index] {
+                if !e.stages.has(stage) { continue }
+                match e.kind {
+                    .Uniform(_) => uniforms += 1
+                    .ReadStorage | .Storage => buffers += 1
+                    .StorageTexture { .. } => images += 1
+                    .Texture { .. } => textures += 1
+                    .Sampler(_) => samplers += 1
+                }
+            }
+        }
+        if uniforms > MAX_STAGE_UNIFORMS || buffers > MAX_STAGE_STORAGE_BUFFERS || images > MAX_STAGE_STORAGE_TEXTURES
+            || textures > MAX_STAGE_TEXTURES || samplers > MAX_STAGE_SAMPLERS { fail misuse(.TooMany) }
+    }
+}
+
+/// The shader has the entry point, and the layouts have all that it uses, visible to its stage. Gives its
+/// place, and adds how much of each buffer it reads to `sizes`.
+priv fn check_entry(s: HostState, shader: ShaderId, name: str, stage: ShaderStage, groups: [BindGroupLayoutId], mut sizes: Vec<SizeNeed>) -> u64 fails { GpuError } {
+    known(s, s.shaders, shader.raw)?
+    let r = s.shader_records[shader.raw.index]
+    let bit = match stage { .Vertex => STAGE_VERTEX, .Fragment => STAGE_FRAGMENT, .Compute => STAGE_COMPUTE }
+    for i in 0..r.entries.len() {
+        let e = r.entries[i]
+        if e.name != name || e.stage != stage { continue }
+        for u in e.uses {
+            let slot = r.slots[u]
+            if slot.group.to_u64() >= groups.len() { fail misuse(.LayoutMismatch) }
+            let found = false
+            for l in s.layout_records[groups[slot.group].raw.index] {
+                if l.binding == slot.binding && kind_fits(slot.kind, l.kind) && l.stages.has(bit) { found = true }
+            }
+            if !found { fail misuse(.LayoutMismatch) }
+            if slot.min_size > 0 { sizes.push(SizeNeed { group: slot.group, binding: slot.binding, bytes: slot.min_size }) }
+        }
+        return i
+    }
+    fail misuse(.NoSuchEntry)
+}
+
+/// Every input of the vertex shader comes from a buffer, as the kind of number it wants.
+priv fn check_inputs(inputs: [ShaderInput], buffers: [VertexLayout]) fails { GpuError } {
+    for i in inputs {
+        let found = false
+        for b in buffers { for a in b.attributes { if a.location == i.location && a.format.is_uint() == i.uint { found = true } } }
+        if !found { fail misuse(.LayoutMismatch) }
+    }
+}
+
+/// Every target that is written gets something from the fragment shader.
+priv fn check_outputs(outputs: [u32], targets: [ColorTarget]) fails { GpuError } {
+    for i in 0..targets.len() {
+        let found = targets[i].write == 0
+        for o in outputs { if o.to_u64() == i { found = true } }
+        if !found { fail misuse(.LayoutMismatch) }
+    }
+}
+
+priv fn render_info(d: RenderPipelineDesc) -> RenderPipelineInfo {
+    let i = RenderPipelineInfo {
+        group_count: d.groups.len().to_u32()
+        buffer_count: d.buffers.len().to_u32()
+        target_count: d.targets.len().to_u32()
+        depth: d.depth is .Some(_)
+        depth_write: if d.depth is .Some(z) { z.write } else { false }
+        strip: d.topology is .TriangleStrip
+    }
+    for k in 0..d.groups.len() { i.groups[k] = d.groups[k] }
+    for k in 0..d.targets.len() { i.targets[k] = d.targets[k].format }
+    for k in 0..d.buffers.len() {
+        let b = d.buffers[k]
+        let end: u32 = 0
+        for a in b.attributes { end = std.num.max<u32>(end, a.offset + a.format.byte_size()) }
+        i.buffers[k] = VertexNeed { stride: b.stride.to_u64(), end: end.to_u64(), step: b.step }
+    }
+    i
+}
+
+priv fn compute_info(d: ComputePipelineDesc) -> ComputePipelineInfo {
+    let i = ComputePipelineInfo { group_count: d.groups.len().to_u32() }
+    for k in 0..d.groups.len() { i.groups[k] = d.groups[k] }
+    i
+}
+
+// --- Submissions -----------------------------------------------------------------------------
+
+/// Goes through a recording: all that it uses is still there, and no dispatch or render pass writes
+/// what it also uses otherwise. Marks what it uses as busy until this submission is done; `settle` keeps
+/// that or takes it back.
+priv fn check_list(mut s: HostState, list: CommandList) -> Option<GpuError> {
+    let now = s.submitted + 1
+    s.checks += 1
+    let w = Walk {}
+    for i in 0..list.commands.len() {
+        let rule = check_command(mut s, mut w, list, list.commands[i], now)
+        if rule is .Some(r) { return .Some(.Misuse { rule: r, command: i.to_u32() }) }
+    }
+    .None
+}
+
+priv fn settle(mut s: HostState, keep: bool) {
+    settle_slots(mut s.buffers, keep)
+    settle_slots(mut s.textures, keep)
+    settle_slots(mut s.samplers, keep)
+    settle_slots(mut s.groups, keep)
+    settle_slots(mut s.renders, keep)
+    settle_slots(mut s.computes, keep)
+    settle_slots(mut s.timestamps, keep)
+}
+
+priv fn settle_slots(mut s: Slots, keep: bool) {
+    if !keep { for t in s.touched { s.used[t.0] = t.1 } }
+    s.touched.clear()
+}
+
+/// What is set at one place of the list.
+priv struct Walk {
+    priv pass: Option<u32> = .None
+    priv groups: [Option<BindGroupId>; 4] = [Option<BindGroupId>.None; 4]
+    /// Places of the pipelines in their records.
+    priv render: Option<u32> = .None
+    priv compute: Option<u32> = .None
+    /// How many groups the pipeline has.
+    priv count: u32 = 0
+    /// Neither the pipeline nor a group has changed since they were found to fit.
+    priv fits: bool = false
+    /// The groups of the next dispatch are other ones than the last one had.
+    priv fresh: bool = false
+    /// Bytes from the slice's start on. 0: not set.
+    priv buffers: [u64; 8] = [0; 8]
+    priv index: Option<IndexFormat> = .None
+    priv index_size: u64 = 0
+}
+
+/// It is there, and in use until `now`.
+@inline
+priv fn uses(mut slots: Slots, id: ObjectId, now: u64) -> bool {
+    if !slots_has(slots, id) { return false }
+    if slots.used[id.index] != now {
+        slots.touched.push((id.index, slots.used[id.index]))
+        slots.used[id.index] = now
+    }
+    true
+}
+
+priv fn check_command(mut s: HostState, mut w: Walk, list: CommandList, c: GpuCommand, now: u64) -> Option<Rule> {
+    match c {
+        .BeginRender { pass } => {
+            w = Walk { pass: .Some(pass) }
+            let p = list.passes[pass]
+            let there = true
+            for t in list.colors(pass) { there = uses(mut s.textures, t.view.texture.raw, now) && there }
+            if p.depth is .Some(z) { there = uses(mut s.textures, z.view.texture.raw, now) && there }
+            if !there { return .Some(.StaleHandle) }
+            stamps_rule(mut s, p.timestamps, now)
+        }
+        .BeginCompute { timestamps } => {
+            w = Walk {}
+            stamps_rule(mut s, timestamps, now)
+        }
+        .SetRenderPipeline { pipeline } => {
+            if !uses(mut s.renders, pipeline.raw, now) { return .Some(.StaleHandle) }
+            w.render = .Some(pipeline.raw.index)
+            w.count = s.render_infos[pipeline.raw.index].group_count
+            w.fits = false
+            let .Some(pass) = w.pass else { return .Some(.NoPipeline) }
+            pass_rule(s.render_infos[pipeline.raw.index], list, pass)
+        }
+        .SetComputePipeline { pipeline } => {
+            if !uses(mut s.computes, pipeline.raw, now) { return .Some(.StaleHandle) }
+            w.compute = .Some(pipeline.raw.index)
+            w.count = s.compute_infos[pipeline.raw.index].group_count
+            w.fits = false
+            w.fresh = true
+            .None
+        }
+        .SetBindGroup { index, group, at, count } => {
+            if !uses_group(mut s, group, now) { return .Some(.StaleHandle) }
+            w.groups[index] = .Some(group)
+            w.fits = false
+            w.fresh = true
+            if w.pass is .Some(p) && reads_target(s, list, p, group) { return .Some(.ReadWriteConflict) }
+            offsets_rule(s.group_records[group.raw.index].info, list.offsets(at, count))
+        }
+        .SetVertexBuffer { slot, slice } => {
+            w.buffers[slot] = slice.size
+            stale_unless(uses(mut s.buffers, slice.buffer.raw, now))
+        }
+        .SetIndexBuffer { slice, format } => {
+            w.index = .Some(format)
+            w.index_size = slice.size
+            stale_unless(uses(mut s.buffers, slice.buffer.raw, now))
+        }
+        .Draw { vertices, instances, first_vertex, first_instance } => draw_rule(s, mut w, (first_vertex, vertices), (first_instance, instances))
+        .DrawIndexed { indices, instances, first_index, first_instance, .. } => {
+            let rule = draw_rule(s, mut w, (0, 0), (first_instance, instances))
+            if rule is .Some(_) { return rule }
+            index_rule(s, w, first_index, indices)
+        }
+        .DrawIndirect { slice } => {
+            if !uses(mut s.buffers, slice.buffer.raw, now) { return .Some(.StaleHandle) }
+            draw_rule(s, mut w, (0, 0), (0, 0))
+        }
+        .DrawIndexedIndirect { slice } => {
+            if !uses(mut s.buffers, slice.buffer.raw, now) { return .Some(.StaleHandle) }
+            let rule = draw_rule(s, mut w, (0, 0), (0, 0))
+            if rule is .Some(_) { return rule }
+            index_rule(s, w, 0, 0)
+        }
+        .Dispatch { .. } => dispatch_rule(s, mut w, .None)
+        .DispatchIndirect { slice } => {
+            if !uses(mut s.buffers, slice.buffer.raw, now) { return .Some(.StaleHandle) }
+            dispatch_rule(s, mut w, .Some(slice.buffer))
+        }
+        .CopyBuffer { from, to } => stale_unless(both(uses(mut s.buffers, from.buffer.raw, now), uses(mut s.buffers, to.buffer.raw, now)))
+        .CopyTexture { from, from_at, to, to_at, width, height } => {
+            if !both(uses(mut s.textures, from.raw, now), uses(mut s.textures, to.raw, now)) { return .Some(.StaleHandle) }
+            let (f, t) = (s.texture_descs[from.raw.index], s.texture_descs[to.raw.index])
+            if !f.usage.has(TEX_COPY_SRC) || !t.usage.has(TEX_COPY_DST) { return .Some(.MissingUsage) }
+            if f.format != t.format { return .Some(.WrongFormat) }
+            if !in_texture(f, from_at, width, height) || !in_texture(t, to_at, width, height) { return .Some(.OutOfBounds) }
+            .None
+        }
+        .CopyTextureToBuffer { from, at, to, layout } => {
+            if !both(uses(mut s.textures, from.raw, now), uses(mut s.buffers, to.buffer.raw, now)) { return .Some(.StaleHandle) }
+            let f = s.texture_descs[from.raw.index]
+            if !f.usage.has(TEX_COPY_SRC) { return .Some(.MissingUsage) }
+            if layout.bytes_per_pixel() != f.format.bytes_per_pixel() { return .Some(.WrongFormat) }
+            if !in_texture(f, at, layout.width(), layout.height()) { return .Some(.OutOfBounds) }
+            .None
+        }
+        .EndRender | .EndCompute | .SetViewport { .. } | .SetScissor { .. } => .None
+    }
+}
+
+@inline
+priv fn stale_unless(there: bool) -> Option<Rule> { if there { .None } else { .Some(.StaleHandle) } }
+
+priv fn in_texture(d: TextureDesc, at: TextureOrigin, width: u32, height: u32) -> bool {
+    at.mip < d.mips && at.layer < d.layers && width > 0 && height > 0
+        && fits(at.x.to_u64(), width.to_u64(), mip_size(d.width, at.mip).to_u64())
+        && fits(at.y.to_u64(), height.to_u64(), mip_size(d.height, at.mip).to_u64())
+}
+
+/// Whether the pipeline can draw to the targets of the pass.
+priv fn pass_rule(i: RenderPipelineInfo, list: CommandList, pass: u32) -> Option<Rule> {
+    let targets = list.colors(pass)
+    let depth = list.passes[pass].depth
+    if i.target_count.to_u64() != targets.len() || i.depth != (depth is .Some(_)) { return .Some(.AttachmentMismatch) }
+    for k in 0..targets.len() { if i.targets[k] != targets[k].view.of.format { return .Some(.AttachmentMismatch) } }
+    if depth is .Some(z) && z.read_only && i.depth_write { return .Some(.ReadWriteConflict) }
+    .None
+}
+
+/// One offset for each dynamic binding, and none so far that the binding leaves its buffer.
+priv fn offsets_rule(i: BindGroupInfo, offsets: [u32]) -> Option<Rule> {
+    if offsets.len() != i.dynamic.to_u64() { return .Some(.LayoutMismatch) }
+    for k in 0..offsets.len() { if offsets[k].to_u64() > i.room[k] { return .Some(.OutOfBounds) } }
+    .None
+}
+
+/// Every group that the pipeline has is set, made with the layout it has there, and its buffers are as
+/// large as the shaders think.
+priv fn groups_rule(s: HostState, mut w: Walk, needs: [BindGroupLayoutId; 4], sizes: [SizeNeed]) -> Option<Rule> {
+    if w.fits { return .None }
+    for k in 0..w.count {
+        let .Some(g) = w.groups[k] else { return .Some(.MissingBindGroup) }
+        if s.group_records[g.raw.index].info.layout != needs[k] { return .Some(.MissingBindGroup) }
+    }
+    for n in sizes {
+        let .Some(g) = w.groups[n.group] else { continue }
+        for e in s.group_records[g.raw.index].entries {
+            if e.binding == n.binding && e.resource is .Buffer(b) && b.size < n.bytes { return .Some(.OutOfBounds) }
+        }
+    }
+    w.fits = true
+    .None
+}
+
+/// What every draw needs. `vertices` and `instances`: the first, and how many.
+priv fn draw_rule(s: HostState, mut w: Walk, vertices: (u32, u32), instances: (u32, u32)) -> Option<Rule> {
+    let .Some(at) = w.render else { return .Some(.NoPipeline) }
+    let rule = groups_rule(s, mut w, s.render_infos[at].groups, s.render_sizes[at])
+    if rule is .Some(_) { return rule }
+    for k in 0..s.render_infos[at].buffer_count {
+        if w.buffers[k] == 0 { return .Some(.MissingVertexBuffer) }
+        let need = s.render_infos[at].buffers[k]
+        let (first, count) = if need.step is .Vertex { vertices } else { instances }
+        if count > 0 && (first.to_u64() + count.to_u64() - 1) * need.stride + need.end > w.buffers[k] { return .Some(.OutOfBounds) }
+    }
+    .None
+}
+
+/// After `draw_rule`, for a draw with indices.
+priv fn index_rule(s: HostState, w: Walk, first: u32, count: u32) -> Option<Rule> {
+    let .Some(format) = w.index else { return .Some(.MissingIndexBuffer) }
+    if w.render is .Some(at) && s.render_infos[at].strip { return .Some(.ConflictingUsage) }
+    if (first.to_u64() + count.to_u64()) * format.byte_size() > w.index_size { return .Some(.OutOfBounds) }
+    .None
+}
+
+priv fn dispatch_rule(s: HostState, mut w: Walk, size_from: Option<BufferId>) -> Option<Rule> {
+    let .Some(at) = w.compute else { return .Some(.NoPipeline) }
+    let rule = groups_rule(s, mut w, s.compute_infos[at].groups, s.compute_sizes[at])
+    if rule is .Some(_) { return rule }
+    if (w.fresh || size_from is .Some(_)) && writes_clash(s, w, size_from) { return .Some(.ReadWriteConflict) }
+    w.fresh = false
+    .None
+}
+
+/// Unlike `&&`, with both sides looked at.
+@inline
+priv fn both(a: bool, b: bool) -> bool { a && b }
+
+priv fn stamps_rule(mut s: HostState, writes: Option<TimestampWrites>, now: u64) -> Option<Rule> {
+    let .Some(t) = writes else { return .None }
+    if t.set.raw.scope != s.scope { return .Some(.ForeignHandle) }
+    if !uses(mut s.timestamps, t.set.raw, now) { return .Some(.StaleHandle) }
+    let count = s.stamp_counts[t.set.raw.index]
+    if t.begin >= count || t.end >= count { return .Some(.OutOfBounds) }
+    if t.begin == t.end { .Some(.Duplicate) } else { .None }
+}
+
+/// The group and all that is in it. What it holds is looked at once in a submission.
+priv fn uses_group(mut s: HostState, group: BindGroupId, now: u64) -> bool {
+    let at = group.raw.index
+    if !uses(mut s.groups, group.raw, now) { return false }
+    if s.group_records[at].checked == s.checks { return true }
+    let ok = true
+    for i in 0..s.group_records[at].entries.len() {
+        let there = match s.group_records[at].entries[i].resource {
+            .Buffer(b) => uses(mut s.buffers, b.buffer.raw, now)
+            .Texture(v) => uses(mut s.textures, v.texture.raw, now)
+            .Sampler { id, .. } => uses(mut s.samplers, id.raw, now)
+        }
+        ok = ok && there
+    }
+    if ok { s.group_records[at].checked = s.checks }
+    ok
+}
+
+/// Whether the group shows something that the pass draws to.
+priv fn reads_target(s: HostState, list: CommandList, pass: u32, group: BindGroupId) -> bool {
+    for e in s.group_records[group.raw.index].entries {
+        if e.resource is .Texture(v) {
+            for t in list.colors(pass) { if views_overlap(t.view, v) { return true } }
+            if list.passes[pass].depth is .Some(z) && !z.read_only && views_overlap(z.view, v) { return true }
+        }
+    }
+    false
+}
+
+@inline
+priv fn writes(k: BindingKind) -> bool { k is .Storage | .StorageTexture { .. } }
+
+/// Whether one dispatch with these groups writes something that it also binds elsewhere, or takes
+/// its size from.
+priv fn writes_clash(s: HostState, w: Walk, size_from: Option<BufferId>) -> bool {
+    for a in 0..w.count {
+        let .Some(ga) = w.groups[a] else { continue }
+        let ra = s.group_records[ga.raw.index]
+        for i in 0..ra.entries.len() {
+            if !writes(ra.kinds[i]) { continue }
+            let written = ra.entries[i].resource
+            if size_from is .Some(from) && written is .Buffer(b) && b.buffer == from { return true }
+            for c in 0..w.count {
+                let .Some(gc) = w.groups[c] else { continue }
+                let rc = s.group_records[gc.raw.index]
+                for k in 0..rc.entries.len() {
+                    if (a != c || i != k) && same_place(written, rc.entries[k].resource) { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether two bindings share a mip of a layer, or a buffer: D3D11 can't have one buffer bound to be
+/// read and to be written, even at different places.
+priv fn same_place(a: Binding, b: Binding) -> bool {
+    match (a, b) {
+        (.Buffer(x), .Buffer(y)) => x.buffer == y.buffer
+        (.Texture(x), .Texture(y)) => views_overlap(x, y)
+        _ => false
+    }
+}

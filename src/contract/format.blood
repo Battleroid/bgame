@@ -1,0 +1,92 @@
+/// What pixels, vertices and indices are made of.
+namespace bgame
+
+/// `Srgb` formats turn into linear light when they are read, and back when they are drawn to.
+@derive(Copy, Eq, Show)
+pub enum TextureFormat {
+    R8Unorm
+    Rg8Unorm
+    Rgba8Unorm
+    Rgba8UnormSrgb
+    Bgra8Unorm
+    Bgra8UnormSrgb
+    R16Float
+    Rg16Float
+    Rgba16Float
+    R32Float
+    Rgba32Float
+    R32Uint
+    Rgba32Uint
+    Depth32Float
+}
+
+@inline
+pub fn TextureFormat.bytes_per_pixel(f: TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => 1
+        .Rg8Unorm | .R16Float => 2
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb | .Rg16Float | .R32Float | .R32Uint | .Depth32Float => 4
+        .Rgba16Float => 8
+        .Rgba32Float | .Rgba32Uint => 16
+    }
+}
+
+@inline
+pub fn TextureFormat.is_depth(f: TextureFormat) -> bool { f is .Depth32Float }
+@inline
+pub fn TextureFormat.is_uint(f: TextureFormat) -> bool { f is .R32Uint | .Rgba32Uint }
+@inline
+pub fn TextureFormat.is_srgb(f: TextureFormat) -> bool { f is .Rgba8UnormSrgb | .Bgra8UnormSrgb }
+
+/// Whether a linear sampler may read it.
+pub fn TextureFormat.is_filterable(f: TextureFormat) -> bool {
+    !(f is .R32Float | .Rgba32Float | .R32Uint | .Rgba32Uint | .Depth32Float)
+}
+
+/// Whether a render target of it can have a `Blend`.
+pub fn TextureFormat.is_blendable(f: TextureFormat) -> bool { f.is_filterable() }
+
+/// Whether compute shaders can write to it.
+pub fn TextureFormat.is_storage(f: TextureFormat) -> bool {
+    f is .Rgba8Unorm | .Rgba16Float | .R32Float | .Rgba32Float | .R32Uint | .Rgba32Uint
+}
+
+/// Numbers named `Unorm` reach the shader as 0 to 1.
+@derive(Copy, Eq, Show)
+pub enum VertexFormat {
+    Float32
+    Float32x2
+    Float32x3
+    Float32x4
+    Float16x2
+    Float16x4
+    Uint32
+    Uint32x4
+    Uint16x4
+    Uint8x4
+    Unorm16x2
+    Unorm8x4
+    Snorm8x4
+}
+
+@inline
+pub fn VertexFormat.byte_size(f: VertexFormat) -> u32 {
+    match f {
+        .Float32 | .Uint32 | .Float16x2 | .Uint8x4 | .Unorm16x2 | .Unorm8x4 | .Snorm8x4 => 4
+        .Float32x2 | .Float16x4 | .Uint16x4 => 8
+        .Float32x3 => 12
+        .Float32x4 | .Uint32x4 => 16
+    }
+}
+
+/// Whether the shader gets whole numbers.
+@inline
+pub fn VertexFormat.is_uint(f: VertexFormat) -> bool { f is .Uint32 | .Uint32x4 | .Uint16x4 | .Uint8x4 }
+
+@derive(Copy, Eq, Show)
+pub enum IndexFormat { U16, U32 }
+
+@inline
+pub fn IndexFormat.byte_size(f: IndexFormat) -> u64 {
+    match f { .U16 => 2, .U32 => 4 }
+}

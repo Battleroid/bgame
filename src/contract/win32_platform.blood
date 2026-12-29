@@ -1,0 +1,13 @@
+/// What D3D12, D3D11 and OpenGL need of Windows: the window itself. A backend for those runs only there,
+/// so this is as far as it can be told apart from the platform.
+namespace bgame
+
+/// `HWND`. C makes it and takes it as it is, like the handles of `vk_platform.blood`.
+@repr(transparent)
+@derive(Copy, Eq, Show)
+pub struct Win32Window { priv raw: u64 }
+
+pub service Win32Platform {
+    /// `None` when that window isn't open. It lives on one thread: the one that opened it.
+    fn native_window(window: WindowId) -> Option<Win32Window>
+}

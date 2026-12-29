@@ -1,0 +1,79 @@
+/// What can go wrong with a `Gpu`.
+namespace bgame
+
+/// `command` of a `Misuse` that was not found in a recorded command.
+pub const NOT_RECORDED: u32 = std.u32.MAX
+
+@derive(Copy, Eq, Show)
+pub enum GpuError {
+    /// There is no card or driver for this backend.
+    NoDevice
+    /// The card was removed or its driver restarted. Everything it held is gone, and so is this
+    /// `Gpu`: free what you have, leave its `provide` block and enter a new one.
+    DeviceLost
+    OutOfMemory
+    /// This card can't do it, though the contract allows it. See `GpuLimits`.
+    Unsupported
+    /// The backend was opened without a window.
+    NoSurface
+    /// The card isn't done with it: poll the fence first.
+    Busy
+    /// The shader has no code in the format this backend takes. `entry` counts in `ShaderDesc.entries`.
+    MissingBlob { entry: u32 }
+    /// The driver turned the code down. `Gpu.message()` has its words.
+    ShaderRefused { entry: u32 }
+    PipelineRefused
+    /// The caller broke a rule of this contract, so it's a bug. `command` is the number of the recorded
+    /// command that did, or `NOT_RECORDED`.
+    Misuse { rule: Rule, command: u32 }
+}
+
+/// The rule that was broken. All of them are checked before a backend sees the call, so a program
+/// that keeps them on `Gpu.Sim` keeps them on every backend.
+@derive(Copy, Eq, Show)
+pub enum Rule {
+    /// A size, count or list that has to have something in it is empty.
+    Empty
+    /// More than the contract or the card allows.
+    TooMany
+    OutOfBounds
+    /// An offset or size isn't a multiple of what it has to be.
+    Unaligned
+    /// It wasn't created for this use.
+    MissingUsage
+    /// Uses that no buffer or texture can have together.
+    ConflictingUsage
+    /// The format can't be used so.
+    WrongFormat
+    /// It has been destroyed, or its frame has been presented.
+    StaleHandle
+    /// It belongs to another `Gpu`.
+    ForeignHandle
+    /// Two bindings of a layout, slots of a shader, attributes of a pipeline or times of a pass have the
+    /// same number.
+    Duplicate
+    /// A bind group doesn't fit its layout, or a shader needs what its pipeline's layouts, vertex buffers or
+    /// targets don't have.
+    LayoutMismatch
+    /// The shader has no such entry point for this stage.
+    NoSuchEntry
+    /// A draw or dispatch without a pipeline.
+    NoPipeline
+    /// A bind group that the pipeline needs isn't set, or is one of another layout.
+    MissingBindGroup
+    MissingVertexBuffer
+    MissingIndexBuffer
+    /// The pass has other color or depth formats than the pipeline.
+    AttachmentMismatch
+    /// Something is written and also used otherwise by one dispatch or render pass.
+    ReadWriteConflict
+    /// The surface has no size yet: `Gpu.configure_surface`.
+    NotConfigured
+    /// The last frame hasn't been presented.
+    FrameOpen
+    /// Indirect arguments with a first vertex, base vertex or first instance other than 0.
+    IndirectBase
+}
+
+@inline
+priv fn misuse(rule: Rule) -> GpuError { .Misuse { rule, command: NOT_RECORDED } }

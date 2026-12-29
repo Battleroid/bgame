@@ -1,0 +1,32 @@
+/// Numbers as the bytes that a card reads, and back: 4 each, the smallest first. A record that a shader
+/// reads is packed with `@derive(bind.Pack)` instead.
+namespace bgame
+
+/// Writes `from` to `out` from byte `at` on.
+pub fn put_f32s(mut out: [u8], at: u64, from: [f32]) requires fits(at, from.len() * 4, out.len()) {
+    for i in 0..from.len() { std.bytes.store_u32_le_slice(mut out, at + i * 4, std.f32.to_bits(from[i])) }
+}
+pub fn put_u32s(mut out: [u8], at: u64, from: [u32]) requires fits(at, from.len() * 4, out.len()) {
+    for i in 0..from.len() { std.bytes.store_u32_le_slice(mut out, at + i * 4, from[i]) }
+}
+
+/// Fills `out` from what `Gpu.read_buffer` gave.
+pub fn take_f32s(from: [u8], at: u64, mut out: [f32]) requires fits(at, out.len() * 4, from.len()) {
+    for i in 0..out.len() { out[i] = std.f32.from_bits(std.bytes.load_u32_le(from, at + i * 4)) }
+}
+pub fn take_u32s(from: [u8], at: u64, mut out: [u32]) requires fits(at, out.len() * 4, from.len()) {
+    for i in 0..out.len() { out[i] = std.bytes.load_u32_le(from, at + i * 4) }
+}
+
+/// `width` by `height` pixels without a gap between the rows, for `Gpu.write_texture`.
+pub fn TextureFormat.tight_rows(f: TextureFormat, width: u32, height: u32) -> gpu.RowLayout fails { GpuError } {
+    rows(f, width, height, 1)?
+}
+/// With the rows as far apart as `Encoder.copy_texture_to_buffer` wants them.
+pub fn TextureFormat.copy_rows(f: TextureFormat, width: u32, height: u32) -> gpu.RowLayout fails { GpuError } {
+    rows(f, width, height, gpu.WEBGPU_ROW_ALIGN)?
+}
+priv fn rows(f: TextureFormat, width: u32, height: u32, align: u32) -> gpu.RowLayout fails { GpuError } {
+    let .Some(l) = gpu.RowLayout.new(width, height, f.bytes_per_pixel(), align) else { fail misuse(.TooMany) }
+    l
+}

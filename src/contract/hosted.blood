@@ -1,0 +1,636 @@
+/// `Gpu.Hosted`: the front of every backend. It keeps what the rules need to know, makes and opens
+/// the handles, and holds back what the card still uses. `rules.blood` has the checks of a submission.
+///
+/// The card finishes submissions in order, so one number for each object says when it is free. That is
+/// why `gpu.LeaseTracker` isn't used here: it is made for fences that come in any order, and has a
+/// fixed room and a list of leases for each submission.
+namespace bgame
+
+/// The places of one kind of object.
+priv struct Slots {
+    priv gens: Vec<u32> = []
+    priv live: Vec<bool> = []
+    /// The last submission that uses it.
+    priv used: Vec<u64> = []
+    /// What the check of a recording changed in `used`: the place, and what was there.
+    priv touched: Vec<(u32, u64)> = []
+    priv free: Vec<u32> = []
+}
+
+priv fn slots_add(mut s: Slots, scope: u64) -> ObjectId {
+    if s.free.try_pop() is .Some(index) {
+        s.live[index] = true
+        s.used[index] = 0
+        return ObjectId { scope, index, gen: s.gens[index] }
+    }
+    let index = s.gens.len().to_u32()
+    s.gens.push(1)
+    s.live.push(true)
+    s.used.push(0)
+    ObjectId { scope, index, gen: 1 }
+}
+
+@inline
+priv fn slots_has(s: Slots, id: ObjectId) -> bool {
+    id.index.to_u64() < s.gens.len() && s.gens[id.index] == id.gen && s.live[id.index]
+}
+
+/// Its place can be given away. A place that was used 4 billion times is left empty.
+priv fn slots_free(mut s: Slots, index: u32) {
+    s.live[index] = false
+    if s.gens[index] < std.u32.MAX {
+        s.gens[index] += 1
+        s.free.push(index)
+    }
+}
+
+/// A gone object that the card may still use.
+@derive(Copy)
+priv enum Gone {
+    Buffer(BufferId)
+    Texture(TextureId)
+    Sampler(SamplerId)
+    Shader(ShaderId)
+    Layout(BindGroupLayoutId)
+    Group(BindGroupId)
+    Render(RenderPipelineId)
+    Compute(ComputePipelineId)
+    Timestamps(TimestampSetId)
+}
+
+@derive(Copy)
+priv struct Waits { priv what: Gone, priv until: u64 }
+
+/// What a bind group holds and as what, both by the number of the binding.
+/// What a pass has to know of a group.
+@derive(Copy, Eq)
+priv struct BindGroupInfo {
+    priv layout: BindGroupLayoutId = BindGroupLayoutId {}
+    priv dynamic: u32 = 0
+    /// How far each dynamic offset can go, in the order of their bindings.
+    priv room: [u64; 4] = [0; 4]
+}
+
+@derive(Copy, Eq)
+priv struct RenderPipelineInfo {
+    priv groups: [BindGroupLayoutId; 4] = [BindGroupLayoutId {}; 4]
+    priv group_count: u32 = 0
+    priv buffers: [VertexNeed; 8] = [VertexNeed {}; 8]
+    priv buffer_count: u32 = 0
+    priv targets: [TextureFormat; 8] = [TextureFormat.R8Unorm; 8]
+    priv target_count: u32 = 0
+    priv depth: bool = false
+    priv depth_write: bool = false
+    priv strip: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct VertexNeed {
+    priv stride: u64 = 0
+    /// Where the last attribute ends: the last vertex needs no more than that.
+    priv end: u64 = 0
+    priv step: StepMode = .Vertex
+}
+
+@derive(Copy, Eq)
+priv struct ComputePipelineInfo { priv groups: [BindGroupLayoutId; 4] = [BindGroupLayoutId {}; 4], priv group_count: u32 = 0 }
+
+/// A buffer that a pipeline's shaders read so many bytes of.
+@derive(Copy)
+priv struct SizeNeed { priv group: u32, priv binding: u32, priv bytes: u64 }
+
+/// `checked`: the last recording that found all of it there.
+priv struct GroupRecord { priv entries: Vec<BindGroupEntry> = [], priv kinds: Vec<BindingKind> = [], priv info: BindGroupInfo = BindGroupInfo {}, priv checked: u64 = 0 }
+
+priv struct EntryRecord { priv name: str, priv stage: ShaderStage, priv uses: Vec<u32>, priv inputs: Vec<ShaderInput>, priv outputs: Vec<u32> }
+priv struct ShaderRecord { priv entries: Vec<EntryRecord> = [], priv slots: Vec<BindingSlot> = [] }
+
+priv struct HostState {
+    priv scope: u64
+    priv limits: GpuLimits
+    priv lost: bool = false
+    /// Numbers of the last submission, and of the last that is known to be done.
+    priv submitted: u64 = 0
+    /// How many recordings were checked.
+    priv checks: u64 = 0
+    priv done: u64 = 0
+    priv buffers: Slots = Slots {}
+    priv textures: Slots = Slots {}
+    priv samplers: Slots = Slots {}
+    priv shaders: Slots = Slots {}
+    priv layouts: Slots = Slots {}
+    priv groups: Slots = Slots {}
+    priv renders: Slots = Slots {}
+    priv computes: Slots = Slots {}
+    priv timestamps: Slots = Slots {}
+    priv stamp_counts: Vec<u32> = []
+    priv texture_descs: Vec<TextureDesc> = []
+    priv render_infos: Vec<RenderPipelineInfo> = []
+    priv compute_infos: Vec<ComputePipelineInfo> = []
+    priv render_sizes: Vec<Vec<SizeNeed>> = []
+    priv compute_sizes: Vec<Vec<SizeNeed>> = []
+    priv shader_records: Vec<ShaderRecord> = []
+    priv layout_records: Vec<Vec<LayoutEntry>> = []
+    priv group_records: Vec<GroupRecord> = []
+    /// In the order they went. `until` never gets smaller but for a few that nobody used last.
+    priv gone: std.VecDeque<Waits>
+    /// Recordings that are done, for the next encoders.
+    priv spare: Vec<Recording> = []
+    priv surface: Option<SurfaceDesc> = .None
+    priv frame: Option<TextureId> = .None
+}
+
+priv fn host_new(limits: GpuLimits) -> HostState {
+    HostState { scope: std.sync.next_unique_id(), limits, gone: std.VecDeque.with_capacity(64) }
+}
+
+/// Traps when a handle comes to a `Gpu` that didn't make it. It was moved in, so there is nobody to
+/// give an error to who could still free it.
+priv fn same_gpu(ok: bool) requires ok {}
+
+@inline
+priv fn known(s: HostState, slots: Slots, id: ObjectId) fails { GpuError } {
+    if s.lost { fail .DeviceLost }
+    if id.scope != s.scope { fail misuse(.ForeignHandle) }
+    if !slots_has(slots, id) { fail misuse(.StaleHandle) }
+}
+
+@inline
+priv fn refuse(bad: bool, e: GpuError) fails { GpuError } { if bad { fail e } }
+
+@inline
+priv fn alive(s: HostState) fails { GpuError } { if s.lost { fail .DeviceLost } }
+
+/// Puts `value` at `index`, growing the list by one when it is new.
+priv fn put<T>(mut records: Vec<T>, index: u32, move value: T) {
+    if index.to_u64() < records.len() { records[index] = move value } else { records.push(move value) }
+}
+
+/// What a failure of the driver means for all that comes after it.
+priv fn note(mut s: HostState, e: GpuError) { if e is .DeviceLost { s.lost = true } }
+
+priv fn free_place(mut s: HostState, what: Gone) {
+    match what {
+        .Buffer(id) => slots_free(mut s.buffers, id.raw.index)
+        .Texture(id) => slots_free(mut s.textures, id.raw.index)
+        .Sampler(id) => slots_free(mut s.samplers, id.raw.index)
+        .Shader(id) => slots_free(mut s.shaders, id.raw.index)
+        .Layout(id) => slots_free(mut s.layouts, id.raw.index)
+        .Group(id) => slots_free(mut s.groups, id.raw.index)
+        .Render(id) => slots_free(mut s.renders, id.raw.index)
+        .Compute(id) => slots_free(mut s.computes, id.raw.index)
+        .Timestamps(id) => slots_free(mut s.timestamps, id.raw.index)
+    }
+}
+
+/// The driver couldn't make it: its place is free again.
+priv fn not_made(st: std.sync.Mutex<HostState>, what: Gone, e: GpuError) {
+    st.with { mut s =>
+        free_place(mut s, what)
+        note(mut s, e)
+    }
+}
+
+/// The first in the line that the card is done with. Those behind it may be done sooner; they wait
+/// for it, which is never longer than a few frames.
+priv fn take_gone(mut s: HostState) -> Option<Gone> {
+    let .Some(first) = s.gone.front() else { return .None }
+    if first.until > s.done && !s.lost { return .None }
+    let what = first.what
+    let _ = s.gone.pop_front()
+    free_place(mut s, what)
+    .Some(what)
+}
+
+/// Asks the driver how far the card is.
+priv fn catch_up(st: std.sync.Mutex<HostState>) needs { GpuDriver } {
+    let done = GpuDriver.completed()
+    st.with { mut s => if done > s.done { s.done = done } }
+}
+
+/// Destroys what the card is done with by now.
+priv fn sweep(st: std.sync.Mutex<HostState>) needs { GpuDriver } {
+    catch_up(st)
+    while st.with({ mut s => take_gone(mut s) }) is .Some(what) {
+        match what {
+            .Buffer(id) => GpuDriver.destroy_buffer(id)
+            .Texture(id) => GpuDriver.destroy_texture(id)
+            .Sampler(id) => GpuDriver.destroy_sampler(id)
+            .Shader(id) => GpuDriver.destroy_shader(id)
+            .Layout(id) => GpuDriver.destroy_bind_group_layout(id)
+            .Group(id) => GpuDriver.destroy_bind_group(id)
+            .Render(id) => GpuDriver.destroy_render_pipeline(id)
+            .Compute(id) => GpuDriver.destroy_compute_pipeline(id)
+            .Timestamps(id) => GpuDriver.destroy_timestamps(id)
+        }
+    }
+}
+
+/// Takes a handle apart that its owner gave up. `sweep` does the rest.
+priv fn retire(st: std.sync.Mutex<HostState>, what: Gone, id: ObjectId) needs { GpuDriver } {
+    let ok = st.with { mut s =>
+        if id.scope != s.scope { return false }
+        let until = match what {
+            .Buffer(_) => gone_from(mut s.buffers, id)
+            .Texture(_) => gone_from(mut s.textures, id)
+            .Sampler(_) => gone_from(mut s.samplers, id)
+            .Shader(_) => gone_from(mut s.shaders, id)
+            .Layout(_) => gone_from(mut s.layouts, id)
+            .Group(_) => gone_from(mut s.groups, id)
+            .Render(_) => gone_from(mut s.renders, id)
+            .Compute(_) => gone_from(mut s.computes, id)
+            .Timestamps(_) => gone_from(mut s.timestamps, id)
+        }
+        s.gone.push_back(Waits { what, until })
+        true
+    }
+    same_gpu(ok)
+    sweep(st)
+}
+
+/// From now on it counts as destroyed. Gives the last submission that uses it.
+priv fn gone_from(mut s: Slots, id: ObjectId) -> u64 {
+    s.live[id.index] = false
+    s.used[id.index]
+}
+
+/// Waits for the card and destroys all that is left.
+priv fn close_host(st: std.sync.Mutex<HostState>) needs { GpuDriver } {
+    let (last, lost) = st.with { mut s => (Fence { scope: s.scope, number: s.submitted }, s.lost) }
+    if last.number > 0 && !lost {
+        // A card that is gone by now uses nothing any more.
+        let waited = try GpuDriver.wait(last)
+        if waited is .Err(_) { st.with { mut s => s.lost = true } }
+    }
+    sweep(st)
+}
+
+priv fn open_host() -> std.sync.Mutex<HostState> needs { GpuDriver } { std.sync.Mutex.new(host_new(GpuDriver.limits())) }
+
+/// Notes whether the card is lost, and raises the failure again.
+priv fn failed(st: std.sync.Mutex<HostState>, e: GpuError) fails { GpuError } {
+    st.with { mut s => note(mut s, e) }
+    fail e
+}
+
+/// The place of an object that the program wants to read back.
+priv fn readable(st: std.sync.Mutex<HostState>, id: ObjectId, stamps: bool) needs { GpuDriver } fails { GpuError } {
+    catch_up(st)
+    st.with { mut s =>
+        let used = if stamps {
+            known(s, s.timestamps, id)?
+            s.timestamps.used[id.index]
+        } else {
+            known(s, s.buffers, id)?
+            s.buffers.used[id.index]
+        }
+        refuse(used > s.done, .Busy)?
+    }
+}
+
+/// The driver gets the entries from the record, which keeps its room from group to group: one made
+/// anew for each frame allocates nothing.
+priv fn make_group(st: std.sync.Mutex<HostState>, id: BindGroupId, layout: BindGroupLayoutId) needs { GpuDriver } fails { GpuError } {
+    st.with { mut s => GpuDriver.create_bind_group(id, layout, s.group_records[id.raw.index].entries)? }
+}
+
+pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
+    let st: std.sync.Mutex<HostState> = open_host()
+    defer close_host(st)
+
+    fn limits() -> GpuLimits { st.with { mut s => s.limits } }
+    fn message() -> str { GpuDriver.message() }
+
+    // --- Buffers ---
+
+    fn create_buffer(desc: BufferDesc) -> Buffer fails { GpuError } {
+        desc.validate()?
+        let id = st.with { mut s =>
+            alive(s)?
+            refuse(desc.size > s.limits.max_buffer_size, .OutOfMemory)?
+            BufferId { raw: slots_add(mut s.buffers, s.scope) }
+        }
+        try { GpuDriver.create_buffer(id, desc)? } catch { e => { not_made(st, .Buffer(id), e); fail e } }
+        Buffer { id, desc }
+    }
+    fn destroy_buffer(move b: Buffer) {
+        let Buffer { id, .. } = move b
+        retire(st, .Buffer(id), id.raw)
+    }
+    fn write_buffer(b: Buffer, offset: u64, bytes: [u8]) fails { GpuError } {
+        st.with { mut s => known(s, s.buffers, b.id.raw)? }
+        if !b.desc.usage.has(BUF_COPY_DST) { fail misuse(.MissingUsage) }
+        if offset % 4 != 0 || bytes.len() % 4 != 0 { fail misuse(.Unaligned) }
+        if !fits(offset, bytes.len(), b.desc.size) { fail misuse(.OutOfBounds) }
+        if bytes.len() == 0 { return }
+        try { GpuDriver.write_buffer(b.id, offset, bytes)? } catch { e => failed(st, e)? }
+    }
+    fn read_buffer(b: Buffer, offset: u64, mut out: [u8]) fails { GpuError } {
+        if !b.desc.usage.has(BUF_MAP_READ) { fail misuse(.MissingUsage) }
+        if offset % 4 != 0 || out.len() % 4 != 0 { fail misuse(.Unaligned) }
+        if !fits(offset, out.len(), b.desc.size) { fail misuse(.OutOfBounds) }
+        readable(st, b.id.raw, false)?
+        if out.len() == 0 { return }
+        try { GpuDriver.read_buffer(b.id, offset, mut out)? } catch { e => failed(st, e)? }
+    }
+
+    // --- Textures and samplers ---
+
+    fn create_texture(desc: TextureDesc) -> Texture fails { GpuError } {
+        desc.validate()?
+        let id = st.with { mut s =>
+            alive(s)?
+            let most = s.limits.max_texture_size
+            refuse(desc.width > most || desc.height > most || desc.layers > s.limits.max_texture_layers, misuse(.TooMany))?
+            let id = TextureId { raw: slots_add(mut s.textures, s.scope) }
+            put(mut s.texture_descs, id.raw.index, desc)
+            id
+        }
+        try { GpuDriver.create_texture(id, desc)? } catch { e => { not_made(st, .Texture(id), e); fail e } }
+        Texture { id, desc }
+    }
+    fn destroy_texture(move t: Texture) {
+        let Texture { id, .. } = move t
+        retire(st, .Texture(id), id.raw)
+    }
+    fn write_texture(t: Texture, at: TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) fails { GpuError } {
+        st.with { mut s => known(s, s.textures, t.id.raw)? }
+        if !t.desc.usage.has(TEX_COPY_DST) { fail misuse(.MissingUsage) }
+        if layout.bytes_per_pixel() != t.desc.format.bytes_per_pixel() { fail misuse(.WrongFormat) }
+        if !in_texture(t.desc, at, layout.width(), layout.height()) { fail misuse(.OutOfBounds) }
+        // The last row may end where its pixels do.
+        if bytes.len() < layout.aligned_bpr() * (layout.height().to_u64() - 1) + layout.tight_bpr() { fail misuse(.OutOfBounds) }
+        try { GpuDriver.write_texture(t.id, at, layout, bytes)? } catch { e => failed(st, e)? }
+    }
+
+    fn create_sampler(desc: SamplerDesc) -> Sampler fails { GpuError } {
+        desc.validate()?
+        let id = st.with { mut s =>
+            alive(s)?
+            SamplerId { raw: slots_add(mut s.samplers, s.scope) }
+        }
+        try { GpuDriver.create_sampler(id, desc)? } catch { e => { not_made(st, .Sampler(id), e); fail e } }
+        Sampler { id, kind: sampler_kind(desc) }
+    }
+    fn destroy_sampler(move s: Sampler) {
+        let Sampler { id, .. } = move s
+        retire(st, .Sampler(id), id.raw)
+    }
+
+    // --- Shaders and layouts ---
+
+    fn create_shader(desc: ShaderDesc) -> Shader fails { GpuError } {
+        desc.validate()?
+        let id = st.with { mut s =>
+            alive(s)?
+            let id = ShaderId { raw: slots_add(mut s.shaders, s.scope) }
+            put(mut s.shader_records, id.raw.index, shader_record(desc))
+            id
+        }
+        try { GpuDriver.create_shader(id, desc)? } catch { e => { not_made(st, .Shader(id), e); fail e } }
+        Shader { id }
+    }
+    fn destroy_shader(move s: Shader) {
+        let Shader { id } = move s
+        retire(st, .Shader(id), id.raw)
+    }
+
+    fn create_bind_group_layout(entries: [LayoutEntry]) -> BindGroupLayout fails { GpuError } {
+        validate_layout(entries)?
+        let sorted: Vec<LayoutEntry> = entries.to_vec()
+        sorted.sort_by { a, b => a.binding.cmp(b.binding) }
+        let id = st.with { mut s =>
+            alive(s)?
+            BindGroupLayoutId { raw: slots_add(mut s.layouts, s.scope) }
+        }
+        try { GpuDriver.create_bind_group_layout(id, sorted)? } catch { e => { not_made(st, .Layout(id), e); fail e } }
+        st.with { mut s => put(mut s.layout_records, id.raw.index, move sorted) }
+        BindGroupLayout { id }
+    }
+    fn destroy_bind_group_layout(move l: BindGroupLayout) {
+        let BindGroupLayout { id } = move l
+        retire(st, .Layout(id), id.raw)
+    }
+
+    fn create_bind_group(layout: BindGroupLayout, entries: [BindGroupEntry]) -> BindGroup fails { GpuError } {
+        let id = st.with { mut s => new_group(mut s, layout.id, entries)? }
+        try { make_group(st, id, layout.id)? } catch { e => { not_made(st, .Group(id), e); fail e } }
+        BindGroup { id }
+    }
+    fn destroy_bind_group(move g: BindGroup) {
+        let BindGroup { id } = move g
+        retire(st, .Group(id), id.raw)
+    }
+
+    // --- Pipelines ---
+
+    fn create_render_pipeline(desc: RenderPipelineDesc) -> RenderPipeline fails { GpuError } {
+        desc.validate()?
+        let id = st.with { mut s =>
+            check_groups(s, desc.groups)?
+            let sizes: Vec<SizeNeed> = []
+            let at = check_entry(s, desc.shader, desc.vertex, .Vertex, desc.groups, mut sizes)?
+            check_inputs(s.shader_records[desc.shader.raw.index].entries[at].inputs, desc.buffers)?
+            if desc.fragment is .Some(name) {
+                let at = check_entry(s, desc.shader, name, .Fragment, desc.groups, mut sizes)?
+                check_outputs(s.shader_records[desc.shader.raw.index].entries[at].outputs, desc.targets)?
+            }
+            let id = RenderPipelineId { raw: slots_add(mut s.renders, s.scope) }
+            put(mut s.render_infos, id.raw.index, render_info(desc))
+            put(mut s.render_sizes, id.raw.index, move sizes)
+            id
+        }
+        try { GpuDriver.create_render_pipeline(id, desc)? } catch { e => { not_made(st, .Render(id), e); fail e } }
+        RenderPipeline { id }
+    }
+    fn destroy_render_pipeline(move p: RenderPipeline) {
+        let RenderPipeline { id } = move p
+        retire(st, .Render(id), id.raw)
+    }
+    fn render_pipeline_ready(p: RenderPipeline) -> bool fails { GpuError } {
+        st.with { mut s => known(s, s.renders, p.id.raw)? }
+        try { GpuDriver.render_pipeline_ready(p.id)? } catch { e => { failed(st, e)?; false } }
+    }
+
+    fn create_compute_pipeline(desc: ComputePipelineDesc) -> ComputePipeline fails { GpuError } {
+        let id = st.with { mut s =>
+            check_groups(s, desc.groups)?
+            let sizes: Vec<SizeNeed> = []
+            let _ = check_entry(s, desc.shader, desc.entry, .Compute, desc.groups, mut sizes)?
+            let id = ComputePipelineId { raw: slots_add(mut s.computes, s.scope) }
+            put(mut s.compute_infos, id.raw.index, compute_info(desc))
+            put(mut s.compute_sizes, id.raw.index, move sizes)
+            id
+        }
+        try { GpuDriver.create_compute_pipeline(id, desc)? } catch { e => { not_made(st, .Compute(id), e); fail e } }
+        ComputePipeline { id }
+    }
+    fn destroy_compute_pipeline(move p: ComputePipeline) {
+        let ComputePipeline { id } = move p
+        retire(st, .Compute(id), id.raw)
+    }
+    fn compute_pipeline_ready(p: ComputePipeline) -> bool fails { GpuError } {
+        st.with { mut s => known(s, s.computes, p.id.raw)? }
+        try { GpuDriver.compute_pipeline_ready(p.id)? } catch { e => { failed(st, e)?; false } }
+    }
+
+    // --- Time ---
+
+    fn create_timestamps(count: u32) -> TimestampSet fails { GpuError } {
+        if count == 0 { fail misuse(.Empty) }
+        if count > MAX_TIMESTAMPS { fail misuse(.TooMany) }
+        let id = st.with { mut s =>
+            alive(s)?
+            refuse(!s.limits.timestamps, .Unsupported)?
+            let id = TimestampSetId { raw: slots_add(mut s.timestamps, s.scope) }
+            put(mut s.stamp_counts, id.raw.index, count)
+            id
+        }
+        try { GpuDriver.create_timestamps(id, count)? } catch { e => { not_made(st, .Timestamps(id), e); fail e } }
+        TimestampSet { id, count }
+    }
+    fn destroy_timestamps(move t: TimestampSet) {
+        let TimestampSet { id, .. } = move t
+        retire(st, .Timestamps(id), id.raw)
+    }
+    fn read_timestamps(t: TimestampSet, first: u32, mut out: [u64]) fails { GpuError } {
+        if !fits(first.to_u64(), out.len(), t.count.to_u64()) { fail misuse(.OutOfBounds) }
+        readable(st, t.id.raw, true)?
+        if out.len() == 0 { return }
+        try { GpuDriver.read_timestamps(t.id, first, mut out)? } catch { e => failed(st, e)? }
+    }
+
+    // --- Submissions ---
+
+    fn begin_encoder() -> Encoder {
+        let (scope, spare) = st.with { mut s => (s.scope, s.spare.try_pop()) }
+        match move spare {
+            .Some(rec) => Encoder { rec }
+            .None => Encoder { rec: Recording { scope, list: list_new() } }
+        }
+    }
+    fn submit(move e: Encoder) -> Fence fails { GpuError } {
+        let Encoder { rec } = move e
+        let fence = try {
+            st.with { mut s =>
+                alive(s)?
+                refuse(rec.scope != s.scope, misuse(.ForeignHandle))?
+                // What it finds comes before what was found while recording: nothing was added after that.
+                let found = check_list(mut s, rec.list)
+                let broken = if found is .Some(_) { found } else { rec.error }
+                settle(mut s, broken is .None)
+                if broken is .Some(x) { refuse(true, x)? }
+                s.submitted += 1
+                Fence { scope: s.scope, number: s.submitted }
+            }
+        } catch { x => {
+            give_back(st, move rec)
+            fail x
+        } }
+        let sent = try GpuDriver.submit(rec.list, fence)
+        give_back(st, move rec)
+        if sent is .Err(x) { failed(st, x)? }
+        sweep(st)
+        fence
+    }
+    fn discard_encoder(move e: Encoder) {
+        let Encoder { rec } = move e
+        give_back(st, move rec)
+    }
+
+    fn poll_fence(fence: Fence) -> bool {
+        catch_up(st)
+        st.with { mut s => fence.scope == s.scope && fence.number <= s.done }
+    }
+    fn wait_fence(fence: Fence) fails { GpuError } {
+        let done = st.with { mut s =>
+            refuse(fence.scope != s.scope, misuse(.ForeignHandle))?
+            if fence.number > s.done { alive(s)? }
+            fence.number <= s.done
+        }
+        if done { return }
+        try { GpuDriver.wait(fence)? } catch { e => failed(st, e)? }
+        sweep(st)
+    }
+    fn in_flight() -> u64 {
+        catch_up(st)
+        st.with { mut s => if s.lost { 0 } else { s.submitted - s.done } }
+    }
+
+    // --- The window's picture ---
+
+    fn surface_format() -> Option<TextureFormat> { GpuDriver.surface_format() }
+    fn configure_surface(desc: SurfaceDesc) fails { GpuError } {
+        let .Some(_) = GpuDriver.surface_format() else { fail .NoSurface }
+        st.with { mut s =>
+            alive(s)?
+            refuse(s.frame is .Some(_), misuse(.FrameOpen))?
+            refuse(desc.width > s.limits.max_texture_size || desc.height > s.limits.max_texture_size, misuse(.TooMany))?
+            s.surface = .Some(desc)
+        }
+        if desc.width == 0 || desc.height == 0 { return }
+        try { GpuDriver.configure_surface(desc)? } catch { e => failed(st, e)? }
+    }
+    fn acquire() -> Option<SurfaceFrame> fails { GpuError } {
+        let .Some(format) = GpuDriver.surface_format() else { fail .NoSurface }
+        let ready = st.with { mut s =>
+            alive(s)?
+            refuse(s.frame is .Some(_), misuse(.FrameOpen))?
+            refuse(s.surface is .None, misuse(.NotConfigured))?
+            let .Some(d) = s.surface else { return Option<TextureId>.None }
+            if d.width == 0 || d.height == 0 { return Option<TextureId>.None }
+            let id = TextureId { raw: slots_add(mut s.textures, s.scope) }
+            // No copy names it: that needs a use it doesn't have.
+            put(mut s.texture_descs, id.raw.index, frame_desc(d.width, d.height, format))
+            Option.Some(id)
+        }
+        let .Some(id) = ready else { return .None }
+        let size = try { GpuDriver.acquire(id)? } catch { e => { not_made(st, .Texture(id), e); fail e } }
+        let .Some(z) = size else {
+            st.with { mut s => free_place(mut s, .Texture(id)) }
+            return .None
+        }
+        st.with { mut s => s.frame = .Some(id) }
+        .Some(SurfaceFrame { id, desc: frame_desc(z.width, z.height, format) })
+    }
+    fn present(move f: SurfaceFrame) fails { GpuError } {
+        let SurfaceFrame { id, .. } = move f
+        close_frame(st, id)
+        if st.with({ mut s => s.lost }) { fail .DeviceLost }
+        try { GpuDriver.present(id)? } catch { e => failed(st, e)? }
+        sweep(st)
+    }
+    fn discard_frame(move f: SurfaceFrame) {
+        let SurfaceFrame { id, .. } = move f
+        close_frame(st, id)
+        if !st.with({ mut s => s.lost }) { GpuDriver.discard_frame(id) }
+    }
+}
+
+priv fn frame_desc(width: u32, height: u32, format: TextureFormat) -> TextureDesc {
+    TextureDesc { width, height, format, usage: TextureUsage { bits: TEX_RENDER_ATTACHMENT } }
+}
+
+/// The picture is the window's again. Its number can go to the next one at once, for the backend
+/// knows it only between `acquire` and `present`.
+priv fn close_frame(st: std.sync.Mutex<HostState>, id: TextureId) {
+    let ok = st.with { mut s =>
+        if id.raw.scope != s.scope { return false }
+        s.frame = .None
+        free_place(mut s, .Texture(id))
+        true
+    }
+    same_gpu(ok)
+}
+
+/// Keeps the room of a recording for the next one.
+priv fn give_back(st: std.sync.Mutex<HostState>, move rec: Recording) {
+    list_clear(mut rec.list)
+    rec.error = .None
+    let ok = st.with { mut s =>
+        if rec.scope != s.scope { return false }
+        s.spare.push(move rec)
+        true
+    }
+    same_gpu(ok)
+}
