@@ -239,3 +239,41 @@ fn color_shadow(pixel: vec2f) -> vec3f {
     if (any(id.xy >= size)) { return; }
     lit[id.y * size.x + id.x] = vec4f(color_shadow(vec2f(id.xy) + 0.5), 1.0);
 }
+
+// A walk through a tree with the places still to go to on a stack, as rays through boxes have it. For drivers that are slow with an
+// array of an invocation's own.
+var<private> stack: array<u32, 32>;
+
+fn walk(seed: u32) -> f32 {
+    var sum = 0.0;
+    var top = 0u;
+    var at = 1u;
+    for (var i = 0u; i < 300u; i++) {
+        let h = heights[at % 4096u];
+        sum += h;
+        if (at < 2048u && h * 97.0 > f32((seed ^ at) % 256u)) {
+            stack[top] = at * 2u + 1u;
+            top++;
+            at = at * 2u;
+        } else {
+            if (top == 0u) { break; }
+            top--;
+            at = stack[top];
+        }
+    }
+    return sum * 0.01;
+}
+
+fn color_stack(pixel: vec2u) -> vec3f {
+    let seed = pixel.x * 7u + pixel.y * 13u;
+    return vec3f(walk(seed), walk(seed + 51u), walk(seed + 119u));
+}
+
+@fragment fn paint_stack(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return vec4f(color_stack(vec2u(at.xy)), 1.0);
+}
+@compute @workgroup_size(8, 8) fn fill_stack(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2u(view.size);
+    if (any(id.xy >= size)) { return; }
+    lit[id.y * size.x + id.x] = vec4f(color_stack(id.xy), 1.0);
+}

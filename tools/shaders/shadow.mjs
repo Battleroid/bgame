@@ -13,6 +13,8 @@ const KINDS = [
   // Without the extension there is no way to name the mip.
   { type: 'samplerCubeArrayShadow', name: 'bgame_shadow_cubes', args: ['t', 'p', 'depth'], lod: 'textureLod', other: 'texture', zeros: [] },
 ];
+/** The macros that `shadowGlsl` calls. */
+export const SHADOWS = KINDS.map((x) => x.name);
 const TYPES = [...new Set(KINDS.map((k) => k.type))].join('|');
 
 /** The arguments of a call whose bracket opens at `open`, and where it closes. */

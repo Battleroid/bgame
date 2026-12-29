@@ -8,6 +8,7 @@ priv fn compute_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs }
     if wants(mut r, "compute.indirect") { took(mut r, try compute_indirect(mut r.trial))? }
     if wants(mut r, "compute.lengths") { took(mut r, try compute_lengths(mut r.trial))? }
     if wants(mut r, "compute.past_end") { took(mut r, try compute_past_end(mut r.trial))? }
+    if wants(mut r, "compute.own") { took(mut r, try compute_own(mut r.trial))? }
     if wants(mut r, "compute.rounding") { took(mut r, try compute_rounding(mut r.trial))? }
     if wants(mut r, "store.formats") { took(mut r, try store_formats(mut r.trial))? }
     if wants(mut r, "store.views") { took(mut r, try store_views(mut r.trial))? }
@@ -553,4 +554,42 @@ priv fn hashes(t: Trial, w: Wgsl) -> Vec<u8> needs { bgame.Gpu } fails { bgame.G
     let e = c.end()
     e.copy_buffer(seen.whole(), back.whole())
     finish(move e, back)?
+}
+
+/// How many go through `own.wgsl`: 16 groups of 8 by 2.
+priv const OWN: u64 = 256
+
+/// An array that each invocation has for itself begins as it was told, or with 0, in every group and every time, and nobody else
+/// writes into it.
+priv fn compute_own(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Own)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = compute(s, "own", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let seen = buffer(OWN * 16, STORED)?
+    defer bgame.Gpu.destroy_buffer(move seen)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, seen.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, g.id(), [])
+    // The second time what the first left behind may still lie there.
+    c.dispatch(1, 16, 1)
+    c.dispatch(1, 16, 1)
+    run(c.end())?
+    words(mut t, "what each has for itself", seen, .Drawing) { i =>
+        let n = (i / 4).to_u32()
+        match i % 4 {
+            0 => .Some(0)
+            1 => .Some(5)
+            2 => {
+                let sum: u32 = 0
+                for k in 0..16 { sum += (n * 16 + (k.to_u32() + 16 - n % 16) % 16) * (k.to_u32() + 1) }
+                .Some(sum)
+            }
+            _ => .Some(n + 5 + n + 7 + 2 * n + 1)
+        }
+    }?
 }

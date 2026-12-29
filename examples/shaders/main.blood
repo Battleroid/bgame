@@ -182,7 +182,8 @@ priv fn both(a: bgame.ShaderModule, b: bgame.ShaderModule) -> u8 needs { bgame.G
     let second = race(a, b, "paint_lamp", "fill_lamp")?
     let third = race(a, b, "paint_sum", "fill_sum")?
     let fourth = race(a, b, "paint_shadow", "fill_shadow")?
-    if first + second + third + fourth == 0 { 0 } else { 1 }
+    let fifth = race(a, b, "paint_stack", "fill_stack")?
+    if first + second + third + fourth + fifth == 0 { 0 } else { 1 }
 }
 
 priv fn race(a: bgame.ShaderModule, b: bgame.ShaderModule, paint_name: str, fill_name: str) -> u8 needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
