@@ -16,11 +16,6 @@ typedef struct SyncObject *Sync;
 
 // Found in the library itself.
 #define FROM_LIBRARY(X) \
-    X(int, wglChoosePixelFormat, (HDC, const PIXELFORMATDESCRIPTOR *)) \
-    X(int, wglDescribePixelFormat, (HDC, int, UINT, PIXELFORMATDESCRIPTOR *)) \
-    X(int, wglGetPixelFormat, (HDC)) \
-    X(BOOL, wglSetPixelFormat, (HDC, int, const PIXELFORMATDESCRIPTOR *)) \
-    X(BOOL, wglSwapBuffers, (HDC)) \
     X(HGLRC, wglCreateContext, (HDC)) \
     X(BOOL, wglDeleteContext, (HGLRC)) \
     X(BOOL, wglMakeCurrent, (HDC, HGLRC)) \
@@ -183,11 +178,13 @@ void bgame_gl_destroy_window(HWND w) { DestroyWindow(w); }
 HDC bgame_gl_get_dc(HWND w) { return GetDC(w); }
 void bgame_gl_release_dc(HWND w, HDC dc) { ReleaseDC(w, dc); }
 bool bgame_gl_client_size(HWND w, int32_t *width, int32_t *height) { RECT r = {0}; bool ok = GetClientRect(w, &r); *width = r.right; *height = r.bottom; return ok; }
+// These five are Windows' own and pass the call on to the `opengl32.dll` that is loaded. That library has functions like
+// them, but a context made after its `wglSetPixelFormat` is refused.
 static const PIXELFORMATDESCRIPTOR wanted = { .nSize = sizeof(PIXELFORMATDESCRIPTOR), .nVersion = 1, .dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER, .iPixelType = PFD_TYPE_RGBA, .cColorBits = 24, .cAlphaBits = 8 };
-int32_t bgame_gl_choose_format(const Table *t, HDC dc) { return t->wglChoosePixelFormat(dc, &wanted); }
-int32_t bgame_gl_current_format(const Table *t, HDC dc) { return t->wglGetPixelFormat(dc); }
-bool bgame_gl_set_format(const Table *t, HDC dc, int32_t format) { return t->wglSetPixelFormat(dc, format, &wanted); }
-uint32_t bgame_gl_format_flags(const Table *t, HDC dc, int32_t format) { PIXELFORMATDESCRIPTOR d = {0}; t->wglDescribePixelFormat(dc, format, sizeof d, &d); return d.dwFlags; }
+int32_t bgame_gl_choose_format(HDC dc) { return ChoosePixelFormat(dc, &wanted); }
+int32_t bgame_gl_current_format(HDC dc) { return GetPixelFormat(dc); }
+bool bgame_gl_set_format(HDC dc, int32_t format) { return SetPixelFormat(dc, format, &wanted); }
+uint32_t bgame_gl_format_flags(HDC dc, int32_t format) { PIXELFORMATDESCRIPTOR d = {0}; DescribePixelFormat(dc, format, sizeof d, &d); return d.dwFlags; }
 HGLRC bgame_gl_first_context(const Table *t, HDC dc) { return t->wglCreateContext(dc); }
 HGLRC bgame_gl_create_context(const Table *t, HDC dc, const int32_t *attributes) { return t->wglCreateContextAttribsARB(dc, NULL, attributes); }
 bool bgame_gl_delete_context(const Table *t, HGLRC c) { return t->wglDeleteContext(c); }
@@ -196,7 +193,7 @@ bool bgame_gl_make_none_current(const Table *t) { return t->wglMakeCurrent(NULL,
 bool bgame_gl_is_current(const Table *t, HGLRC c) { return t->wglGetCurrentContext() == c; }
 const char *bgame_gl_window_extensions(const Table *t, HDC dc) { return t->wglGetExtensionsStringARB(dc); }
 bool bgame_gl_swap_interval(const Table *t, int32_t pictures) { return t->wglSwapIntervalEXT(pictures); }
-bool bgame_gl_swap_buffers(const Table *t, HDC dc) { return t->wglSwapBuffers(dc); }
+bool bgame_gl_swap_buffers(HDC dc) { return SwapBuffers(dc); }
 
 // --- What the context is, and what it says ---
 
@@ -224,7 +221,7 @@ void bgame_gl_provoking_vertex(const Table *t, Enum which) { t->glProvokingVerte
 
 Name bgame_gl_create_buffer(const Table *t) { Name n = 0; t->glCreateBuffers(1, &n); return n; }
 void bgame_gl_delete_buffer(const Table *t, Name b) { t->glDeleteBuffers(1, &b); }
-void bgame_gl_buffer_storage(const Table *t, Name b, uint64_t size, uint32_t flags) { t->glNamedBufferStorage(b, (intptr_t)size, NULL, flags); }
+void bgame_gl_buffer_storage(const Table *t, Name b, uint64_t size, const uint8_t *bytes, uint32_t flags) { t->glNamedBufferStorage(b, (intptr_t)size, bytes, flags); }
 void bgame_gl_buffer_write(const Table *t, Name b, uint64_t offset, const uint8_t *bytes, size_t size) { t->glNamedBufferSubData(b, (intptr_t)offset, (intptr_t)size, bytes); }
 void bgame_gl_buffer_zero(const Table *t, Name b, uint64_t offset, uint64_t size) { t->glClearNamedBufferSubData(b, 0x8236, (intptr_t)offset, (intptr_t)size, 0x8D94, 0x1405, NULL); }
 void bgame_gl_buffer_copy(const Table *t, Name from, uint64_t from_at, Name to, uint64_t to_at, uint64_t size) { t->glCopyNamedBufferSubData(from, to, (intptr_t)from_at, (intptr_t)to_at, (intptr_t)size); }
@@ -246,6 +243,8 @@ void bgame_gl_texture_write(const Table *t, Name to, uint32_t mip, uint32_t x, u
 void bgame_gl_texture_write_layer(const Table *t, Name to, uint32_t mip, uint32_t x, uint32_t y, uint32_t layer, uint32_t w, uint32_t h, Enum format, Enum type, const uint8_t *bytes) { t->glTextureSubImage3D(to, (int32_t)mip, (int32_t)x, (int32_t)y, (int32_t)layer, (int32_t)w, (int32_t)h, 1, format, type, bytes); }
 // Into the buffer at GL_PIXEL_PACK_BUFFER.
 void bgame_gl_texture_read(const Table *t, Name from, uint32_t mip, uint32_t x, uint32_t y, uint32_t layer, uint32_t w, uint32_t h, Enum format, Enum type, uint32_t room, uint64_t offset) { t->glGetTextureSubImage(from, (int32_t)mip, (int32_t)x, (int32_t)y, (int32_t)layer, (int32_t)w, (int32_t)h, 1, format, type, (int32_t)room, (void *)(uintptr_t)offset); }
+// The one pixel of a depth texture. It waits for the card.
+float bgame_gl_read_depth(const Table *t, Name x) { float v = 0; t->glGetTextureSubImage(x, 0, 0, 0, 0, 1, 1, 1, 0x1902, 0x1406, sizeof v, &v); return v; }
 void bgame_gl_texture_zero(const Table *t, Name x, uint32_t mip, Enum format, Enum type) { t->glClearTexImage(x, (int32_t)mip, format, type, NULL); }
 void bgame_gl_texture_copy(const Table *t, Name from, Enum from_target, const uint32_t from_at[4], Name to, Enum to_target, const uint32_t to_at[4], uint32_t w, uint32_t h) {
     t->glCopyImageSubData(from, from_target, (int32_t)from_at[0], (int32_t)from_at[1], (int32_t)from_at[2], (int32_t)from_at[3], to, to_target, (int32_t)to_at[0], (int32_t)to_at[1], (int32_t)to_at[2], (int32_t)to_at[3], (int32_t)w, (int32_t)h, 1);

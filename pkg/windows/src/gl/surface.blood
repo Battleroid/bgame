@@ -104,7 +104,7 @@ priv fn present(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bgame.Gpu
 priv fn show(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bgame.GpuError } {
     enter(mut c)?
     draw_to_window(mut c, id)?
-    let shown = Gl.swap_buffers(c.t, c.link.screen.dc)
+    let shown = Gl.swap_buffers(c.link.screen.dc)
     let why = if shown { 0 } else { Gl.last_error() }
     check_reset(mut c)
     check(mut c, "present")?

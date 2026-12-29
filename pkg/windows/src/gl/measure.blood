@@ -1,0 +1,51 @@
+/// What a driver doesn't say, and the first picture shows.
+namespace bgame_windows.gl
+
+priv const HALF_DEEP: str = """
+    #version 460 core
+    void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? -3.0 : 1.0, 0.5, 1.0); }
+    """
+
+/// The smallest step of a depth is, everywhere else, 2^-23 times the power of two that the depth begins at: 2^-24 at 0.5.
+/// OpenGL leaves it to the driver, and NVIDIA's takes twice that. So a triangle at 0.5 is drawn with a bias of 2^19 steps,
+/// which should bring it 1/32 further, and the rest is a division.
+priv fn measure_bias(t: Table) -> f32 needs { Gl } fails { Refusal } {
+    let depth = new_texture(t, GL_TEXTURE_2D)
+    defer free_texture(t, move depth)
+    Gl.texture_storage(t, depth.name, 1, pixel_format(.Depth32Float).kept, 1, 1)
+    let frame = new_framebuffer(t)
+    defer free_framebuffer(t, move frame)
+    Gl.attach(t, frame.name, GL_DEPTH_ATTACHMENT, depth.name, 0)
+    Gl.draw_buffers(t, frame.name, [])
+    // Clears keep to it, too.
+    Gl.scissor(t, 0, 0, 1, 1)
+    Gl.clear_f32(t, frame.name, GL_DEPTH, 0, [1.0, 0.0, 0.0, 0.0])
+    let shader = new_shader(t, GL_VERTEX_SHADER)
+    defer free_shader(t, move shader)
+    Gl.shader_source(t, shader.name, HALF_DEEP)
+    Gl.compile(t, shader.name)
+    let program = new_program(t)
+    defer free_program(t, move program)
+    Gl.attach_shader(t, program.name, shader.name)
+    Gl.link(t, program.name)
+    if Gl.program_i32(t, program.name, GL_LINK_STATUS) == 0 { fail no_device("the driver refuses the smallest shader: ${driver_words(t, .Program(program.name))}") }
+
+    Gl.bind_framebuffer(t, frame.name)
+    Gl.use_program(t, program.name)
+    Gl.viewport(t, 0.0, 0.0, 1.0, 1.0)
+    Gl.enable(t, GL_DEPTH_TEST)
+    Gl.enable(t, GL_POLYGON_OFFSET_FILL)
+    Gl.polygon_offset(t, 0.0, 524288.0)
+    Gl.draw(t, GL_TRIANGLES, 0, 3, 1, 0)
+    // Back to what `Set` begins with.
+    Gl.polygon_offset(t, 0.0, 0.0)
+    Gl.disable(t, GL_POLYGON_OFFSET_FILL)
+    Gl.disable(t, GL_DEPTH_TEST)
+    Gl.use_program(t, 0)
+    Gl.bind_framebuffer(t, 0)
+
+    let moved = Gl.read_depth(t, depth.name) - 0.5
+    // Two steps at most should be what the drivers differ by. Anything else is no depth bias.
+    if !(moved > 0.007 && moved < 0.13) { fail no_device("a depth bias of 1/32 moves the depth by $moved") }
+    0.03125 / moved
+}

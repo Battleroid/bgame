@@ -1,0 +1,168 @@
+namespace bgame_windows.gl
+
+@target(os: "windows") @tag("gpu")
+test "every color format is cleared to what arithmetic says" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let half: [u8; 2] = [0x00, 0x38]
+            let quarter: [u8; 2] = [0x00, 0x34]
+            let three: [u8; 2] = [0x00, 0x42]
+            // 0.5, 0.25, 3 and 1: more than 1 only stays in floats. sRGB of 0.5 is 187.5, of 0.25 is 136.96.
+            check_clear(.R8Unorm, [128])
+            check_clear(.Rg8Unorm, [128, 64])
+            check_clear(.Rgba8Unorm, [128, 64, 255, 255])
+            check_clear(.Bgra8Unorm, [255, 64, 128, 255])
+            check_clear(.Rgba8UnormSrgb, [188, 137, 255, 255])
+            check_clear(.Bgra8UnormSrgb, [255, 137, 188, 255])
+            check_clear(.R16Float, half)
+            check_clear(.Rg16Float, [half[0], half[1], quarter[0], quarter[1]])
+            check_clear(.Rgba16Float, [half[0], half[1], quarter[0], quarter[1], three[0], three[1], 0x00, 0x3C])
+            check_clear(.R32Float, bytes_f32([0.5]))
+            check_clear(.Rgba32Float, bytes_f32([0.5, 0.25, 3.0, 1.0]))
+            check_clear(.R32Uint, bytes_u32([0]))
+            check_clear(.Rgba32Uint, bytes_u32([0, 0, 3, 1]))
+            expect_silence()
+        }
+    }
+}
+
+/// Every pixel of a target of 5 by 3, and that it held zeros before. Unorm bytes may be one off where the exact value lies
+/// between two.
+priv fn check_clear(format: bgame.TextureFormat, want: [u8]) needs { bgame.Gpu } {
+    let t = picture(5, 3, format)
+    for b in pixels(t) { assert b == 0 }
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, .Clear(bgame.ClearColor { r: 0.5, g: 0.25, b: 3.0, a: 1.0 }))] })
+    done(p.end())
+    let got = pixels(t)
+    assert got.len() == 15 * want.len()
+    let slack: i32 = if format is .R8Unorm | .Rg8Unorm | .Rgba8Unorm | .Bgra8Unorm | .Rgba8UnormSrgb | .Bgra8UnormSrgb { 1 } else { 0 }
+    for i in 0..got.len() {
+        let off = got[i].to_i32() - want[i % want.len()].to_i32()
+        assert off >= -slack && off <= slack
+    }
+    bgame.Gpu.destroy_texture(move t)
+}
+
+priv const WHERE: str = """
+    #version 460 core
+    layout(location = 0) out vec4 color;
+    void main() { color = vec4(floor(gl_FragCoord.xy) / 255.0, gl_FragCoord.z, 1.0); }
+    """
+
+priv const RGBA8: [bgame.ColorTarget; 1] = [bgame.ColorTarget { format: .Rgba8Unorm }]
+
+/// `d` with the entry points that `drawing` makes.
+priv fn plain(s: bgame.Shader, d: bgame.RenderPipelineDesc) -> bgame.RenderPipeline needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "stand", fragment: .Some("paint"), ..d }))
+}
+
+@target(os: "windows") @tag("gpu")
+test "row 0 is on top, and the viewport and scissor count from there" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let s = drawing(EVERYWHERE, WHERE, [], [], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move s)
+            let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: RGBA8 })
+            defer bgame.Gpu.destroy_render_pipeline(move draw)
+            let t = picture(16, 8, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            let e = bgame.Gpu.begin_encoder()
+            let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+            p.set_pipeline(draw.id())
+            p.set_viewport(2.0, 1.0, 12.0, 6.0)
+            p.set_scissor(gpu.DeviceBox.new(4, 1, 16, 5) ?? stop("a box"))
+            p.draw(3, 1, 0, 0)
+            done(p.end())
+            let got = pixels(t)
+            for y in 0..8u64 {
+                for x in 0..16u64 {
+                    let inside = x >= 4 && x < 14 && y >= 1 && y < 5
+                    let want: [u8; 4] = if inside { [x.to_u8(), y.to_u8(), 51, 255] } else { [0, 0, 0, 255] }
+                    assert pixel(got, 16, x, y) == want
+                }
+            }
+            expect_silence()
+        }
+    }
+}
+
+/// A triangle in the upper left half, its corners against the clock as seen with y up.
+priv const CORNER: str = """
+    #version 460 core
+    void main() {
+        vec2 at[3] = vec2[3](vec2(-1.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0));
+        gl_Position = vec4(at[gl_VertexID], 0.25, 1.0);
+    }
+    """
+priv const WHITE: str = """
+    #version 460 core
+    layout(location = 0) out vec4 color;
+    void main() { color = vec4(1.0); }
+    """
+
+@target(os: "windows") @tag("gpu")
+test "y is up, and a front face is what WebGPU calls one" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let s = drawing(CORNER, WHITE, [], [], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move s)
+            let t = picture(8, 8, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            let cases: [(bgame.CullMode, bgame.FrontFace, bool); 5] = [(.None, .Ccw, true), (.Back, .Ccw, true), (.Front, .Ccw, false), (.Back, .Cw, false), (.Front, .Cw, true)]
+            for k in cases {
+                let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: RGBA8, cull: k.0, front: k.1 })
+                let e = bgame.Gpu.begin_encoder()
+                let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+                p.set_pipeline(draw.id())
+                p.draw(3, 1, 0, 0)
+                done(p.end())
+                bgame.Gpu.destroy_render_pipeline(move draw)
+                let got = pixels(t)
+                let white: [u8; 4] = [255, 255, 255, 255]
+                let black: [u8; 4] = [0, 0, 0, 255]
+                assert pixel(got, 8, 1, 1) == (if k.2 { white } else { black })
+                assert pixel(got, 8, 6, 6) == black
+            }
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "a flat value comes from the first corner" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let vertex = """
+                #version 460 core
+                layout(location = 0) flat out uint which;
+                void main() {
+                    vec2 p = vec2(gl_VertexID == 6 ? 3.0 : -1.0, gl_VertexID == 7 ? -3.0 : 1.0);
+                    which = uint(gl_VertexID) + 16u * (uint(gl_InstanceID) + uint(gl_BaseInstance));
+                    gl_Position = vec4(p, 0.5, 1.0);
+                }
+                """
+            let fragment = """
+                #version 460 core
+                layout(location = 0) flat in uint which;
+                layout(location = 0) out uvec4 color;
+                void main() { color = uvec4(which, 7u, 0u, 4000000000u); }
+                """
+            let s = drawing(vertex, fragment, [], [], [], [bgame.ShaderLocation { location: 0, uint: true }])
+            defer bgame.Gpu.destroy_shader(move s)
+            let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: [bgame.ColorTarget { format: .Rgba32Uint }] })
+            defer bgame.Gpu.destroy_render_pipeline(move draw)
+            let t = picture(2, 2, .Rgba32Uint)
+            defer bgame.Gpu.destroy_texture(move t)
+            let e = bgame.Gpu.begin_encoder()
+            let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, .Clear(bgame.ClearColor {}))] })
+            p.set_pipeline(draw.id())
+            // Vertices 5, 6 and 7, as instance 3.
+            p.draw(3, 1, 5, 3)
+            done(p.end())
+            let got = as_u32(pixels(t))
+            for i in 0..4u64 { assert got.view_of()[i * 4..i * 4 + 4].to_vec() == [53, 7, 0, 4_000_000_000] }
+            expect_only(COMPILED_AGAIN)
+        }
+    }
+}

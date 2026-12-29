@@ -94,8 +94,7 @@ Package {
 
                 // d3d11
 
-                // gl
-                "user32"
+                // gl, which also needs `user32` and `gdi32`
 
             ]
         }

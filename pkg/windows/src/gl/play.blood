@@ -288,7 +288,7 @@ priv fn begin_render(mut c: Card, mut w: Walk, list: bgame.CommandList, pass: u3
     // Clears go by the masks, too.
     let open = Look { depth_write: true, ..c.set.look }
     for i in 0..8u64 { open.targets[i].write = bgame.WRITE_ALL }
-    set_look(mut c.set.look, open, t)
+    set_look(mut c.set.look, open, t, c.can.bias_unit)
     let colors = list.colors(pass)
     for i in 0..colors.len() {
         if colors[i].load is .Clear(k) {
@@ -329,7 +329,7 @@ priv fn ready_to_draw(mut c: Card, mut w: Walk, list: bgame.CommandList) needs {
     let .Some(at) = w.render else { return }
     let p = c.renders.items[slab_at(c.renders, at)]
     if w.reshaped {
-        set_look(mut c.set.look, p.look, t)
+        set_look(mut c.set.look, p.look, t, c.can.bias_unit)
         set_shape(mut c.set.shape, p.shape, t, c.vertices.name)
         for i in 0..p.shape.count {
             let want = VerticesAt { stride: p.shape.slots[i].stride, ..w.vertices[i] }

@@ -1,0 +1,314 @@
+namespace bgame_windows.gl
+
+/// Pixel x, 0 of a row shows vertex attribute sums: a point is a triangle over one pixel of an 8 by 1 target.
+priv const PIXEL_EACH: str = """
+    vec4 cover(uint which, int corner) {
+        vec2 p = vec2(corner == 1 ? 2.0 : 0.0, corner == 2 ? 2.0 : 0.0);
+        return vec4((float(which) + p.x) / 4.0 - 1.0, 1.0 - 2.0 * p.y, 0.5, 1.0);
+    }
+    """
+
+@target(os: "windows") @tag("gpu")
+test "every vertex format reaches the shader as the number it says" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            // Each reads the same 16 bytes, once for the whole triangle.
+            let bytes: [u8; 16] = [0x00, 0x3C, 0x00, 0xC0, 0x80, 0x7F, 0x00, 0x40, 0x00, 0x00, 0x80, 0x3F, 0x01, 0x02, 0xFF, 0x00]
+            let raw = as_u32(bytes)
+            let f = as_f32(bytes)
+            check_attribute(.Float32, bytes, [f[0], 0.0, 0.0, 1.0])
+            check_attribute(.Float32x2, bytes, [f[0], f[1], 0.0, 1.0])
+            check_attribute(.Float32x3, bytes, [f[0], f[1], f[2], 1.0])
+            check_attribute(.Float32x4, bytes, [f[0], f[1], f[2], f[3]])
+            // 0x3C00 is 1 and 0xC000 is -2.
+            check_attribute(.Float16x2, bytes, [1.0, -2.0, 0.0, 1.0])
+            check_attribute(.Float16x4, [0x00, 0x3C, 0x00, 0xC0, 0x00, 0x38, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, -2.0, 0.5, 2.0])
+            check_attribute(.Unorm16x2, [0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, 0.0, 0.0, 1.0])
+            check_attribute(.Unorm8x4, [255, 0, 51, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, 0.0, 0.2, 1.0])
+            // Both -128 and -127 are -1.
+            check_attribute(.Snorm8x4, [127, 0x80, 0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, -1.0, -1.0, 0.0])
+            check_whole_attribute(.Uint32, bytes, [raw[0], 0, 0, 1])
+            check_whole_attribute(.Uint32x4, bytes, raw)
+            check_whole_attribute(.Uint16x4, bytes, [0x3C00, 0xC000, 0x7F80, 0x4000])
+            check_whole_attribute(.Uint8x4, bytes, [0x00, 0x3C, 0x00, 0xC0])
+            expect_only(COMPILED_AGAIN)
+        }
+    }
+}
+
+priv fn attribute_picture(format: bgame.VertexFormat, bytes: [u8], kind: str, target: bgame.TextureFormat) -> Vec<u8> needs { bgame.Gpu } {
+    let vertex = "#version 460 core\nlayout(location = 3) in $kind given;\nlayout(location = 0) flat out $kind got;\nvoid main() {\n    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? -3.0 : 1.0);\n    gl_Position = vec4(p, 0.5, 1.0);\n    got = given;\n}\n"
+    let fragment = "#version 460 core\nlayout(location = 0) flat in $kind got;\nlayout(location = 0) out $kind color;\nvoid main() { color = got; }\n"
+    let uint = format.is_uint()
+    let s = drawing(vertex, fragment, [], [], [bgame.ShaderLocation { location: 3, uint }], [bgame.ShaderLocation { location: 0, uint }])
+    let draw = plain(s, bgame.RenderPipelineDesc {
+        shader: s.id()
+        vertex: ""
+        targets: [bgame.ColorTarget { format: target }]
+        buffers: [bgame.VertexLayout { stride: 16, step: .Instance, attributes: [bgame.VertexAttribute { location: 3, format, offset: 0 }] }]
+    })
+    let corners = buffer(16, bgame.BUF_VERTEX | bgame.BUF_COPY_DST)
+    must(try bgame.Gpu.write_buffer(corners, 0, bytes))
+    let t = picture(1, 1, target)
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, .Clear(bgame.ClearColor {}))] })
+    p.set_pipeline(draw.id())
+    p.set_vertex_buffer(0, corners.whole())
+    p.draw(3, 1, 0, 0)
+    done(p.end())
+    let got = pixels(t)
+    bgame.Gpu.destroy_texture(move t)
+    bgame.Gpu.destroy_buffer(move corners)
+    bgame.Gpu.destroy_render_pipeline(move draw)
+    bgame.Gpu.destroy_shader(move s)
+    got
+}
+priv fn check_attribute(format: bgame.VertexFormat, bytes: [u8], want: [f32]) needs { bgame.Gpu } {
+    assert as_f32(attribute_picture(format, bytes, "vec4", .Rgba32Float)) == want.to_vec()
+}
+priv fn check_whole_attribute(format: bgame.VertexFormat, bytes: [u8], want: [u32]) needs { bgame.Gpu } {
+    assert as_u32(attribute_picture(format, bytes, "uvec4", .Rgba32Uint)) == want.to_vec()
+}
+
+@target(os: "windows") @tag("gpu")
+test "indices, first vertices and instances, and buffers that stay when the pipeline changes" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let vertex = """
+                #version 460 core
+                layout(location = 0) in uint corner;
+                layout(location = 1) in vec4 given;
+                layout(location = 0) out vec4 shade;
+                """
+            let body = """
+                void main() {
+                    uint at = uint(gl_InstanceID) + uint(gl_BaseInstance);
+                    gl_Position = cover(at, int(corner));
+                    shade = given;
+                }
+                """
+            let fragment = """
+                #version 460 core
+                layout(location = 0) in vec4 shade;
+                layout(location = 0) out vec4 color;
+                void main() { color = shade; }
+                """
+            let s = drawing("$vertex\n$PIXEL_EACH\n$body", fragment, [], [], [bgame.ShaderLocation { location: 0, uint: true }, bgame.ShaderLocation { location: 1 }], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move s)
+            // The second one skips every other vertex and every other color.
+            let one = bgame.VertexAttribute { location: 0, format: .Uint32, offset: 0 }
+            let two = bgame.VertexAttribute { location: 1, format: .Unorm8x4, offset: 0 }
+            let near = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: RGBA8, buffers: [bgame.VertexLayout { stride: 4, attributes: [one] }, bgame.VertexLayout { stride: 4, step: .Instance, attributes: [two] }] })
+            defer bgame.Gpu.destroy_render_pipeline(move near)
+            let far = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: RGBA8, buffers: [bgame.VertexLayout { stride: 8, attributes: [one] }, bgame.VertexLayout { stride: 8, step: .Instance, attributes: [two] }] })
+            defer bgame.Gpu.destroy_render_pipeline(move far)
+            let corners = buffer_u32([9, 9, 0, 1, 2, 9, 2, 9], bgame.BUF_VERTEX)
+            defer bgame.Gpu.destroy_buffer(move corners)
+            let colors = buffer_u32([0xFF000001, 0xFF000002, 0xFF000003, 0xFF000004, 0xFF000005, 0xFF000006, 0xFF000007, 0xFF000008, 0xFF000009, 0xFF00000A, 0xFF00000B, 0xFF00000C, 0xFF00000D, 0xFF00000E, 0xFF00000F, 0xFF000010], bgame.BUF_VERTEX)
+            defer bgame.Gpu.destroy_buffer(move colors)
+            // 16 bits, two to a word: 7 7 0 1 2 7. From the third on.
+            let short = buffer_u32([0x0007_0007, 0x0001_0000, 0x0007_0002], bgame.BUF_INDEX)
+            defer bgame.Gpu.destroy_buffer(move short)
+            let long = buffer_u32([99, 0, 1, 2], bgame.BUF_INDEX)
+            defer bgame.Gpu.destroy_buffer(move long)
+            let t = picture(8, 1, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            let e = bgame.Gpu.begin_encoder()
+            let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+            p.set_vertex_buffer(0, corners.whole())
+            p.set_vertex_buffer(1, colors.whole())
+            p.set_pipeline(near.id())
+            // Pixel 1: vertices 2 to 4, instance 1.
+            p.draw(3, 1, 2, 1)
+            // Pixels 2 and 3, the indices from the slice's second word on and vertices from 2 on.
+            p.set_index_buffer(must(try short.slice(4, 8)), .U16)
+            p.draw_indexed(3, 2, 0, 2, 2)
+            // Pixel 4.
+            p.set_index_buffer(long.whole(), .U32)
+            p.draw_indexed(3, 1, 1, 2, 4)
+            // Pixel 5 with strides of 8: corners 2, 4 and 6 are 0, 2 and 2, so nothing. From 4 bytes on they are 9, 1, 9.
+            p.set_pipeline(far.id())
+            p.set_vertex_buffer(0, must(try corners.slice(0, 32)))
+            p.draw_indexed(3, 1, 1, 1, 5)
+            // Pixel 6: the buffer stays set, and its stride changes back.
+            p.set_pipeline(near.id())
+            p.draw(3, 1, 2, 6)
+            done(p.end())
+            let got = as_u32(pixels(t))
+            assert got == [0xFF000000, 0xFF000002, 0xFF000003, 0xFF000004, 0xFF000005, 0xFF000000, 0xFF000007, 0xFF000000]
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "blending, write masks and several targets at once" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let fragment = """
+                #version 460 core
+                layout(location = 0) out vec4 a;
+                layout(location = 1) out vec4 b;
+                layout(location = 2) out uvec4 c;
+                void main() {
+                    a = vec4(0.2, 0.4, 0.6, 0.4);
+                    b = vec4(0.8, 0.8, 0.8, 0.2);
+                    c = uvec4(5u, 6u, 7u, 8u);
+                }
+                """
+            let s = drawing(EVERYWHERE, fragment, [], [], [], [bgame.ShaderLocation { location: 0 }, bgame.ShaderLocation { location: 1 }, bgame.ShaderLocation { location: 2, uint: true }])
+            defer bgame.Gpu.destroy_shader(move s)
+            // Darkens: what is there times what is drawn, its alpha times the alpha.
+            let darken = bgame.Blend { color: bgame.BlendPart { src: .Zero, dst: .Src }, alpha: bgame.BlendPart { src: .Zero, dst: .SrcAlpha } }
+            let most = bgame.Blend { color: bgame.BlendPart { src: .One, dst: .One, op: .Max }, alpha: bgame.BlendPart { src: .One, dst: .One, op: .Min } }
+            let back = bgame.Blend { color: bgame.BlendPart { src: .One, dst: .One, op: .ReverseSubtract }, alpha: bgame.BlendPart { src: .OneMinusDstAlpha, dst: .One } }
+            let a = picture(2, 2, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move a)
+            let b = picture(2, 2, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move b)
+            let c = picture(2, 2, .Rgba32Uint)
+            defer bgame.Gpu.destroy_texture(move c)
+            // 0.2 is 51, 0.4 is 102, 0.6 is 153 and 0.8 is 204.
+            check_blend(s, a, b, c, .None, .None, bgame.WRITE_ALL, [51, 102, 153, 102], [204, 204, 204, 51], 5)
+            check_blend(s, a, b, c, .Some(bgame.BLEND_ADD), .Some(darken), bgame.WRITE_ALL, [204, 255, 255, 255], [122, 122, 122, 31], 5)
+            check_blend(s, a, b, c, .Some(most), .Some(bgame.BLEND_OVER), bgame.WRITE_ALL, [153, 153, 153, 102], [255, 255, 255, 173], 5)
+            check_blend(s, a, b, c, .Some(back), .None, bgame.WRITE_ALL, [102, 51, 0, 194], [204, 204, 204, 51], 5)
+            // The clear goes past the mask of the pipeline before.
+            check_blend(s, a, b, c, .None, .None, bgame.WRITE_GREEN | bgame.WRITE_ALPHA, [153, 102, 153, 102], [204, 204, 204, 51], 1)
+            check_blend(s, a, b, c, .None, .None, bgame.WRITE_ALL, [51, 102, 153, 102], [204, 204, 204, 51], 5)
+            expect_only(COMPILED_AGAIN)
+        }
+    }
+}
+
+/// Draws over 0.6 with these blends. The mask is for the first and the last target.
+priv fn check_blend(s: bgame.Shader, a: bgame.Texture, b: bgame.Texture, c: bgame.Texture, x: Option<bgame.Blend>, y: Option<bgame.Blend>, mask: u32, want_a: [u8; 4], want_b: [u8; 4], want_c: u32) needs { bgame.Gpu } {
+    let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: [
+        bgame.ColorTarget { format: .Rgba8Unorm, blend: x, write: mask }
+        bgame.ColorTarget { format: .Rgba8Unorm, blend: y }
+        bgame.ColorTarget { format: .Rgba32Uint, write: mask }
+    ] })
+    let e = bgame.Gpu.begin_encoder()
+    let start: bgame.LoadColor = .Clear(bgame.ClearColor { r: 0.6, g: 0.6, b: 0.6, a: 0.6 })
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(a, start), onto(b, start), onto(c, .Clear(bgame.ClearColor { r: 1.0 }))] })
+    p.set_pipeline(draw.id())
+    p.draw(3, 1, 0, 0)
+    done(p.end())
+    bgame.Gpu.destroy_render_pipeline(move draw)
+    check_near(pixel(pixels(a), 2, 1, 1), want_a)
+    check_near(pixel(pixels(b), 2, 0, 1), want_b)
+    assert as_u32(pixels(c))[0] == want_c
+}
+
+/// One off is what rounding may do.
+priv fn check_near(got: [u8; 4], want: [u8; 4]) {
+    for i in 0..4u64 {
+        let off = got[i].to_i32() - want[i].to_i32()
+        if off < -1 || off > 1 { let _ = dbg("${got[i]} at $i, and not ${want[i]}") }
+        assert off >= -1 && off <= 1
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "depth: compare, bias, no writes, and both ways to read it while it is attached" {
+    provide { Gl } {
+        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let vertex = """
+                #version 460 core
+                layout(std140, binding = 2) uniform Where { vec4 at; };
+                void main() {
+                    vec2 p = vec2(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? -3.0 : 1.0);
+                    gl_Position = vec4(p, at.x + at.y * p.x, 1.0);
+                }
+                """
+            // Reads the depth plain on one unit and compares with it on another.
+            let fragment = """
+                #version 460 core
+                layout(binding = 4) uniform sampler2D plain;
+                layout(binding = 5) uniform sampler2DShadow compared;
+                layout(location = 0) out vec4 color;
+                void main() {
+                    float is = texelFetch(plain, ivec2(gl_FragCoord.xy), 0).x;
+                    color = vec4(is, texture(compared, vec3(0.5, 0.5, 0.5)), texture(compared, vec3(0.5, 0.5, 0.05)), 1.0);
+                }
+                """
+            let slots: [bgame.BindingSlot; 3] = [slot(0, 0, .Uniform(false), 2), slot(1, 0, .Texture { sample: .Depth }, 0), slot(1, 1, .Sampler(.Comparison), 0)]
+            // Only the second entry reads, so the first one has no more than the uniform.
+            let pairs: [bgame.SamplerPair; 2] = [pair((1, 0), .None, 4), pair((1, 0), .Some((1, 1)), 5)]
+            let s = must(try bgame.Gpu.create_shader(bgame.ShaderDesc {
+                entries: [
+                    bgame.ShaderEntry { name: "stand", stage: .Vertex, uses: [0], glsl: std.bytes.of_str(vertex) }
+                    bgame.ShaderEntry { name: "paint", stage: .Fragment, uses: [1, 2], pairs: [0, 1], outputs: ONE_OUTPUT, glsl: std.bytes.of_str(fragment) }
+                ]
+                slots
+                pairs
+            }))
+            defer bgame.Gpu.destroy_shader(move s)
+            let moved = layout([entry(0, DRAWING, .Uniform(true))])
+            defer bgame.Gpu.destroy_bind_group_layout(move moved)
+            let read = layout([entry(0, DRAWING, .Texture { sample: .Depth }), entry(1, DRAWING, .Sampler(.Comparison))])
+            defer bgame.Gpu.destroy_bind_group_layout(move read)
+            // 0.25, 0.5, 0.75 and a slope from 0.25 to 0.75 over the target.
+            let wheres = buffer(1024, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+            defer bgame.Gpu.destroy_buffer(move wheres)
+            for i in 0..4u64 { bgame.Gpu.write_buffer(wheres, i * 256, bytes_f32([[0.25f32, 0.5, 0.75, 0.5][i], if i == 3 { 0.25 } else { 0.0 }, 0.0, 0.0]))? }
+            let at = must(try bgame.Gpu.create_bind_group(moved, [bgame.bind(0, must(try wheres.slice(0, 16)).bound())]))
+            defer bgame.Gpu.destroy_bind_group(move at)
+            let z = depth_picture(4, 4)
+            defer bgame.Gpu.destroy_texture(move z)
+            let less = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { compare: .Some(.LessEqual) }))
+            defer bgame.Gpu.destroy_sampler(move less)
+            let look = must(try bgame.Gpu.create_bind_group(read, [bgame.bind(0, z.view().bound()), bgame.bind(1, less.bound())]))
+            defer bgame.Gpu.destroy_bind_group(move look)
+            let t = picture(4, 4, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+
+            let show = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+                shader: s.id(), vertex: "stand", fragment: .Some("paint"), groups: [moved.id(), read.id()], targets: RGBA8
+                depth: .Some(bgame.DepthState { write: false, compare: .Less })
+            }))
+            defer bgame.Gpu.destroy_render_pipeline(move show)
+            let k = DepthKit { s: s.id(), show: show.id(), moved: moved.id(), at: at.id(), look: look.id(), z: z.view() }
+            let far: bgame.LoadDepth = .Clear(1.0)
+            // `show` draws at 0.25, so it only passes where the depth is more. 0.5 <= 0.5 and 0.05 <= 0.5.
+            check_near(pixel(seen(k, t, bgame.DepthState {}, 256, far), 4, 0, 0), [128, 255, 255, 255])
+            // 0.75 isn't less than 0.5, and is greater.
+            check_near(pixel(seen(k, t, bgame.DepthState {}, 512, .Load), 4, 3, 3), [128, 255, 255, 255])
+            check_near(pixel(seen(k, t, bgame.DepthState { compare: .Greater }, 512, .Load), 4, 3, 3), [191, 255, 255, 255])
+            // Not written: 1 stays.
+            assert pixel(seen(k, t, bgame.DepthState { write: false }, 256, far), 4, 1, 2) == [255, 255, 255, 255]
+            // At 0.25 it is hidden behind itself.
+            assert pixel(seen(k, t, bgame.DepthState {}, 0, far), 4, 1, 2) == [0, 0, 0, 255]
+            // From 0.25 on the left edge to 0.75 on the right: 0.3125, 0.4375, 0.5625, 0.6875 in the middle of the pixels.
+            let slope = seen(k, t, bgame.DepthState {}, 768, far)
+            for x in 0..4u64 { check_near([pixel(slope, 4, x, 0)[0], 0, 0, 0], [[80u8, 112, 143, 175][x], 0, 0, 0]) }
+            // A slope of 0.125 for each pixel, once more: each has the depth of its neighbor to the right.
+            let biased = seen(k, t, bgame.DepthState { bias_slope: 1.0 }, 768, far)
+            for x in 0..4u64 { check_near([pixel(biased, 4, x, 0)[0], 0, 0, 0], [[112u8, 143, 175, 207][x], 0, 0, 0]) }
+            // Half a million steps at 0.5, where one is 2^-24: 1/32 more.
+            check_near(pixel(seen(k, t, bgame.DepthState { bias: 524288 }, 256, far), 4, 0, 0), [135, 255, 255, 255])
+            expect_silence()
+        }
+    }
+}
+
+priv struct DepthKit { priv s: bgame.ShaderId, priv show: bgame.RenderPipelineId, priv moved: bgame.BindGroupLayoutId, priv at: bgame.BindGroupId, priv look: bgame.BindGroupId, priv z: bgame.TextureView }
+
+/// Draws depth with `d`, `offset` says how deep, then looks at it in a pass that has it attached. Gives that picture.
+priv fn seen(k: DepthKit, t: bgame.Texture, d: bgame.DepthState, offset: u32, load: bgame.LoadDepth) -> Vec<u8> needs { bgame.Gpu } {
+    let only = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: k.s, vertex: "stand", groups: [k.moved], depth: .Some(d) }))
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: k.z, load }) })
+    p.set_pipeline(only.id())
+    p.set_bind_group(0, k.at, [offset])
+    p.draw(3, 1, 0, 0)
+    let e = p.end()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)], depth: .Some(k.z.read_only_depth()) })
+    p.set_pipeline(k.show)
+    p.set_bind_group(0, k.at, [0])
+    p.set_bind_group(1, k.look, [])
+    p.draw(3, 1, 0, 0)
+    done(p.end())
+    bgame.Gpu.destroy_render_pipeline(move only)
+    pixels(t)
+}

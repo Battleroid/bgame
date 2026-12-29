@@ -71,6 +71,7 @@ priv fn build_card(w: Option<bgame.Win32Window>, o: Options) -> Card needs { Gl 
     errdefer free_vertex_array(t, move vertices)
     Gl.bind_vertex_array(t, vertices.name)
     lasting_state(t)
+    can.bias_unit = measure_bias(t)?
     let e = Gl.get_error(t)
     if e != 0 { fail no_device("OpenGL says ${error_name(e)} while it starts") }
     Card {

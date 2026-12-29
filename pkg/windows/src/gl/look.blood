@@ -95,14 +95,14 @@ priv fn forget_names(mut s: Set) {
 
 priv fn switch(t: Table, what: u32, on: bool) needs { Gl } { if on { Gl.enable(t, what) } else { Gl.disable(t, what) } }
 
-priv fn set_look(mut now: Look, want: Look, t: Table) needs { Gl } {
+priv fn set_look(mut now: Look, want: Look, t: Table, bias_unit: f32) needs { Gl } {
     for i in 0..8u32 { if now.targets[i] != want.targets[i] { set_target(now.targets[i], want.targets[i], i, t) } }
     if now.depth_test != want.depth_test { switch(t, GL_DEPTH_TEST, want.depth_test) }
     if now.depth_write != want.depth_write { Gl.depth_mask(t, want.depth_write) }
     if now.compare != want.compare { Gl.depth_func(t, compare_word(want.compare)) }
     if now.bias != want.bias || now.bias_slope != want.bias_slope {
         switch(t, GL_POLYGON_OFFSET_FILL, want.bias != 0 || want.bias_slope != 0.0)
-        Gl.polygon_offset(t, want.bias_slope, want.bias.to_f32())
+        Gl.polygon_offset(t, want.bias_slope, want.bias.to_f32() * bias_unit)
     }
     if now.cull != want.cull {
         switch(t, GL_CULL_FACE, want.cull != .None)

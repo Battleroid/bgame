@@ -67,6 +67,8 @@ priv struct Abilities {
     /// Storage blocks, images and color targets of one program together.
     priv outputs: u32
     priv anisotropy: f32
+    /// What `DepthState.bias` is multiplied with: `measure_bias`.
+    priv bias_unit: f32
     /// Programs are linked on threads of the driver, and it says when they are done.
     priv parallel: bool
 }
@@ -115,7 +117,7 @@ priv fn text_of(c: Option<std.ffi.CStr>) -> str {
 priv fn is_function(pointer: u64) -> bool { pointer > 3 && pointer != std.u64.MAX }
 
 /// OpenGL draws to windows only, so without one there is a hidden one that nothing is ever drawn to.
-priv fn open_screen(window: Option<bgame.Win32Window>, t: OpenTable) -> Screen needs { Gl } fails { Refusal } {
+priv fn open_screen(window: Option<bgame.Win32Window>) -> Screen needs { Gl } fails { Refusal } {
     let (shown, own) = match window {
         .Some(w) => (w, false)
         .None => {
@@ -129,7 +131,7 @@ priv fn open_screen(window: Option<bgame.Win32Window>, t: OpenTable) -> Screen n
     }
     let s = Screen { window: shown, dc, own }
     errdefer close_screen(move s)
-    choose_format(t.table, dc)?
+    choose_format(dc)?
     s
 }
 priv fn close_screen(move s: Screen) needs { Gl } {
@@ -139,14 +141,14 @@ priv fn close_screen(move s: Screen) needs { Gl } {
 }
 
 /// A window has one pixel format for as long as it lives, so one that an earlier `Driver` chose stays.
-priv fn choose_format(t: Table, dc: Dc) needs { Gl } fails { Refusal } {
-    let format = Gl.current_format(t, dc)
+priv fn choose_format(dc: Dc) needs { Gl } fails { Refusal } {
+    let format = Gl.current_format(dc)
     if format == 0 {
-        format = Gl.choose_format(t, dc)
-        if format == 0 || !Gl.set_format(t, dc, format) { fail no_device("no pixel format for the window, error ${Gl.last_error()}") }
+        format = Gl.choose_format(dc)
+        if format == 0 || !Gl.set_format(dc, format) { fail no_device("no pixel format for the window, error ${Gl.last_error()}") }
     }
     let wanted = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
-    if Gl.format_flags(t, dc, format) & wanted != wanted { fail no_device("the window has a pixel format without OpenGL") }
+    if Gl.format_flags(dc, format) & wanted != wanted { fail no_device("the window has a pixel format without OpenGL") }
 }
 
 /// A first context of any kind is there only to ask for the real one.
@@ -193,22 +195,23 @@ priv fn open_link(window: Option<bgame.Win32Window>, o: Options) -> Link needs {
     errdefer close_library(move library)
     let table = open_table(library)?
     errdefer close_table(move table)
-    let screen = open_screen(window, table)?
+    let screen = open_screen(window)?
     errdefer close_screen(move screen)
     let context = open_context(table, screen, o)?
     errdefer close_context(table.table, move context)
     if !Gl.make_current(table.table, screen.dc, context.context) { fail no_device("the context can't be used, error ${Gl.last_error()}") }
-    find_functions(table.table)?
+    find_functions(library, table.table)?
     Link { library, table, screen, context }
 }
 
-/// The rest of the table, now that the context it is for is there.
-priv fn find_functions(t: Table) needs { Gl } fails { Refusal } {
+/// The rest of the table, now that the context it is for is there. What OpenGL 1.1 had is in the library alone.
+priv fn find_functions(l: OpenLibrary, t: Table) needs { Gl } fails { Refusal } {
     let from = Gl.count_library() + Gl.count_first()
     let sure = from + Gl.count_context()
     for i in from..sure + Gl.count_extension() {
         let pointer = Gl.ask_driver(t, i)
-        if is_function(pointer) { Gl.keep(t, i, pointer) } else if i < sure { fail no_device("the driver has no ${function_name(i)}") }
+        if !is_function(pointer) { pointer = Gl.ask_library(l.library, i) }
+        if pointer != 0 { Gl.keep(t, i, pointer) } else if i < sure { fail no_device("the driver has no ${function_name(i)}") }
     }
 }
 
@@ -286,6 +289,7 @@ priv fn abilities(t: Table) -> Abilities needs { Gl } fails { Refusal } {
         storage_blocks: count_of(t, GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS)
         outputs: count_of(t, GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES)
         anisotropy: Gl.get_f32(t, GL_MAX_TEXTURE_MAX_ANISOTROPY)
+        bias_unit: 1.0
         parallel: has_extension(t, "GL_KHR_parallel_shader_compile")
     }
 }

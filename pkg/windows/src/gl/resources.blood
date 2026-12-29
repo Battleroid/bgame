@@ -28,9 +28,15 @@ priv fn create_buffer(mut c: Card, id: bgame.BufferId, desc: bgame.BufferDesc) n
         else { 0 }
     let b = HeldBuffer { buffer: new_buffer(t), memory, mapped: .None }
     errdefer free_held_buffer(t, move b)
-    Gl.buffer_storage(t, b.buffer.name, memory, flags)
-    check(mut c, "create_buffer")?
-    Gl.buffer_zero(t, b.buffer.name, 0, memory)
+    if read || desc.usage.has(bgame.BUF_COPY_DST) {
+        // Zeros from here and not from the card: NVIDIA's driver would put it into the card's memory for that, and move it
+        // out again as soon as the program writes or reads.
+        let zeros = Vec.zeroed_u8(memory)
+        Gl.buffer_storage(t, b.buffer.name, memory, .Some(zeros), flags)
+    } else {
+        Gl.buffer_storage(t, b.buffer.name, memory, .None, flags)
+        Gl.buffer_zero(t, b.buffer.name, 0, memory)
+    }
     if read { b.mapped = Gl.buffer_map(t, b.buffer.name, memory, GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT) }
     check(mut c, "create_buffer")?
     slab_put(mut c.buffers, id.index(), move b)
