@@ -1,12 +1,16 @@
 // node --test tools/shaders/build.test.mjs
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, copyFileSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, copyFileSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { agree } from './agree.mjs';
+import { globalsOf } from './module.mjs';
+import { passesFor, spirvTool } from './optimize.mjs';
+import { reflect } from './spirv.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url)), tool = process.env.BGAME_SHADER_TOOL ?? join(here, 'build.mjs'), windows = process.platform === 'win32', folder = mkdtempSync(join(tmpdir(), 'bgame-shader-test-')), formats = windows ? 'spv,dxil,dxbc,glsl' : 'spv,glsl';
 after(() => rmSync(folder, { recursive: true, force: true }));
@@ -247,6 +251,103 @@ test('a place in a vector or a matrix that is not known beforehand', () => {
 `));
   // Without `inout`, what is written to such a matrix is lost.
   if (windows) for (const format of ['dxil', 'dxbc']) assert.match(r.text(`s.go.${format}.hlsl`), /void SetMatVectwoOnS\(inout S obj/);
+});
+
+/** Fragments leave a function by several `return`s, one of them in a loop: what `merge-return` is for. */
+const LEAVES = `@group(0) @binding(0) var<storage, read> blobs: array<vec4f>;
+@group(0) @binding(1) var never: texture_2d<f32>;
+@group(1) @binding(0) var color: texture_2d<f32>;
+@group(1) @binding(1) var smooth_: sampler;
+@group(1) @binding(2) var depth: texture_depth_2d;
+@group(1) @binding(3) var less: sampler_comparison;
+fn look(t: texture_2d<f32>, s: sampler, at: vec2f) -> vec4f { if (at.x < 0) { return vec4f(0); } return textureSampleLevel(t, s, at, 0); }
+fn march(from_: vec3f) -> vec4f {
+  var p = from_;
+  for (var i = 0u; i < 32u; i++) {
+    let far = distance(p, blobs[i % arrayLength(&blobs)].xyz);
+    if (far < 0.01) { return look(color, smooth_, p.xy); }
+    if (far > 9) { return vec4f(textureSampleCompareLevel(depth, less, p.xy, 0.5)); }
+    p.z += far;
+  }
+  return vec4f(0);
+}
+@fragment fn paint(@builtin(position) at: vec4f) -> @location(0) vec4f { _ = never; return march(at.xyz); }
+@compute @workgroup_size(4, 2) fn work(@builtin(global_invocation_id) id: vec3u) { _ = march(vec3f(id)); }
+@vertex fn place(@location(2) at: vec4f, @builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return at * f32(i); }
+`;
+const run = promisify(execFile);
+/** One after the other in as many lines as there are cores. */
+const each = (list, work) => { let next = 0; return Promise.all(Array.from({ length: availableParallelism() }, async () => { while (next < list.length) await work(list[next++]); })); };
+
+test('spirv-opt changes nothing in what the map is made of', async () => {
+  const own = mkdtempSync(join(folder, 'same-')), root = join(here, '../..'), entries = [];
+  writeFileSync(join(own, 'mesh.wgsl'), MESH);
+  writeFileSync(join(own, 'leaves.wgsl'), LEAVES);
+  for (const from of [own, join(root, 'examples/conformance/shaders'), join(root, 'examples/vulkan/shaders'), join(root, 'examples/shaders')]) for (const f of readdirSync(from).filter((f) => f.endsWith('.wgsl'))) {
+    const file = join(from, f), name = basename(f, '.wgsl'), dump = join(own, `${name}.txt`);
+    execFileSync('naga', [file, dump, '--keep-coordinate-space']);
+    const globals = globalsOf(readFileSync(dump, 'utf8'));
+    for (const [, stage, entry] of readFileSync(file, 'utf8').matchAll(/@(vertex|fragment|compute)\b[^{};]*?\bfn\s+(\w+)/g)) entries.push({ file, name, stage, entry, globals });
+  }
+  const seen = { fragment: 0, compute: 0, pairs: 0 };
+  await each(entries, async ({ file, name, stage, entry, globals }) => {
+    const passes = passesFor(stage), before = join(own, `${name}.${entry}.before.spv`), after_ = join(own, `${name}.${entry}.after.spv`);
+    if (!passes) return;
+    await run('naga', [file, before, '--keep-coordinate-space', '--entry-point', entry, '--compact', '-g', '--spirv-version', '1.3']);
+    await run(spirvTool('spirv-opt'), [...passes, before, '-o', after_]);
+    // Pairs come in the order of the code that uses them, which passes may change. The map sorts them.
+    const told = (f) => { const r = reflect(readFileSync(f), globals); return { ...r, pairs: r.pairs.map((p) => JSON.stringify(p)).sort() }; }, was = told(before);
+    assert.ok(!readFileSync(before).equals(readFileSync(after_)), `${name}.${entry} is as before`);
+    assert.deepEqual(told(after_), was, `${name}.${entry}`);
+    seen[stage]++;
+    seen.pairs += was.pairs.length;
+  });
+  assert.ok(seen.fragment > 10 && seen.compute > 5 && seen.pairs > 10, JSON.stringify(seen));
+});
+
+test('spirv-opt runs over fragments and compute, and without it the code is naga\'s', () => {
+  const spv = (r, name) => readFileSync(join(r.out, name)), opt = works(one(LEAVES)), plain = works(one(LEAVES, '--no-spirv-opt'));
+  assert.match(opt.map('s').spirvOpt, /^v\d+\.\d+/);
+  assert.equal(plain.map('s').spirvOpt, null);
+  const { spirvOpt: _, ...map } = opt.map('s'), { spirvOpt: __, ...other } = plain.map('s');
+  assert.deepEqual(map, other);
+  for (const name of ['s.paint.spv', 's.work.spv']) assert.ok(!spv(opt, name).equals(spv(plain, name)), name);
+  assert.ok(spv(opt, 's.place.spv').equals(spv(plain, 's.place.spv')));
+  // SPIR-V 1.3 is what Vulkan 1.1 takes.
+  for (const name of ['s.paint.spv', 's.work.spv', 's.place.spv']) assert.equal(spv(opt, name).readUInt32LE(4), 0x10300, name);
+});
+
+test('no spirv-opt is an error, unless none is wanted', () => {
+  const own = mkdtempSync(join(folder, 'opt-')), missing = join(own, 'none.exe');
+  fails(one(LEAVES, '--spirv-opt', missing), /spirv-opt was not found at .*none\.exe[\s\S]*vulkan\.lunarg\.com[\s\S]*--spirv-opt[\s\S]*--no-spirv-opt/);
+  fails(one(LEAVES, '--spirv-opt', process.execPath), /is no spirv-opt that runs/);
+  fails(one(LEAVES, '--spirv-opt', missing, '--no-spirv-opt'), /contradict each other/);
+  // Other formats don't need it.
+  const r = one(LEAVES, '--spirv-opt', missing, '--formats', 'glsl');
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!('spirvOpt' in r.map('s')));
+});
+
+test('another spirv-opt is another compiler', () => {
+  const own = mkdtempSync(join(folder, 'kept-')), cache = join(own, 'cache'), program = join(own, basename(spirvTool('spirv-opt')));
+  copyFileSync(spirvTool('spirv-opt'), program);
+  writeFileSync(join(own, 's.wgsl'), LEAVES);
+  const go = () => { const r = spawnSync(process.execPath, [tool, '--out', join(own, 'out'), '--formats', 'spv', '--cache', cache, '--spirv-opt', program, join(own, 's.wgsl')], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return readdirSync(cache).length; };
+  assert.equal(go(), 2);
+  assert.equal(go(), 2);
+  utimesSync(program, 1, 1);
+  assert.equal(go(), 4);
+});
+
+test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says', async () => {
+  const files = built.flatMap((out) => readdirSync(out).filter((f) => f.endsWith('.json')).flatMap((f) => { const map = JSON.parse(readFileSync(join(out, f), 'utf8')); return map.entries.filter((e) => e.files.spv).map((e) => ({ map, e, file: join(out, e.files.spv) })); }));
+  assert.ok(files.length > 10);
+  await each(files, async ({ map, e, file }) => {
+    await run(spirvTool('spirv-val'), ['--target-env', 'vulkan1.1', file]);
+    // There are no names in it, so what goes by them is left out.
+    const r = reflect(readFileSync(file), { get: () => ({}) }), told = ({ group, binding, kind, access, dimension, sample }) => ({ group, binding, kind, access, dimension, sample });
+    assert.deepEqual([r.name, r.stage, r.workgroup, r.bindings.map(told)], [e.name, e.stage, e.workgroup, e.bindings.map((i) => told(map.bindings[i]))], file);
+  });
 });
 
 test('OpenGL takes all GLSL of these tests', (t) => {

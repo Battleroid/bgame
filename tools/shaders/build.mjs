@@ -7,6 +7,7 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { globalsOf } from './module.mjs';
+import { passesFor, spirvTool } from './optimize.mjs';
 import { reflect } from './spirv.mjs';
 
 /** What is done to naga's HLSL and GLSL below goes by how exactly this version writes them. */
@@ -33,7 +34,9 @@ const HELP = `node tools/shaders/build.mjs --out <folder> [options] <shaders.jso
   --jobs <n>           so many compilers at once; as many as there are cores by default
   --timeout <s>        how long one compiler may take; 900, as fxc needs minutes for the largest
   --dxc, --fxc, --naga <file>   another compiler than the one that is found
-  --cache <folder>     what dxc and fxc gave for the same HLSL before; in the system's temporary folder by default
+  --spirv-opt <file>   another spirv-opt than that of the Vulkan SDK or in PATH
+  --no-spirv-opt       leave naga's SPIR-V as it is, which can be slower on the card
+  --cache <folder>     what dxc, fxc and spirv-opt gave for the same before; in the system's temporary folder by default
   --no-cache           compile all anew
   --keep               write the HLSL beside its results, too
   --report <file>      what each step gave and how long it took, as JSON`;
@@ -263,28 +266,37 @@ const run = (file, args, cwd, seconds) => new Promise((done) => {
 const kit = (tool) => (existsSync(KITS) ? readdirSync(KITS).filter((v) => /^10\./.test(v)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).reverse().map((v) => join(KITS, v, 'x64', tool)).find(existsSync) : undefined);
 
 async function main() {
-  const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' }, include: { type: 'string', multiple: true, default: [] }, formats: { type: 'string', default: FORMATS.join() }, only: { type: 'string' }, jobs: { type: 'string' }, timeout: { type: 'string', default: '900' }, dxc: { type: 'string' }, fxc: { type: 'string' }, naga: { type: 'string', default: 'naga' }, keep: { type: 'boolean' }, cache: { type: 'string', default: join(tmpdir(), 'bgame-shader-cache') }, 'no-cache': { type: 'boolean' }, report: { type: 'string' }, help: { type: 'boolean' } } });
+  const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' }, include: { type: 'string', multiple: true, default: [] }, formats: { type: 'string', default: FORMATS.join() }, only: { type: 'string' }, jobs: { type: 'string' }, timeout: { type: 'string', default: '900' }, dxc: { type: 'string' }, fxc: { type: 'string' }, naga: { type: 'string', default: 'naga' }, 'spirv-opt': { type: 'string' }, 'no-spirv-opt': { type: 'boolean' }, keep: { type: 'boolean' }, cache: { type: 'string', default: join(tmpdir(), 'bgame-shader-cache') }, 'no-cache': { type: 'boolean' }, report: { type: 'string' }, help: { type: 'boolean' } } });
   if (o.help || !o.out || !positionals.length) { console.log(HELP); return o.help ? 0 : 2; }
   const formats = [...new Set(o.formats.split(','))], wrong = formats.find((f) => !FORMATS.includes(f)), out = resolve(o.out), jobs = Number(o.jobs ?? availableParallelism()), limit = Number(o.timeout);
   if (wrong !== undefined) throw new Trouble(`--formats: there is no "${wrong}", only ${FORMATS.join(', ')}`);
   if (!(jobs >= 1) || !(limit > 0)) throw new Trouble('--jobs and --timeout must be numbers above 0');
-  const tools = { naga: o.naga, dxc: o.dxc ?? kit('dxc.exe'), fxc: o.fxc ?? kit('fxc.exe') }, version = await run(tools.naga, ['--version'], '.', 20);
+  const tools = { naga: o.naga, dxc: o.dxc ?? kit('dxc.exe'), fxc: o.fxc ?? kit('fxc.exe'), opt: o['no-spirv-opt'] ? undefined : o['spirv-opt'] ?? spirvTool('spirv-opt') }, version = await run(tools.naga, ['--version'], '.', 20);
   if (!version.ok) throw new Trouble(`naga does not run: ${version.text}\nInstall it with: cargo install naga-cli --version ${NAGA} --locked`);
   if (version.text !== NAGA) throw new Trouble(`this needs naga ${NAGA}, and here is ${version.text}. Install it with: cargo install naga-cli --version ${NAGA} --locked`);
   for (const [format, tool] of [['dxil', 'dxc'], ['dxbc', 'fxc']]) if (formats.includes(format) && !existsSync(tools[tool] ?? '')) throw new Trouble(`${tool}.exe was not found for ${format}. Give it with --${tool}, or leave ${format} out of --formats`);
+  if (o['spirv-opt'] && o['no-spirv-opt']) throw new Trouble('--spirv-opt and --no-spirv-opt contradict each other');
+  /** Which spirv-opt it is, for the map. `null` when naga's SPIR-V stays as it is. */
+  let optimizer = null;
+  if (formats.includes('spv') && !o['no-spirv-opt']) {
+    if (!existsSync(tools.opt ?? '')) throw new Trouble(`spirv-opt was not found${tools.opt ? ` at ${tools.opt}` : ''}, and naga's SPIR-V can be slower without it. It is part of the Vulkan SDK (https://vulkan.lunarg.com/sdk/home), and of the package spirv-tools on Linux. Install one, or give the program with --spirv-opt. To do without: --no-spirv-opt`);
+    const r = await run(tools.opt, ['--version'], '.', 20);
+    optimizer = r.ok ? /^SPIRV-Tools (\S+)/.exec(r.text)?.[1] : undefined;
+    if (!optimizer) throw new Trouble(`${tools.opt} is no spirv-opt that runs: ${r.text}`);
+  }
 
   /** A compiler by place, size and date of all that it is: the work is done in its libraries, and those can change without it. */
-  const marks = Object.fromEntries(Object.entries({ dxc: ['dxcompiler.dll', 'dxil.dll'], fxc: ['d3dcompiler_47.dll'] }).filter(([tool]) => tools[tool] && existsSync(tools[tool])).map(([tool, libraries]) => {
+  const marks = Object.fromEntries(Object.entries({ dxc: ['dxcompiler.dll', 'dxil.dll'], fxc: ['d3dcompiler_47.dll'], opt: [] }).filter(([tool]) => tools[tool] && existsSync(tools[tool])).map(([tool, libraries]) => {
     // Windows looks beside the program first, then in its own folder.
     const files = [tools[tool], ...libraries.map((l) => [join(dirname(tools[tool]), l), join(process.env.SystemRoot ?? 'C:/Windows', 'System32', l)].find(existsSync)).filter(Boolean)];
     return [tools[tool], files.map((f) => { const { size, mtimeMs } = statSync(f); return `${f} ${size} ${mtimeMs}`; }).join('\n')];
   }));
   if (!o['no-cache']) mkdirSync(o.cache, { recursive: true });
-  /** Compiles `from` to `to` in `own`, or takes what came of the same text before. */
-  async function compiled(tool, args, from, to, own) {
-    const kept = join(o.cache, createHash('sha256').update([marks[tool], ...args, readFileSync(join(own, from), 'utf8')].join('\n')).digest('hex'));
+  /** Compiles `from` to `to` in `own`, or takes what came of the same input before. `into` is the compiler's word for the result. */
+  async function compiled(tool, args, from, into, to, own) {
+    const kept = join(o.cache, createHash('sha256').update(`${[marks[tool], ...args].join('\n')}\n`).update(readFileSync(join(own, from))).digest('hex'));
     if (!o['no-cache'] && existsSync(kept)) { writeFileSync(join(own, to), readFileSync(kept)); return { ok: true, seconds: 0, text: '' }; }
-    const r = await at(() => run(tool, [...args, '-Fo', to, from], own, limit));
+    const r = await at(() => run(tool, [...args, into, to, from], own, limit));
     // Written whole and then named, so that nobody finds half of it.
     if (r.ok && !o['no-cache']) { const half = `${kept}.${process.pid}`; writeFileSync(half, readFileSync(join(own, to))); renameSync(half, kept); }
     return r;
@@ -377,13 +389,19 @@ async function main() {
       const { code: text, main } = hlsl(readFileSync(join(own, to), 'utf8'), map, e.stage, eleven);
       writeFileSync(join(own, to), text);
       const file = `${e.id}.${format}`, profile = `${PROFILES[e.stage]}_${eleven ? '5_0' : '6_0'}`;
-      const c = await (eleven ? compiled(tools.fxc, ['-nologo', '-T', profile, '-E', main, '-Qstrip_debug'], to, file, own) : compiled(tools.dxc, ['-HV', '2018', '-no-warnings', '-T', profile, '-E', main, '-Qstrip_debug'], to, file, own));
+      const c = await (eleven ? compiled(tools.fxc, ['-nologo', '-T', profile, '-E', main, '-Qstrip_debug'], to, '-Fo', file, own) : compiled(tools.dxc, ['-HV', '2018', '-no-warnings', '-T', profile, '-E', main, '-Qstrip_debug'], to, '-Fo', file, own));
       if (c.ok) { put(e, format, readFileSync(join(own, file))); if (o.keep) put(e, eleven ? 'dxbc.hlsl' : 'dxil.hlsl', text); }
       else c.text = `${c.text}\n(the HLSL: ${join(own, to)})`;
       return c;
     };
     const steps = {
-      async spv(e) { const r = await naga(wgsl, `${e.id}.spv`, ...e.args, ...safe, '--spirv-version', '1.3'); if (r.ok) put(e, 'spv', readFileSync(join(own, `${e.id}.spv`))); return r; },
+      async spv(e) {
+        const passes = optimizer && passesFor(e.stage), from = `${e.id}.naga.spv`, to = passes ? `${e.id}.spv` : from;
+        let r = await naga(wgsl, from, ...e.args, ...safe, '--spirv-version', '1.3');
+        if (r.ok && passes) { r = await compiled(tools.opt, passes, from, '-o', to, own); if (!r.ok) r.text = `spirv-opt: ${r.text}\n(naga's SPIR-V: ${join(own, from)})`; }
+        if (r.ok) put(e, 'spv', readFileSync(join(own, to)));
+        return r;
+      },
       dxil: (e) => direct(e, 'dxil'), dxbc: (e) => direct(e, 'dxbc'),
       async glsl(e) {
         const bent = e.seen.bindings.find((b) => b.glsl);
@@ -401,7 +419,7 @@ async function main() {
     if (failed) return;
     const { bindings, glUnits } = map;
     writeFileSync(join(out, `${name}.json`), `${JSON.stringify({
-      version: 1, name, naga: NAGA,
+      version: 1, name, naga: NAGA, ...(formats.includes('spv') && { spirvOpt: optimizer }),
       entries: entries.map(({ entry, id, stage, constants: given, seen, files }) => ({
         name: entry, id, stage, ...(Object.keys(given).length && { constants: given }), ...(seen.workgroup && { workgroup: seen.workgroup }), ...(seen.capabilities.length && { capabilities: seen.capabilities }), files: Object.fromEntries(formats.map((f) => [f, files[f]])),
         bindings: seen.bindings.map((b) => bindings.findIndex((x) => x.name === b.name && place(x) === place(b))), glUnits: glUnits.filter((u) => seen.pairs.some(({ texture: t, sampler: s }) => String(u.texture) === String([t.group, t.binding]) && String(u.sampler) === String(s ? [s.group, s.binding] : null))).map((u) => u.unit),
