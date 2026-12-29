@@ -1,0 +1,10 @@
+/// bgame on macOS is a skeleton: this package has the name and the way in, and nothing behind them. Nobody working on
+/// bgame has a Mac, and what nobody ran isn't reported as working.
+namespace bgame_macos
+
+/// bgame doesn't run on macOS yet.
+@derive(Copy, Eq, Show)
+pub struct Unsupported {}
+
+/// Opens the system: window, input, sound and graphics card. Always fails, on every machine, so it has nothing to return.
+pub fn open() fails { Unsupported } { fail Unsupported {} }
