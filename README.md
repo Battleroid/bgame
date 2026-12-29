@@ -16,14 +16,13 @@ blood pkg add github:Battleroid/bgame@<commit>
 The core is pure Blood: no native code, no files, no clock, no network. The same seed and input give the same result on
 every system.
 
-| Files | What |
+| Folder | What |
 |---|---|
-| `gpu.blood`, `frame.blood` | the contract a backend fulfills; a frame graph that orders passes and refuses cycles |
-| `math.blood`, `camera.blood`, `sdf.blood`, `noise.blood` | vectors, quaternions, matrices, placement; views; distance functions and ray marching; seeded noise |
-| `ecs.blood`, `particles.blood`, `scheduler.blood`, `path.blood` | entities with sparse columns, a particle pool, events by tick, A* on a grid |
-| `app.blood`, `rng.blood`, `input.blood` | fixed steps of 1/60 s, chance that forks by system, one player's input in 16 words |
-| `bits.blood`, `page.blood`, `session.blood`, `replay.blood` | bit-packed wire format, state sync that sends only what differs, host and guest in lockstep, replays |
-| `assets.blood`, `audio.blood`, `ui.blood`, `config.blood`, `profile.blood`, `hotreload.blood` | WAV and OBJ from bytes, a mixer, layout, settings, frame times, changed files |
+| `src/app/` | the contract a backend fulfills, fixed steps of 1/60 s, a frame graph that orders passes and refuses cycles, layout, frame times |
+| `src/number/` | vectors, quaternions, matrices, placement, cameras, distance functions and ray marching, seeded noise, chance that forks by system |
+| `src/world/` | entities with sparse columns, a particle pool, events by tick, A* on a grid |
+| `src/net/` | one player's input in 16 words, bit-packed wire format, state sync that sends only what differs, host and guest in lockstep, replays |
+| `src/assets/` | WAV and OBJ from bytes, a mixer, settings, changed files |
 
 `examples/triangle/` is a program with the four backends as they are today.
 

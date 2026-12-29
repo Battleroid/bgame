@@ -99,8 +99,9 @@ A  contracts drafted ───────────┘                       
 | **Rules spike** | We know how the game's rules, a package in another repository, are used from here |
 | **Contracts** | `Gpu`, `Window`, `Input`, `Audio`, `Clock` and `VkPlatform` are drafted as Blood services, WebGPU-shaped, since the game's renderer is |
 
-### Stage B: the split (one session, as it moves every file)
-- The layout above with unchanged behavior, one folder per track, and the agreed contracts with their simulated layers.
+### Stage B: the contracts go in
+- The core is already in folders by track, so tracks 10 to 13 don't wait for this.
+- The agreed contracts with their simulated layers join `src/`, and each system's package starts with its folder.
 - `package.blood` lists FFI symbols one per line, grouped by folder, so parallel branches merge cleanly.
 - **Gate: all five packages say "Works" on Blood Bank.** It opens stage D. Stage C starts at once.
 
@@ -116,10 +117,10 @@ A  contracts drafted ───────────┘                       
 | 7 | Windows window and input: resize, close, fullscreen, DPI, raw mouse, wheel, gamepad, frame clock | `pkg/windows/window/` | B |
 | 8 | Windows sound: WASAPI | `pkg/windows/audio/` | B |
 | 9 | Linux: X11, input, ALSA, Vulkan surface | `pkg/linux/` | B; pictures need 1 |
-| 10 | Assets: GLB with skins and clips, PNG, WAV | `src/assets/` | B |
-| 11 | Core, numbers: math, noise, sdf, rng, ecs, particles, path | those files in `src/` | B |
-| 12 | Core, network: bits, page, session, replay, input records | `src/net/` | B |
-| 13 | CI: Windows and Linux, `bank-check`, nightly run on the newest Blood, macOS skeleton | `.github/`, `pkg/macos/` | B |
+| 10 | Assets: GLB with skins and clips, PNG, WAV | `src/assets/` | nothing |
+| 11 | Core, numbers: math, noise, sdf, rng, ecs, particles, path | `src/number/`, `src/world/` | nothing |
+| 12 | Core, network: bits, page, session, replay, input records | `src/net/` | nothing |
+| 13 | CI: Windows and Linux, `bank-check`, nightly run on the newest Blood, macOS skeleton | `.github/`, `pkg/macos/` | nothing |
 
 - Backends are rewritten to the contract, not wrapped. All four start together. A contract problem that one finds goes to the coordinator, who changes it once for all.
 - Tracks 11 and 12 rewrite to the standard above; results for the same seed must not change.

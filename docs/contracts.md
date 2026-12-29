@@ -18,8 +18,12 @@ What the packages agree on. The coordinator owns this file; everyone else asks. 
 
 | Folder | Track |
 |---|---|
-| root manifests, `AGENTS.md`, `docs/contracts.md`, `src/contract/` once merged | coordinator |
+| root manifests, `AGENTS.md`, `docs/contracts.md`, `src/app/`, `src/contract/` once merged | coordinator |
+| `src/number/`, `src/world/` | core: numbers and world |
+| `src/net/` | core: network |
+| `src/assets/` | assets |
+| `.github/`, `pkg/macos/`, `docs/guide/ci.md` | CI and macOS |
 | `tools/shaders/`, `docs/guide/shaders.md` | shader tool |
 | `examples/triangle/` | nobody: the first backends, taken apart by the tracks that replace them |
 
-The tracks of the plan's stages C and D get their folders here when they start.
+The other tracks of the plan get their folders here when they start. All files of the core are in namespace `bgame`, whatever their folder. A change to a public name that another track uses goes through the coordinator.

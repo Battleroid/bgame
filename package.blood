@@ -3,5 +3,6 @@
 Package {
     name: "bgame"
     version: "0.1.0"
+    src: "src"
     caps: []
 }
