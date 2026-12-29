@@ -503,6 +503,10 @@ test('noContraction reaches every step in every format, and nothing else changes
     rmSync(to);
     assert.ok(seen.steps.length >= 4, id);
     assert.deepEqual(seen.steps.filter((x) => !seen.marked.includes(x)), [], id);
+    // Mesa 26 forgets `precise` at a block's member, so no step may stand in what goes there.
+    const members = on.text(`s.${id}.glsl`).split('\n').filter((l) => /^\s*(?:_group_\w+|_fs2p\w+|_vs2fs\w+)[^=]* = /.test(l));
+    assert.ok(members.length, id);
+    for (const l of members) assert.doesNotMatch(l.slice(l.indexOf(' = ') + 3), / [*+-] /, l);
     // Without the word and the variables between, it is the GLSL it was.
     const glsl = on.text(`s.${id}.glsl`), values = new Map();
     const lines = glsl.replaceAll('precise ', '').split('\n').filter((l) => { const m = /^\s*\S+ (bgame_exact_\d+) = (.*);$/.exec(l); if (m) values.set(m[1], m[2]); return !m; });
