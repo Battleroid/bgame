@@ -1,4 +1,4 @@
-// The least of a system that a test needs: Vulkan's loader, and a window or a surface without one.
+// The least of a system that Vulkan needs without a window, and what a user does to one: resize it, minimize it, look at it.
 #include "faults.h"
 
 #if defined(_WIN32)
@@ -33,22 +33,11 @@ void* bgame_vkt_headless(void* instance) {
 }
 
 #if defined(_WIN32)
-static LRESULT CALLBACK seen(HWND w, UINT m, WPARAM a, LPARAM b) { return DefWindowProcA(w, m, a, b); }
-void* bgame_vkt_open(int32_t width, int32_t height) {
-    SetProcessDPIAware();
-    WNDCLASSA c = { .lpfnWndProc = seen, .hInstance = GetModuleHandleA(NULL), .lpszClassName = "bgame_vulkan_tests" };
-    RegisterClassA(&c);
-    RECT r = { 0, 0, width, height };
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND w = CreateWindowExA(WS_EX_NOACTIVATE | WS_EX_TOPMOST, "bgame_vulkan_tests", "bgame_vulkan", WS_OVERLAPPEDWINDOW, 80, 80, r.right - r.left, r.bottom - r.top, NULL, NULL, c.hInstance, NULL);
-    if (w) ShowWindow(w, SW_SHOWNOACTIVATE);
-    return w;
-}
-void bgame_vkt_close(void* w) { DestroyWindow(w); }
-void bgame_vkt_pump(void* w) { MSG m; while (PeekMessageA(&m, w, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); } }
+// Windows leaves a program that was started from another one behind that one, and then its pixels can't be seen.
+void bgame_vkt_put_on_top(void* w) { SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
 void bgame_vkt_resize(void* w, int32_t width, int32_t height) {
     RECT r = { 0, 0, width, height };
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrA(w, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrA(w, GWL_EXSTYLE), GetDpiForWindow(w));
     SetWindowPos(w, NULL, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 void bgame_vkt_minimize(void* w, uint32_t on) { ShowWindow(w, on ? SW_SHOWMINNOACTIVE : SW_SHOWNOACTIVATE); }
@@ -62,22 +51,4 @@ uint32_t bgame_vkt_pixel(void* w, int32_t x, int32_t y) {
     return (uint32_t)GetRValue(c) << 16 | (uint32_t)GetGValue(c) << 8 | GetBValue(c);
 }
 void bgame_vkt_sleep(uint32_t ms) { Sleep(ms); }
-typedef struct { uint32_t type; const void* next; uint32_t flags; HINSTANCE module; HWND window; } OnWindow;
-typedef int32_t(CALL* CreateOnWindow)(void*, const OnWindow*, const void*, void**);
-void* bgame_vkt_surface(void* instance, void* w) {
-    CreateOnWindow make = (CreateOnWindow)bgame_vkt_loader()(instance, "vkCreateWin32SurfaceKHR");
-    OnWindow info = { 1000009000, NULL, 0, GetModuleHandleA(NULL), w };
-    void* made = NULL;
-    return make && make(instance, &info, NULL, &made) == 0 ? made : NULL;
-}
-#else
-// The Linux package has windows. Here only the surface without one is tried.
-void* bgame_vkt_open(int32_t width, int32_t height) { (void)width; (void)height; return NULL; }
-void bgame_vkt_close(void* w) { (void)w; }
-void bgame_vkt_pump(void* w) { (void)w; }
-void bgame_vkt_resize(void* w, int32_t width, int32_t height) { (void)w; (void)width; (void)height; }
-void bgame_vkt_minimize(void* w, uint32_t on) { (void)w; (void)on; }
-uint32_t bgame_vkt_pixel(void* w, int32_t x, int32_t y) { (void)w; (void)x; (void)y; return 0; }
-void bgame_vkt_sleep(uint32_t ms) { (void)ms; }
-void* bgame_vkt_surface(void* instance, void* w) { (void)instance; (void)w; return NULL; }
 #endif

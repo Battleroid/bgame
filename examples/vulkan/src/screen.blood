@@ -1,0 +1,8 @@
+/// The same backend in a window on the screen. A program of its own, for this one needs Windows.
+namespace bgame_vulkan_tests.screen
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { bgame_vulkan.Vk, bgame_vulkan_tests.Hand, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, bgame.Window.Hosted } { bgame_vulkan_tests.on_screen(std.os.args()) }
+    }
+}

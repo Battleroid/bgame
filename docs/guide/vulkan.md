@@ -42,10 +42,10 @@ blood build bgame_vulkan_tests.main -o build/vulkan.exe
 ```
 
 ```powershell
-build/vulkan.exe window
+blood build bgame_vulkan_tests.screen.main -o build/screen.exe
 ```
 
-- `examples/conformance` proves what is drawn. `examples/vulkan` tries what that can't see: windows, resizing, minimizing, work in flight, frames without an allocation. It draws on a headless surface without `window`; NVIDIA's driver has none.
+- `examples/conformance` proves what is drawn. `examples/vulkan` tries what that can't see: a swapchain, resizing, minimizing, work in flight, frames without an allocation. `vulkan` draws to a headless surface, which NVIDIA's driver doesn't have, so there it stops with `NoDevice` after the first part. `screen` needs Windows: it opens a window on top of all others and reads its pixels from the screen.
 - **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. Run it after a change to how anything is made or freed.
 - **`software` without a software driver installed:** Chrome and Edge bring SwiftShader. Set `VK_DRIVER_FILES` to the `vk_swiftshader_icd.json` beside their program.
 - **`validation`** needs the validation layer (`vulkan-validationlayers` on Ubuntu) and fails `Unsupported` without it. All it says counts as a failure.

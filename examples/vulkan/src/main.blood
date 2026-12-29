@@ -1,87 +1,94 @@
 /// Tries what `examples/conformance` can't see of `bgame_vulkan`: a window's pictures, work in flight, allocations.
+/// Two programs, for only one of them needs Windows:
 ///
-///     vulkan [software] [validation] [window | memory | lost | surface | date]
-///     vulkan cards
+///     main [software] [validation] [memory | lost | surface | date]
+///     main cards
+///     screen.main [software] [validation]
 ///
 /// `software` asks for a driver that needs no card. `validation` switches the validation layer on and counts all it says as
-/// a failure. `window` draws to a window on the screen, on Windows only. Without it the surface is Vulkan's headless one,
-/// which NVIDIA's driver doesn't have. The other words let every
-/// call that can fail in that way do so once: out of memory, card lost, surface lost, swapchain out of date. That is with
-/// `software`, for it opens the driver up to 230 times.
+/// a failure. The other words let every call that can fail in that way do so once: out of memory, card lost, surface lost,
+/// swapchain out of date. That is with `software`, for it opens the driver up to 230 times.
+///
+/// `main` draws to Vulkan's headless surface, which NVIDIA's driver doesn't have, and `screen.main` to a window.
 namespace bgame_vulkan_tests
 
-priv const USAGE: str = "vulkan [software] [validation] [window | memory | lost | surface | date]\nvulkan cards"
+priv const USAGE: str = "main [software] [validation] [memory | lost | surface | date]\nmain cards\nscreen.main [software] [validation]"
 
-priv struct Order { priv options: bgame_vulkan.Options = bgame_vulkan.Options {}, priv window: bool = false, priv fault: Option<str> = .None, priv cards: bool = false }
+priv struct Order { priv options: bgame_vulkan.Options = bgame_vulkan.Options {}, priv fault: Option<str> = .None, priv cards: bool = false }
 
 priv fn order_of(args: Vec<str>) -> Option<Order> {
-    let (card, validation, window, fault, cards) = (bgame_vulkan.Choice.Best, bgame_vulkan.Validation.Off, false, Option<str>.None, false)
+    let (card, validation, fault, cards) = (bgame_vulkan.Choice.Best, bgame_vulkan.Validation.Off, Option<str>.None, false)
     for a in args {
-        if a == "software" { card = .Software } else if a == "validation" { validation = .Strict } else if a == "window" { window = true } else if a == "cards" { cards = true } else if is_fault(a) { fault = .Some(a.clone()) } else { return .None }
+        if a == "software" { card = .Software } else if a == "validation" { validation = .Strict } else if a == "cards" { cards = true } else if is_fault(a) { fault = .Some(a.clone()) } else { return .None }
     }
-    .Some(Order { options: bgame_vulkan.Options { card, validation }, window, fault, cards })
+    .Some(Order { options: bgame_vulkan.Options { card, validation }, fault, cards })
 }
 priv fn is_fault(word: str) -> bool {
     for (kind, _, _) in FAULTS { if kind == word { return true } }
     false
 }
+priv fn unclear() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    64
+}
 
 /// 0: all is well. 1: something isn't. 64: nobody knows what was meant.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
-    let .Some(o) = order_of(std.os.args()) else {
-        std.sys.Stdio.eprintln(USAGE)
-        return 64
-    }
+    let .Some(o) = order_of(std.os.args()) else { return unclear() }
     let r = Report {}
-    try {
-        provide { bgame_vulkan.Vk, Sys } {
-            if o.cards {
-                provide { Platform(.None) } { say_cards()? }
-                return 0
-            }
-            if o.fault is .Some(word) {
-                provide { bgame.Window.Sim } { all_faults(mut r, word, o.options)? }
-                return verdict(r)
-            }
-            provide { Platform(.None) } {
-                provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { options: o.options }), bgame.Gpu.Hosted } { without_window(mut r)? }
-                // A second time: the first one left nothing behind.
-                provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { options: o.options }), bgame.Gpu.Hosted } { r.same("no surface without a window", bgame.Gpu.surface_format(), .None) }
-            }
-            let desk = if o.window { Sys.open(240, 120) } else { Option<Desk>.None }
-            if o.window && desk is .None {
-                std.sys.Stdio.eprintln("no window here")
-                return 1
-            }
-            defer if desk is .Some(d) { Sys.close(d) }
-            provide { bgame.Window.Sim } {
-                let w = stand_in()?
-                defer bgame.Window.close(move w)
-                provide { Platform(desk) } {
-                    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { window: .Some(w), options: o.options }), bgame.Gpu.Hosted } { with_window(mut r, desk)? }
-                }
-            }
-        }
-        verdict(r)
-    } catch { e => {
-        std.sys.Stdio.eprintln("stopped: $e")
-        1
-    } }
+    provide { bgame_vulkan.Vk, Sys } {
+        provide { Platform, bgame.WindowDriver = bgame.WindowDriver.Sim, bgame.Window.Hosted } { verdict(r, try everywhere(mut r, o)) }
+    }
 }
 
-priv fn verdict(r: Report) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("${r.checks} compared, ${r.failed} wrong")
-    if r.failed == 0 { 0 } else { 1 }
+/// What the other program does, once it has provided the window.
+pub fn on_screen(args: Vec<str>) -> u8 needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, std.sys.Stdio } {
+    let .Some(o) = order_of(args) else { return unclear() }
+    if o.cards || o.fault is .Some(_) { return unclear() }
+    let r = Report {}
+    verdict(r, try at_a_window(mut r, o.options))
 }
 
-/// The surface needs a window of the contract. `Platform` draws elsewhere, so a simulated one will do.
-priv fn stand_in() -> bgame.OpenWindow needs { bgame.Window } fails { bgame.GpuError } { try { bgame.Window.open(bgame.WindowDesc { title: "bgame_vulkan" })? } catch { _ => fail .NoSurface } }
+priv fn everywhere(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    if o.cards {
+        say_cards()?
+        return
+    }
+    if o.fault is .Some(word) {
+        all_faults(mut r, word, o.options)?
+        return
+    }
+    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { options: o.options }), bgame.Gpu.Hosted } { without_window(mut r)? }
+    // A second time: the first one left nothing behind.
+    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { options: o.options }), bgame.Gpu.Hosted } { r.same("no surface without a window", bgame.Gpu.surface_format(), .None) }
+    let w = open_window()?
+    defer bgame.Window.close(move w)
+    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { window: .Some(w), options: o.options }), bgame.Gpu.Hosted } { headless(mut r)? }
+}
+
+priv fn at_a_window(mut r: Report, options: bgame_vulkan.Options) needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, std.sys.Stdio } fails { bgame.GpuError } {
+    let w = open_window()?
+    defer bgame.Window.close(move w)
+    let .Some(native) = bgame.Win32Platform.native_window(w.id()) else { fail .NoSurface }
+    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { window: .Some(w), options }), bgame.Gpu.Hosted } {
+        without_window(mut r)?
+        with_window(mut r, w, native)?
+    }
+}
+
+priv fn open_window() -> bgame.OpenWindow needs { bgame.Window } fails { bgame.GpuError } { try { bgame.Window.open(bgame.WindowDesc { title: "bgame_vulkan", width: 240, height: 120 })? } catch { _ => fail .NoSurface } }
 
 priv fn say_cards() needs { bgame.VkPlatform, bgame_vulkan.Vk, std.sys.Stdio } fails { bgame.GpuError } {
     for c in bgame_vulkan.cards()? {
         let lacks = c.lacks ?? "nothing"
         std.sys.Stdio.eprintln("${c.name}: Vulkan ${c.version.0}.${c.version.1}, lacks $lacks")
     }
+}
+
+priv fn verdict(r: Report, how: Result<(), bgame.GpuError>) -> u8 needs { std.sys.Stdio } {
+    if how is .Err(e) { std.sys.Stdio.eprintln("stopped: $e") }
+    std.sys.Stdio.eprintln("${r.checks} compared, ${r.failed} wrong")
+    if how is .Ok(_) && r.failed == 0 { 0 } else { 1 }
 }
 
 /// Counts what was compared.

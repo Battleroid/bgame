@@ -4,8 +4,8 @@ namespace bgame_vulkan_tests
 /// What a call can fail with: the word for it on the command line, Vulkan's number and name.
 priv const FAULTS: [(str, i32, str); 4] = [("memory", -2, "VK_ERROR_OUT_OF_DEVICE_MEMORY"), ("lost", -4, "VK_ERROR_DEVICE_LOST"), ("surface", -1_000_000_000, "VK_ERROR_SURFACE_LOST_KHR"), ("date", -1_000_001_004, "VK_ERROR_OUT_OF_DATE_KHR")]
 
-priv fn all_faults(mut r: Report, word: str, options: bgame_vulkan.Options) needs { bgame.Window, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
-    let w = stand_in()?
+priv fn all_faults(mut r: Report, word: str, options: bgame_vulkan.Options) needs { bgame.Window, bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    let w = open_window()?
     defer bgame.Window.close(move w)
     for (kind, error, name) in FAULTS {
         if kind != word { continue }
@@ -36,10 +36,8 @@ priv fn text_of(word: [u8]) -> str {
 }
 
 /// Opens the driver, does a little of everything, closes it. Gives how many pictures were shown.
-priv fn one_life(w: bgame.OpenWindow, options: bgame_vulkan.Options) -> u32 needs { bgame_vulkan.Vk, Sys } fails { bgame.GpuError } {
-    provide { Platform(.None) } {
-        provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { window: .Some(w), options }), bgame.Gpu.Hosted } { a_little_of_everything()? }
-    }
+priv fn one_life(w: bgame.OpenWindow, options: bgame_vulkan.Options) -> u32 needs { bgame.VkPlatform, bgame_vulkan.Vk } fails { bgame.GpuError } {
+    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { window: .Some(w), options }), bgame.Gpu.Hosted } { a_little_of_everything()? }
 }
 
 priv fn a_little_of_everything() -> u32 needs { bgame.Gpu } fails { bgame.GpuError } {

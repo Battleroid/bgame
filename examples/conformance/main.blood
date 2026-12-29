@@ -62,7 +62,9 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
 
 /// 0: all is well. 1: a case failed, or the backend didn't open. 64: nobody knows what was meant.
 ///
-/// A new backend is a name in `BACKENDS` and an arm here, for only `main` itself may provide what calls C.
+/// A new backend is a name in `BACKENDS` and one line here, for only `main` itself may provide what calls C:
+///
+///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let o = try { order_of(std.os.args())? } catch { Unclear { words } => {
         std.sys.Stdio.eprintln("$words\n$USAGE")

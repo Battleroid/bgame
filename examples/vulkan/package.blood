@@ -8,6 +8,8 @@ Package {
     deps: [
         Dep { name: "bgame", caps: [] }
         Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }
+        // For `screen.main` alone.
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
         Dep { name: "gpu", source: .Blood }
     ]
     ffi: Ffi {
