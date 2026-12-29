@@ -1,0 +1,17 @@
+{ "shaders": [
+  { "file": "rects.wgsl" },
+  { "file": "count.wgsl" },
+  { "file": "attributes.wgsl" },
+  { "file": "targets.wgsl" },
+  { "file": "look.wgsl" },
+  { "file": "load.wgsl" },
+  { "file": "depth.wgsl" },
+  { "file": "groups.wgsl" },
+  { "file": "vertex_reads.wgsl" },
+  { "file": "steps.wgsl" },
+  { "file": "shape.wgsl" },
+  { "file": "arguments.wgsl" },
+  { "file": "store.wgsl" },
+  { "file": "most_fragment.wgsl" },
+  { "file": "most_compute.wgsl" }
+] }
