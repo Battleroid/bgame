@@ -111,15 +111,23 @@ priv fn load_checked(move bytes: Vec<u8>) -> Replay fails { WireError, ReplayErr
 @derive(Copy, Eq, Show)
 pub struct Drift { pub same: Step, pub other: Step }
 
-pub struct Playback { priv reader: Reader, priv last: [Input; 8], priv step: Step = Step {}, priv end: Option<u32>, priv same: Step = Step {}, priv want: Option<StateHash> = .None }
+pub struct Playback { priv reader: Reader, priv seats: SeatCount, priv last: [Input; 8], priv step: Step = Step {}, priv end: Option<u32>, priv same: Step = Step {}, priv want: Option<StateHash> = .None }
 
 pub fn Replay.play(r: Replay) -> Playback {
     let reader = Reader { bytes: r.bytes, at: if r.old { OLD_HEAD_BITS } else { HEAD_BITS } }
-    Playback { reader, last: [Input {}; 8], end: if r.old { .Some(r.steps) } else { .None } }
+    Playback { reader, seats: r.seats, last: [Input {}; 8], end: if r.old { .Some(r.steps) } else { .None } }
 }
 
-/// Everybody's input for the next step. False at the end.
-pub fn Playback.next(mut p: Playback, mut inputs: [Input]) -> bool { p.read(mut inputs) ?? false }
+/// Everybody's input for the next step, one for each seat. False at the end.
+pub fn Playback.next(mut p: Playback, mut inputs: [Input]) -> bool requires inputs.len() == p.seats {
+    p.read(mut inputs) catch {
+        _ => {
+            // `Replay.load` has read every bit of it once.
+            assert false
+            false
+        }
+    }
+}
 
 priv fn Playback.read(mut p: Playback, mut inputs: [Input]) -> bool fails { WireError } {
     p.want = .None

@@ -33,7 +33,7 @@ pub struct Row { pub step: Step = Step {}, priv v: Vec<i64> = [] }
 
 /// What the numbers of a row are, in order.
 @derive(Default)
-pub struct Layout { priv ways: Vec<Way> = [], priv parts: Vec<u32> = [], priv fixed: bool = false }
+pub struct Layout { priv ways: Vec<Way> = [], priv parts: Vec<u32> = [], priv fixed: bool = false, priv print: StateHash = StateHash {} }
 
 @derive(Default)
 pub struct Page { pub layout: Layout = Layout {}, pub row: Row = Row {} }
@@ -58,7 +58,7 @@ pub trait Walk {
     fn timer(mut w: Self, mut x: f32)
     /// Seconds that run up to `top` and stay there. `top` is the same on both ends.
     fn clock(mut w: Self, mut x: f32, top: f32)
-    /// A whole number that is at most `most`. More than that is pulled in, so it is safe as an index.
+    /// A whole number that is at most `most`. More than that is pulled in, on both ends, so it is safe as an index.
     fn whole(mut w: Self, mut x: u32, most: u32)
     fn flag(mut w: Self, mut x: bool)
     /// A rotation.
@@ -110,7 +110,8 @@ pub fn Reading.done(move w: Reading) -> Page {
     page
 }
 
-priv fn Telling.one(mut w: Telling, v: i64, way: Way) {
+/// `unit` is what the number is counted in, or its limit: what else has to be the same on both ends.
+priv fn Telling.one(mut w: Telling, v: i64, way: Way, unit: u32) {
     let at = w.page.row.v.len()
     if w.page.layout.fixed {
         assert w.page.layout.ways[at] == way
@@ -118,6 +119,7 @@ priv fn Telling.one(mut w: Telling, v: i64, way: Way) {
         // Before the first part it would never be told.
         assert w.parts > 0 && at < MOST_NUMBERS
         w.page.layout.ways.push(way)
+        w.page.layout.print = way.mixed_into(w.page.layout.print).mix(unit.to_u64())
     }
     w.page.row.v.push(v)
 }
@@ -138,20 +140,24 @@ impl Walk for Telling {
         } else {
             assert w.parts < MOST_PARTS
             w.page.layout.parts.push(at)
+            w.page.layout.print = w.page.layout.print.mix(at.to_u64())
         }
         w.parts += 1
     }
     fn here(w: Telling) -> Spot { Spot { at: w.page.row.v.len().to_u32() } }
-    fn num(mut w: Telling, mut x: f32, q: f32) { w.one(steps_of(x, q), .Stays) }
-    fn moved_num(mut w: Telling, mut x: f32, speed: Spot, q: f32) { w.one(steps_of(x, q), .Moves(speed.at)) }
-    fn timer(mut w: Telling, mut x: f32) { w.one(steps_of(x, TIMER), .RunsDown) }
-    fn clock(mut w: Telling, mut x: f32, top: f32) { w.one(steps_of(x, TIMER), .RunsUp(steps_of(top, TIMER))) }
-    fn whole(mut w: Telling, mut x: u32, most: u32) { w.one(x.to_i64(), .Stays) }
-    fn flag(mut w: Telling, mut x: bool) { w.one(if x { 1 } else { 0 }, .Stays) }
-    fn turn(mut w: Telling, mut r: Quat, q: f32) { for x in [r.x, r.y, r.z, r.w] { w.one(steps_of(x, q), .Stays) } }
+    fn num(mut w: Telling, mut x: f32, q: f32) { w.one(steps_of(x, q), .Stays, q.to_bits()) }
+    fn moved_num(mut w: Telling, mut x: f32, speed: Spot, q: f32) { w.one(steps_of(x, q), .Moves(speed.at), q.to_bits()) }
+    fn timer(mut w: Telling, mut x: f32) { w.one(steps_of(x, TIMER), .RunsDown, 0) }
+    fn clock(mut w: Telling, mut x: f32, top: f32) { w.one(steps_of(x, TIMER), .RunsUp(steps_of(top, TIMER)), 0) }
+    fn whole(mut w: Telling, mut x: u32, most: u32) {
+        x = std.num.min(x, most)
+        w.one(x.to_i64(), .Stays, most)
+    }
+    fn flag(mut w: Telling, mut x: bool) { w.one(if x { 1 } else { 0 }, .Stays, 0) }
+    fn turn(mut w: Telling, mut r: Quat, q: f32) { for x in [r.x, r.y, r.z, r.w] { w.one(steps_of(x, q), .Stays, q.to_bits()) } }
     fn chance(mut w: Telling, mut r: Rng) {
-        w.one((r.state >> 32).to_i64(), .Raw)
-        w.one((r.state & 0xffffffff).to_i64(), .Raw)
+        w.one((r.state >> 32).to_i64(), .Raw, 0)
+        w.one((r.state & 0xffffffff).to_i64(), .Raw, 0)
     }
 }
 
@@ -181,19 +187,16 @@ impl Walk for Reading {
 pub fn Layout.blank(l: Layout) -> Row { Row { step: Step {}, v: Vec.filled(l.ways.len(), 0) } }
 
 /// Two builds of a game whose rows mean the same have the same one.
-pub fn Layout.fingerprint(l: Layout) -> StateHash {
-    let h = StateHash {}.mix(l.ways.len())
-    for at in l.parts { h = h.mix(at.to_u64()) }
-    for way in l.ways {
-        h = match way {
-            .Stays => h.mix(1)
-            .Moves(speed) => h.mix(2).mix(speed.to_u64())
-            .RunsDown => h.mix(3)
-            .RunsUp(top) => h.mix(4).mix(top.to_u64())
-            .Raw => h.mix(5)
-        }
+pub fn Layout.fingerprint(l: Layout) -> StateHash { l.print }
+
+priv fn Way.mixed_into(way: Way, h: StateHash) -> StateHash {
+    match way {
+        .Stays => h.mix(1)
+        .Moves(speed) => h.mix(2).mix(speed.to_u64())
+        .RunsDown => h.mix(3)
+        .RunsUp(top) => h.mix(4).mix(top.to_u64())
+        .Raw => h.mix(5)
     }
-    h
 }
 
 pub fn Row.hash(r: Row) -> StateHash {
@@ -218,18 +221,24 @@ priv fn Layout.end_of(l: Layout, part: u64) -> u64 { if part + 1 < l.parts.len()
 
 /// Writes into `to` what the state is expected to be `age` steps after `base`, for whoever shows
 /// something without running the game ahead.
-pub fn Layout.predict(l: Layout, base: Row, age: Age, mut to: Row) requires to.v.len() == base.v.len() {
+pub fn Layout.predict(l: Layout, base: Row, age: Age, mut to: Row) requires to.v.len() == l.ways.len() && base.v.len() == l.ways.len() {
     to.step = Step { n: base.step.n + age }
     for i in 0..l.ways.len() { to.v[i] = expected(l.ways[i], base.v, i, age.to_i64()) }
 }
 
-/// Writes a row against `base`, which is `age` steps older and which the other end has.
-pub fn Layout.tell(l: Layout, row: Row, base: Row, age: Age, mut o: Pen) { l.write(row, base.v, age.to_i64(), mut o) }
+/// How many steps `row` is newer than `base`, for `tell` and `hear`.
+priv fn age_of(step: Step, base: Row) -> i64 { steps_after(step, base.step).to_i64() }
+
+/// Whether a row of this step can be told against `base`: one of the same layout, older, but not too old.
+priv fn Layout.fits(l: Layout, step: Step, base: Row) -> bool { base.v.len() == l.ways.len() && step.since(base.step).is_some() }
+
+/// Writes a row against an older one, which the other end has.
+pub fn Layout.tell(l: Layout, row: Row, base: Row, mut o: Pen) requires l.fits(row.step, base) { l.write(row, base.v, age_of(row.step, base), mut o) }
 
 /// Writes a row for somebody who has none.
 pub fn Layout.tell_whole(l: Layout, row: Row, mut o: Pen) { l.write(row, [], 0, mut o) }
 
-priv fn Layout.write(l: Layout, row: Row, base: [i64], age: i64, mut o: Pen) {
+priv fn Layout.write(l: Layout, row: Row, base: [i64], age: i64, mut o: Pen) requires row.v.len() == l.ways.len() {
     for part in 0..l.parts.len() {
         let from = l.parts[part].to_u64()
         let end = l.end_of(part)
@@ -237,20 +246,34 @@ priv fn Layout.write(l: Layout, row: Row, base: [i64], age: i64, mut o: Pen) {
         while same < end && row.v[same] == expected(l.ways[same], base, same, age) { same += 1 }
         o.bit(same < end)
         if same == end { continue }
-        for i in from..end {
-            let by = if i < same { 0i64 } else { row.v[i] - expected(l.ways[i], base, i, age) }
-            o.bit(by != 0)
-            if by == 0 { continue }
+        // Most numbers go as expected, a zero for each, so those are written many at once.
+        let zeros = same - from
+        for i in same..end {
+            let by = row.v[i] - expected(l.ways[i], base, i, age)
+            if by == 0 {
+                zeros += 1
+                continue
+            }
+            pen_zeros(mut o, zeros)
+            zeros = 0
+            o.bit(true)
             if l.ways[i] is .Raw { o.put(row.v[i].to_u64(), 32) } else { o.int(by, 3) }
         }
+        pen_zeros(mut o, zeros)
     }
 }
 
-/// Reads into `to` what `tell` wrote against the same `base`. After a failure `to` holds nothing of use.
-pub fn Layout.hear(l: Layout, base: Row, age: Age, mut i: Reader, mut to: Row) fails { WireError } { l.take(base.v, age.to_i64(), mut i, mut to)? }
+/// Reads into `to` what `tell` wrote for this step against the same `base`. After a failure `to` holds nothing of use.
+pub fn Layout.hear(l: Layout, step: Step, base: Row, mut i: Reader, mut to: Row) fails { WireError } requires l.fits(step, base) {
+    to.step = step
+    l.take(base.v, age_of(step, base), mut i, mut to)?
+}
 
-/// Reads into `to` what `tell_whole` wrote.
-pub fn Layout.hear_whole(l: Layout, mut i: Reader, mut to: Row) fails { WireError } { l.take([], 0, mut i, mut to)? }
+/// Reads into `to` what `tell_whole` wrote for this step.
+pub fn Layout.hear_whole(l: Layout, step: Step, mut i: Reader, mut to: Row) fails { WireError } {
+    to.step = step
+    l.take([], 0, mut i, mut to)?
+}
 
 priv fn Layout.take(l: Layout, base: [i64], age: i64, mut i: Reader, mut to: Row) fails { WireError } requires to.v.len() == l.ways.len() {
     for part in 0..l.parts.len() {

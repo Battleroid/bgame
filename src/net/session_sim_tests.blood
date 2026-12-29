@@ -3,12 +3,12 @@
 namespace bgame
 
 /// One player's machine, and the packets under way to and from it. `joining` and `guest` hold one or none.
-struct Player { joining: Vec<Joining<Yard>> = [], guest: Vec<Guest<Yard>> = [], seat: Option<Seat> = .None, up: Vec<Vec<u8>> = [], down: Vec<Vec<u8>> = [], input: Input = Input {}, last: Progress = Progress.Stepped }
+struct Player { joining: Vec<Joining<Yard>> = [], guest: Vec<Guest<Yard>> = [], seat: Option<Seat> = .None, ticket: u32, up: Vec<Vec<u8>> = [], down: Vec<Vec<u8>> = [], input: Input = Input {}, last: Progress = Progress.Stepped }
 
 struct Table { host: Host<Yard>, players: Vec<Player>, hashes: Vec<StateHash>, pen: Pen }
 
 priv fn Table.new(players: u32) -> Table {
-    let t = Table { host: Host.new(Yard {}, SeatCount(players + 1)), players: [Player { joining: [Joining.new(Yard {})] } for _ in 0..players], hashes: [], pen: Pen.new(4000) }
+    let t = Table { host: Host.new(Yard {}, SeatCount(players + 1), 9), players: [Player { joining: [Joining.new(Yard {}, 3, n * 1000)], ticket: n * 1000 } for n in 1..=players], hashes: [], pen: Pen.new(4000) }
     t.hashes.push(t.host.hash())
     t
 }
@@ -57,10 +57,16 @@ priv fn Table.deliver_up(mut t: Table, who: u64, bytes: [u8]) fails { WireError 
 }
 
 /// One packet reaches a player. False when the state that came isn't the host's of that step.
-priv fn Player.hear(mut p: Player, hashes: [StateHash], bytes: [u8]) -> bool fails { WireError, OtherGame } {
+priv fn Player.hear(mut p: Player, hashes: [StateHash], bytes: [u8]) -> bool fails { WireError } {
     if p.guest.is_empty() {
-        let .Some(welcome) = p.joining[0].hear(bytes)? else { return true }
-        for j in move std.mem.replace(mut p.joining, []) { p.guest.push(j.enter(welcome)) }
+        for j in move std.mem.replace(mut p.joining, []) {
+            match move j.hear(bytes) {
+                .Waiting(j) => p.joining.push(j)
+                .Playing(g) => p.guest.push(g)
+                .Refused { .. } => fail .Nonsense
+            }
+        }
+        if p.guest.is_empty() { return true }
         if yard_hash(mut p.guest[0].world) != p.guest[0].hash() { return false }
     } else {
         let before = p.guest[0].heard()
@@ -74,18 +80,30 @@ priv fn Player.hear(mut p: Player, hashes: [StateHash], bytes: [u8]) -> bool fai
 /// whoever comes back has nothing.
 priv fn Player.quit(mut p: Player, says: bool, mut o: Pen) fails { PenFull } {
     if p.guest.is_empty() { return }
+    p.ticket += 1
     if !says {
         p.guest.clear()
-        p.joining.push(Joining.new(Yard {}))
+        p.joining.push(Joining.new(Yard {}, 3, p.ticket))
         return
     }
     p.guest[0].tell_leave(mut o)?
     p.up.push(posted(mut o))
-    for g in move std.mem.replace(mut p.guest, []) { p.joining.push(g.leave()) }
+    for g in move std.mem.replace(mut p.guest, []) { p.joining.push(g.leave(p.ticket)) }
+}
+
+/// The carrier takes out who is silent, and lets them in again when they are heard.
+priv fn Table.give_up(mut t: Table, mut reach: verify.ReachTracker) fails { Vacant } {
+    for p in mut t.players {
+        let .Some(seat) = p.seat else { continue }
+        if t.host.silent(seat)? <= 40 { continue }
+        reach.reachable("the host gives a seat back")
+        t.host.leave(seat)?
+        p.seat = .None
+    }
 }
 
 /// What a line does with what is under way. True when nothing arrived that shouldn't.
-priv fn Table.line(mut t: Table, mut tape: std.Tape, mut reach: verify.ReachTracker) -> bool fails { WireError, OtherGame, std.NotFound } {
+priv fn Table.line(mut t: Table, mut tape: std.Tape, mut reach: verify.ReachTracker) -> bool fails { WireError, std.NotFound } {
     for who in 0..t.players.len() {
         for up in [true, false] {
             for _ in 0u32..3 {
@@ -120,13 +138,12 @@ priv fn draw_play(mut tape: std.Tape) -> Input {
 priv fn story(mut tape: std.Tape, mut reach: verify.ReachTracker) -> verify.Check {
     try { tell_story(mut tape, mut reach)? } catch {
         WireError.Short | WireError.Nonsense => verify.Check.fail("line", .Custom("refused"), "a packet of one end was refused by the other")
-        OtherGame {} => verify.Check.fail("line", .Custom("other"), "the same game counts as another")
         Vacant {} | Taken {} => verify.Check.fail("seat", .Custom("seat"), "a seat was lost or given twice")
         PenFull {} | std.NotFound {} => verify.Check.fail("test", .Custom("test"), "the test is wrong")
     }
 }
 
-priv fn tell_story(mut tape: std.Tape, mut reach: verify.ReachTracker) -> verify.Check fails { WireError, OtherGame, Vacant, Taken, PenFull, std.NotFound } {
+priv fn tell_story(mut tape: std.Tape, mut reach: verify.ReachTracker) -> verify.Check fails { WireError, Vacant, Taken, PenFull, std.NotFound } {
     let t = Table.new(2)
     // For how many rounds nothing moves at all.
     let dead: u64 = 0
@@ -150,26 +167,19 @@ priv fn tell_story(mut tape: std.Tape, mut reach: verify.ReachTracker) -> verify
         }
         dead = if dead > 0 { dead - 1 } else if tape.pick(60) == 0 { tape.pick(60) } else { 0 }
         if dead == 0 && !t.line(mut tape, mut reach)? { return verify.Check.fail("guest", .Custom("state"), "a guest has a state that the host never had") }
-        // The carrier gives up on who is silent.
-        for p in mut t.players {
-            if p.seat is .Some(seat) && t.host.silent(seat)? > 40 {
-                reach.reachable("the host gives a seat back")
-                t.host.leave(seat)?
-                p.seat = .None
-                p.quit(false, mut t.pen)?
-            }
-        }
+        t.give_up(mut reach)?
     }
-    settle_story(mut t)?
+    settle_story(mut t, mut reach)?
 }
 
 /// Every packet takes three steps and none is lost. Then prediction has to be right to the last bit.
-priv fn settle_story(mut t: Table) -> verify.Check fails { WireError, OtherGame, Vacant, Taken, PenFull, std.NotFound } {
+priv fn settle_story(mut t: Table, mut reach: verify.ReachTracker) -> verify.Check fails { WireError, Vacant, Taken, PenFull, std.NotFound } {
     for p in mut t.players { p.input = Input { move_x: -1.0 } }
     let ahead: [StateHash; 2] = [StateHash {}; 2]
     let at: [Step; 2] = [Step {}; 2]
     for round in 0u32..300 {
         // The guests hear of this press just before they are asked what they see, and may not repeat it.
+        t.give_up(mut reach)?
         t.round(true, Input { move_x: 1.0, pressed: if round == 246 { BTN_USE } else { 0 } })?
         for who in 0u64..2 {
             while t.players[who].up.len() > 3 {
@@ -184,8 +194,8 @@ priv fn settle_story(mut t: Table) -> verify.Check fails { WireError, OtherGame,
                 if round > 100 { return verify.Check.fail("guest", .Custom("out"), "a guest can't get back in on a good line") }
                 continue
             }
-            // A whole state takes 60 bytes and more.
-            if round > 200 && t.players[who].down[2].len() > 52 { return verify.Check.fail("host", .Custom("size"), "the host doesn't tell against what the guest has") }
+            // A whole state takes 66 bytes and more.
+            if round > 200 && t.players[who].down[2].len() > 58 { return verify.Check.fail("host", .Custom("size"), "the host doesn't tell against what the guest has") }
             if round > 200 && t.players[who].last != .Stepped { return verify.Check.fail("guest", .Custom("pace"), "a guest doesn't find its pace on a steady line") }
             if round == 250 {
                 at[who] = t.players[who].guest[0].now()

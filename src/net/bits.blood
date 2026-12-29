@@ -51,6 +51,15 @@ pub fn Pen.put(mut o: Pen, v: u64, n: u64) requires n <= 48 {
 
 pub fn Pen.bit(mut o: Pen, on: bool) { o.put(if on { 1 } else { 0 }, 1) }
 
+priv fn pen_zeros(mut o: Pen, n: u64) {
+    let left = n
+    while left > MOST_BITS {
+        o.put(0, MOST_BITS)
+        left -= MOST_BITS
+    }
+    o.put(0, left)
+}
+
 /// A number that is mostly below 2 to the `k`, and 2 to the 40 at the most.
 pub fn Pen.uint(mut o: Pen, v: u64, k: u64) requires k <= 40 {
     let q = std.num.min(v, MOST_NUMBER) + (1u64 << k)
@@ -61,11 +70,11 @@ pub fn Pen.uint(mut o: Pen, v: u64, k: u64) requires k <= 40 {
 
 /// A number mostly nearer to 0 than 2 to the `k - 1`, and 2 to the 39 at the most.
 pub fn Pen.int(mut o: Pen, v: i64, k: u64) requires k <= 40 {
-    let far = std.num.clamp(v, -MOST_INT, MOST_INT)
+    let far = std.num.clamp(v, -MOST_INT - 1, MOST_INT)
     o.uint(if far >= 0 { far.to_u64() * 2 } else { (-far).to_u64() * 2 - 1 }, k)
 }
 
-/// The largest number `int` can write, either way.
+/// The largest number `int` can write. The smallest is one further from 0.
 const MOST_INT: i64 = 0x7f_ffff_ffff
 
 /// A number just as it is.

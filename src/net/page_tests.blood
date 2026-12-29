@@ -41,17 +41,17 @@ test "any row arrives exactly, whole or against any older one" (seed: u64, mut t
     k = draw_kite(mut t)
     put(mut page, mut k, Step { n: 7 + age })
     let o = Pen.new(2000)
-    page.layout.tell(page.row, base, age, mut o)
+    page.layout.tell(page.row, base, mut o)
     o.finish()?
     page.layout.tell_whole(page.row, mut o)
     o.finish()?
     let i = Reader.of(o.bytes())
     let got = page.layout.blank()
-    page.layout.hear(base, age, mut i, mut got)?
+    page.layout.hear(page.row.step, base, mut i, mut got)?
     assert got.v == page.row.v
     assert i.next_part()
-    page.layout.hear_whole(mut i, mut got)?
-    assert got.v == page.row.v && got.hash() == page.row.hash()
+    page.layout.hear_whole(page.row.step, mut i, mut got)?
+    assert got.step == page.row.step && got.v == page.row.v && got.hash() == page.row.hash()
     i.finish()?
 }
 
@@ -63,14 +63,14 @@ test "whatever a peer sends, hearing it ends, and what was heard can be told, re
     for _ in 0u32..4 {
         let bytes = t.bytes(80)
         let i = Reader.of(bytes)
-        let age: Age = Age(t.pick(1024).to_u32() + 1)
+        let step = Step { n: base.step.n + t.pick(1024).to_u32() + 1 }
         let got = page.layout.blank()
-        let heard = if t.pick(2) == 0 { try page.layout.hear_whole(mut i, mut got) } else { try page.layout.hear(base, age, mut i, mut got) }
+        let heard = if t.pick(2) == 0 { try page.layout.hear_whole(step, mut i, mut got) } else { try page.layout.hear(step, base, mut i, mut got) }
         if heard.is_err() { continue }
         let next = page.layout.blank()
         page.layout.predict(got, Age(1024), mut next)
         let o = Pen.new(2000)
-        page.layout.tell(next, got, age, mut o)
+        page.layout.tell(next, got, mut o)
         o.finish()?
         std.mem.swap(mut page.row, mut got)
         let w = std.mem.take(mut page).read()
@@ -91,11 +91,11 @@ test "the systems come back from a row, and what goes as expected costs a bit a 
     k.since += 1.0 / 30.0
     put(mut page, mut k, Step { n: 102 })
     let o = Pen.new(100)
-    page.layout.tell(page.row, first, 2, mut o)
+    page.layout.tell(page.row, first, mut o)
     o.finish()?
     assert o.bytes().len() == 1
     let i = Reader.of(o.bytes())
-    page.layout.hear(first, 2, mut i, mut page.row)?
+    page.layout.hear(Step { n: 102 }, first, mut i, mut page.row)?
     let w = move page.read()
     let got = Kite {}
     got.walk(mut w)
@@ -104,26 +104,39 @@ test "the systems come back from a row, and what goes as expected costs a bit a 
     assert got.chance == k.chance && got.kind == 5 && got.on && got.spin == k.spin
 }
 
-test "layouts that differ have another fingerprint" {
-    let a = Page.new()
-    let k = Kite {}
-    put(mut a, mut k, Step {})
-    let b = Page.new()
-    let w = move b.tell(Step {})
-    k.walk(mut w)
-    w.part()
-    b = w.done()
-    assert a.layout.fingerprint() != b.layout.fingerprint()
+/// The fingerprint of a layout of one number.
+priv fn print_with(q: f32, most: u32, parts: u32) -> StateHash {
+    let page = Page.new()
+    let w = move page.tell(Step {})
+    let (x, n): (f32, u32) = (0.0, 0)
+    for _ in 0..parts { w.part() }
+    w.num(mut x, q)
+    w.whole(mut n, most)
+    page = w.done()
+    page.layout.fingerprint()
+}
+
+test "layouts that differ, also only in what a number is counted in, have another fingerprint" {
+    let same = print_with(16.0, 9, 1)
+    assert same == print_with(16.0, 9, 1)
+    assert same != print_with(32.0, 9, 1) && same != print_with(16.0, 8, 1) && same != print_with(16.0, 9, 2)
+}
+
+test "a whole number past its limit is pulled in on both ends" {
+    let k = Kite { kind: 5000 }
+    let page = Page.new()
+    put(mut page, mut k, Step {})
+    assert k.kind == 9
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn quiet(mut page: Page, mut k: Kite, base: Row, mut got: Row, mut o: Pen) fails { WireError, PenFull } {
     put(mut page, mut k, Step { n: 9 })
     o.clear()
-    page.layout.tell(page.row, base, 9, mut o)
+    page.layout.tell(page.row, base, mut o)
     o.finish()?
     let i = Reader.of(o.bytes())
-    page.layout.hear(base, 9, mut i, mut got)?
+    page.layout.hear(Step { n: 9 }, base, mut i, mut got)?
     std.mem.swap(mut page.row, mut got)
     let w = std.mem.take(mut page).read()
     k.walk(mut w)
@@ -167,7 +180,7 @@ priv fn herd(mut b: std.perf.Bencher, what: What) -> u64 {
     h.walk(mut w)
     page = w.done()
     let o = Pen.new(20000)
-    page.layout.tell(page.row, base, 1, mut o)
+    page.layout.tell(page.row, base, mut o)
     let got = page.layout.blank()
     let sum: u64 = 0
     while b.step() {
@@ -179,11 +192,11 @@ priv fn herd(mut b: std.perf.Bencher, what: What) -> u64 {
             }
             .Tells => {
                 o.clear()
-                page.layout.tell(page.row, base, 1, mut o)
+                page.layout.tell(page.row, base, mut o)
             }
             .Hears => {
                 let i = Reader.of(o.bytes())
-                if (try page.layout.hear(base, 1, mut i, mut got)).is_ok() { sum = sum ^ got.v[5].to_u64() }
+                if (try page.layout.hear(Step { n: 1 }, base, mut i, mut got)).is_ok() { sum = sum ^ got.v[5].to_u64() }
             }
         }
         sum = sum ^ o.bytes().len()

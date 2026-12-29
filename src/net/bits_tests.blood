@@ -17,7 +17,7 @@ test "numbers come back as they were written" (seed: u64) {
     for _ in 0u32..200 {
         let v = r.next() >> (63 - r.below(64).to_u64())
         assert i.uint(r.below(9).to_u64())? == std.num.min(v, MOST_NUMBER)
-        assert i.int(3)? == -std.num.min((v >> 1).to_i64(), MOST_INT)
+        assert i.int(3)? == -std.num.min((v >> 1).to_i64(), MOST_INT + 1)
         assert i.bit()? == (v & 1 == 1)
         assert i.exact()? == r.range(-5000.0, 5000.0)
     }
@@ -44,10 +44,10 @@ test "whatever the bytes are, reading them ends, and nothing is read after a fai
 
 test "the furthest numbers an int can hold keep their sign" {
     let o = Pen.new(64)
-    for v in [std.i64.MAX, std.i64.MIN, MOST_INT, -MOST_INT] { o.int(v, 3) }
+    for v in [std.i64.MAX, std.i64.MIN, MOST_INT, -MOST_INT, -MOST_INT - 1] { o.int(v, 3) }
     o.finish()?
     let i = Reader.of(o.bytes())
-    for want in [MOST_INT, -MOST_INT, MOST_INT, -MOST_INT] { assert i.int(3)? == want }
+    for want in [MOST_INT, -MOST_INT - 1, MOST_INT, -MOST_INT, -MOST_INT - 1] { assert i.int(3)? == want }
 }
 
 test "a pen without room says so and writes nothing past it" {

@@ -77,7 +77,7 @@ test "a page keeps its bytes: whole, as expected, and changed" {
     b.height -= 0.75
     stand(mut p, mut b, 130)
     o.clear()
-    p.layout.tell(p.row, base, 30, mut o)
+    p.layout.tell(p.row, base, mut o)
     o.finish()?
     assert hex(o.bytes()) == "00"
 
@@ -90,7 +90,7 @@ test "a page keeps its bytes: whole, as expected, and changed" {
     b.spin = Quat { x: 0.0, y: -0.28, z: 0.0, w: 0.96 }
     stand(mut p, mut b, 131)
     o.clear()
-    p.layout.tell(p.row, base, 31, mut o)
+    p.layout.tell(p.row, base, mut o)
     o.finish()?
     assert hex(o.bytes()) == "8820f00601e0411004a9e0077d1401c314052654e7d6afc8611ec9409dc8"
 }
