@@ -47,6 +47,13 @@ It spoils one shader at a time in a copy, runs all cases, and ends with 1 unless
 
 A shader doesn't reach uploads, copies, clears, masks, viewports or time. For those a backend was spoiled: D3D11 in 74 places, such as an offset left out or a state left as it was. A case noticed 71 of them, and the other three change nothing that can be seen on WARP. Do the same for a new backend.
 
+## What is known to miss a case
+
+SwiftShader, the Vulkan driver in Chrome and Edge, misses two, and no other driver tried does:
+
+- `depth.bias`: it takes the size of a step from each pixel's depth, where Vulkan says the largest of the triangle.
+- `load.views`: `textureLoad` at level 0 of a view that begins at mip 1 gives mip 2. A sampler finds the right one.
+
 ## What it doesn't look at
 
 - A window: `surface.frame` runs on `Gpu.Sim`, and offscreen it only sees that `NoSurface` comes. A runner has no screen.
