@@ -18,7 +18,7 @@ priv const USAGE: str = "conformance <backend> [software] [case or group ...] [-
 priv struct Order {
     priv backend: Backend = .Sim
     priv api: bgame.GpuApi = .Simulated
-    /// The adapter that needs no card: WARP, or Mesa.
+    /// For the backend's layer: the adapter that needs no card: WARP, or Mesa.
     priv software: bool = false
     priv listing: bool = false
     priv picked: Vec<str> = []
@@ -60,18 +60,28 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
 }
 
 /// 0: all is well. 1: a case failed, or the backend didn't open. 64: nobody knows what was meant.
+///
+/// A new backend is a name in `BACKENDS` and one line here, for only `main` itself may provide what calls C:
+///
+///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let order = try { order_of(std.os.args())? } catch { Unclear { words } => {
+    let o = try { order_of(std.os.args())? } catch { Unclear { words } => {
         std.sys.Stdio.eprintln("$words\n$USAGE")
         return 64
     } }
-    try { go(order)? } catch {
+    try {
+        let r = ready(o)?
+        match o.backend {
+            .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
+        }
+        result(r)?
+    } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("$path: $kind")
             1
         }
         ShaderError.Unreadable { path } => {
-            std.sys.Stdio.eprintln("$path is missing. Build the shaders: node tools/shaders/build.mjs --out ${order.shaders} examples/conformance/shaders/shaders.json")
+            std.sys.Stdio.eprintln("$path is missing. Build the shaders: node tools/shaders/build.mjs --out ${o.shaders} examples/conformance/shaders/shaders.json")
             1
         }
         ShaderError.Unknown { what } => {
@@ -85,13 +95,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-/// Opens the backend and goes through the cases. A new backend is a name in `BACKENDS` and one line here:
-///
-///     .Vulkan => provide { bgame_windows.VkPlatform.Win32, bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? }
-priv fn go(o: Order) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ShaderError, bgame.GpuError } {
+/// With the shaders that the backend takes.
+priv fn ready(o: Order) -> Run needs { std.sys.Fs } fails { ShaderError } {
     let code = code_for(o.api)
     let modules = if o.listing { [] } else { load_all(o.shaders, code)? }
-    let r = Run {
+    Run {
+        api: o.api
         trial: Trial { modules, code, draws: !(o.api is .Simulated), faults: [], compared: 0 }
         picked: o.picked.clone()
         listing: o.listing
@@ -100,13 +109,14 @@ priv fn go(o: Order) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
         ran: 0
         failed: 0
         lost: false
+        opened: std.perf.now_ns()
         began: 0
     }
-    let began = std.perf.now_ns()
-    match o.backend {
-        .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
-    }
-    if o.listing {
+}
+
+/// The last line, and what the program ends with.
+priv fn result(r: Run) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if r.listing {
         for name in r.known { std.sys.Stdio.write_out("$name\n")? }
         return 0
     }
@@ -115,7 +125,7 @@ priv fn go(o: Order) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.I
         std.sys.Stdio.eprintln("No case is called that. `conformance list` has their names.")
         return 64
     }
-    let time = (std.perf.now_ns() - began) / 1_000_000
+    let time = (std.perf.now_ns() - r.opened) / 1_000_000
     std.sys.Stdio.write_out("${r.ran} cases, ${r.failed} failed, $time ms\n")?
     if r.failed > 0 || r.lost { 1 } else { 0 }
 }

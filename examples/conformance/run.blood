@@ -2,6 +2,8 @@
 namespace conformance
 
 priv struct Run {
+    /// Which backend it is about.
+    priv api: bgame.GpuApi
     priv trial: Trial
     /// Names of cases, or of groups of them: what stands before the dot. Empty: all.
     priv picked: Vec<str>
@@ -14,6 +16,8 @@ priv struct Run {
     priv failed: u32
     /// The card is gone, and with it all that would follow.
     priv lost: bool
+    /// When the program and the last case began, in nanoseconds.
+    priv opened: u64
     priv began: u64
 }
 
@@ -73,7 +77,9 @@ priv fn save_one(path: str, p: Picture, count: u64, most: f64) needs { std.sys.S
 }
 
 /// Every case, a line each. `blood run conformance.main -- list` prints their names.
-priv fn all_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+priv fn all_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bgame.GpuError } {
+    // `main` has provided another backend than the one it was asked for.
+    if bgame.Gpu.limits().api != r.api { fail .NoDevice }
     memory_cases(mut r)?
     drawing_cases(mut r)?
     target_cases(mut r)?
