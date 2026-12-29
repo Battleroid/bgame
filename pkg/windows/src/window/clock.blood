@@ -1,0 +1,43 @@
+/// `Clock` through the counter of the processor and a timer of Windows.
+namespace bgame_windows.window
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// So long before its time a wait stops sleeping and looks at the clock instead.
+priv const AWAKE: u64 = 1_000_000
+
+/// Ticks as nanoseconds. A second at a time, so that nothing overflows, and to the last tick.
+priv fn nanos(ticks: u64, rate: u64) -> u64 requires rate > 0 { ticks / rate * SECOND + ticks % rate * SECOND / rate }
+
+priv linear struct Timer { priv handle: TimerHandle }
+priv fn timer_end(move t: Timer) needs { Ticks } {
+    let Timer { handle } = move t
+    Ticks.timer_close(handle)
+}
+
+priv fn now(rate: u64) -> u64 needs { Ticks } { nanos(Ticks.ticks(), rate) }
+
+/// Sleeps until just before `at`. Each wait has a timer of its own, since any thread may wait.
+priv fn sleep_near(at: u64, rate: u64) needs { Ticks } {
+    let .Some(handle) = Ticks.timer() else { return }
+    let t = Timer { handle }
+    defer timer_end(move t)
+    loop {
+        let n = now(rate)
+        if n + AWAKE >= at { break }
+        if !Ticks.timer_wait(t.handle, (at - AWAKE - n) / 100 + 1) { break }
+    }
+}
+
+priv fn tick_rate() -> u64 needs { Ticks } { Ticks.tick_rate() }
+
+/// Where Windows has no such timer, before 10 1803, a wait is as exact and keeps a core busy.
+pub layer Time: bgame.Clock needs { Ticks } {
+    let rate: u64 = tick_rate()
+
+    fn now() -> std.time.Instant { std.time.Instant { ns: now(rate) } }
+    fn wait_until(at: std.time.Instant) {
+        if now(rate) + AWAKE < at.ns { sleep_near(at.ns, rate) }
+        while now(rate) < at.ns { Ticks.pause() }
+    }
+}

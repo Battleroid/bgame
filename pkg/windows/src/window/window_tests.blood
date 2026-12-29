@@ -1,0 +1,19 @@
+namespace bgame_windows.window
+
+@target(os: "windows")
+test "a window opens, says how large it is, gives its handle, and closes" {
+    provide { Win } {
+        provide { Driver, bgame.Window.Hosted } {
+            let w = bgame.Window.open(bgame.WindowDesc { title: "bgame: a test", width: 320, height: 200 })?
+            defer bgame.Window.close(move w)
+            let first = bgame.Window.poll(w)
+            assert first is .Some(.Scaled(_))
+            assert bgame.Window.poll(w) is .Some(.Resized { .. })
+            while bgame.Window.poll(w) is .Some(_) {}
+            let s = bgame.Window.state(w)
+            assert s.width == pixels(320, (s.scale * 96.0).to_u32()).to_u32()
+            assert bgame.Win32Platform.native_window(w.id()) is .Some(_)
+            assert bgame.VkPlatform.instance_extensions().len() == 2
+        }
+    }
+}
