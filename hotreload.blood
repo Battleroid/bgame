@@ -1,0 +1,59 @@
+/// Asset hot-reload: track file modification times and report what changed since it was last seen,
+/// so a game can reload just the assets the artist touched. The mtime is passed in, keeping the
+/// watcher pure and testable; `mtime_of` reads it from `std.sys.Fs` in production.
+namespace bgame
+
+pub struct Watcher {
+    paths: std.Vec<str>
+    mtimes: std.Vec<u64>
+}
+
+pub fn Watcher.new() -> Watcher { Watcher { paths: std.Vec.new(), mtimes: std.Vec.new() } }
+
+/// Watch `path`, recording its current `mtime` (nanoseconds).
+pub fn Watcher.watch(mut w: Watcher, path: str, mtime: u64) {
+    std.Vec.push(mut w.paths, path.clone())
+    std.Vec.push(mut w.mtimes, mtime)
+}
+
+/// True when `path`'s mtime has moved since it was last seen, and record the new one. A path seen
+/// for the first time is registered and reports no change.
+pub fn Watcher.changed(mut w: Watcher, path: str, mtime: u64) -> bool {
+    loop (i: u64 = 0) {
+        if i >= w.paths.len() { break }
+        if w.paths[i] == path {
+            if w.mtimes[i] != mtime {
+                w.mtimes[i] = mtime
+                return true
+            }
+            return false
+        }
+        continue(i + 1)
+    }
+    std.Vec.push(mut w.paths, path.clone())
+    std.Vec.push(mut w.mtimes, mtime)
+    false
+}
+
+/// The modification time (nanoseconds) of a file, or `.None` when it can't be read.
+pub fn mtime_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?.modified.ns.to_u64())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+test "the watcher reports only a moved mtime" {
+    let w = Watcher.new()
+    w.watch("a.obj", 100)
+    assert w.changed("a.obj", 100) == false
+    assert w.changed("a.obj", 200) == true
+    assert w.changed("a.obj", 200) == false
+}
+
+test "a path seen for the first time registers without a change" {
+    let w = Watcher.new()
+    assert w.changed("b.wav", 5) == false
+    assert w.changed("b.wav", 6) == true
+}
