@@ -1,0 +1,423 @@
+/// The window itself: what is asked of Windows, and when.
+namespace bgame_windows.window
+
+// Messages of our own to the window's thread, `window.c`.
+priv const HOLD: u32 = 0x8000
+priv const PROBE: u32 = 0x8001
+
+priv const OVERLAPPED: u32 = 0x00CF_0000
+/// WS_THICKFRAME and WS_MAXIMIZEBOX
+priv const STRETCHES: u32 = 0x0005_0000
+priv const POPUP: u32 = 0x8000_0000
+priv const VISIBLE: u32 = 0x1000_0000
+/// WS_CLIPSIBLINGS and WS_CLIPCHILDREN, which OpenGL wants.
+priv const CLIPS: u32 = 0x0600_0000
+
+// How `SetWindowPos` is to do it.
+priv const NO_SIZE: u32 = 0x01
+priv const NO_MOVE: u32 = 0x02
+priv const NO_ORDER: u32 = 0x04
+priv const NO_FOCUS: u32 = 0x10
+priv const NEW_FRAME: u32 = 0x20
+priv const SHOW: u32 = 0x40
+/// Doesn't wait for the window's thread.
+priv const LATER: u32 = 0x4000
+
+/// ERROR_CLASS_ALREADY_EXISTS: from the window before.
+priv const CLASS_IS_THERE: u32 = 1410
+
+/// How a new window comes up. A test takes the focus from nobody.
+@derive(Copy, Eq)
+priv enum Showing { InFront, Behind }
+
+/// A window that is there, with its thread. It has to be ended: `shut`.
+priv linear struct Live {
+    priv id: bgame.WindowId
+    priv w: Native
+    /// Without WS_VISIBLE.
+    priv style: u32
+}
+
+/// What has to be put back.
+@derive(Copy)
+priv struct Kept {
+    /// Where the window was before it went over the whole screen.
+    priv place: Option<Placement> = .None
+    /// Where the cursor was before the capture.
+    priv cursor: Point = Point {}
+}
+
+/// What was being done when it failed.
+@derive(Copy, Eq)
+priv enum Doing {
+    Nothing
+    Screen
+    Measure
+    Place
+    FrameOff
+    Cover
+    FrameBack
+    PlaceBack
+    FrameDraw
+    AskPlace
+    AskSize
+    NoScreen
+    Register
+    Create
+    Show
+    AskCursor
+    MouseOn
+    MouseOff
+    NoFocus
+    CursorBack
+    LetGo
+    Hold
+    Pads
+    Another
+    Title
+}
+
+priv fn doing_words(d: Doing) -> str {
+    match d {
+        .Nothing => ""
+        .Screen => "asking for the screen"
+        .Measure => "measuring the frame"
+        .Place => "placing the window"
+        .FrameOff => "taking the frame off"
+        .Cover => "covering the screen"
+        .FrameBack => "putting the frame back"
+        .PlaceBack => "putting the window back"
+        .FrameDraw => "drawing the frame"
+        .AskPlace => "asking for the window's place"
+        .AskSize => "asking for the size"
+        .NoScreen => "there is no screen"
+        .Register => "registering the window's class"
+        .Create => "creating the window"
+        .Show => "showing the window"
+        .AskCursor => "asking for the cursor"
+        .MouseOn => "asking for the mouse itself"
+        .MouseOff => "giving the mouse back"
+        .NoFocus => "the window hasn't the focus, so it can't hold the cursor"
+        .CursorBack => "putting the cursor back"
+        .LetGo => "letting the cursor go"
+        .Hold => "holding the cursor"
+        .Pads => "looking for pads"
+        .Another => "another window is open"
+        .Title => "changing the title"
+    }
+}
+
+/// What failed last, and the number Windows has for it.
+@derive(Copy)
+priv struct Fault { priv what: Doing = .Nothing, priv error: u32 = 0 }
+
+priv struct Desk {
+    priv live: Option<Live> = .None
+    priv kept: Kept = Kept {}
+    priv r: Reader
+    priv fault: Fault = Fault {}
+    /// `Win.milliseconds()` of the last look for new pads.
+    priv probed: u64 = 0
+    priv vulkan: Option<VulkanFile> = .None
+}
+
+/// Notes a failure, and says whether there was none.
+priv fn went(mut f: Fault, what: Doing, error: u32) -> bool {
+    if error == 0 { return true }
+    f = Fault { what, error }
+    false
+}
+
+priv fn must(mut f: Fault, what: Doing, error: u32) fails { bgame.WindowError } { if !went(mut f, what, error) { fail .Refused } }
+
+/// Shuts it, waits for its thread, and gives the cursor back if it is still held.
+priv fn shut(move v: Live, k: Kept, mut r: Reader, mut f: Fault) needs { Win } {
+    if r.captured { uncapture(v, k, mut r, mut f) }
+    let Live { w, .. } = move v
+    Win.finish(w)
+}
+
+priv fn screen_of(w: Native, mut f: Fault) -> Screen needs { Win } fails { bgame.WindowError } {
+    let s = Screen {}
+    must(mut f, .Screen, Win.screen(w, mut s))?
+    s
+}
+
+/// In the middle of the screen it's on, and no larger than there is room.
+priv fn put_in_middle(w: Native, style: u32, desc: bgame.WindowDesc, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+    let dpi = Win.dpi(w)
+    let s = screen_of(w, mut f)?
+    let r = Rect { right: pixels(desc.width, dpi), bottom: pixels(desc.height, dpi) }
+    must(mut f, .Measure, Win.outside(mut r, style, dpi))?
+    let width = std.num.min<i32>(wide(r), wide(s.work))
+    let height = std.num.min<i32>(high(r), high(s.work))
+    let left = s.work.left + (wide(s.work) - width) / 2
+    let top = s.work.top + (high(s.work) - height) / 2
+    must(mut f, .Place, Win.place(w, Rect { left, top, right: left + width, bottom: top + height }, NO_ORDER | NO_FOCUS))?
+}
+
+/// `n` at scale 1, as pixels of a screen with so many dots an inch.
+priv fn pixels(n: u32, dpi: u32) -> i32 {
+    // Windows itself knows no window that is larger.
+    (std.num.clamp<u32>(n, 1, 32767).to_u64() * dpi.to_u64() / 96).to_i32()
+}
+
+/// Over the whole screen, without a frame.
+priv fn cover(w: Native, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+    let s = screen_of(w, mut f)?
+    let was = Win.style(w)
+    must(mut f, .FrameOff, Win.set_style(w, POPUP | CLIPS | (was & VISIBLE)))?
+    let error = Win.place(w, s.all, NO_ORDER | NO_FOCUS | NEW_FRAME)
+    if error != 0 {
+        let _ = went(mut f, .FrameBack, Win.set_style(w, was))
+        // What failed first is what counts, not how the way back went.
+        must(mut f, .Cover, error)?
+    }
+}
+
+/// Back to its frame and its place.
+priv fn uncover(w: Native, style: u32, before: Placement, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+    must(mut f, .FrameBack, Win.set_style(w, style | (Win.style(w) & VISIBLE)))?
+    must(mut f, .PlaceBack, Win.set_placement(w, before))?
+    must(mut f, .FrameDraw, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | NO_ORDER | NO_FOCUS | NEW_FRAME))?
+}
+
+priv fn placement_of(w: Native, mut f: Fault) -> Placement needs { Win } fails { bgame.WindowError } {
+    let p = Placement {}
+    must(mut f, .AskPlace, Win.placement(w, mut p))?
+    // SW_SHOWNORMAL would take the focus, SW_SHOWNOACTIVATE is the same without that.
+    if p.show == 1 { p.show = 4 }
+    p
+}
+
+priv fn screens(mut r: Reader) needs { Win } {
+    r.main = Point { x: Win.metric(0), y: Win.metric(1) }
+    r.all = Point { x: Win.metric(78), y: Win.metric(79) }
+}
+
+/// Size and scale as they are now, for a new window and after messages were lost.
+priv fn look(w: Native, mut r: Reader, mut f: Fault) needs { Win } {
+    scaled(mut r, Win.dpi(w))
+    if Win.minimized(w) {
+        resized(mut r, 0, 0)
+        return
+    }
+    let inside = Rect {}
+    if went(mut f, .AskSize, Win.inside(w, mut inside)) { resized(mut r, wide(inside).to_u32(), high(inside).to_u32()) }
+}
+
+priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, mut k: Kept, mut r: Reader, mut f: Fault) -> Live needs { Win } fails { bgame.WindowError } {
+    // SM_CMONITORS
+    if Win.metric(80) == 0 {
+        f = Fault { what: .NoScreen }
+        fail .NoDisplay
+    }
+    let error = Win.register()
+    if error != CLASS_IS_THERE { must(mut f, .Register, error)? }
+    let style = CLIPS | if desc.resizable { OVERLAPPED } else { OVERLAPPED & ~STRETCHES }
+    let .Some(w) = Win.start(wide_text(desc.title), style, mut error) else {
+        f = Fault { what: .Create, error }
+        fail .Refused
+    }
+    errdefer Win.finish(w)
+    put_in_middle(w, style, desc, mut f)?
+    k = Kept {}
+    if desc.fullscreen {
+        k.place = .Some(placement_of(w, mut f)?)
+        cover(w, mut f)?
+    }
+    r = reader_new()
+    screens(mut r)
+    // The sizes on the way here are nobody's business.
+    let batch: [Message; 64] = [Message {}; 64]
+    while Win.take(w, mut batch) > 0 {}
+    r.events.push_back(.Scaled { scale: Win.dpi(w).to_f32() / 96.0 })
+    look(w, mut r, mut f)
+    must(mut f, .Show, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | SHOW | if showing == .Behind { NO_FOCUS | NO_ORDER } else { 0 }))?
+    Live { id, w, style }
+}
+
+priv fn capture(v: Live, mut k: Kept, mut r: Reader, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+    let at = Point {}
+    must(mut f, .AskCursor, Win.cursor(mut at))?
+    must(mut f, .MouseOn, Win.raw_mouse(v.w, true))?
+    if Win.send(v.w, HOLD, 1, 0) == 0 {
+        let _ = went(mut f, .MouseOff, Win.raw_mouse(v.w, false))
+        f = Fault { what: .NoFocus }
+        fail .Refused
+    }
+    k.cursor = at
+    r.captured = true
+    r.spot = .None
+}
+
+priv fn uncapture(v: Live, k: Kept, mut r: Reader, mut f: Fault) needs { Win } {
+    r.captured = false
+    // It comes back to where it was, and says so.
+    r.pointer = .None
+    let _ = Win.send(v.w, HOLD, 0, 0)
+    let _ = went(mut f, .CursorBack, Win.set_cursor(k.cursor))
+    let _ = went(mut f, .MouseOff, Win.raw_mouse(v.w, false))
+}
+
+/// Does what the messages asked for. Nothing here waits for the window's thread.
+priv fn do_chores(v: Live, k: Kept, mut r: Reader, mut f: Fault) needs { Win } {
+    let c = r.chores
+    r.chores = Chores {}
+    if c.let_go {
+        // The window's thread did it when the focus went, unless the capture came after that.
+        let _ = went(mut f, .LetGo, Win.post(v.w, HOLD, 0, 0))
+        let _ = went(mut f, .MouseOff, Win.raw_mouse(v.w, false))
+    }
+    if c.hold && r.captured { let _ = went(mut f, .Hold, Win.post(v.w, HOLD, 2, 0)) }
+    if c.refit {
+        screens(mut r)
+        if k.place is .Some(_) {
+            let s = Screen {}
+            if went(mut f, .Screen, Win.screen(v.w, mut s)) {
+                let _ = went(mut f, .Cover, Win.place(v.w, s.all, NO_ORDER | NO_FOCUS | LATER))
+            }
+        }
+    }
+}
+
+priv fn read_pads(w: Native, mut r: Reader, mut f: Fault, mut probed: u64) needs { Win } {
+    for slot in 0u32..PADS.to_u32() {
+        if !r.pads[slot.to_u64()].here { continue }
+        let s = PadState {}
+        if Win.pad(slot, mut s) == 0 { pad_seen(mut r, slot, s) } else { pad_gone(mut r, slot) }
+    }
+    // Once a second, for those that aren't there.
+    let now = Win.milliseconds()
+    if probed != 0 && now - probed < 1000 { return }
+    probed = now
+    for slot in 0u32..PADS.to_u32() {
+        if !r.pads[slot.to_u64()].here { let _ = went(mut f, .Pads, Win.post(w, PROBE, slot.to_u64(), 0)) }
+    }
+}
+
+/// Takes in all that Windows has.
+priv fn take_in(v: Live, k: Kept, mut r: Reader, mut f: Fault, mut probed: u64) needs { Win } {
+    let batch: [Message; 64] = [Message {}; 64]
+    // As many as the ring has room for, so that a flood of them can't keep a frame waiting.
+    for _ in 0..128 {
+        let n = Win.take(v.w, mut batch).to_u64()
+        for m in batch[0..n] {
+            if m.id == PROBE {
+                // It's asked again right below, by the thread that reads it from now on.
+                if m.l == 0 && m.w < PADS && !r.pads[m.w].here {
+                    let s = PadState {}
+                    if Win.pad(m.w.to_u32(), mut s) == 0 { pad_seen(mut r, m.w.to_u32(), s) }
+                }
+                continue
+            }
+            read(mut r, by_place(m))
+        }
+        if n < 64 { break }
+    }
+    if Win.lost(v.w) > 0 {
+        let_all_go(mut r)
+        look(v.w, mut r, mut f)
+        focus(mut r, Win.focused(v.w))
+        r.chores.refit = true
+        r.chores.hold = r.captured
+    }
+    if both_shifts(r) {
+        // VK_LSHIFT, VK_RSHIFT
+        if !Win.is_down(0xA0) { key_up(mut r, SHIFT_LEFT) }
+        if !Win.is_down(0xA1) { key_up(mut r, SHIFT_RIGHT) }
+    }
+    read_pads(v.w, mut r, mut f, mut probed)
+    do_chores(v, k, mut r, mut f)
+}
+
+/// A key that a program sent instead of a keyboard may have no place, only a name.
+priv fn by_place(m: Message) -> Message needs { Win } {
+    let is_key = m.id == 0x100 || m.id == 0x101 || m.id == 0x104 || m.id == 0x105
+    if !is_key || scan_in(m) != 0 { return m }
+    Message { l: m.l | (scan_mapped(Win.scan_of(m.w.to_u32())) << 16).to_i64(), ..m }
+}
+
+priv fn whole_screen(v: Live, mut k: Kept, on: bool, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+    if Win.minimized(v.w) { Win.restore(v.w) }
+    if on {
+        if k.place is .Some(_) { return }
+        let before = placement_of(v.w, mut f)?
+        cover(v.w, mut f)?
+        k.place = .Some(before)
+    } else if k.place is .Some(before) {
+        uncover(v.w, v.style, before, mut f)?
+        k.place = .None
+    }
+}
+
+priv fn desk_new() -> std.sync.Mutex<Desk> needs { Win } { std.sync.Mutex.new(Desk { r: reader_new() }) }
+
+/// A window that is still open is shut. `Window.Hosted` leaves none: its handle is `linear`, too.
+priv fn desk_end(move st: std.sync.Mutex<Desk>) needs { Win } {
+    let Desk { live, kept, r, fault, vulkan, .. } = std.sync.Mutex.into_inner(move st)
+    match move live {
+        .Some(v) => shut(move v, kept, mut r, mut fault)
+        .None => {}
+    }
+    if vulkan is .Some(file) { Win.vk_close(file) }
+}
+
+priv fn desk_open(mut d: Desk, id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing) needs { Win } fails { bgame.WindowError } {
+    if d.live is .Some(_) {
+        d.fault = Fault { what: .Another }
+        fail .Refused
+    }
+    let live = open_live(id, desc, showing, mut d.kept, mut d.r, mut d.fault)?
+    d.probed = 0
+    match std.mem.replace(mut d.live, .Some(move live)) {
+        .Some(old) => shut(move old, d.kept, mut d.r, mut d.fault)
+        .None => {}
+    }
+}
+
+priv fn desk_close(mut d: Desk, id: bgame.WindowId) needs { Win } {
+    let .Some(v) = std.mem.take(mut d.live) else { return }
+    assert v.id == id
+    shut(move v, d.kept, mut d.r, mut d.fault)
+}
+
+priv fn desk_poll(mut d: Desk, id: bgame.WindowId) -> Option<bgame.WindowEvent> needs { Win } {
+    if d.r.events.pop_front() is .Some(e) { return .Some(e) }
+    if d.live is .Some(v) && v.id == id { take_in(v, d.kept, mut d.r, mut d.fault, mut d.probed) }
+    d.r.events.pop_front()
+}
+
+priv fn desk_words(f: Fault) -> str needs { Win } {
+    if f.error == 0 { return doing_words(f.what) }
+    let wide: [u16; 256] = [0; 256]
+    let n = Win.words(f.error, mut wide).to_u64()
+    "${doing_words(f.what)}: ${plain_text(wide[0..n])} (${f.error})"
+}
+
+priv fn desk_title(mut d: Desk, id: bgame.WindowId, title: str) needs { Win } {
+    if d.live is .Some(v) && v.id == id { let _ = went(mut d.fault, .Title, Win.set_title(v.w, wide_text(title))) }
+}
+
+priv fn desk_fullscreen(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } fails { bgame.WindowError } {
+    if d.live is .Some(v) && v.id == id { whole_screen(v, mut d.kept, on, mut d.fault)? }
+}
+
+priv fn desk_capture(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } fails { bgame.WindowError } {
+    if d.live is .Some(v) && v.id == id {
+        if on == d.r.captured { return }
+        if on { capture(v, mut d.kept, mut d.r, mut d.fault)? } else { uncapture(v, d.kept, mut d.r, mut d.fault) }
+    }
+}
+
+priv fn desk_native(d: Desk, id: bgame.WindowId) -> Option<bgame.Win32Window> needs { Win } {
+    if d.live is .Some(v) && v.id == id { .Some(Win.native(v.w)) } else { .None }
+}
+
+/// The file stays open for as long as the layer.
+priv fn desk_loader(mut d: Desk) -> bgame.VkLoader needs { Win } fails { bgame.VkPlatformError } {
+    if d.vulkan is .None { d.vulkan = Win.vk_open() }
+    let .Some(file) = d.vulkan else { fail .NoLoader }
+    let .Some(loader) = Win.vk_loader(file) else { fail .NoLoader }
+    loader
+}

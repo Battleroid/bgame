@@ -10,6 +10,49 @@ Package {
         // One symbol on a line, under its folder in `src/`, so that branches merge.
         symbols: [
             // window
+            "bgame_win_register",
+            "bgame_win_start",
+            "bgame_win_finish",
+            "bgame_win_take",
+            "bgame_win_lost",
+            "bgame_win_native",
+            "bgame_win_dpi",
+            "bgame_win_minimized",
+            "bgame_win_focused",
+            "bgame_win_inside",
+            "bgame_win_outside",
+            "bgame_win_screen",
+            "bgame_win_place",
+            "bgame_win_style",
+            "bgame_win_set_style",
+            "bgame_win_placement",
+            "bgame_win_set_placement",
+            "bgame_win_restore",
+            "bgame_win_set_title",
+            "bgame_win_send",
+            "bgame_win_post",
+            "bgame_win_raw_mouse",
+            "bgame_win_cursor",
+            "bgame_win_set_cursor",
+            "bgame_win_clip",
+            "bgame_win_metric",
+            "bgame_win_is_down",
+            "bgame_win_scan_of",
+            "bgame_win_pad",
+            "bgame_win_dpi_enter",
+            "bgame_win_dpi_leave",
+            "bgame_win_milliseconds",
+            "bgame_win_words",
+            "bgame_win_vk_open",
+            "bgame_win_vk_close",
+            "bgame_win_vk_loader",
+            "bgame_win_vk_surface",
+            "bgame_win_ticks",
+            "bgame_win_tick_rate",
+            "bgame_win_timer",
+            "bgame_win_timer_close",
+            "bgame_win_timer_wait",
+            "bgame_win_pause",
 
             // audio
 
@@ -24,6 +67,9 @@ Package {
             c_flags: ["-std=c23"]
             c_sources: [
                 // window
+                "src/window/window.c",
+                "src/window/vulkan.c",
+                "src/window/clock.c",
 
                 // audio
 
@@ -36,6 +82,9 @@ Package {
             ]
             libs: [
                 // window
+                "user32",
+                "gdi32",
+                "xinput",
 
                 // audio
 
