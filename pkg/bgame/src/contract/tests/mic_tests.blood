@@ -18,7 +18,7 @@ test "what is said comes out in pieces, each with the time it was heard" {
         // Nobody listens yet.
         MicTape.say(count_from(0, 480), at_ms(1))
         assert tap.read(mut piece) is .None && Mic.state(mic) is .Stopped
-        Mic.start(mic)?
+        Mic.start(mic)
         assert Mic.state(mic) is .Hearing && MicTape.is_hearing()
         assert Mic.poll(mic) == .Some(.Hearing(MicId.from_text("sim"))) && Mic.poll(mic) is .None
         // Blocks of another length than the pieces.
@@ -36,7 +36,7 @@ test "a piece has no hole in it, and says how much is missing before it" {
         let (mic, tap) = Mic.open(MicDesc {})?
         defer Mic.close(move mic)
         defer tap.close()
-        Mic.start(mic)?
+        Mic.start(mic)
         let piece: Vec<f32> = Vec.filled(480, 0.0f32)
         MicTape.say(count_from(0, 600), at_ms(10))
         MicTape.miss(48)
@@ -53,7 +53,7 @@ test "what a slow game misses is the newest, and counted" {
         let (mic, tap) = Mic.open(MicDesc { room: 1024 })?
         defer Mic.close(move mic)
         defer tap.close()
-        Mic.start(mic)?
+        Mic.start(mic)
         let piece: Vec<f32> = Vec.filled(480, 0.0f32)
         for i in 0..5u64 { MicTape.say(count_from(i * 480, 480), at_ms(i * 10)) }
         assert tap.waiting() == 1024
@@ -76,7 +76,7 @@ test "blocks so short that the marks run out are missed and counted too" {
         let (mic, tap) = Mic.open(MicDesc { room: 1024 })?
         defer Mic.close(move mic)
         defer tap.close()
-        Mic.start(mic)?
+        Mic.start(mic)
         for i in 0..40u64 { MicTape.say(count_from(i, 1), at_ms(i)) }
         assert tap.waiting() == 32
         let piece: Vec<f32> = Vec.filled(32, 0.0f32)
@@ -88,6 +88,8 @@ test "blocks so short that the marks run out are missed and counted too" {
 
 test "what found no room is missed even if the microphone changes then" {
     let (feed, tap, held) = mic_ring(1024)
+    held_turn(held, true)
+    assert feed.begin()
     defer held_end(move held)
     defer tap.close()
     defer feed.close()
@@ -101,6 +103,8 @@ test "what found no room is missed even if the microphone changes then" {
 
 test "the same loss is told once, and a game that never asks finds the last sixteen" {
     let (feed, tap, held) = mic_ring(1024)
+    held_turn(held, true)
+    assert feed.begin()
     defer held_end(move held)
     defer tap.close()
     defer feed.close()
@@ -115,21 +119,88 @@ test "after a stop nobody listens, and what was heard before can still be read" 
         let (mic, tap) = Mic.open(MicDesc {})?
         defer tap.close()
         let piece: Vec<f32> = Vec.filled(480, 0.0f32)
-        assert (try Mic.start(mic)) is .Ok(_)
-        assert (try Mic.start(mic)) is .Ok(_)
+        Mic.start(mic)
+        Mic.start(mic)
         MicTape.say(count_from(0, 700), at_ms(5))
         Mic.stop(mic)
         Mic.stop(mic)
         assert !MicTape.is_hearing() && Mic.state(mic) is .Stopped && Mic.poll(mic) is .None && Mic.effects(mic) == MicEffects {}
         MicTape.say(count_from(700, 480), at_ms(20))
         assert tap.read(mut piece) is .Some(a) && a.at == at_ms(5)
-        assert (try Mic.start(mic)) is .Ok(_)
+        Mic.start(mic)
         MicTape.say(count_from(5000, 480), at_ms(900))
         // The pause is no loss, but the 220 before it are.
         assert tap.read(mut piece) is .Some(b) && b == Heard { at: at_ms(900), missed: 220 } && is_count(piece, 5000)
         assert !tap.is_over()
         Mic.close(move mic)
         assert tap.is_over() && !MicTape.is_hearing()
+    }
+}
+
+test "a start is only asked for, and a stop or a close need no answer" {
+    provide { Mic.Sim } {
+        let (mic, tap) = Mic.open(MicDesc {})?
+        defer tap.close()
+        let piece: Vec<f32> = Vec.filled(480, 0.0f32)
+        MicTape.hold_starts(true)
+        Mic.start(mic)
+        Mic.start(mic)
+        assert Mic.state(mic) is .Starting && Mic.poll(mic) is .None && Mic.effects(mic) == MicEffects {} && !MicTape.is_hearing()
+        MicTape.say(count_from(0, 480), at_ms(1))
+        MicTape.hold_starts(false)
+        assert Mic.state(mic) is .Hearing && Mic.poll(mic) is .Some(.Hearing(_))
+        MicTape.say(count_from(480, 480), at_ms(11))
+        assert tap.read(mut piece) is .Some(h) && h == Heard { at: at_ms(11), missed: 0 }
+        Mic.stop(mic)
+        MicTape.hold_starts(true)
+        Mic.start(mic)
+        Mic.stop(mic)
+        assert Mic.state(mic) is .Stopped
+        MicTape.hold_starts(false)
+        assert Mic.state(mic) is .Stopped && !MicTape.is_hearing()
+        MicTape.hold_starts(true)
+        Mic.start(mic)
+        Mic.close(move mic)
+        assert tap.is_over()
+    }
+}
+
+test "what a driver still says and tells of an earlier start goes nowhere" {
+    let (feed, tap, held) = mic_ring(1024)
+    defer held_end(move held)
+    defer tap.close()
+    defer feed.close()
+    let id = MicId.from_text("a")
+    assert !feed.begin() && held_state(held) is .Stopped
+    held_turn(held, true)
+    assert held_state(held) is .Starting && !feed.is_wanted()
+    assert feed.begin() && feed.is_wanted()
+    // Stopped and started again before the driver looked: it is another start.
+    held_turn(held, false)
+    held_turn(held, true)
+    assert !feed.is_wanted()
+    feed.tell(.Hearing(id.clone()))
+    feed.tell_effects(MicEffects { echo: .On })
+    feed.hear(count_from(0, 480), at_ms(1), 0)
+    assert held_state(held) is .Starting && tap.waiting() == 0 && held.news.line.with_mutex { mut n => n.is_empty() }
+    assert feed.begin()
+    assert held_effects(held) == MicEffects {}
+    feed.tell_effects(MicEffects { echo: .On })
+    assert held_state(held) is .Starting && held_effects(held) == MicEffects { echo: .On }
+    feed.tell(.Hearing(id.clone()))
+    assert held_state(held) is .Hearing
+}
+
+test "changes counts each that comes and goes" {
+    provide { Mic.Sim } {
+        let before = Mic.changes()
+        MicTape.plug([sim_mic("sim", true), sim_mic("b", false)])
+        assert Mic.changes() == before + 1
+        // Another default is no change.
+        MicTape.plug([sim_mic("sim", false), sim_mic("b", true)])
+        assert Mic.changes() == before + 1
+        MicTape.plug([sim_mic("c", true)])
+        assert Mic.changes() == before + 4
     }
 }
 
@@ -142,7 +213,7 @@ test "the default moves on, and a chosen one is waited for" {
             let (mic, tap) = Mic.open(MicDesc { mic: if chosen { .Some(a.id.clone()) } else { .None } })?
             defer Mic.close(move mic)
             defer tap.close()
-            Mic.start(mic)?
+            Mic.start(mic)
             assert Mic.poll(mic) == .Some(.Hearing(a.id.clone()))
             MicTape.plug([sim_mic("b", true)])
             if chosen {
@@ -163,9 +234,10 @@ test "privacy settings are heard of, before and while it listens" {
         defer Mic.close(move mic)
         defer tap.close()
         MicTape.block(true)
-        assert (try Mic.start(mic)) == .Err(.Blocked) && Mic.state(mic) is .Stopped && Mic.poll(mic) is .None
+        Mic.start(mic)
+        assert Mic.state(mic) is .Failed(.Blocked) && Mic.poll(mic) == .Some(.Failed(.Blocked)) && Mic.poll(mic) is .None
         MicTape.block(false)
-        Mic.start(mic)?
+        Mic.start(mic)
         MicTape.block(true)
         assert Mic.state(mic) is .Lost(.Blocked)
         MicTape.block(false)
@@ -177,7 +249,8 @@ test "privacy settings are heard of, before and while it listens" {
 test "each reason not to begin is told, and the next try may do" {
     provide { Mic.Sim } {
         let (mic, tap) = Mic.open(MicDesc { mic: .Some(MicId.from_text("gone")) })?
-        assert (try Mic.start(mic)) == .Err(.NoDevice)
+        Mic.start(mic)
+        assert Mic.state(mic) is .Failed(.NoDevice)
         tap.close()
         Mic.close(move mic)
         let (mic, tap) = Mic.open(MicDesc {})?
@@ -185,10 +258,19 @@ test "each reason not to begin is told, and the next try may do" {
         defer tap.close()
         for e in [MicError.Busy, .Refused, .NoDevice] {
             MicTape.fail_start(e)
-            assert (try Mic.start(mic)) == .Err(e)
-            assert Mic.state(mic) is .Stopped
+            Mic.start(mic)
+            assert Mic.state(mic) == .Failed(e) && Mic.effects(mic) == MicEffects {}
         }
-        Mic.start(mic)?
+        // One that is there now isn't taken before the game asks again.
+        MicTape.plug([sim_mic("sim", true), sim_mic("b", false)])
+        assert Mic.state(mic) is .Failed(_)
+        Mic.start(mic)
+        assert Mic.state(mic) is .Hearing && Mic.poll(mic) is .Some(.Hearing(_)) && Mic.poll(mic) is .None
+        MicTape.fail_start(.Busy)
+        Mic.stop(mic)
+        Mic.start(mic)
+        Mic.stop(mic)
+        assert Mic.state(mic) is .Stopped && Mic.poll(mic) is .None
     }
 }
 
@@ -198,12 +280,12 @@ test "effects are what the system does, not what the game wished" {
         defer Mic.close(move mic)
         defer tap.close()
         assert Mic.effects(mic) == MicEffects {}
-        Mic.start(mic)?
+        Mic.start(mic)
         assert Mic.effects(mic) == MicEffects { echo: .On, noise: .Off, gain: .Off }
         Mic.stop(mic)
         let has = MicEffects { echo: .Missing, noise: .On, gain: .Unknown }
         MicTape.grant(has)
-        Mic.start(mic)?
+        Mic.start(mic)
         assert Mic.effects(mic) == has
     }
 }
@@ -225,7 +307,7 @@ test "one stream at a time, and only rooms that a ring can have" {
         assert opens(MicDesc { room: 1024 }) is .None && opens(MicDesc { room: 65_536 }) is .None
         let (mic, tap) = Mic.open(MicDesc {})?
         assert opens(MicDesc {}) == .Some(.Refused)
-        assert (try Mic.start(mic)) is .Ok(_)
+        Mic.start(mic)
         tap.close()
         Mic.close(move mic)
         assert opens(MicDesc {}) is .None
@@ -244,6 +326,8 @@ priv fn both_sides(mut feed: MicFeed, mut tap: MicTap, samples: [f32], mut piece
 }
 test "neither end allocates" {
     let (feed, tap, host) = mic_ring(1024)
+    held_turn(host, true)
+    assert feed.begin()
     let samples: Vec<f32> = Vec.filled(480, 0.5f32)
     let piece: Vec<f32> = Vec.filled(480, 0.0f32)
     assert both_sides(mut feed, mut tap, samples, mut piece) == 200
@@ -256,6 +340,8 @@ test "neither end allocates" {
 test "whatever is written, nothing is mixed up" { verify.property(seed: 21, trials: 200) { mut t => in_order(t.pick(1 << 48)) } }
 priv fn in_order(seed: u64) -> bool {
     let (feed, tap, host) = mic_ring(1024)
+    held_turn(host, true)
+    assert feed.begin()
     defer feed.close()
     defer tap.close()
     defer held_end(move host)
@@ -288,6 +374,8 @@ priv fn in_order(seed: u64) -> bool {
 test "on two threads each piece is whole" {
     provide { std.tasks.PoolTasks } {
         let (feed, tap, host) = mic_ring(1024)
+        held_turn(host, true)
+        assert feed.begin()
         defer held_end(move host)
         defer tap.close()
         let ends = std.sync.Channel.new<MicFeed>(1)

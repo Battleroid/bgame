@@ -64,19 +64,25 @@ priv fn event_new() -> Event needs { Wasapi } fails { Fault } {
 /// It only fails for an event that isn't open.
 priv fn event_close(e: Event) needs { Wasapi } { assert Wasapi.event_close(e) != 0 }
 
-priv fn events_new() -> Events needs { Wasapi } fails { Fault } {
+priv fn bells_new() -> Bells needs { Wasapi } fails { Fault } {
     let asked = event_new()?
     errdefer event_close(asked)
     let changed = event_new()?
     errdefer event_close(changed)
     let ready = event_new()?
-    errdefer event_close(ready)
+    Bells { asked, changed, ready }
+}
+priv fn bells_close(b: Bells) needs { Wasapi } { for it in [b.asked, b.changed, b.ready] { event_close(it) } }
+priv fn events_new() -> Events needs { Wasapi } fails { Fault } {
+    let bells = bells_new()?
+    errdefer bells_close(bells)
     let opened = event_new()?
-    Events { bells: Bells { asked, changed, ready }, opened }
+    Events { bells, opened }
 }
 priv fn events_close(move e: Events) needs { Wasapi } {
     let Events { bells, opened } = move e
-    for it in [bells.asked, bells.changed, bells.ready, opened] { event_close(it) }
+    bells_close(bells)
+    event_close(opened)
 }
 
 /// Gives the job to a new thread. Without one the tap is closed here.

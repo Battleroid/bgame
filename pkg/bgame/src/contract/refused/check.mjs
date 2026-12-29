@@ -92,7 +92,7 @@ const cases = [
       bad: `pub fn f() needs { bgame.Mic } fails { bgame.MicError } { let (m, tap) = bgame.Mic.open(bgame.MicDesc {})?; bgame.Mic.close(move m) }` },
     { name: "a game that starts a microphone at the driver", why: "service_wiring",
       good: `pub fn f(m: bgame.MicStream) needs { bgame.Mic } { bgame.Mic.stop(m) }`,
-      bad: `pub fn f(m: bgame.MicStream) needs { bgame.Mic } { bgame.MicDriver.stop() }` },
+      bad: `pub fn f(m: bgame.MicStream) needs { bgame.Mic } { bgame.MicDriver.wake() }` },
     { name: "a thread that keeps its place", why: "linear_not_consumed",
       good: `pub fn f() needs { bgame.ThreadPlaces } { let p = bgame.ThreadPlaces.take(.Sound); bgame.ThreadPlaces.leave(move p) }`,
       bad: `pub fn f() needs { bgame.ThreadPlaces } { let p = bgame.ThreadPlaces.take(.Sound); let _ = p.missing() }` },

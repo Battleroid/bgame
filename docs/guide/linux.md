@@ -41,6 +41,7 @@ Nothing yet. Orca and others listen on a D-Bus of their own (AT-SPI), not to X11
 
 - **A `std.sys.Thread`, not a task of `std.tasks`,** which ends with the block that started it. While it plays it only looks at atomic numbers and asks ALSA. While it is paused it sleeps on an eventfd.
 - 40 ms lie in the device, in periods of about 10 ms. The ring of `bgame.Audio` comes on top.
+- `AudioFeed.delay` adds what `snd_pcm_avail_delay` says to the ring. ALSA's `null` and some sound servers leave out what is behind them.
 - **No place before other threads,** neither for one that feeds nor for a game's loop: `ThreadPlaces.take` is always `Unsupported`, because that takes rights a person usually doesn't have. A game that feeds takes a larger ring.
 - After an underrun it goes on and counts it. When the device goes, the state is `Lost`, the ring is kept, and it looks for a device twice a second.
 - ALSA's `null` takes everything at once, so there the thread goes by the clock, or it would eat the ring and a whole processor. A real device makes the thread wait, and that counts alone.
@@ -49,7 +50,8 @@ Nothing yet. Orca and others listen on a D-Bus of their own (AT-SPI), not to X11
 
 - **Nothing takes out an echo or noise,** and `Mic.effects` says `Missing` for all three. A sound server may do it before ALSA sees the sound, if the person set that up. A game should offer to talk only while a key is held.
 - `list` is what ALSA's settings show a person that can listen, with `default` as the default one. Which device that is, ALSA doesn't tell. A sound server moves the open stream by itself when it changes, and nobody hears of it.
-- `start` opens the microphone, so it may wait for it, and `stop` lets go of it. 40 ms fit into the device's buffer, and it is emptied every 10.
+- `start` lets the thread open the microphone, and `stop` lets go of it. The game waits for neither, and a thread whose device doesn't answer is set aside, as on Windows (`windows-audio.md`). 40 ms fit into the device's buffer, and it is emptied every 10.
+- **`Mic.changes`** follows the files in `/dev/snd` by inotify and without a thread. A card counts several times: when the file of its microphone comes, when its control file does, and when udev lets people use them, for ALSA lists it only after that. What only a sound server has, such as headphones over Bluetooth, has no file there and isn't counted.
 - `Blocked` is `EPERM` or `EACCES`: the person may not use the device. There are no other privacy settings here.
 - **After the device ran over it goes on,** and says how much was missed by the clock, so not to the sample.
 - **`snd_pcm_avail_delay` and `snd_pcm_wait` can both answer well for a device that is gone or ran over,** again and again: the state is what counts.

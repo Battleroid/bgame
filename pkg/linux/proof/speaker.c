@@ -2,7 +2,7 @@
 // was heard to $BGAME_SPEAKER/heard. While $BGAME_SPEAKER/gone exists the card is unplugged. "bgame" takes what bgame
 // writes as it is, "bgame_cd" only 16 bits at 44.1 kHz, so that ALSA has to convert. Its microphone hears no room: each
 // sample is its own number since the card was opened, of 16384, in units of 2^-15, as ALSA mixes channels in 16 bits. While $BGAME_SPEAKER/forbidden exists nobody may
-// open that.
+// open that, and while $BGAME_SPEAKER/deaf does it doesn't answer whoever tries.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -132,6 +132,7 @@ static const Calls CALLS = {.start = start, .stop = stop, .pointer = pointer, .t
 
 static int create(void** pcm, const char* name, int stream, int mode, unsigned format, unsigned rate) {
   if (gone()) return -ENODEV;
+  while (stream && access(in_folder("deaf"), F_OK) == 0) usleep(2000);
   if (stream && forbidden()) return -EACCES;
   Card* c = calloc(1, sizeof *c);
   c->born = now();

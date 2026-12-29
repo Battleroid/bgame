@@ -62,6 +62,8 @@ priv enum Cue {
     Breaks(Fault)
     /// The state that the game sees has to be this
     Sees(bgame.AudioState)
+    /// So many frames are before one that the game writes now
+    Delays(Option<u64>)
 }
 
 priv struct Desk {
@@ -145,6 +147,7 @@ priv fn next_bell(mut d: Desk, k: Link, mut feed: bgame.AudioFeed, mut seen: u64
             }
             .Breaks(f) => d.broken = .Some(f)
             .Sees(s) => assert state_of(k) == s
+            .Delays(n) => assert (if feed.delay() is .Some(late) { Option<u64>.Some(((late.ns * 48_000 + 500_000_000) / 1_000_000_000).to_u64()) } else { Option<u64>.None }) == n
         }
     }
 }
@@ -462,4 +465,14 @@ test "every fault keeps its call and its code as one number" {
     }
     assert fault_unpack(0) is .None && fault_unpack(99 << 32) is .None
     assert fault_text(Fault { call: .Initialize, code: 0x8889_000A }) == "Initialize failed: 0x8889000a, another program has the device for itself"
+}
+
+test "the game hears how late its sound is, and nothing while none plays" {
+    // 1056 frames of silence are in the device at the start, and by this script none is ever heard.
+    let p = perform([
+        .Writes(2048), .Delays(.None), .Wants(PLAYING), .Plays(480), .Delays(.Some(1056 + 2048)), .Writes(480), .Delays(.Some(1056 + 2528))
+        .Wants(PAUSED), .Plays(0), .Wants(PAUSED), .Delays(.None), .Wants(PLAYING), .Plays(480), .Delays(.Some(1056 + 2528))
+        .Usual(0), .Nothing, .Delays(.None), .Usual(2), .Plays(480), .Delays(.Some(1056 + 2528 - 960))
+    ], 1)?
+    assert p.clean && p.opened == 2
 }

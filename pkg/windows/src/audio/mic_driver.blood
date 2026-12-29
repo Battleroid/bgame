@@ -34,17 +34,37 @@ pub service WasapiMic {
     fn report() -> Option<MicReport>
 }
 
-priv linear struct MicRunning { link: std.sync.Shared<MicLink>, thread: Thread, events: Events }
-priv linear struct MicOwner { now: Option<MicRunning>, said: str }
-priv fn mic_owner() -> std.sync.Mutex<MicOwner> { std.sync.Mutex.new(MicOwner { now: .None, said: "" }) }
-priv fn mic_owner_end(move st: std.sync.Mutex<MicOwner>) needs { Wasapi, Capture } {
-    let MicOwner { now, .. } = std.sync.Mutex.into_inner(move st)
-    match move now { .Some(r) => mic_finish(move r), .None => {} }
+priv linear struct MicRunning { link: std.sync.Shared<MicLink>, thread: Thread, bells: Bells }
+priv linear struct Lookout { seen: std.sync.Shared<Seen>, thread: Thread, bells: Bells }
+priv linear struct MicOwner {
+    now: Option<MicRunning>
+    /// Closed, and maybe still waiting for a device. The game never waits for these, only the end of the layer does.
+    ending: Vec<MicRunning>
+    lookout: Option<Lookout>
+    said: str
+}
+/// So many may wait for devices that don't answer before `open` refuses another.
+priv const ENDING: u64 = 4
+
+priv fn mic_owner() -> std.sync.Mutex<MicOwner> {
+    std.sync.Mutex.new(MicOwner { now: .None, ending: Vec.new_linear<MicRunning>(), lookout: .None, said: "" })
+}
+priv fn mic_owner_end(move st: std.sync.Mutex<MicOwner>) needs { Wasapi } {
+    let MicOwner { now, ending, lookout, .. } = std.sync.Mutex.into_inner(move st)
+    match move now {
+        .Some(r) => {
+            mic_ends(r)
+            mic_finish(move r)
+        }
+        .None => {}
+    }
+    Vec.drain_with(move ending) { move r => mic_finish(move r) }
+    lookout_finish(move lookout)
 }
 
 /// Starts the thread, which opens nothing yet. `feed` is closed when this fails.
 priv fn mic_launch(desc: bgame.MicDesc, move speaker: std.sync.Shared<Speaker>, move feed: bgame.MicFeed) -> MicRunning needs { Wasapi, Capture } fails { Fault } {
-    let events = try { events_new()? } catch { e => {
+    let bells = try { bells_new()? } catch { e => {
         feed.close()
         std.sync.Shared.release(move speaker)
         fail e
@@ -52,52 +72,84 @@ priv fn mic_launch(desc: bgame.MicDesc, move speaker: std.sync.Shared<Speaker>, 
     let link = std.sync.Shared.new(mic_link())
     let name: Vec<u16> = if desc.mic is .Some(id) { std.sys.utf8_to_utf16_nul(id.text()) } else { [] }
     let wish = Wish { echo: desc.echo, noise: desc.noise, gain: desc.gain }
-    let job = MicJob { feed: move feed, link: link.share(), speaker: move speaker, bells: events.bells, answered: events.opened, name, wish }
-    let thread = try { mic_start_thread(move job)? } catch { e => {
+    let job = MicJob { feed: move feed, link: link.share(), speaker: move speaker, bells, name, wish }
+    let thread = try { mic_start_thread(.Listen(move job))? } catch { e => {
         std.sync.Shared.release(move link)
-        events_close(move events)
+        bells_close(bells)
         fail e
     } }
-    MicRunning { link, thread, events }
+    MicRunning { link, thread, bells }
 }
-priv fn mic_start_thread(move job: MicJob) -> Thread needs { Wasapi, Capture } fails { Fault } {
-    match move std.hot.try_box_new_shared(move job) {
+priv fn lookout_launch() -> Lookout needs { Wasapi, Capture } fails { Fault } {
+    let bells = bells_new()?
+    let seen = std.sync.Shared.new(Seen { count: std.sync.Atomic.new(0u64), closed: std.sync.Atomic.new(false), fault: std.sync.Atomic.new(0u64) })
+    let thread = try { mic_start_thread(.LookOut(LookJob { seen: seen.share(), bells }))? } catch { e => {
+        std.sync.Shared.release(move seen)
+        bells_close(bells)
+        fail e
+    } }
+    Lookout { seen, thread, bells }
+}
+priv fn mic_work_drop(move w: MicWork) { match move w { .Listen(j) => mic_job_drop(move j), .LookOut(j) => look_job_drop(move j) } }
+priv fn mic_start_thread(move work: MicWork) -> Thread needs { Wasapi, Capture } fails { Fault } {
+    match move std.hot.try_box_new_shared(move work) {
         .Ok(box) => {
             if Capture.thread_new(box) is .Some(t) { return t }
             let code = Wasapi.last_error()
-            match move std.hot.try_box_into_inner<MicJob>(box) { .Some(back) => mic_job_drop(move back), .None => {} }
+            match move std.hot.try_box_into_inner<MicWork>(box) { .Some(back) => mic_work_drop(move back), .None => {} }
             fail Fault { call: .StartThread, code }
         }
         // Blood has room for so many boxes at a time and no more.
         .Err(back) => {
-            mic_job_drop(move back)
+            mic_work_drop(move back)
             fail Fault { call: .StartThread, code: 0x8007_000E }
         }
     }
 }
-/// Ends the thread and waits for it, so the feed is closed when this comes back.
-priv fn mic_finish(move r: MicRunning) needs { Wasapi } {
-    let MicRunning { link, thread, events } = move r
-    link.with { k => k.want.store(CLOSED, .Release) }
-    ring(events.bells.asked)
-    assert Wasapi.wait_thread(thread, FOR_EVER) == 0
-    assert Wasapi.thread_close(thread) != 0
-    events_close(move events)
-    std.sync.Shared.release(move link)
-}
-/// Says what is wanted, and waits until the thread has done it.
-priv fn mic_wants(o: MicOwner, want: u32) needs { Wasapi } {
-    if o.now is .Some(r) {
-        r.link.with { k => k.want.store(want, .Release) }
-        ring(r.events.bells.asked)
-        await(r.events.opened)
+priv fn lookout_finish(move lookout: Option<Lookout>) needs { Wasapi } {
+    match move lookout {
+        .Some(l) => {
+            let Lookout { seen, thread, bells } = move l
+            seen.with { s => s.closed.store(true, .Release) }
+            ring(bells.asked)
+            assert Wasapi.wait_thread(thread, FOR_EVER) == 0
+            thread_clear(thread, bells)
+            std.sync.Shared.release(move seen)
+        }
+        .None => {}
     }
 }
-/// Why the last start found no microphone, or `None` when it did.
-priv fn mic_refusal(o: MicOwner) -> Option<bgame.MicError> {
-    let .Some(r) = o.now else { return .Some(.Refused) }
-    let (began, fault) = r.link.with { k => (k.began.load(.Relaxed), mic_fault(k)) }
-    if began { .None } else if fault is .Some(f) { .Some(mic_error(f)) } else { .Some(.Refused) }
+/// Says that the stream is closed, and doesn't wait.
+priv fn mic_ends(r: MicRunning) needs { Wasapi } {
+    r.link.with { k => k.closed.store(true, .Release) }
+    ring(r.bells.asked)
+}
+/// Waits for the end of a thread that was told to.
+priv fn mic_finish(move r: MicRunning) needs { Wasapi } {
+    assert Wasapi.wait_thread(r.thread, FOR_EVER) == 0
+    mic_clear(move r)
+}
+/// For a thread that has ended.
+priv fn mic_clear(move r: MicRunning) needs { Wasapi } {
+    let MicRunning { link, thread, bells } = move r
+    thread_clear(thread, bells)
+    std.sync.Shared.release(move link)
+}
+priv fn thread_clear(thread: Thread, bells: Bells) needs { Wasapi } {
+    assert Wasapi.thread_close(thread) != 0
+    bells_close(bells)
+}
+/// Clears away the threads that have ended by now.
+priv fn mic_sweep(mut o: MicOwner) needs { Wasapi } {
+    let i: u64 = 0
+    while i < o.ending.len() {
+        if Wasapi.wait_thread(o.ending[i].thread, 0) != 0 {
+            i += 1
+            continue
+        }
+        o.ending.swap(i, o.ending.len() - 1)
+        match move try o.ending.pop_linear() { .Ok(r) => mic_clear(move r), .Err(_) => {} }
+    }
 }
 priv fn mic_said(o: MicOwner) -> str {
     let .Some(r) = o.now else { return o.said.clone() }
@@ -122,18 +174,24 @@ priv fn mics_there() -> Vec<bgame.MicInfo> needs { Wasapi, Capture } fails { Fau
         }
         .None => ""
     }
+    [bgame.MicInfo { is_default: id == usual, id: bgame.MicId.from_text(id), name: name.clone() } for (id, name) in mics_all(e, true)?]
+}
+/// The ID of each that is there, with its name if that is wanted.
+priv fn mics_all(e: Enumerator, named: bool) -> Vec<(str, str)> needs { Wasapi, Capture } fails { Fault } {
+    let hr: u32 = 0
     let all = Capture.all(e, mut hr)
     let all = made(.ListDevices, all, hr)?
     defer Capture.all_free(all)
     let count: u32 = 0
     check(.ListDevices, Capture.count(all, mut count))?
-    let out: Vec<bgame.MicInfo> = []
+    let out: Vec<(str, str)> = []
     for i in 0..count {
         let d = Capture.item(all, i, mut hr)
         let d = made(.ListDevices, d, hr)?
         defer Wasapi.device_free(d)
         let id = id_of(d)?
-        out.push(bgame.MicInfo { is_default: id == usual, id: bgame.MicId.from_text(id), name: name_of(d) ?? id.clone() })
+        let name = if named { name_of(d) ?? id.clone() } else { "" }
+        out.push((id, name))
     }
     out
 }
@@ -152,6 +210,22 @@ priv fn id_of(d: Device) -> str needs { Wasapi } fails { Fault } {
     units_text(text_of(id))
 }
 
+priv fn mic_full(o: MicOwner) -> bool { o.ending.len() >= ENDING }
+/// For `message`.
+priv fn mic_says(mut o: MicOwner, f: Fault) {
+    o.said = fault_text(f)
+    // An open stream has the last word otherwise.
+    if o.now is .Some(r) { r.link.with { k => mic_note(k, f) } }
+}
+priv fn mic_set_aside(mut o: MicOwner, move r: Option<MicRunning>) needs { Wasapi } {
+    match move r {
+        .Some(it) => {
+            mic_ends(it)
+            o.ending.push_linear(move it)
+        }
+        .None => {}
+    }
+}
 /// It takes out the echo of what `Driver` plays, so it needs that, whether a stream is open there or not.
 pub layer Microphone: bgame.MicDriver, WasapiMic needs { Wasapi, Capture, WasapiSound } {
     let st: std.sync.Mutex<MicOwner> = mic_owner()
@@ -161,23 +235,46 @@ pub layer Microphone: bgame.MicDriver, WasapiMic needs { Wasapi, Capture, Wasapi
         match try mics_there() {
             .Ok(all) => all
             .Err(f) => {
-                st.with { mut o =>
-                    o.said = fault_text(f)
-                    // An open stream has the last word otherwise.
-                    if o.now is .Some(r) { r.link.with { k => mic_note(k, f) } }
-                }
+                st.with { mut o => mic_says(mut o, f) }
                 fail mic_error(f)
             }
         }
     }
     fn message() -> str { st.with { mut o => mic_said(o) } }
-    fn open(desc: bgame.MicDesc, move feed: bgame.MicFeed) fails { bgame.MicError } {
-        match move (try mic_launch(desc, WasapiSound.speaker(), move feed)) {
-            .Ok(r) => {
-                let none = st.with { mut o => std.mem.replace(mut o.now, .Some(move r)) }
-                assert none is .None
-                match move none { .Some(old) => mic_finish(move old), .None => {} }
+    fn changes() -> u64 {
+        st.with { mut o =>
+            if o.lookout is .None {
+                match move (try lookout_launch()) {
+                    .Ok(l) => {
+                        let none = std.mem.replace(mut o.lookout, .Some(move l))
+                        assert none is .None
+                        lookout_finish(move none)
+                    }
+                    // The next call tries again.
+                    .Err(f) => mic_says(mut o, f)
+                }
             }
+            let (count, fault) = if o.lookout is .Some(l) { l.seen.with { s => (s.count.load(.Acquire), fault_unpack(s.fault.swap(0, .AcqRel))) } } else { (0u64, Option<Fault>.None) }
+            if fault is .Some(f) { mic_says(mut o, f) }
+            count
+        }
+    }
+    fn open(desc: bgame.MicDesc, move feed: bgame.MicFeed) fails { bgame.MicError } {
+        let full = st.with { mut o =>
+            mic_sweep(mut o)
+            if mic_full(o) { o.said = "the microphones that were closed don't answer" }
+            mic_full(o)
+        }
+        if full {
+            feed.close()
+            fail .Refused
+        }
+        match move (try mic_launch(desc, WasapiSound.speaker(), move feed)) {
+            .Ok(r) => st.with { mut o => {
+                let none = std.mem.replace(mut o.now, .Some(move r))
+                assert none is .None
+                mic_set_aside(mut o, move none)
+            } }
             .Err(f) => {
                 st.with { mut o => o.said = fault_text(f) }
                 fail .Refused
@@ -185,20 +282,14 @@ pub layer Microphone: bgame.MicDriver, WasapiMic needs { Wasapi, Capture, Wasapi
         }
     }
     fn close() {
-        let now = st.with { mut o =>
+        st.with { mut o =>
             o.said = mic_said(o)
-            std.mem.replace(mut o.now, .None)
+            let now = std.mem.replace(mut o.now, .None)
+            mic_set_aside(mut o, move now)
+            mic_sweep(mut o)
         }
-        match move now { .Some(r) => mic_finish(move r), .None => {} }
     }
-    fn start() fails { bgame.MicError } {
-        let why = st.with { mut o =>
-            mic_wants(o, HEARING)
-            mic_refusal(o)
-        }
-        if why is .Some(e) { fail e }
-    }
-    fn stop() { st.with { mut o => mic_wants(o, STOPPED) } }
+    fn wake() { st.with { mut o => if o.now is .Some(r) { ring(r.bells.asked) } } }
 
     fn report() -> Option<MicReport> {
         st.with { mut o =>

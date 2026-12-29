@@ -37,8 +37,8 @@ test "what the card hears comes in pieces, in order and with its time" {
         defer tap.close()
         assert bgame.Mic.state(mic) is .Stopped
         for _ in 0..3 {
-            bgame.Mic.start(mic)?
-            assert bgame.Mic.state(mic) is .Hearing
+            bgame.Mic.start(mic)
+            assert mic_comes_to(mic, .Hearing)
             assert bgame.Mic.poll(mic) == .Some(.Hearing(bgame.MicId.from_text("default")))
             assert bgame.Mic.effects(mic) == bgame.MicEffects { echo: .Missing, noise: .Missing, gain: .Missing }
             let c = catch_pieces(mut tap, 30)
@@ -68,10 +68,10 @@ test "a microphone that is unplugged or forbidden is lost with its reason, and f
         defer bgame.Mic.close(move mic)
         defer tap.close()
         std.sys.Fs.write(card("forbidden")?, [])?
-        assert (try bgame.Mic.start(mic)) == .Err(.Blocked) && bgame.Mic.state(mic) is .Stopped
-        assert bgame.Mic.message() == "Permission denied"
+        bgame.Mic.start(mic)
+        assert mic_comes_to(mic, .Failed(.Blocked)) && bgame.Mic.message() == "Permission denied"
         std.sys.Fs.remove(card("forbidden")?)?
-        bgame.Mic.start(mic)?
+        bgame.Mic.start(mic)
         assert catch_pieces(mut tap, 5).pieces.len() == 5
         std.sys.Fs.write(card("gone")?, [])?
         assert mic_comes_to(mic, .Lost(.Unplugged))
@@ -90,9 +90,11 @@ test "a microphone that is unplugged or forbidden is lost with its reason, and f
         std.sys.Fs.write(card("gone")?, [])?
         assert mic_comes_to(mic, .Lost(.Unplugged))
         bgame.Mic.stop(mic)
-        assert (try bgame.Mic.start(mic)) == .Err(.NoDevice)
+        bgame.Mic.start(mic)
+        assert mic_comes_to(mic, .Failed(.NoDevice))
         std.sys.Fs.remove(card("gone")?)?
-        bgame.Mic.start(mic)?
+        bgame.Mic.start(mic)
+        assert mic_comes_to(mic, .Hearing)
     }
 }
 
@@ -110,7 +112,8 @@ test "microphones are listed, and one that nobody has isn't there" {
         let (mic, tap) = bgame.Mic.open(bgame.MicDesc { mic: .Some(bgame.MicId.from_text("nobody_has_it")) })?
         defer bgame.Mic.close(move mic)
         defer tap.close()
-        assert (try bgame.Mic.start(mic)) == .Err(.NoDevice)
+        bgame.Mic.start(mic)
+        assert mic_comes_to(mic, .Failed(.NoDevice))
     }
 }
 
@@ -122,40 +125,51 @@ priv layer CatchMic(to: std.sync.Channel<bgame.MicFeed>): bgame.MicDriver {
         match move to.send(move feed) { .Ok(_) => {}, .Err(.Closed(f) | .Full(f)) => f.close() }
     }
     fn close() {}
-    fn start() fails { bgame.MicError } {}
-    fn stop() {}
+    fn changes() -> u64 { 0 }
+    fn wake() {}
 }
 
 @budget(max_heap_allocs: 0)
 priv fn hear_steps(mut e: Ear, count: u64) needs { Alsa, Kernel } { for _ in 0..count { ear_step(mut e) } }
+
+/// An ear on `device`, whose thread this test is, with the tap.
+priv linear struct Alone { ear: Ear, tap: bgame.MicTap, mic: bgame.MicStream }
+priv fn alone_end(move a: Alone) needs { Alsa, bgame.Mic } {
+    let Alone { ear, tap, mic } = move a
+    ear_close(move ear)
+    tap.close()
+    bgame.Mic.close(move mic)
+}
+priv fn alone(feeds: std.sync.Channel<bgame.MicFeed>, device: str) -> Alone needs { Alsa, Kernel, bgame.Mic } fails { bgame.MicError } {
+    let (mic, tap) = bgame.Mic.open(bgame.MicDesc { room: 65_536 })?
+    bgame.Mic.start(mic)
+    let name = std.bytes.of_str(device)
+    name.push(0)
+    match move (try feeds.recv()) {
+        .Ok(feed) => {
+            let ear = ear_new(name, move feed, mic_desired(), said_new(), Kernel.bell())
+            if ear.feed.begin() && (try ear_open(mut ear)) is .Ok(_) { return Alone { ear: move ear, tap: move tap, mic: move mic } }
+            ear_close(move ear)
+        }
+        .Err(_) => {}
+    }
+    tap.close()
+    bgame.Mic.close(move mic)
+    fail .Refused
+}
 
 @target(os: "linux") @tag("sound")
 test "a block allocates nothing, and what is lost when nobody comes is counted" {
     let feeds = std.sync.Channel.new<bgame.MicFeed>(1)
     defer std.sync.Channel.close_drain(move feeds) { move f => f.close() }
     provide { System, CatchMic(feeds), bgame.Mic.Hosted } {
-        let (mic, tap) = bgame.Mic.open(bgame.MicDesc { room: 65_536 })?
-        defer bgame.Mic.close(move mic)
-        defer tap.close()
-        let .Some(lib) = Alsa.load(speakers().alsa) else { return }
-        let name = std.bytes.of_str("default")
-        name.push(0)
-        let feed = feeds.recv()?
-        let device = match move try mic_device(lib, name) {
-            .Ok(d) => move d
-            .Err(e) => {
-                feed.close()
-                fail move e
-            }
-        }
-        let e = ear_new(move device, name, move feed, mic_desired(), Kernel.bell())
-        hear_steps(mut e, 12)
+        let a = alone(feeds, "default")?
+        defer alone_end(move a)
+        hear_steps(mut a.ear, 12)
         nap(300)
-        hear_steps(mut e, 60)
-        let ran_over = e.shared.with { s => s.over.load(.Relaxed) }
-        ear_close(move e).close()
-        assert ran_over > 0
-        let c = catch_pieces(mut tap, 12)
+        hear_steps(mut a.ear, 60)
+        assert a.ear.shared.with { s => s.over.load(.Relaxed) } > 0
+        let c = catch_pieces(mut a.tap, 12)
         assert c.good
         let lost: u64 = 0
         for i in 1..c.pieces.len() {
@@ -167,35 +181,6 @@ test "a block allocates nothing, and what is lost when nobody comes is counted" 
         }
         assert lost > 4800
     }
-}
-
-/// An ear on `device`, whose thread this test is, with the tap.
-priv linear struct Alone { ear: Ear, tap: bgame.MicTap, mic: bgame.MicStream }
-priv fn alone_end(move a: Alone) needs { Alsa, bgame.Mic } {
-    let Alone { ear, tap, mic } = move a
-    ear_close(move ear).close()
-    tap.close()
-    bgame.Mic.close(move mic)
-}
-priv fn alone(feeds: std.sync.Channel<bgame.MicFeed>, device: str) -> Alone needs { Alsa, Kernel, bgame.Mic } fails { bgame.MicError } {
-    let (mic, tap) = bgame.Mic.open(bgame.MicDesc { room: 65_536 })?
-    let name = std.bytes.of_str(device)
-    name.push(0)
-    match move (try feeds.recv()) {
-        .Ok(feed) => {
-            if Alsa.load(speakers().alsa) is .Some(lib) {
-                match move try mic_device(lib, name) {
-                    .Ok(d) => return Alone { ear: ear_new(move d, name, move feed, mic_desired(), Kernel.bell()), tap: move tap, mic: move mic }
-                    .Err(_) => {}
-                }
-            }
-            feed.close()
-        }
-        .Err(_) => {}
-    }
-    tap.close()
-    bgame.Mic.close(move mic)
-    fail .Refused
 }
 
 @target(os: "linux") @tag("sound")
@@ -228,4 +213,118 @@ test "a device without a clock gives no more than there is time for" {
         let got = a.tap.waiting()
         assert got > 0 && got <= passed + a.ear.device[0].buffer + 4800 + a.ear.device[0].period
     }
+}
+
+priv fn refuses_more() -> bool needs { bgame.Mic } {
+    match move (try bgame.Mic.open(bgame.MicDesc {})) {
+        .Ok((mic, tap)) => {
+            tap.close()
+            bgame.Mic.close(move mic)
+            false
+        }
+        .Err(e) => e is .Refused
+    }
+}
+/// Whether something took less than a game has to spare in a picture, by far.
+priv fn quick(from: u64) -> bool needs { Kernel } { Kernel.now() - from < 5_000_000 }
+
+@target(os: "linux") @tag("sound")
+test "nothing that a game calls waits for a device that doesn't answer, and its thread ends before the layer" {
+    provide { System, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        // Once with a device that answers, so that all is loaded.
+        for deaf in [false, true] {
+            if deaf { std.sys.Fs.write(card("deaf")?, [])? }
+            provide { Microphone, bgame.Mic.Hosted } {
+                for _ in 0..ENDING {
+                    let at = Kernel.now()
+                    let (mic, tap) = bgame.Mic.open(bgame.MicDesc {})?
+                    let good = [quick(at), false, false, false]
+                    at = Kernel.now()
+                    bgame.Mic.start(mic)
+                    good[1] = quick(at)
+                    if deaf {
+                        nap(50)
+                        assert bgame.Mic.state(mic) is .Starting
+                    } else { assert mic_comes_to(mic, .Hearing) }
+                    at = Kernel.now()
+                    bgame.Mic.stop(mic)
+                    good[2] = quick(at) && bgame.Mic.state(mic) is .Stopped
+                    bgame.Mic.start(mic)
+                    at = Kernel.now()
+                    bgame.Mic.close(move mic)
+                    good[3] = quick(at)
+                    tap.close()
+                    assert good == [true, true, true, true]
+                    if !deaf { nap(100) }
+                }
+                if deaf {
+                    assert refuses_more()
+                    std.sys.Fs.remove(card("deaf")?)?
+                }
+            }
+        }
+        // It would never have come back from the layer's end otherwise, and the next stream hears.
+        provide { Microphone, bgame.Mic.Hosted } {
+            let (mic, tap) = bgame.Mic.open(bgame.MicDesc {})?
+            defer bgame.Mic.close(move mic)
+            defer tap.close()
+            bgame.Mic.start(mic)
+            assert catch_pieces(mut tap, 3).good
+        }
+    }
+}
+
+@target(os: "linux")
+test "microphones that come and go are counted by their files" {
+    provide { System, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer { assert (try dir.close()) is .Ok(_) }
+        let folder = "${dir.path()}/snd"
+        let ports = Ports {}
+        defer ports_close(move ports)
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(folder)?
+            // Before the first sound device there isn't even a folder.
+            assert ports_count(mut ports, path) == 0
+            std.sys.Fs.make_dir_all(folder)?
+            assert ports_count(mut ports, path) == 1 && ports_count(mut ports, path) == 1
+            // One that only plays, and other things.
+            for name in ["pcmC1D0p", "seq", "timer"] { std.sys.Fs.write("$folder/$name", [])? }
+            assert ports_count(mut ports, path) == 1
+            // The card's own file comes last, and before it ALSA lists nothing.
+            std.sys.Fs.write("$folder/pcmC1D0c", [])?
+            assert ports_count(mut ports, path) == 2
+            std.sys.Fs.write("$folder/controlC1", [])?
+            assert ports_count(mut ports, path) == 3
+            std.sys.Fs.remove("$folder/pcmC1D0c")?
+            std.sys.Fs.remove("$folder/pcmC1D0p")?
+            assert ports_count(mut ports, path) == 4
+            // The last card takes the folder with it, and the next one brings another.
+            std.sys.Fs.remove_tree(folder)?
+            let gone = ports_count(mut ports, path)
+            assert gone > 4 && !ports.on && ports_count(mut ports, path) == gone
+            std.sys.Fs.make_dir_all(folder)?
+            assert ports_count(mut ports, path) == gone + 1 && ports.on
+            std.sys.Fs.write("$folder/pcmC1D0c", [])?
+            assert ports_count(mut ports, path) == gone + 2
+        }
+    }
+}
+
+/// `struct inotify_event`, with a name of 16 bytes.
+priv fn port_event(what: u32, name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [1u32, what, 0, 16] { for i in 0..4u32 { out.push((n >> (i * 8) & 255).to_u8()) } }
+    let text = std.bytes.of_str(name)
+    for i in 0..16u64 { out.push(if i < text.len() { text[i] } else { 0 }) }
+    out
+}
+
+test "a file that a person may use only later counts again then, and so does news that was lost" {
+    let on = true
+    assert ports_news(port_event(IN_ATTRIB, "controlC1"), mut on) == 1 && ports_news(port_event(IN_ATTRIB, "pcmC1D0c"), mut on) == 1
+    assert ports_news(port_event(IN_ATTRIB, "pcmC1D0p"), mut on) == 0 && on
+    // The queue was full.
+    assert ports_news(port_event(0x4000, ""), mut on) == 1 && on
+    assert ports_news(port_event(0x8000, ""), mut on) == 0 && !on
 }

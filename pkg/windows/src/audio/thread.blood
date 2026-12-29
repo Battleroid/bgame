@@ -160,6 +160,7 @@ priv fn sound_in(mut tap: bgame.AudioTap, k: Link, speaker: Speaker, bells: Bell
         let blocks = k.blocks.load(.Relaxed)
         let end = try serve(mut tap, k, s, mut name, bells, shape)
         disconnect(move s)
+        tap.tell_ahead(.None)
         match end {
             .Ok(.Closed) => return
             .Ok(.Moved) => useless = 0
@@ -244,6 +245,7 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
             PAUSED if playing => {
                 Endpoint.stop(s.line)?
                 playing = false
+                tap.tell_ahead(.None)
             }
             _ => {}
         }
@@ -266,7 +268,9 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
                 k.longest_us.store(std.num.max(k.longest_us.load(.Relaxed), micros(now - last)), .Relaxed)
                 last = now
                 let ahead = written.to_f64() / shape.rate.to_f64() - Endpoint.heard(s.line)?
-                k.ahead_us.store((std.num.max(ahead, 0.0) * 1_000_000.0).to_u32_sat(), .Relaxed)
+                let ahead_us = (std.num.max(ahead, 0.0) * 1_000_000.0).to_u32_sat()
+                k.ahead_us.store(ahead_us, .Relaxed)
+                tap.tell_ahead(.Some(std.time.Duration { ns: ahead_us.to_i64() * 1000 }))
                 let _ = k.blocks.fetch_add(1, .Relaxed)
                 let count = std.perf.heap_allocs()
                 let _ = k.allocs.fetch_add(count - allocs, .Relaxed)

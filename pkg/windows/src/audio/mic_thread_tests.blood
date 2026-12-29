@@ -22,10 +22,14 @@ priv layer CatchFeed: bgame.MicDriver, CaughtFeed {
         feed_drop(hand.with { mut h => std.mem.replace(mut h.feed, .Some(move feed)) })
     }
     fn close() {}
-    fn start() fails { bgame.MicError } {}
-    fn stop() {}
+    fn changes() -> u64 { 0 }
+    fn wake() {}
     fn feed() -> Option<bgame.MicFeed> { hand.with { mut h => std.mem.replace(mut h.feed, .None) } }
 }
+
+/// What the game wants, for `Wants`. `CLOSED` is that of a stream that plays.
+priv const STOPPED: u32 = 0
+priv const HEARING: u32 = 1
 
 // --- A microphone by script -----------------------------------------------------------------------
 
@@ -49,6 +53,8 @@ priv enum MicCue {
     Plays(u16)
     /// Windows does this to the sound now, and says so
     Does(bgame.MicEffects)
+    /// So many microphones are there now, and Windows says so
+    Has(u64)
     /// Nothing at all for as long as the thread waits
     Nothing
     /// The next call of this kind fails
@@ -60,16 +66,20 @@ priv struct MicDesk {
     at: u64
     usual: u64
     broken: Option<Fault>
+    /// What the game wants from now on, until that is done
+    wish: Option<u32>
     /// Samples since the start, heard or lost, which are also their time and their value
     said: u64
     ready: Option<Packet>
     timeless: bool
     effects: bgame.MicEffects
+    has: u64
+    /// The open microphone was asked for its effects
+    asked: bool
     entered: u64
     watches: u64
     ears: u64
     opened: u64
-    told: u64
     taken: u64
     /// All that was asked to be taken out as echo, in order
     echoes: Vec<u16>
@@ -78,8 +88,8 @@ priv struct MicDesk {
 }
 priv fn mic_desk(move cues: Vec<MicCue>, usual: u64) -> std.sync.Mutex<MicDesk> {
     std.sync.Mutex.new(MicDesk {
-        cues, at: 0, usual, broken: .None, said: 0, ready: .None, timeless: false, effects: bgame.MicEffects { echo: .On, noise: .Missing, gain: .Off }
-        entered: 0, watches: 0, ears: 0, opened: 0, told: 0, taken: 0, echoes: [], unwanted: 0
+        cues, at: 0, usual, broken: .None, wish: .None, said: 0, ready: .None, timeless: false, effects: bgame.MicEffects { echo: .On, noise: .Missing, gain: .Off }
+        has: 2, asked: false, entered: 0, watches: 0, ears: 0, opened: 0, taken: 0, echoes: [], unwanted: 0
     })
 }
 priv fn mic_break(mut d: MicDesk, call: Call) fails { Fault } {
@@ -91,11 +101,11 @@ priv fn mic_break(mut d: MicDesk, call: Call) fails { Fault } {
 priv fn mic_there(d: MicDesk, call: Call) fails { Fault } { if d.usual == 0 { fail Fault { call, code: 0x8889_0004 } } }
 
 /// Goes on in the script until something would wake the thread. After the last cue the game closes the stream.
-priv fn mic_bell(mut d: MicDesk, k: MicLink, speaker: Speaker, ms: u32) -> Bell {
-    if d.ears > 0 && k.want.load(.Relaxed) != HEARING { d.unwanted += 1 }
+priv fn mic_bell(mut d: MicDesk, k: MicLink, speaker: Speaker, idle: bool, ms: u32) -> Bell {
+    if d.ears > 0 && idle { d.unwanted += 1 }
     loop {
         if d.at >= d.cues.len() {
-            k.want.store(CLOSED, .Release)
+            k.closed.store(true, .Release)
             return .Asked
         }
         let cue = d.cues[d.at]
@@ -123,13 +133,18 @@ priv fn mic_bell(mut d: MicDesk, k: MicLink, speaker: Speaker, ms: u32) -> Bell 
                 if d.ears > 0 { return .Ready }
             }
             .Wants(w) => {
-                k.want.store(w, .Release)
+                d.wish = .Some(w)
+                if w == CLOSED { k.closed.store(true, .Release) }
                 return .Asked
             }
             .Plays(n) => if n == 0 { speaker_set(speaker, []) } else { speaker_set(speaker, [n, 0]) }
             .Does(e) => {
                 d.effects = e
                 if d.ears > 0 { return .Changed }
+            }
+            .Has(n) => {
+                d.has = n
+                return .Changed
             }
             .Nothing => {
                 assert ms != FOR_EVER
@@ -141,10 +156,10 @@ priv fn mic_bell(mut d: MicDesk, k: MicLink, speaker: Speaker, ms: u32) -> Bell 
 }
 priv fn sample_ns(n: u64) -> u64 { NS + n * 62_500 / 3 }
 
-priv struct MicSeen { told: u64, opened: u64, clean: bool, turns: u64, echoes: Vec<u16>, unwanted: u64 }
+priv struct MicSeen { opened: u64, clean: bool, turns: u64, echoes: Vec<u16>, unwanted: u64 }
 priv service MicStage { fn seen() -> MicSeen }
 
-priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, speaker: view Speaker): Listening, MicStage {
+priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, speaker: view Speaker, mic: view bgame.MicStream): Listening, MicStage needs { bgame.Mic } {
     let st: std.sync.Mutex<MicDesk> = mic_desk(move cues, usual)
 
     fn enter() -> Entered fails { Fault } {
@@ -154,8 +169,20 @@ priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, spe
             Entered.Usual { code: 5 }
         }
     }
+    fn enter_calm() -> Entered fails { Fault } {
+        st.with { mut d =>
+            mic_break(mut d, .EnterCom)?
+            d.entered += 1
+            Entered.Usual { code: 0 }
+        }
+    }
     fn leave(e: Entered) { st.with { mut d => d.entered -= 1 } }
-    fn tell(e: Event) { st.with { mut d => d.told += 1 } }
+    fn all(w: Watch) -> Vec<str> fails { Fault } {
+        st.with { mut d =>
+            mic_break(mut d, .ListDevices)?
+            ["$n" for n in 0..d.has]
+        }
+    }
     fn watch(bells: Bells) -> Watch fails { Fault } {
         st.with { mut d =>
             mic_break(mut d, .Listen)?
@@ -167,15 +194,26 @@ priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, spe
         let Watch { .. } = move w
         st.with { mut d => d.watches -= 1 }
     }
-    fn wait(bells: Bells, ms: u32) -> Bell { st.with { mut d => mic_bell(mut d, link, speaker, ms) } }
+    fn wait(bells: Bells, ms: u32) -> Bell {
+        let idle = bgame.Mic.state(mic) is .Stopped
+        let (bell, wish) = st.with { mut d =>
+            let bell = mic_bell(mut d, link, speaker, idle, ms)
+            (bell, std.mem.replace(mut d.wish, .None))
+        }
+        match wish { .Some(HEARING) => bgame.Mic.start(mic), .Some(STOPPED) => bgame.Mic.stop(mic), _ => {} }
+        bell
+    }
 
     fn open(w: Watch, name: [u16], wish: Wish, bells: Bells) -> Ear fails { Fault } {
+        // Nobody takes those of the microphone before for this one's.
+        assert bgame.Mic.effects(mic) == bgame.MicEffects {}
         let id = st.with { mut d =>
             mic_break(mut d, .Activate)?
             // A chosen one is number 7.
             if d.usual == 0 || name.len() > 0 && d.usual != 7 { fail Fault { call: .FindDevice, code: 0x8007_0490 } }
             d.ears += 1
             d.opened += 1
+            d.asked = false
             d.usual
         }
         Ear { id: DeviceText { raw: id }, client: Client { raw: 1 }, capturer: Capturer { raw: 1 }, frames: 1056, echo: .None, watched: .None }
@@ -188,7 +226,11 @@ priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, spe
             d.ready = .None
         }
     }
-    fn name(e: Ear) -> Vec<u16> { [48 + e.id.raw.to_u16(), 0] }
+    fn name(e: Ear) -> Vec<u16> {
+        // The effects are told before the news of the microphone, for which this is asked.
+        assert st.with { mut d => d.asked }
+        [48 + e.id.raw.to_u16(), 0]
+    }
     fn is_other(w: Watch, name: [u16], e: Ear) -> bool fails { Fault } {
         st.with { mut d =>
             mic_break(mut d, .FindDevice)?
@@ -207,6 +249,7 @@ priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, spe
     fn wish(e: Ear, wish: Wish) fails { Fault } { st.with { mut d => mic_break(mut d, .SetEffect)? } }
     fn effects(e: Ear) -> bgame.MicEffects fails { Fault } {
         st.with { mut d =>
+            d.asked = true
             mic_break(mut d, .GetEffects)?
             d.effects
         }
@@ -229,7 +272,7 @@ priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, spe
 
     fn seen() -> MicSeen {
         st.with { mut d => MicSeen {
-            told: d.told, opened: d.opened, clean: d.entered == 0 && d.watches == 0 && d.ears == 0, turns: d.at, echoes: d.echoes.clone(), unwanted: d.unwanted
+            opened: d.opened, clean: d.entered == 0 && d.watches == 0 && d.ears == 0, turns: d.at, echoes: d.echoes.clone(), unwanted: d.unwanted
         } }
     }
 }
@@ -244,7 +287,7 @@ priv struct MicHeard {
     good: bool
     events: Vec<bgame.MicEvent>
     effects: bgame.MicEffects
-    began: bool
+    state: bgame.MicState
     lost: u64
     /// Whether Windows took the device that the game plays on for the echo, at the end
     own_echo: bool
@@ -258,13 +301,12 @@ priv fn hearken(chosen: bool, move cues: Vec<MicCue>, usual: u64) -> MicHeard fa
         let (mic, tap) = bgame.Mic.open(bgame.MicDesc { room: 65_536 })?
         defer bgame.Mic.close(move mic)
         defer tap.close()
-        bgame.Mic.start(mic)?
         let feed = match move CaughtFeed.feed() { .Some(f) => f, .None => fail .Refused }
         let (link, speaker) = (mic_link(), speaker_cells())
         let e = Event { raw: 1 }
         let name: Vec<u16> = if chosen { [55, 0] } else { [] }
-        let seen = provide { MicScript(move cues, usual, link, speaker) } {
-            mic_in(mut feed, link, speaker, name, Wish { echo: true, noise: true, gain: false }, Bells { asked: e, changed: e, ready: e }, e)
+        let seen = provide { MicScript(move cues, usual, link, speaker, mic) } {
+            mic_in(mut feed, link, speaker, name, Wish { echo: true, noise: true, gain: false }, Bells { asked: e, changed: e, ready: e })
             MicStage.seen()
         }
         feed.close()
@@ -281,7 +323,7 @@ priv fn hearken(chosen: bool, move cues: Vec<MicCue>, usual: u64) -> MicHeard fa
         let events: Vec<bgame.MicEvent> = []
         while bgame.Mic.poll(mic) is .Some(x) { events.push(x) }
         MicHeard {
-            seen, pieces, good, events, effects: bgame.Mic.effects(mic), began: link.began.load(.Relaxed), lost: link.lost.load(.Relaxed), own_echo: link.reference.load(.Relaxed)
+            seen, pieces, good, events, effects: bgame.Mic.effects(mic), state: bgame.Mic.state(mic), lost: link.lost.load(.Relaxed), own_echo: link.reference.load(.Relaxed)
             allocs: link.allocs.load(.Relaxed), fault: mic_fault(link)
         }
     }
@@ -290,11 +332,11 @@ priv fn hears(n: u16) -> bgame.MicEvent { .Hearing(bgame.MicId.from_text("$n")) 
 
 test "what is said while the game listens comes to it, with its time, and nothing before or after" {
     let h = hearken(false, [.Hears(480), .Wants(HEARING), .Hears(480), .Hears(480), .Wants(STOPPED), .Hears(480), .Wants(HEARING), .Hears(960)], 1)?
-    assert h.good && h.seen.clean && h.began
+    assert h.good && h.seen.clean && h.state is .Hearing
     assert h.pieces == [(480, 0), (960, 0), (1920, 0), (2400, 0)]
-    // An answer for two starts and one stop. The last one is closed without one.
-    assert h.seen.told == 3 && h.seen.opened == 2 && h.seen.unwanted == 0 && h.allocs == 0 && h.lost == 0
-    assert h.events == [hears(1), hears(1)]
+    assert h.seen.opened == 2 && h.seen.unwanted == 0 && h.allocs == 0 && h.lost == 0
+    // `stop` forgets what nobody asked for.
+    assert h.events == [hears(1)]
 }
 
 test "a packet longer than a block comes whole" {
@@ -312,11 +354,11 @@ test "what Windows loses is counted by its times" {
 
 test "a start that finds nothing says why each time, and the next may do" {
     let h = hearken(false, [.Wants(HEARING), .Usual(3), .Wants(HEARING), .Hears(480)], 0)?
-    assert h.seen.told == 2 && h.seen.opened == 1 && h.seen.clean && h.began && h.pieces.len() == 1 && h.events == [hears(3)]
+    assert h.seen.opened == 1 && h.seen.clean && h.state is .Hearing && h.pieces.len() == 1 && h.events == [hears(3)]
     for (code, why) in [(0x8007_0005u32, bgame.MicError.Blocked), (0x8889_000A, .Busy), (0x8889_0004, .NoDevice), (0x8000_4005, .Refused)] {
         let f = Fault { call: .Activate, code }
         let h = hearken(false, [.Breaks(f), .Wants(HEARING)], 1)?
-        assert !h.began && h.seen.told == 1 && h.seen.clean && h.events.is_empty() && h.fault == .Some(f) && mic_error(f) == why
+        assert h.state == .Failed(why) && h.seen.clean && h.events == [bgame.MicEvent.Failed(why)] && h.fault == .Some(f) && mic_error(f) == why
     }
 }
 
@@ -331,11 +373,13 @@ test "without COM every start fails, and a close still ends it" {
         let (link, speaker) = (mic_link(), speaker_cells())
         let e = Event { raw: 1 }
         let bells = Bells { asked: e, changed: e, ready: e }
-        provide { MicScript([.Breaks(f), .Wants(STOPPED), .Wants(HEARING), .Wants(HEARING)], 1, link, speaker) } {
+        provide { MicScript([.Breaks(f), .Wants(STOPPED), .Wants(HEARING), .Wants(STOPPED), .Wants(HEARING), .Usual(1)], 1, link, speaker, mic) } {
+            // Over the first two cues: the call is broken then.
             assert Listening.wait(bells, FOR_EVER) is .Asked
-            mic_in(mut feed, link, speaker, [], Wish { echo: true, noise: true, gain: true }, bells, e)
-            assert MicStage.seen().told == 2 && MicStage.seen().clean && !link.began.load(.Relaxed)
+            mic_in(mut feed, link, speaker, [], Wish { echo: true, noise: true, gain: true }, bells)
+            assert MicStage.seen().opened == 0 && MicStage.seen().clean
         }
+        assert bgame.Mic.state(mic) is .Failed(.Refused) && mic_fault(link) == .Some(f)
     }
 }
 
@@ -370,9 +414,9 @@ test "one that is forbidden, stalls or breaks while it hears is lost with its ow
 }
 
 test "a stop or a close while it is lost is heard" {
-    for (last, told) in [(STOPPED, 2u64), (CLOSED, 1)] {
+    for last in [STOPPED, CLOSED] {
         let h = hearken(false, [.Wants(HEARING), .Hears(480), .Slips(0), .Nothing, .Wants(last)], 1)?
-        assert h.seen.clean && h.seen.told == told && h.seen.turns == 5
+        assert h.seen.clean && h.seen.turns == 5 && h.seen.unwanted == 0 && (h.state is .Stopped) == (last == STOPPED)
     }
 }
 
@@ -389,7 +433,7 @@ test "the echo is that of the device that the game plays on, also when that chan
 test "a wish that Windows doesn't grant costs no sound" {
     let f = Fault { call: .SetEffect, code: 0x8889_0041 }
     let h = hearken(false, [.Breaks(f), .Wants(HEARING), .Hears(480)], 1)?
-    assert h.began && h.seen.opened == 1 && h.pieces.len() == 1 && h.fault == .Some(f)
+    assert h.state is .Hearing && h.seen.opened == 1 && h.pieces.len() == 1 && h.fault == .Some(f)
 }
 
 test "what Windows calls silence is silence" {
@@ -428,11 +472,12 @@ test "from a block to the next nothing is allocated" {
         let feed = match move CaughtFeed.feed() { .Some(x) => x, .None => fail bgame.MicError.Refused }
         defer feed.close()
         let (link, speaker) = (mic_link(), speaker_cells())
-        link.want.store(HEARING, .Relaxed)
+        bgame.Mic.start(mic)
+        assert feed.begin()
         let e = Event { raw: 1 }
         let bells = Bells { asked: e, changed: e, ready: e }
         let cues: Vec<MicCue> = [.Hears(480) for _ in 0..30]
-        provide { MicScript(move cues, 1, link, speaker) } {
+        provide { MicScript(move cues, 1, link, speaker, mic) } {
             let s = mic_connect(mut feed, link, speaker, [], Wish { echo: true, noise: true, gain: false }, bells)?
             let closed = serve_all(mut feed, link, speaker, mut s, bells)
             mic_disconnect(move s)
@@ -445,4 +490,63 @@ test "the game hears what Windows does to the sound now" {
     let e = bgame.MicEffects { echo: .Off, noise: .On, gain: .Missing }
     let h = hearken(false, [.Wants(HEARING), .Hears(480), .Does(e), .Hears(480)], 1)?
     assert h.effects == e && h.seen.opened == 1
+}
+
+test "a stop and a start while a device doesn't answer is another start, and what it hears for the first goes nowhere" {
+    provide { CatchFeed, bgame.Mic.Hosted } {
+        let (mic, tap) = bgame.Mic.open(bgame.MicDesc {})?
+        defer bgame.Mic.close(move mic)
+        defer tap.close()
+        let feed = match move CaughtFeed.feed() { .Some(x) => x, .None => fail bgame.MicError.Refused }
+        defer feed.close()
+        let (link, speaker) = (mic_link(), speaker_cells())
+        let e = Event { raw: 1 }
+        let bells = Bells { asked: e, changed: e, ready: e }
+        bgame.Mic.start(mic)
+        provide { MicScript([.Hears(480), .Hears(480)], 1, link, speaker, mic) } {
+            assert mic_begins(mut feed, link, bells)
+            // The game changes its mind twice before the device has opened.
+            bgame.Mic.stop(mic)
+            assert bgame.Mic.state(mic) is .Stopped
+            bgame.Mic.start(mic)
+            let s = mic_connect(mut feed, link, speaker, [], Wish { echo: true, noise: true, gain: false }, bells)?
+            assert bgame.Mic.state(mic) is .Starting && bgame.Mic.poll(mic) is .None
+            assert (try mic_serve(mut feed, link, speaker, mut s, [], bells)) is .Ok(.Closed)
+            mic_disconnect(move s)
+            assert bgame.Mic.state(mic) is .Starting && tap.waiting() == 0 && MicStage.seen().turns == 0
+            mic_in(mut feed, link, speaker, [], Wish { echo: true, noise: true, gain: false }, bells)
+        }
+        assert bgame.Mic.state(mic) is .Hearing && tap.waiting() == 960
+    }
+}
+
+test "the lookout counts its first look and each that comes and goes, over a time in which Windows can't say" {
+    provide { CatchFeed, bgame.Mic.Hosted } {
+        let (mic, tap) = bgame.Mic.open(bgame.MicDesc {})?
+        defer bgame.Mic.close(move mic)
+        defer tap.close()
+        feed_drop(CaughtFeed.feed())
+        let e = Event { raw: 1 }
+        let bells = Bells { asked: e, changed: e, ready: e }
+        let broken = Fault { call: .ListDevices, code: 0x8000_4005 }
+        let scripts: Vec<(Vec<MicCue>, u64)> = [([.Nothing], 1), ([.Has(3), .Has(3), .Has(0)], 1 + 1 + 3), ([.Breaks(broken), .Has(5), .Nothing], 1 + 3)]
+        for (cues, count) in scripts {
+            let (link, speaker) = (mic_link(), speaker_cells())
+            let seen = std.sync.Atomic.new(0u64)
+            let all: Vec<MicCue> = cues.clone()
+            provide { MicScript(move all, 2, link, speaker, mic) } { look_on(seen, link.closed, link.fault, bells) }
+            assert seen.load(.Relaxed) == count
+        }
+        // COM isn't there at first. It says so and tries again.
+        let (link, speaker) = (mic_link(), speaker_cells())
+        let seen = std.sync.Atomic.new(0u64)
+        let f = Fault { call: .EnterCom, code: 0x8000_4005 }
+        provide { MicScript([.Breaks(f), .Has(2), .Nothing, .Nothing], 2, link, speaker, mic) } {
+            // Over the first cue: the call is broken then.
+            let _ = Listening.wait(bells, 0)
+            look_on(seen, link.closed, link.fault, bells)
+            assert MicStage.seen().clean
+        }
+        assert seen.load(.Relaxed) == 1 && mic_fault(link) == .Some(f)
+    }
 }
