@@ -42,6 +42,7 @@ Package {
             "bgame_win_dpi_enter",
             "bgame_win_dpi_leave",
             "bgame_win_milliseconds",
+            "bgame_win_last_touch",
             "bgame_win_words",
             "bgame_win_vk_open",
             "bgame_win_vk_close",

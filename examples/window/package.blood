@@ -1,0 +1,10 @@
+/// Opens a window on Windows and writes everything that happens to it as text.
+Package {
+    name: "window"
+    entry: "window.main"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "bgame", caps: [] },
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true },
+    ]
+}

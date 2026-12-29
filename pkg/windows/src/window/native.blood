@@ -112,6 +112,8 @@ pub extern service Win {
     priv fn dpi_leave(before: DpiContext) = "bgame_win_dpi_leave"
     /// Since Windows started.
     priv fn milliseconds() -> u64 = "bgame_win_milliseconds"
+    /// When somebody last touched the keyboard or the mouse, in the lower half of `milliseconds`. Only a test asks.
+    priv fn last_touch() -> u32 = "bgame_win_last_touch"
     /// How many it wrote.
     priv fn words(error: u32, mut out: [u16]) -> u32 = "bgame_win_words"
 

@@ -1,0 +1,122 @@
+/// A window, and all that happens to it as text: to try a keyboard, a mouse, a gamepad or a screen by hand.
+///
+///     window.exe                    until it's closed
+///     window.exe --seconds 5        that long, and then says how the frames went
+///     window.exe --capture          asks for the cursor as soon as it has the focus
+///
+/// C holds the cursor, Escape gives it back, F11 goes over the whole screen, T changes the title.
+namespace window
+
+@derive(Copy)
+struct Wish { seconds: Option<u64> = .None, capture: bool = false }
+
+fn wish(args: [str]) -> Option<Wish> {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--capture" {
+            w.capture = true
+        } else if args[i] == "--seconds" && i + 1 < args.len() {
+            i += 1
+            let parsed: Option<u64> = try std.num.parse_u64(args[i])
+            let .Some(n) = parsed else { return .None }
+            // A day.
+            if n > 86_400 { return .None }
+            w.seconds = .Some(n)
+        } else {
+            return .None
+        }
+        i += 1
+    }
+    .Some(w)
+}
+
+/// Nanoseconds of the slowest frame, by what it spent them on.
+@derive(Copy)
+struct Slowest { poll: u64 = 0, late: u64 = 0, frames: u64 = 0, late_all: u64 = 0 }
+
+const STEP: u64 = 16_666_667
+
+fn line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+
+fn hold(w: bgame.OpenWindow, on: bool) needs { bgame.Window, std.sys.Stdio } fails { std.sys.IoError } {
+    match try bgame.Window.capture_cursor(w, on) {
+        .Ok(_) => line("cursor held: $on")?
+        .Err(e) => line("cursor: $e, ${bgame.Window.message()}")?
+    }
+}
+
+fn act(w: bgame.OpenWindow, e: bgame.InputEvent) needs { bgame.Window, std.sys.Stdio } fails { std.sys.IoError } {
+    let .KeyDown { key, repeat: false } = e else { return }
+    match key {
+        .C => hold(w, true)?
+        .Escape => hold(w, false)?
+        .T => bgame.Window.set_title(w, "bgame: Größe, 日本語, 😀")
+        .F11 => match try bgame.Window.set_fullscreen(w, !bgame.Window.state(w).fullscreen) {
+            .Ok(_) => {}
+            .Err(why) => line("fullscreen: $why, ${bgame.Window.message()}")?
+        }
+        _ => {}
+    }
+}
+
+fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = Slowest {}
+    let begin = bgame.Clock.now().ns
+    let next = begin
+    loop {
+        let at = bgame.Clock.now().ns
+        if wish.seconds is .Some(n) && at - begin > n * 1_000_000_000 { break }
+        let closing = false
+        let polled: u64 = 0
+        loop {
+            let before = bgame.Clock.now().ns
+            let got = bgame.Window.poll(w)
+            polled = std.num.max<u64>(polled, bgame.Clock.now().ns - before)
+            let .Some(e) = got else { break }
+            line("$e")?
+            if e is .CloseAsked { closing = true }
+            if e is .FocusGained && wish.capture { hold(w, true)? }
+        }
+        s.poll = std.num.max<u64>(s.poll, polled)
+        while bgame.InputEvents.next() is .Some(e) {
+            line("$e")?
+            act(w, e)?
+        }
+        if closing { break }
+        // Text on a slow terminal may take longer than a frame. The next one then begins at once.
+        next = std.num.max<u64>(next + STEP, bgame.Clock.now().ns)
+        bgame.Clock.wait_until(std.time.Instant { ns: next })
+        let late = bgame.Clock.now().ns - next
+        s.late = std.num.max<u64>(s.late, late)
+        s.late_all += late
+        s.frames += 1
+    }
+    s
+}
+
+fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    match try bgame.Window.open(bgame.WindowDesc { title: "bgame: a window" }) {
+        .Err(e) => {
+            line("no window: $e, ${bgame.Window.message()}")?
+            1
+        }
+        .Ok(w) => {
+            defer bgame.Window.close(move w)
+            let s = run(w, wish)?
+            let average = s.late_all / std.num.max<u64>(s.frames, 1)
+            line("${s.frames} frames. The slowest poll took ${s.poll / 1000} us. Waits ended $average ns late on average, ${s.late / 1000} us at worst.")?
+            0
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(wish) = wish(std.os.args()) else {
+        std.sys.Stdio.write_out("window.exe [--seconds N] [--capture]\n")?
+        return 64
+    }
+    provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
+        provide { bgame_windows.window.Driver, bgame_windows.window.Time, bgame.Window.Hosted } { show(wish)? }
+    }
+}

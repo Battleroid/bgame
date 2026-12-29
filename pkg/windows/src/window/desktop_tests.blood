@@ -1,0 +1,53 @@
+/// The one test that needs the desktop to itself for a moment: a window in front, which holds the cursor. It takes that
+/// from nobody: it only runs when the PC was left alone for a minute, and says so otherwise. When Windows doesn't give
+/// it the focus, as in a session without a screen, it checks that nothing is held.
+namespace bgame_windows.window
+
+priv fn cursor_at() -> Point needs { Win } {
+    let p = Point {}
+    assert Win.cursor(mut p) == 0
+    p
+}
+priv fn clipped() -> Rect needs { Win } {
+    let r = Rect {}
+    assert Win.clip(mut r) == 0
+    r
+}
+
+@target(os: "windows")
+test "the cursor is held in the middle, and given back where it was" {
+    provide { Win, Ticks } {
+        provide { Driver, Time, bgame.Window.Hosted } {
+            if (Win.milliseconds() & 0xFFFF_FFFF).to_u32().wrapping_sub(Win.last_touch()) < 60_000 {
+                dbg("somebody is at this PC, so the cursor stays theirs: not tried")
+                return
+            }
+            let free = clipped()
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            for _ in 0..20 {
+                while bgame.Window.poll(w) is .Some(_) {}
+                if bgame.Window.state(w).focused { break }
+                bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + 10_000_000 })
+            }
+            if !bgame.Window.state(w).focused {
+                assert (try bgame.Window.capture_cursor(w, true)) == .Err(.Refused)
+                assert clipped() == free
+                return
+            }
+            let before = cursor_at()
+            bgame.Window.capture_cursor(w, true)?
+            let held = clipped()
+            assert wide(held) == 1 && high(held) == 1
+            assert cursor_at() == Point { x: held.left, y: held.top }
+            bgame.Window.capture_cursor(w, false)?
+            assert clipped() == free
+            // Whoever sits here may be moving it.
+            let back = cursor_at()
+            assert std.num.max<i32>(std.num.max<i32>(back.x - before.x, before.x - back.x), std.num.max<i32>(back.y - before.y, before.y - back.y)) < 100
+            // And when the program ends in the middle of it.
+            bgame.Window.capture_cursor(w, true)?
+        }
+        assert wide(clipped()) > 1
+    }
+}
