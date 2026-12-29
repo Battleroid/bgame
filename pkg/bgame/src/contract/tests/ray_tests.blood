@@ -223,6 +223,20 @@ test "what a mesh can be built from" {
         e.clear_buffer(k.indices.whole())
         e.refit_ray_mesh(m, good)
         assert broken(move e) == .Some((.LayoutMismatch, 2))
+        // The indices are zeros by now. A build with them that is turned down changes nothing.
+        assert build_rule(k, m, good, false) == .None
+        let bytes: [u8; 24] = [0; 24]
+        put_u32s(mut bytes, 0, [3, 2, 1, 0, 1, 2])
+        let other_indices = buffer(24, BUF_RAYS | BUF_COPY_DST)
+        defer Gpu.destroy_buffer(move other_indices)
+        must(try Gpu.write_buffer(other_indices, 0, bytes))
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(m, RayTriangles { indices: .Some(other_indices.whole()), ..good })
+        e.refit_ray_mesh(m, good)
+        assert broken(move e) == .Some((.LayoutMismatch, 1))
+        let e = Gpu.begin_encoder()
+        e.refit_ray_mesh(m, good)
+        assert broken(move e) == .None
     }
 }
 
@@ -265,6 +279,13 @@ test "what can stand in a scene" {
         for (at, n) in [(0u64, -1.0f32), (5, 0.001), (12, -400.0), (4, 9.0)] { assert write_rule(k, [bent(one, at, n)]) == .None }
         // Flat, no numbers, and with a last row of its own.
         for (at, n) in [(10u64, 0.0f32), (0, std.f32.NAN), (13, std.f32.INFINITY), (3, 1.0), (11, 0.5), (15, 2.0)] { assert write_rule(k, [bent(one, at, n)]) == .Some(.NoPlace) }
+        // Squashed at a slant, where rounding leaves no clean 0.
+        let slant = Quat.from_yaw_pitch_roll(0.7, 0.4, 0.3)
+        let (there, home) = (Place { rot: slant }.to_mat4(), Place { rot: slant.inverse() }.to_mat4())
+        for (thin, rule) in [(0.0f32, Option.Some(Rule.NoPlace)), (0.001, Option<Rule>.None)] {
+            let squash = mat4([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, thin, 0.0, 0.0, 0.0, 0.0, 1.0])
+            assert write_rule(k, [RayInstance { place: there.mul(squash).mul(home), ..one }]) == rule
+        }
         // A place in rows where columns belong.
         let turned = Place { at: vec3(1.0, 2.0, 3.0) }.to_mat4().transpose()
         assert write_rule(k, [RayInstance { place: turned, ..one }]) == .Some(.NoPlace)
@@ -311,6 +332,20 @@ test "a mesh goes when the card is done with every scene that has it" {
         e.build_ray_mesh(next.id(), flat(k))
         e.build_ray_scene(k.world.id())
         assert broken(looks(k, move e)) == .None
+    }
+}
+
+test "a scene that was written to stays until the next submission, which carries what was written" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let short = must(try Gpu.create_ray_scene(RaySceneDesc { instances: 1 }))
+        must(try Gpu.write_ray_scene(short, []))
+        Gpu.destroy_ray_scene(move short)
+        assert GpuTape.live().ray_scenes == 1
+        let next = must(try Gpu.submit(Gpu.begin_encoder()))
+        assert GpuTape.live().ray_scenes == 1
+        must(try Gpu.wait_fence(next))
+        assert GpuTape.live().ray_scenes == 0
     }
 }
 

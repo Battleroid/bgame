@@ -4,9 +4,9 @@
 
 | To do this | Read |
 |---|---|
-| use it | `gpu.blood`, `pipelines.blood`, `desc.blood`, `encoder.blood`, `frames.blood`, `bag.blood`, `pass_times.blood` |
+| use it | `gpu.blood`, `pipelines.blood`, `desc.blood`, `encoder.blood`, `frames.blood`, `bag.blood`, `pass_times.blood`, `rays.blood` |
 | write a backend | the second half of `gpu.blood`, `commands.blood`, `shader.blood`, and the tables here |
-| change a rule | `encoder.blood` for what a call shows by itself, `rules.blood` for the rest, `error.blood` for its name |
+| change a rule | `encoder.blood` for what a call shows by itself, `rules.blood` and `ray_rules.blood` for the rest, `error.blood` for its name |
 
 ```blood
 let w = Window.open(WindowDesc { title: "Works" })?
@@ -97,9 +97,37 @@ There is no frame graph that runs passes: the order of a renderer's passes is co
 | for an indexed one the index buffer is set from its start | OpenGL takes no offset there |
 | no upload to a `BUF_MAP_READ` buffer | nobody could say when to read it |
 | depth textures aren't copied | each API has other rules for it |
+| a mesh for rays says the format of its indices when it is created | both APIs want it to say how much memory a build takes |
+| a scene for rays is built again after each build or refit of a mesh in it | D3D12 says so. Vulkan's words only ask that the meshes are valid |
+| the place of an instance doesn't squash it flat | Vulkan: the matrix has to have an inverse |
 | `Min` and `Max` want both factors `One` | D3D and OpenGL ignore the factors, WebGPU forbids others |
 
 **Left out, since nothing needs it yet:** MSAA, stencil, 3D and cube textures, compressed formats, occlusion queries, render bundles, `layout: "auto"`, pipeline constants (each set is a shader of its own).
+
+## Rays
+
+Where `Gpu.limits().rays` says so, compute shaders can send rays through the card's own units. D3D11 and OpenGL never can: there and on older cards `create_ray_mesh`, `create_ray_scene`, a layout with `.RayScene` and a shader that has one fail `Unsupported`. A buffer with `BUF_RAYS` is fine everywhere, so one for both ways needs no second path.
+
+```blood
+// Once. A frame takes no memory on the card: all that building needs is there from here on.
+let body = Gpu.create_ray_mesh(RayMeshDesc { corners, triangles, moves: true, made: .FastToBuild })?
+let world = Gpu.create_ray_scene(RaySceneDesc { instances: 256 })?      // bind(0, world.bound())
+let from = RayTriangles { corners: skinned.whole(), corner_count: corners, indices: .Some(indices.whole()), triangles }
+
+// Each frame, outside of passes. The first time `build_ray_mesh`.
+Gpu.write_ray_scene(world, [RayInstance { mesh: body.id(), place: stands.to_mat4(), number: 7 }])?
+let e = Gpu.begin_encoder()
+e.refit_ray_mesh(body.id(), from)
+e.build_ray_scene(world.id())
+```
+
+- **The order is meshes, scenes, dispatches.** A scene whose mesh was built or refitted after it is `RaySceneBehind`, also when nothing moved. Build all meshes in a row, for the card does them beside each other: 64 bodies took 0.35 ms, and one alone 0.21 (RTX 4090).
+- **Refit what bends, move what is stiff.** 64 bodies of 3,072 triangles took 0.1 ms to refit, and 0.03 made `.FastToBuild`, with rays as fast. What never bends needs only its instance. A refit may move corners and nothing else: `Gpu.Sim` finds other indices, and nobody finds a triangle that is there now and was not at the build.
+- **What was written counts from the next build of the scene on.** Until then shaders see the old one. The same instances can be built again without writing them.
+- **A mesh may be destroyed while a scene has it:** it stays until the card is done. The scene then is `StaleHandle` until it is built from instances without it.
+- **The shader gets** `instance_custom_data`, which is `number`, `instance_index`, the place in the list, and `primitive_index`, the triangle. `mask` and the ray's own have to share a bit. All triangles are opaque, so a query never stops at a candidate unless the ray says `RAY_FLAG_FORCE_NO_OPAQUE`. `shaders.md` has the WGSL.
+- **A game without them:** `provide { Gpu.SimWithoutRays }`.
+- **Left out:** boxes, which were slower than their triangles, making a mesh smaller after its build, refitting a scene, and ray tracing pipelines.
 
 ## Many pipelines at the first start
 
@@ -177,6 +205,38 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `CopyTexture` | `vkCmdCopyImage` | `CopyTextureRegion` | `CopySubresourceRegion` | `glCopyImageSubData` |
 | `CopyTextureToBuffer` | `vkCmdCopyImageToBuffer` | `CopyTextureRegion` to a footprint | a staging texture, see below | `glGetTextureSubImage` into the buffer |
 | pass timestamps | `vkCmdWriteTimestamp` | `EndQuery`, `ResolveQueryData` | `End` of the query | `glQueryCounter` |
+
+### Rays
+
+D3D11 and OpenGL have none. Vulkan: `VK_KHR_acceleration_structure`, which wants `VK_KHR_deferred_host_operations`, `VK_KHR_ray_query` and `bufferDeviceAddress`. D3D12: `RaytracingTier` 1.1, shader model 6.5. `limits().rays` only when all of it is there.
+
+| | Vulkan | D3D12 |
+|---|---|---|
+| `create_buffer` with `BUF_RAYS`, where `rays` | `ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY`, `SHADER_DEVICE_ADDRESS`, in memory with `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` | nothing; `NON_PIXEL_SHADER_RESOURCE` while it is read |
+| `create_ray_mesh`, `create_ray_scene` | `vkGetAccelerationStructureBuildSizesKHR` with the counts of the description, `vkCreateAccelerationStructureKHR` | `GetRaytracingAccelerationStructurePrebuildInfo`, a buffer in `RAYTRACING_ACCELERATION_STRUCTURE`, where it stays |
+| `write_ray_scene` | staging, then a buffer of the scene's own; `RayInstance.put` with `vkGetAccelerationStructureDeviceAddressKHR` | the same with `GetGPUVirtualAddress`; begins at a multiple of 16 |
+| `BuildRayMesh`, `BuildRayScene` | `vkCmdBuildAccelerationStructuresKHR`, those in a row in one call unless one waits for another | `BuildRaytracingAccelerationStructure` for each, without barriers between those in a row unless one waits for another |
+| `RefitRayMesh` | `MODE_UPDATE`, from itself onto itself | `PERFORM_UPDATE`, the same |
+| `.RayScene` in a group | `ACCELERATION_STRUCTURE_KHR` | SRV of the kind `RAYTRACING_ACCELERATION_STRUCTURE`, made from the address, without a resource |
+
+- **Memory to build in:** what a mesh or a scene needs for a build, and a mesh for a refit, is known at its creation, so grow what the backend has for all of them there and never in a frame. Vulkan: at multiples of `minAccelerationStructureScratchOffsetAlignment`. D3D12: of 256. Builds that run beside each other need parts of their own; when the next one doesn't fit, a barrier, and from the start again.
+- **Barriers, all of them needed also between builds in a row:**
+
+| First | then |
+|---|---|
+| a copy or shader writes corners, indices or instances | a build reads them |
+| a build reads corners, indices or instances | they are written again |
+| a mesh is built or refitted | a scene with it is built, or the mesh is built or refitted again |
+| a scene is built | a mesh in it is built or refitted, the scene is built again, or a dispatch reads it |
+| a dispatch reads a scene | that or a mesh in it is built again |
+| a build uses a part of the memory to build in | another uses the same part |
+
+- Vulkan: a build reads corners, indices and instances at `ACCELERATION_STRUCTURE_BUILD` with `SHADER_READ`, not with `ACCELERATION_STRUCTURE_READ`. Meshes and scenes are read and written with `ACCELERATION_STRUCTURE_READ` and `_WRITE`, in a dispatch at `COMPUTE_SHADER`, and the memory to build in takes both.
+- D3D12: corners, indices and instances go to `NON_PIXEL_SHADER_RESOURCE` and back. UAV barriers are for meshes, scenes and the memory to build in.
+- Flags: `PREFER_FAST_TRACE` or `PREFER_FAST_BUILD` from `made`, `ALLOW_UPDATE` from `moves`, the same at every build and refit. Geometry is `OPAQUE`.
+- Vulkan's `maxVertex` is `corner_count - 1`.
+- A scene that nobody wrote to, or wrote nothing to, is built with 0 instances.
+- `Gpu.Hosted` allows 16 scenes in a stage and `MAX_RAY_INSTANCES`, `MAX_RAY_TRIANGLES`, which both APIs promise.
 
 ### Submissions and the window
 
@@ -257,6 +317,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `draw`, `drawIndexed`, `dispatchWorkgroups`, `*Indirect` | `draw`, `draw_indexed`, `dispatch`, `*_indirect` |
 | `clearBuffer`, `copyBufferToBuffer`, `copyTextureToTexture`, `copyTextureToBuffer` | `clear_buffer`, `copy_buffer`, `copy_texture`, `copy_texture_to_buffer` |
 | `mapAsync`, `getMappedRange`, `unmap` | `poll_fence`, then `read_buffer` |
+| no counterpart yet; naga's `acceleration_structure`, `ray_query` | `create_ray_mesh`, `create_ray_scene`, `BindingKind.RayScene` |
 | `createQuerySet`, `resolveQuerySet`, `timestampWrites` | `create_timestamps`, `timestamps` of a pass, `read_timestamps`. One set for each frame in flight, or `PassTimes` |
 | `onSubmittedWorkDone` | `in_flight`, `poll_fence`, or `Frames` |
 | `context.configure`, `getCurrentTexture` | `configure_surface`, `acquire`, `present` |
@@ -265,7 +326,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 
 ## The simulated card
 
-`Gpu.Sim` runs every rule and really does copies, uploads, clears and timestamps, so they can be read back. It follows index buffers and indirect arguments to see that they stay in bounds, which no real backend does. It draws no triangles and runs no shaders. `GpuTape` tells what was asked of the driver, makes the card slow, makes one call fail, or loses the device.
+`Gpu.Sim` runs every rule and really does copies, uploads, clears and timestamps, so they can be read back. It follows index buffers, also those of meshes for rays, and indirect arguments to see that they stay in bounds, which no real backend does. It draws no triangles, runs no shaders and follows no rays. `Gpu.SimWithoutRays` is the same without units for rays, and `SimLimits` lets a test have a card of its own. `GpuTape` tells what was asked of the driver, makes the card slow, makes one call fail, or loses the device.
 
 ## Not yet tried on a card
 

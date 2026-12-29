@@ -94,7 +94,8 @@ priv fn triangles_ok(mut r: Recording, mesh: RayMeshId, t: RayTriangles) -> bool
 }
 
 /// Builds the mesh from what is in the buffers by then, also when a shader wrote it earlier in this encoder. Every scene that
-/// has the mesh is to be built again after it. A triangle with a corner whose x is no number isn't there.
+/// has the mesh is to be built again after it. A triangle with a corner whose x is NaN
+/// isn't there; NaN in y or z alone is undefined.
 pub fn Encoder.build_ray_mesh(mut e: Encoder, mesh: RayMeshId, from: RayTriangles) {
     if triangles_ok(mut e.rec, mesh, from) { e.rec.add(.BuildRayMesh { mesh, from }) }
 }

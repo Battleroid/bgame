@@ -38,8 +38,8 @@ pub enum GpuCommand {
     /// `to` is a `BUF_MAP_READ` buffer. Its rows are `layout.aligned_bpr()` bytes apart.
     CopyTextureToBuffer { from: TextureId, at: TextureOrigin, to: BufferSlice, layout: gpu.RowLayout }
     /// Only between passes, as the copies. The three see all that was written before them, and what comes later sees what they
-    /// built. Those in a row had better run beside each other, for one after the other is slower. Not a scene and the meshes before
-    /// it, though, and not one mesh twice: there the later one waits.
+    /// built. Those in a row had better run beside each other, for one after the other is slower. Not a scene and a mesh that it has,
+    /// though, whichever comes first, and not one mesh or one scene twice: there the later one waits.
     BuildRayMesh { mesh: RayMeshId, from: RayTriangles }
     /// Of a mesh that `moves` and was built, from as many corners and triangles.
     RefitRayMesh { mesh: RayMeshId, from: RayTriangles }

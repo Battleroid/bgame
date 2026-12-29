@@ -190,7 +190,7 @@ pub service GpuDriver {
     fn create_ray_scene(id: RaySceneId, desc: RaySceneDesc) fails { GpuError }
     fn destroy_ray_scene(id: RaySceneId)
     /// Comes when `write_buffer` does, and earlier submissions may still build from the old ones. Keep them: the scene can be built
-    /// from the same ones again and again. `RayInstance.put` writes one. Their meshes are there, but maybe not built yet.
+    /// from the same ones again and again. When it fails, the scene has those that it had. `RayInstance.put` writes one. Their meshes are there, but maybe not built yet.
     fn write_ray_scene(id: RaySceneId, instances: [RayInstance]) fails { GpuError }
 
     /// Look at the pipelines first: when one of them was turned down, fail before anything of `list` is

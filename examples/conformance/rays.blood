@@ -1,0 +1,424 @@
+/// Rays that the card's own units follow: what they meet, where, and that every build and refit counts for just what comes
+/// after it. A card without such units leaves these out and says so, and has `rays.without`.
+///
+/// What is wanted is worked out by hand, or by `walk.blood`, which goes through all triangles.
+namespace conformance
+
+priv fn ray_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants_rays(mut r, "rays.triangle", true)? { took(mut r, try with_bag(mut r.trial, .Triangle))? }
+    if wants_rays(mut r, "rays.instances", true)? { took(mut r, try with_bag(mut r.trial, .Instances))? }
+    if wants_rays(mut r, "rays.against_walk", true)? { took(mut r, try with_bag(mut r.trial, .AgainstWalk))? }
+    if wants_rays(mut r, "rays.refit", true)? { took(mut r, try with_bag(mut r.trial, .Refit))? }
+    if wants_rays(mut r, "rays.order", true)? { took(mut r, try with_bag(mut r.trial, .Order))? }
+    if wants_rays(mut r, "rays.rebuild", true)? { took(mut r, try with_bag(mut r.trial, .Rebuild))? }
+    if wants_rays(mut r, "rays.many", true)? { took(mut r, try with_bag(mut r.trial, .Many))? }
+    if wants_rays(mut r, "rays.without", false)? { took(mut r, try rays_without(mut r.trial))? }
+}
+
+/// Whether the case is to run now, and on a card that has units for rays, or on one that has none.
+priv fn wants_rays(mut r: Run, name: str, on: bool) -> bool needs { bgame.Gpu, std.sys.Stdio } fails { std.sys.IoError } {
+    if !wants(mut r, name) { return false }
+    if bgame.Gpu.limits().rays == on { return true }
+    if on && r.need_rays {
+        r.ran += 1
+        r.failed += 1
+        std.sys.Stdio.write_out("FAILED  $name: the card has no units for rays, and --need-rays says that it has\n")?
+    } else { std.sys.Stdio.write_out("skipped $name: the card has ${if on { "no " } else { "" }}units for rays\n")? }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum RayCase { Triangle, Instances, AgainstWalk, Refit, Order, Rebuild, Many }
+
+/// All that a case makes goes in one bag, which is freed also when the case fails.
+priv fn with_bag(mut t: Trial, case: RayCase) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bag = bgame.GpuBag.new()
+    let how = match case {
+        .Triangle => try rays_triangle(mut t, mut bag)
+        .Instances => try rays_instances(mut t, mut bag)
+        .AgainstWalk => try rays_against_walk(mut t, mut bag)
+        .Refit => try rays_refit(mut t, mut bag)
+        .Order => try rays_order(mut t, mut bag)
+        .Rebuild => try rays_rebuild(mut t, mut bag)
+        .Many => try rays_many(mut t, mut bag)
+    }
+    bag.free()
+    how?
+}
+
+// --- Things on the card ----------------------------------------------------------------------
+
+/// Sends rays and notes what they meet.
+@derive(Copy)
+priv struct Looker { priv pipeline: bgame.ComputePipelineId, priv layout: bgame.BagLayout }
+
+/// One set of rays for one scene.
+@derive(Copy)
+priv struct Look1 { priv group: bgame.BindGroupId, priv seen: bgame.BagBuffer, priv count: u32 }
+
+priv fn bag_buffer(mut bag: bgame.GpuBag, bytes: [u8], usage: u32) -> bgame.BagBuffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    let b = bag.create_buffer(bgame.BufferDesc { size: bytes.len(), usage: bgame.BufferUsage.from_bits(usage | bgame.BUF_COPY_DST) })?
+    bag.write_buffer(b, 0, bytes)?
+    b
+}
+
+priv fn looker(t: Trial, mut bag: bgame.GpuBag) -> Looker needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = bag.keep_shader(shader(t, .Rays)?)
+    let layout = bag.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .ReadStorage), entry(1, bgame.STAGE_COMPUTE, .Storage), entry(2, bgame.STAGE_COMPUTE, .RayScene)])?
+    Looker { pipeline: bag.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s, entry: "look", groups: [layout.id()] })?, layout }
+}
+
+/// `Ask` in `rays.wgsl`
+priv const ASK: u64 = 48
+priv fn ask_bytes(asks: [Ask]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(asks.len() * ASK)
+    for i in 0..asks.len() {
+        let (a, at) = (asks[i], i * ASK)
+        bgame.put_f32s(mut out, at, [a.start.x, a.start.y, a.start.z, a.least, a.way.x, a.way.y, a.way.z, a.most])
+        bgame.put_u32s(mut out, at + 32, [a.mask, 0, a.level])
+    }
+    out
+}
+
+/// `Seen` in `rays.wgsl`
+priv const SEEN: u64 = 48
+priv fn look_for(mut bag: bgame.GpuBag, l: Looker, scene: bgame.BagRayScene, asks: [Ask]) -> Look1 needs { bgame.Gpu } fails { bgame.GpuError } {
+    let asked = bag_buffer(mut bag, ask_bytes(asks), bgame.BUF_STORAGE)?
+    // Whatever isn't written stays as it is here, which no ray says.
+    let rubbish: Vec<u8> = Vec.filled(asks.len() * SEEN, 0xEEu8)
+    let seen = bag_buffer(mut bag, rubbish, STORED)?
+    let group = bag.create_bind_group(l.layout, [bgame.bind(0, asked.whole().bound()), bgame.bind(1, seen.whole().bound()), bgame.bind(2, scene.bound())])?
+    Look1 { group, seen, count: asks.len().to_u32() }
+}
+
+/// All the rays of `one`, in a pass of their own.
+priv fn send(move e: bgame.Encoder, l: Looker, one: Look1) -> bgame.Encoder {
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(l.pipeline)
+    c.set_bind_group(0, one.group, [])
+    c.dispatch((one.count + 63) / 64, 1, 1)
+    c.end()
+}
+
+/// What to build a mesh from, and the mesh.
+@derive(Copy)
+priv struct Shape { priv mesh: bgame.RayMeshId, priv from: bgame.RayTriangles }
+
+/// Corners close together, and whole indices.
+priv fn shape(mut bag: bgame.GpuBag, m: Mesh, moves: bool) -> Shape needs { bgame.Gpu } fails { bgame.GpuError } {
+    let desc = bgame.RayMeshDesc { corners: m.corners.len().to_u32(), triangles: (m.indices.len() / 3).to_u32(), moves, made: if moves { .FastToBuild } else { .FastToTrace } }
+    let indices = bag_buffer(mut bag, bytes_of(m.indices), bgame.BUF_RAYS)?
+    Shape {
+        mesh: bag.create_ray_mesh(desc)?
+        from: bgame.RayTriangles { corners: corner_buffer(mut bag, m.corners)?.whole(), corner_count: desc.corners, indices: .Some(indices.whole()), triangles: desc.triangles }
+    }
+}
+priv fn corner_buffer(mut bag: bgame.GpuBag, corners: [bgame.Vec3]) -> bgame.BagBuffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    bag_buffer(mut bag, corner_bytes(corners, 0, 12), bgame.BUF_RAYS | bgame.BUF_STORAGE)?
+}
+/// `stride` apart, the first at `at`. Between them stands what is no number.
+priv fn corner_bytes(corners: [bgame.Vec3], at: u64, stride: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(at + corners.len() * stride, 0xFFu8)
+    for i in 0..corners.len() { bgame.put_f32s(mut out, at + i * stride, [corners[i].x, corners[i].y, corners[i].z]) }
+    out
+}
+
+/// A thing that isn't turned.
+priv fn stand(mesh: bgame.RayMeshId, x: f32, z: f32, number: u32) -> bgame.RayInstance {
+    bgame.RayInstance { mesh, place: bgame.Place { at: bgame.vec3(x, 0.0, z) }.to_mat4(), number }
+}
+
+// --- Comparing -------------------------------------------------------------------------------
+
+/// Neither API says how exact a distance is. WARP and the card were at most 1 in 100,000 off, so this leaves much room, and is
+/// still far less than between any two things in these scenes.
+priv const FAR_OFF: f64 = 0.001
+
+/// Which of the finer things are compared. A mistake in one of them is then told by one case, not by all.
+@derive(Copy)
+priv struct Finer { priv share: bool = false, priv front: bool = false, priv own: bool = false }
+
+/// Compares what the rays of `one` met. `want` gives for each `.None` when nobody can say.
+priv fn met(mut t: Trial, label: str, one: Look1, finer: Finer, want: [Option<Answer>]) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let back = buffer(one.seen.size(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(one.seen.whole(), back.whole())
+    let bytes = finish(move e, back)?
+    if !t.draws { return }
+    t.compared += 1
+    let wrong: u32 = 0
+    let first = ""
+    for i in 0..want.len() {
+        let .Some(w) = want[i] else { continue }
+        let words = told_wrong(bytes, i * SEEN, finer, w)
+        if words.is_empty() { continue }
+        if wrong == 0 { first = "ray $i: $words" }
+        wrong += 1
+    }
+    if wrong > 0 { blame(mut t, label, "$first. $wrong of ${want.len()} rays are wrong") }
+}
+
+/// What is wrong with one, or nothing.
+priv fn told_wrong(bytes: [u8], at: u64, finer: Finer, want: Answer) -> str {
+    let whole: [u32; 4] = [0; 4]
+    bgame.take_u32s(bytes, at, mut whole)
+    let near: [f32; 3] = [0.0; 3]
+    bgame.take_f32s(bytes, at + 16, mut near)
+    let (kind, number, instance, triangle) = (whole[0], whole[1], whole[2], whole[3])
+    let .Hit(w) = want else { return if kind == 0 { "" } else { "met triangle $triangle of instance $instance at ${near[2]}, and there is nothing" } }
+    if kind != 1 { return "kind $kind, and there is triangle ${w.triangle} of instance ${w.instance} at ${w.far}" }
+    if instance != w.instance || number != w.number || triangle != w.triangle {
+        return "triangle $triangle of instance $instance with number $number at ${near[2]}, wanted triangle ${w.triangle} of ${w.instance} with ${w.number} at ${w.far}"
+    }
+    if !close(near[2], w.far) { return "at ${near[2]}, wanted ${w.far} within $FAR_OFF" }
+    if finer.share && !(close(near[0], w.share[0]) && close(near[1], w.share[1])) { return "shares ${near[0]} ${near[1]}, wanted ${w.share[0]} ${w.share[1]} within $FAR_OFF" }
+    let front = std.bytes.load_u32_le(bytes, at + 28)
+    if finer.front && front != (if w.front { 1u32 } else { 0 }) { return "front $front, wanted ${w.front}" }
+    let own: [f32; 3] = [0.0; 3]
+    bgame.take_f32s(bytes, at + 32, mut own)
+    if finer.own && !(close(own[0], w.own[0]) && close(own[1], w.own[1]) && close(own[2], w.own[2])) {
+        return "at ${own[0]} ${own[1]} ${own[2]} of the mesh, wanted ${w.own[0]} ${w.own[1]} ${w.own[2]} within $FAR_OFF"
+    }
+    ""
+}
+priv fn close(got: f32, want: f64) -> bool { (got.to_f64() - want).abs() <= FAR_OFF }
+
+// --- The cases -------------------------------------------------------------------------------
+
+/// A triangle without indices, and a square with small ones and corners that lie apart. All that a ray can say, by hand.
+priv fn rays_triangle(mut t: Trial, mut bag: bgame.GpuBag) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let l = looker(t, mut bag)?
+    let (three, four) = (one_triangle(), square())
+    // Neither begins where its buffer does.
+    let loose = bag_buffer(mut bag, corner_bytes(three.corners, 8, 12), bgame.BUF_RAYS)?
+    let apart = bag_buffer(mut bag, corner_bytes(four.corners, 4, 20), bgame.BUF_RAYS | bgame.BUF_VERTEX)?
+    // 7 7 0 1 2 0 2 3
+    let small = bag_buffer(mut bag, bytes_of([0x0007_0007, 0x0001_0000, 0x0000_0002, 0x0003_0002]), bgame.BUF_RAYS | bgame.BUF_INDEX)?
+    let bare = bag.create_ray_mesh(bgame.RayMeshDesc { corners: 9, triangles: 3, indices: .None })?
+    let made = bag.create_ray_mesh(bgame.RayMeshDesc { corners: 4, triangles: 2, indices: .Some(.U16) })?
+    let scene = bag.create_ray_scene(bgame.RaySceneDesc { instances: 3 })?
+    // The first is far off, so that the numbers of the others aren't 0.
+    bag.write_ray_scene(scene, [stand(bare, -500.0, 0.0, 0), stand(bare, TRIANGLE_X, TRIANGLE_Z, 1), stand(made, SQUARE_X, SQUARE_Z, 2)])?
+    let (asks, want) = triangle_rays()
+    let one = look_for(mut bag, l, scene, asks)?
+    let alone = bgame.RayTriangles { corners: loose.slice(8, 36)?, corner_count: 3, triangles: 1 }
+    let indexed = bgame.RayTriangles { corners: apart.slice(4, 80)?, stride: 20, corner_count: 4, indices: .Some(small.slice(4, 12)?), triangles: 2 }
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(bare, alone)
+    e.build_ray_mesh(made, indexed)
+    e.build_ray_scene(scene.id())
+    run(send(move e, l, one))?
+    met(mut t, "what the rays met", one, Finer { share: true }, want)?
+}
+
+/// Turned, stretched, mirrored and tipped over, with numbers of their own and masks.
+priv fn rays_instances(mut t: Trial, mut bag: bgame.GpuBag) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let l = looker(t, mut bag)?
+    let thing = shape(mut bag, one_triangle(), false)?
+    let bodies = six_places()
+    let scene = bag.create_ray_scene(bgame.RaySceneDesc { instances: 16, made: .FastToTrace })?
+    bag.write_ray_scene(scene, [bgame.RayInstance { mesh: thing.mesh, place: b.place, number: b.number, mask: b.mask } for b in bodies])?
+    let (asks, want) = place_rays()
+    let one = look_for(mut bag, l, scene, asks)?
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(thing.mesh, thing.from)
+    e.build_ray_scene(scene.id())
+    run(send(move e, l, one))?
+    met(mut t, "what the rays met", one, Finer { front: true, own: true }, want)?
+}
+
+/// 64 by 64 rays from all around at five heaps of triangles, against every triangle looked at one by one.
+priv fn rays_against_walk(mut t: Trial, mut bag: bgame.GpuBag) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let l = looker(t, mut bag)?
+    let bodies = heaps()
+    let scene = bag.create_ray_scene(bgame.RaySceneDesc { instances: bodies.len().to_u32() })?
+    let shapes: Vec<Shape> = []
+    for i in 0..bodies.len() { shapes.push(shape(mut bag, bodies[i].mesh, i % 2 == 0)?) }
+    bag.write_ray_scene(scene, [bgame.RayInstance { mesh: shapes[i].mesh, place: bodies[i].place, number: i.to_u32() } for i in 0..bodies.len()])?
+    let asks = rays_around()
+    let one = look_for(mut bag, l, scene, asks)?
+    let e = bgame.Gpu.begin_encoder()
+    for s in shapes { e.build_ray_mesh(s.mesh, s.from) }
+    e.build_ray_scene(scene.id())
+    run(send(move e, l, one))?
+    if !t.draws { return }
+    met(mut t, "against the walk", one, Finer {}, [walk(a, bodies) for a in asks])?
+}
+
+/// A square that goes to other places. Rays that are sent in between meet it where it is at that time.
+priv fn rays_refit(mut t: Trial, mut bag: bgame.GpuBag) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let l = looker(t, mut bag)?
+    let body = shape(mut bag, square(), true)?
+    let still = shape(mut bag, square(), false)?
+    let scene = bag.create_ray_scene(bgame.RaySceneDesc { instances: 2 })?
+    bag.write_ray_scene(scene, [stand(body.mesh, 0.0, 0.0, 0), stand(still.mesh, 300.0, 0.0, 1)])?
+    let there = [corner_buffer(mut bag, moved(square().corners, bgame.vec3(100.0 * n.to_f32(), 0.0, n.to_f32())))? for n in 0..4u32]
+    let looks = [look_for(mut bag, l, scene, square_rays())? for _ in 0..6]
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(body.mesh, body.from)
+    e.build_ray_mesh(still.mesh, still.from)
+    e.build_ray_scene(scene.id())
+    let e = send(move e, l, looks[0])
+    e.refit_ray_mesh(body.mesh, bgame.RayTriangles { corners: there[1].whole(), ..body.from })
+    e.build_ray_scene(scene.id())
+    let e = send(move e, l, looks[1])
+    // Two in a row: the later one counts.
+    e.refit_ray_mesh(body.mesh, bgame.RayTriangles { corners: there[1].whole(), ..body.from })
+    e.refit_ray_mesh(body.mesh, bgame.RayTriangles { corners: there[2].whole(), ..body.from })
+    e.build_ray_scene(scene.id())
+    let e = send(move e, l, looks[2])
+    run(move e)?
+    // In a submission of its own, and built anew after it.
+    let e = bgame.Gpu.begin_encoder()
+    e.refit_ray_mesh(body.mesh, bgame.RayTriangles { corners: there[1].whole(), ..body.from })
+    e.build_ray_scene(scene.id())
+    let last = bgame.Gpu.submit(send(move e, l, looks[3]))?
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(body.mesh, body.from)
+    e.build_ray_scene(scene.id())
+    run(send(move e, l, looks[4]))?
+    // In a row, though each of these has to wait for the one before: the scene reads the mesh that is moved after it.
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_scene(scene.id())
+    e.refit_ray_mesh(body.mesh, bgame.RayTriangles { corners: there[2].whole(), ..body.from })
+    e.build_ray_scene(scene.id())
+    e.build_ray_scene(scene.id())
+    run(send(move e, l, looks[5]))?
+    bgame.Gpu.wait_fence(last)?
+    for (i, at, label) in [(0u64, 0u32, "built"), (1, 1, "refitted"), (2, 2, "refitted twice"), (3, 1, "refitted in the next submission"), (4, 0, "built again"), (5, 2, "refitted between scenes")] {
+        met(mut t, label, looks[i], Finer {}, square_met(at))?
+    }
+}
+
+/// A shader moves the corners, and what it wrote is built, seen, moved again and refitted, all in one submission.
+priv fn rays_order(mut t: Trial, mut bag: bgame.GpuBag) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let l = looker(t, mut bag)?
+    let s = bag.keep_shader(shader(t, .Rays)?)
+    let layout = bag.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .ReadStorage), entry(5, bgame.STAGE_COMPUTE, .Storage)])?
+    let push = bag.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s, entry: "push", groups: [layout.id()] })?
+    let corners = corner_buffer(mut bag, square().corners)?
+    let indices = bag_buffer(mut bag, bytes_of(square().indices), bgame.BUF_RAYS)?
+    let mesh = bag.create_ray_mesh(bgame.RayMeshDesc { corners: 4, triangles: 2, moves: true })?
+    let from = bgame.RayTriangles { corners: corners.whole(), corner_count: 4, indices: .Some(indices.whole()), triangles: 2 }
+    let by = bag_buffer(mut bag, ask_bytes([Ask { start: bgame.vec3(100.0, 0.0, 1.0), way: bgame.vec3(0.0, 0.0, 1.0) }]), bgame.BUF_STORAGE)?
+    let pushes = bag.create_bind_group(layout, [bgame.bind(0, by.whole().bound()), bgame.bind(5, corners.whole().bound())])?
+    let scene = bag.create_ray_scene(bgame.RaySceneDesc { instances: 1 })?
+    bag.write_ray_scene(scene, [stand(mesh, 0.0, 0.0, 0)])?
+    let looks = [look_for(mut bag, l, scene, square_rays())? for _ in 0..2]
+    let e = pushed(bgame.Gpu.begin_encoder(), push, pushes)
+    e.build_ray_mesh(mesh, from)
+    e.build_ray_scene(scene.id())
+    let e = pushed(send(move e, l, looks[0]), push, pushes)
+    e.refit_ray_mesh(mesh, from)
+    e.build_ray_scene(scene.id())
+    run(send(move e, l, looks[1]))?
+    met(mut t, "pushed and built", looks[0], Finer {}, square_met(1))?
+    met(mut t, "pushed and refitted", looks[1], Finer {}, square_met(2))?
+}
+priv fn pushed(move e: bgame.Encoder, push: bgame.ComputePipelineId, group: bgame.BindGroupId) -> bgame.Encoder {
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(push)
+    c.set_bind_group(0, group, [])
+    c.dispatch(1, 1, 1)
+    c.end()
+}
+
+/// One scene with three things in it, then one, none, and three again. What was written counts from the next build on.
+priv fn rays_rebuild(mut t: Trial, mut bag: bgame.GpuBag) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let l = looker(t, mut bag)?
+    let thing = shape(mut bag, square(), false)?
+    let scene = bag.create_ray_scene(bgame.RaySceneDesc { instances: 3 })?
+    let looks = [look_for(mut bag, l, scene, square_rays())? for _ in 0..5]
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(thing.mesh, thing.from)
+    // Nobody has written to it: there is nothing.
+    e.build_ray_scene(scene.id())
+    run(send(move e, l, looks[0]))?
+    let all = [stand(thing.mesh, 100.0 * n.to_f32(), n.to_f32(), n) for n in 0..3u32]
+    let last: Option<bgame.Fence> = .None
+    for (i, count) in [(1u64, 3u64), (2, 1), (3, 0), (4, 3)] {
+        // Without a wait, so that an earlier one may still build from what this one replaces.
+        bag.write_ray_scene(scene, all[..count])?
+        let e = bgame.Gpu.begin_encoder()
+        e.build_ray_scene(scene.id())
+        last = .Some(bgame.Gpu.submit(send(move e, l, looks[i]))?)
+    }
+    // Written and not built.
+    bag.write_ray_scene(scene, [])?
+    let late = look_for(mut bag, l, scene, square_rays())?
+    run(send(bgame.Gpu.begin_encoder(), l, late))?
+    if last is .Some(f) { bgame.Gpu.wait_fence(f)? }
+    met(mut t, "never written", looks[0], Finer {}, squares_met(0))?
+    met(mut t, "three", looks[1], Finer {}, squares_met(3))?
+    met(mut t, "one", looks[2], Finer {}, squares_met(1))?
+    met(mut t, "none", looks[3], Finer {}, squares_met(0))?
+    met(mut t, "three again", looks[4], Finer {}, squares_met(3))?
+    met(mut t, "written and not built", late, Finer {}, squares_met(3))?
+}
+
+/// Eight rays in one loop beside loads from a texture, some from mips that it doesn't have.
+priv fn rays_many(mut t: Trial, mut bag: bgame.GpuBag) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = bag.keep_shader(shader(t, .Rays)?)
+    let layout = bag.create_bind_group_layout([
+        entry(0, bgame.STAGE_COMPUTE, .ReadStorage), entry(2, bgame.STAGE_COMPUTE, .RayScene)
+        entry(3, bgame.STAGE_COMPUTE, .Texture { sample: .Float }), entry(4, bgame.STAGE_COMPUTE, .Storage)
+    ])?
+    let pipeline = bag.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s, entry: "many", groups: [layout.id()] })?
+    let thing = shape(mut bag, square(), false)?
+    let scene = bag.create_ray_scene(bgame.RaySceneDesc { instances: 1 })?
+    bag.write_ray_scene(scene, [stand(thing.mesh, 0.0, 0.0, 0)])?
+    let stripes = bgame.Gpu.create_texture(bgame.TextureDesc { width: 8, height: 1, mips: 2, format: .Rgba16Float, usage: usage_of(bgame.TEX_SAMPLED | bgame.TEX_COPY_DST) })?
+    let first = try upload(stripes, 0, 0, { x, _ => [x.to_f64() + 1.0, 0.0, 0.0, 1.0] })
+    let second = try upload(stripes, 1, 0, { x, _ => [100.0 * (x.to_f64() + 1.0), 0.0, 0.0, 1.0] })
+    let picture = bag.keep_texture(move stripes)
+    first?
+    second?
+    let asked = bag_buffer(mut bag, ask_bytes(many_rays()), bgame.BUF_STORAGE)?
+    let counts = bag_buffer(mut bag, bytes_of([0xEEEE_EEEEu32; 6]), STORED)?
+    let group = bag.create_bind_group(layout, [bgame.bind(0, asked.whole().bound()), bgame.bind(2, scene.bound()), bgame.bind(3, picture.view().bound()), bgame.bind(4, counts.whole().bound())])?
+    let back = buffer(24, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(thing.mesh, thing.from)
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(pipeline)
+    c.set_bind_group(0, group, [])
+    c.dispatch(1, 1, 1)
+    let e = c.end()
+    e.copy_buffer(counts.whole(), back.whole())
+    let bytes = finish(move e, back)?
+    // Behind the last eight rays nothing is written.
+    let want = many_met()
+    compare_words(mut t, "which met something, and the sum", bytes, .Drawing) { i => .Some(if i < 4 { want[i] } else { 0xEEEE_EEEE }) }
+}
+
+/// What a card without units for rays answers.
+priv fn rays_without(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    // Corners for both ways in one buffer do no harm.
+    let b = buffer(48, bgame.BUF_RAYS | bgame.BUF_VERTEX | bgame.BUF_COPY_SRC)?
+    defer bgame.Gpu.destroy_buffer(move b)
+    words(mut t, "a buffer with BUF_RAYS", b, .MemoryOnly) { _ => .Some(0) }?
+    match move try bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 3, triangles: 1 }) {
+        .Ok(m) => {
+            bgame.Gpu.destroy_ray_mesh(move m)
+            expect(mut t, "a mesh", false, "it was made")
+        }
+        .Err(e) => expect(mut t, "a mesh", e is .Unsupported, "failed with $e, not with Unsupported")
+    }
+    match move try bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 1 }) {
+        .Ok(s) => {
+            bgame.Gpu.destroy_ray_scene(move s)
+            expect(mut t, "a scene", false, "it was made")
+        }
+        .Err(e) => expect(mut t, "a scene", e is .Unsupported, "failed with $e, not with Unsupported")
+    }
+    match move try bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .RayScene)]) {
+        .Ok(l) => {
+            bgame.Gpu.destroy_bind_group_layout(move l)
+            expect(mut t, "a layout", false, "it was made")
+        }
+        .Err(e) => expect(mut t, "a layout", e is .Unsupported, "failed with $e, not with Unsupported")
+    }
+}

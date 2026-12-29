@@ -131,6 +131,8 @@ priv struct SimCard {
     priv pipelines: Vec<SimPipeline> = []
     priv stamps: Vec<Vec<u64>> = []
     priv ray_meshes: Vec<SimRayMesh> = []
+    /// What the submission that runs changed in them, for when it fails.
+    priv ray_meshes_were: Vec<(u32, u64)> = []
     priv at_once: bool = true
     priv submitted: u64 = 0
     priv done: u64 = 0
@@ -338,6 +340,7 @@ priv fn sim_run(mut c: SimCard, mut b: SimBound, list: CommandList, command: Gpu
         .BuildRayMesh { mesh, from } => {
             let (there, indices) = sim_triangles(c, c.ray_meshes[mesh.raw.index].format, from)
             if !there { return .Some(.OutOfBounds) }
+            c.ray_meshes_were.push((mesh.raw.index, c.ray_meshes[mesh.raw.index].indices))
             c.ray_meshes[mesh.raw.index].indices = indices
         }
         .RefitRayMesh { mesh, from } => {
@@ -418,6 +421,7 @@ priv fn sim_submit(mut c: SimCard, list: CommandList, fence: Fence) fails { GpuE
     c.submitted = fence.number
     if c.at_once { c.done = fence.number }
     sim_turn(mut c, .Submit)?
+    c.ray_meshes_were.clear()
     let bound = SimBound {}
     let open: GpuCommand = .EndRender
     for i in 0..list.commands.len() {
@@ -425,7 +429,10 @@ priv fn sim_submit(mut c: SimCard, list: CommandList, fence: Fence) fails { GpuE
         c.calls.push(.Command(command))
         if command is .BeginRender { .. } | .BeginCompute { .. } { open = command }
         if command is .EndRender | .EndCompute { sim_end(mut c, list, open) }
-        if sim_run(mut c, mut bound, list, command) is .Some(rule) { fail .Misuse { rule, command: i.to_u32() } }
+        if sim_run(mut c, mut bound, list, command) is .Some(rule) {
+            while c.ray_meshes_were.try_pop() is .Some(w) { c.ray_meshes[w.0].indices = w.1 }
+            fail .Misuse { rule, command: i.to_u32() }
+        }
     }
     c.calls.push(.Submit(fence.number))
 }
