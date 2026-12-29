@@ -1,0 +1,15 @@
+namespace bgame
+
+test "what was shown is kept, and what failed isn't" {
+    provide { Notice.Sim } {
+        assert NoticeTape.shown().is_empty()
+        Notice.show("A game", "No driver")?
+        for e in [NoticeError.Unsupported, .Refused] {
+            NoticeTape.refuse(.Some(e))
+            assert (try Notice.show("A game", "Never")) == .Err(e)
+        }
+        NoticeTape.refuse(.None)
+        Notice.show("", "Größe\n\0日本語")?
+        assert NoticeTape.shown() == [NoticeSaid { title: "A game", text: "No driver" }, NoticeSaid { title: "", text: "Größe\n日本語" }]
+    }
+}

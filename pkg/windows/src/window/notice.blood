@@ -1,0 +1,17 @@
+/// A message box of Windows, for a program that can't start.
+namespace bgame_windows.window
+
+/// `MB_ICONERROR`, which has a sound, too, and `MB_SETFOREGROUND`: it comes to the front if Windows lets the program.
+priv const NOTICE: u32 = 0x0001_0010
+
+pub layer MessageBox: bgame.Notice needs { Box } {
+    fn show(title: str, text: str) fails { bgame.NoticeError } { notice_show(title, text, NOTICE)? }
+}
+
+priv fn notice_show(title: str, text: str, kind: u32) needs { Box } fails { bgame.NoticeError } {
+    // Without this Windows draws it small and makes the picture larger. With it the box has the main screen's scale.
+    let before = Box.dpi_enter()
+    let error = Box.notice(wide_text(title), wide_text(text), kind)
+    if before is .Some(c) { Box.dpi_leave(c) }
+    if error != 0 { fail .Refused }
+}
