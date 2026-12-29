@@ -1,0 +1,85 @@
+/// Goes through the cases: which of them run, and what is said about each.
+namespace conformance
+
+priv struct Run {
+    priv trial: Trial
+    /// Names of cases, or of groups of them: what stands before the dot. Empty: all.
+    priv picked: Vec<str>
+    /// Only their names are wanted.
+    priv listing: bool
+    /// Where pictures of failures go.
+    priv save: Option<str>
+    priv known: Vec<str>
+    priv ran: u32
+    priv failed: u32
+    /// The card is gone, and with it all that would follow.
+    priv lost: bool
+    priv began: u64
+}
+
+/// Whether the case is to run now. Whatever the last one left is forgotten.
+priv fn wants(mut r: Run, name: str) -> bool {
+    r.known.push(name.clone())
+    if r.listing || r.lost || !is_picked(r.picked, name) { return false }
+    r.trial.faults.clear()
+    r.trial.compared = 0
+    r.began = std.perf.now_ns()
+    true
+}
+
+priv fn is_picked(picked: Vec<str>, name: str) -> bool {
+    if picked.is_empty() { return true }
+    for p in picked { if name == p || name.starts_with("$p.") { return true } }
+    false
+}
+
+/// Says how the last case went.
+priv fn took(mut r: Run, how: Result<(), bgame.GpuError>) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let name = r.known[r.known.len() - 1].clone()
+    let time = (std.perf.now_ns() - r.began) / 1_000_000
+    r.ran += 1
+    if how is .Err(e) {
+        if e is .DeviceLost { r.lost = true }
+        blame(mut r.trial, "a call", "failed with $e. The driver said: \"${bgame.Gpu.message()}\"")
+    }
+    if r.trial.faults.is_empty() {
+        let what = if r.trial.compared == 0 { "recorded, nothing to compare without a card" } else { "${r.trial.compared} compared" }
+        std.sys.Stdio.write_out("ok      $name: $what, $time ms\n")?
+        return
+    }
+    r.failed += 1
+    for i in 0..r.trial.faults.len() {
+        std.sys.Stdio.write_out("FAILED  $name: ${r.trial.faults[i].label}: ${r.trial.faults[i].words}\n")?
+        if r.save is .Some(folder) && r.trial.faults[i].pictures is .Some(p) { save_pair(folder, "$name.$i", p)? }
+    }
+}
+
+priv fn save_pair(folder: str, name: str, p: Pair) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let most = most_of(p.got, p.want)
+    save_one(std.path.join(folder, "$name.got.png"), p.got, p.channels, most)?
+    save_one(std.path.join(folder, "$name.want.png"), p.want, p.channels, most)?
+}
+
+priv fn save_one(path: str, p: Picture, count: u64, most: f64) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let packed = try png_of(p, count, most)
+    match move packed {
+        .Ok(bytes) => {
+            std.sys.Fs.write(path, bytes)?
+            std.sys.Stdio.write_out("        $path\n")?
+        }
+        .Err(_) => std.sys.Stdio.write_out("        $path could not be packed\n")?
+    }
+}
+
+/// Every case, a line each. `blood run conformance.main -- list` prints their names.
+priv fn all_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    memory_cases(mut r)?
+    drawing_cases(mut r)?
+    target_cases(mut r)?
+    depth_cases(mut r)?
+    sampling_cases(mut r)?
+    binding_cases(mut r)?
+    compute_cases(mut r)?
+    running_cases(mut r)?
+}

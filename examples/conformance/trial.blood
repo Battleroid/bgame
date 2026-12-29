@@ -1,0 +1,311 @@
+/// What a case works with: `Trial` collects what is wrong, and the rest here makes things on the card with fewer words.
+/// A case asks for `bgame.Gpu` and nothing else. It never prints and never opens a file.
+namespace conformance
+
+priv struct Trial {
+    priv modules: Vec<Module>
+    priv code: Code
+    /// The backend draws and computes. `Gpu.Sim` doesn't: there a case only has to keep the rules, and what copies, uploads
+    /// and clears leave is all that is compared.
+    priv draws: bool
+    priv faults: Vec<Fault>
+    /// How many pictures and lists were compared.
+    priv compared: u32
+}
+
+/// One thing that came out wrong.
+priv struct Fault {
+    /// Which of the case's comparisons.
+    priv label: str
+    priv words: str
+    priv pictures: Option<Pair>
+}
+priv struct Pair { priv got: Picture, priv want: Picture, priv channels: u64 }
+
+/// Whether `Gpu.Sim` can be held to it as well.
+@derive(Copy, Eq)
+priv enum Needs { Drawing, MemoryOnly }
+
+priv fn shader(t: Trial, w: Wgsl) -> bgame.Shader needs { bgame.Gpu } fails { bgame.GpuError } { make_shader(module(t, w), t.code, "")? }
+
+priv fn module(t: Trial, w: Wgsl) -> view Module {
+    let at: u64 = 0
+    for i in 0..ALL_WGSL.len() { if ALL_WGSL[i] == w { at = i } }
+    t.modules[at]
+}
+
+priv fn blame(mut t: Trial, label: str, move words: str) { t.faults.push(Fault { label: label.clone(), words, pictures: .None }) }
+
+/// Something that is either so or not.
+priv fn expect(mut t: Trial, label: str, ok: bool, words: str) {
+    t.compared += 1
+    if !ok { blame(mut t, label, words.clone()) }
+}
+
+// --- Comparing -------------------------------------------------------------------------------
+
+/// Reads one mip of one layer of `from` and compares it with `want`, which gives for column and row what is stored there,
+/// or `.None` where nobody can say. Needs `TEX_COPY_SRC`.
+priv fn picture(mut t: Trial, label: str, from: bgame.Texture, at: bgame.TextureOrigin, within: Tolerance, needs_: Needs, want: (u32, u32) -> Option<[f64; 4]>) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let d = from.desc()
+    let (width, height) = (bgame.mip_size(d.width, at.mip) - at.x, bgame.mip_size(d.height, at.mip) - at.y)
+    let layout = d.format.copy_rows(width, height)?
+    let back = buffer(layout.total_bytes(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture_to_buffer(from.id(), at, back.whole(), layout)
+    let bytes = finish(move e, back)?
+    compare_rows(mut t, label, d.format, bytes, layout, within, needs_, want)
+}
+
+/// Submits, waits, and gives all that is in `back`.
+priv fn finish(move e: bgame.Encoder, back: bgame.Buffer) -> Vec<u8> needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)?
+    all_of(back)?
+}
+
+priv fn all_of(back: bgame.Buffer) -> Vec<u8> needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(back.size())
+    bgame.Gpu.read_buffer(back, 0, mut bytes)?
+    bytes
+}
+
+/// The pixels in `bytes`, whose rows lie as `layout` says, against `want`.
+priv fn compare_rows(mut t: Trial, label: str, format: bgame.TextureFormat, bytes: [u8], layout: gpu.RowLayout, within: Tolerance, needs_: Needs, want: (u32, u32) -> Option<[f64; 4]>) {
+    if needs_ is .Drawing && !t.draws { return }
+    t.compared += 1
+    let (width, height) = (layout.width(), layout.height())
+    let got = Picture { width, height, pixels: [] }
+    let wanted = Picture { width, height, pixels: [] }
+    for y in 0..height {
+        for x in 0..width {
+            let at = y.to_u64() * layout.aligned_bpr() + x.to_u64() * format.bytes_per_pixel().to_u64()
+            got.pixels.push(.Some(decode(format, bytes, at)))
+            wanted.pixels.push(want(x, y))
+        }
+    }
+    let count = channels(format)
+    let .Some(d) = compare(got, wanted, count, within.by) else { return }
+    let words = "pixel ${d.x}, ${d.y}: got ${told(d.got, count)}, wanted ${told(d.want, count)}, ${allowed(within)}. ${d.count} of ${width * height} pixels are wrong"
+    t.faults.push(Fault { label: label.clone(), words, pictures: .Some(Pair { got, want: wanted, channels: count }) })
+}
+
+priv fn told(c: [f64; 4], count: u64) -> str {
+    let out = ""
+    for i in 0..count {
+        if i > 0 { out.push(" ") }
+        out.push("${c[i]}")
+    }
+    out
+}
+priv fn allowed(within: Tolerance) -> str { if within.by == 0.0 { "exactly" } else { "within ${within.by} (${within.why})" } }
+
+/// Copies `from` where the program can read it and compares it word by word. `.None`: nobody can say. Needs `BUF_COPY_SRC`.
+priv fn words(mut t: Trial, label: str, from: bgame.Buffer, needs_: Needs, want: u64 -> Option<u32>) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let back = buffer(from.size(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(from.whole(), back.whole())
+    let bytes = finish(move e, back)?
+    compare_words(mut t, label, bytes, needs_, want)
+}
+
+priv fn compare_words(mut t: Trial, label: str, bytes: [u8], needs_: Needs, want: u64 -> Option<u32>) {
+    if needs_ is .Drawing && !t.draws { return }
+    t.compared += 1
+    let wrong: u64 = 0
+    let first: Option<(u64, u32, u32)> = .None
+    for i in 0..bytes.len() / 4 {
+        let .Some(w) = want(i) else { continue }
+        let got = std.bytes.load_u32_le(bytes, i * 4)
+        if got == w { continue }
+        wrong += 1
+        if first is .None { first = .Some((i, got, w)) }
+    }
+    if first is .Some(f) { blame(mut t, label, "byte ${f.0 * 4}: got ${f.1}, wanted ${f.2}, exactly. $wrong of ${bytes.len() / 4} words are wrong") }
+}
+
+// --- Things on the card ----------------------------------------------------------------------
+
+priv fn buffer(size: u64, usage: u32) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_buffer(bgame.BufferDesc { size, usage: bgame.BufferUsage.from_bits(usage) })?
+}
+
+/// With `bytes` in it. Adds `BUF_COPY_DST`.
+priv fn filled(bytes: [u8], usage: u32) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    let b = buffer(bytes.len(), usage | bgame.BUF_COPY_DST)?
+    errdefer bgame.Gpu.destroy_buffer(move b)
+    bgame.Gpu.write_buffer(b, 0, bytes)?
+    b
+}
+priv fn filled_f32(numbers: [f32], usage: u32) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bytes: Vec<u8> = Vec.zeroed_u8(numbers.len() * 4)
+    bgame.put_f32s(mut bytes, 0, numbers)
+    filled(bytes, usage)?
+}
+priv fn filled_u32(numbers: [u32], usage: u32) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    filled(bytes_of(numbers), usage)?
+}
+priv fn bytes_of(numbers: [u32]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.zeroed_u8(numbers.len() * 4)
+    bgame.put_u32s(mut bytes, 0, numbers)
+    bytes
+}
+
+priv fn texture(width: u32, height: u32, format: bgame.TextureFormat, usage: u32) -> bgame.Texture needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_texture(bgame.TextureDesc { width, height, format, usage: bgame.TextureUsage.from_bits(usage) })?
+}
+
+/// Side of the targets that most cases draw to.
+priv const SIDE: u32 = 16
+
+/// To draw to and to read back.
+priv fn target(format: bgame.TextureFormat) -> bgame.Texture needs { bgame.Gpu } fails { bgame.GpuError } {
+    texture(SIDE, SIDE, format, bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC)?
+}
+
+/// Uploads what `texel` gives for column and row to one mip of one layer.
+priv fn upload(to: bgame.Texture, mip: u32, layer: u32, texel: (u32, u32) -> [f64; 4]) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let d = to.desc()
+    let (width, height) = (bgame.mip_size(d.width, mip), bgame.mip_size(d.height, mip))
+    let bytes: Vec<u8> = []
+    for y in 0..height { for x in 0..width { encode(d.format, texel(x, y), mut bytes) } }
+    bgame.Gpu.write_texture(to, bgame.TextureOrigin { mip, layer }, d.format.tight_rows(width, height)?, bytes)?
+}
+
+priv fn stages(bits: u32) -> bgame.ShaderStages { bgame.ShaderStages.from_bits(bits) }
+
+priv fn entry(binding: u32, seen_by: u32, kind: bgame.BindingKind) -> bgame.LayoutEntry { bgame.LayoutEntry { binding, stages: stages(seen_by), kind } }
+
+priv fn usage_of(bits: u32) -> bgame.TextureUsage { bgame.TextureUsage.from_bits(bits) }
+
+// --- Passes ----------------------------------------------------------------------------------
+
+priv const BLACK: bgame.ClearColor = bgame.ClearColor { a: 1.0 }
+
+/// A pass over all of `to`, which is cleared.
+priv fn onto(move e: bgame.Encoder, to: bgame.TextureView, clear: bgame.ClearColor) -> bgame.RenderPass {
+    e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to, load: .Clear(clear) }] })
+}
+/// A pass that goes on where the last one stopped.
+priv fn further(move e: bgame.Encoder, to: bgame.TextureView) -> bgame.RenderPass {
+    e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to, load: .Load }] })
+}
+priv fn onto_with_depth(move e: bgame.Encoder, to: bgame.TextureView, clear: bgame.ClearColor, depth: bgame.DepthAttachment) -> bgame.RenderPass {
+    e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to, load: .Clear(clear) }], depth: .Some(depth) })
+}
+
+/// Hands it in and waits.
+priv fn run(move e: bgame.Encoder) needs { bgame.Gpu } fails { bgame.GpuError } { bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)? }
+
+// --- Shapes for `rects.wgsl` -----------------------------------------------------------------
+
+/// Corners in clip space with their colors: 8 numbers each.
+priv const CORNER: u32 = 32
+priv const CORNERS: [bgame.VertexAttribute; 2] = [
+    bgame.VertexAttribute { location: 0, format: .Float32x4, offset: 0 }
+    bgame.VertexAttribute { location: 1, format: .Float32x4, offset: 16 }
+]
+
+/// Pixels of a target of `SIDE` by `SIDE`, from its top left.
+@derive(Copy)
+priv struct Area { priv left: u32, priv top: u32, priv right: u32, priv bottom: u32 }
+
+priv fn area(left: u32, top: u32, right: u32, bottom: u32) -> Area { Area { left, top, right, bottom } }
+priv const EVERYWHERE: Area = Area { left: 0, top: 0, right: 16, bottom: 16 }
+
+priv fn inside(a: Area, x: u32, y: u32) -> bool { x >= a.left && x < a.right && y >= a.top && y < a.bottom }
+
+/// Clip space of a pixel's edge: 16 is a power of two, so nothing is rounded.
+priv fn clip_x(x: u32) -> f32 { x.to_f32() / 8.0 - 1.0 }
+priv fn clip_y(y: u32) -> f32 { 1.0 - y.to_f32() / 8.0 }
+
+priv fn corner(mut v: Vec<f32>, x: f32, y: f32, z: f32, color: [f32; 4]) {
+    for n in [x, y, z, 1.0] { v.push(n) }
+    for n in color { v.push(n) }
+}
+
+/// Six corners, two triangles, counterclockwise as one sees them.
+priv fn rect(mut v: Vec<f32>, a: Area, z: f32, color: [f32; 4]) {
+    let (l, r, t, b) = (clip_x(a.left), clip_x(a.right), clip_y(a.top), clip_y(a.bottom))
+    corner(mut v, l, b, z, color)
+    corner(mut v, r, b, z, color)
+    corner(mut v, r, t, z, color)
+    corner(mut v, l, b, z, color)
+    corner(mut v, r, t, z, color)
+    corner(mut v, l, t, z, color)
+}
+
+/// The same rectangle, clockwise.
+priv fn rect_back(mut v: Vec<f32>, a: Area, z: f32, color: [f32; 4]) {
+    let (l, r, t, b) = (clip_x(a.left), clip_x(a.right), clip_y(a.top), clip_y(a.bottom))
+    corner(mut v, l, b, z, color)
+    corner(mut v, r, t, z, color)
+    corner(mut v, r, b, z, color)
+    corner(mut v, l, b, z, color)
+    corner(mut v, l, t, z, color)
+    corner(mut v, r, t, z, color)
+}
+
+/// What a pipeline for `rects.wgsl` differs in.
+priv struct Rects {
+    priv fragment: str = "paint"
+    priv target: bgame.ColorTarget = bgame.ColorTarget { format: .Rgba8Unorm }
+    priv depth: Option<bgame.DepthState> = .None
+    priv topology: bgame.Topology = .TriangleList
+    priv cull: bgame.CullMode = .None
+    priv front: bgame.FrontFace = .Ccw
+}
+
+priv fn rects(s: bgame.Shader, r: Rects) -> bgame.RenderPipeline needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: s.id()
+        vertex: "place"
+        fragment: .Some(r.fragment)
+        buffers: [bgame.VertexLayout { stride: CORNER, attributes: CORNERS }]
+        targets: [r.target]
+        depth: r.depth
+        topology: r.topology
+        cull: r.cull
+        front: r.front
+    })?
+}
+
+priv const RED: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+priv const GREEN: [f64; 4] = [0.0, 1.0, 0.0, 1.0]
+priv const BLUE: [f64; 4] = [0.0, 0.0, 1.0, 1.0]
+priv const WHITE: [f64; 4] = [1.0, 1.0, 1.0, 1.0]
+priv const DARK: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+priv const NOTHING: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+
+priv fn ink(c: [f64; 4]) -> [f32; 4] { [c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), c[3].to_f32()] }
+
+// --- Shapes that cover everything ------------------------------------------------------------
+
+/// A pipeline of a shader whose vertices are one triangle over all of the target.
+priv fn covering(s: bgame.Shader, fragment: str, groups: [bgame.BindGroupLayoutId], format: bgame.TextureFormat) -> bgame.RenderPipeline needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "cover", fragment: .Some(fragment), groups, targets: [bgame.ColorTarget { format }] })?
+}
+
+/// The uniform of `look.wgsl` and `depth.wgsl`.
+@derive(Copy)
+priv struct Look {
+    priv scale: [f32; 2]
+    priv shift: [f32; 2] = [0.0, 0.0]
+    priv level: f32 = 0.0
+    priv level_step: f32 = 0.0
+    priv compare: f32 = 0.0
+    priv layer: u32 = 0
+}
+
+priv fn look_buffer(l: Look) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bytes: [u8; 32] = [0; 32]
+    bgame.put_f32s(mut bytes, 0, [l.scale[0], l.scale[1], l.shift[0], l.shift[1], l.level, l.level_step, l.compare])
+    bgame.put_u32s(mut bytes, 28, [l.layer])
+    filled(bytes, bgame.BUF_UNIFORM)?
+}
+
+/// The uniform of `load.wgsl`.
+priv fn load_buffer(x: i32, y: i32, layer: i32, level: i32) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    filled_u32([x.to_u32(), y.to_u32(), layer.to_u32(), level.to_u32()], bgame.BUF_UNIFORM)?
+}

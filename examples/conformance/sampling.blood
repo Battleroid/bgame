@@ -1,0 +1,261 @@
+/// What a shader gets from a texture: through samplers, texel by texel, from views of a part, and from outside.
+namespace conformance
+
+priv fn sampling_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants(mut r, "sampler.address") { took(mut r, try sampler_address(mut r.trial))? }
+    if wants(mut r, "sampler.filter") { took(mut r, try sampler_filter(mut r.trial))? }
+    if wants(mut r, "sampler.mips") { took(mut r, try sampler_mips(mut r.trial))? }
+    if wants(mut r, "sampler.by_itself") { took(mut r, try sampler_by_itself(mut r.trial))? }
+    if wants(mut r, "sampler.both_ways") { took(mut r, try sampler_both_ways(mut r.trial))? }
+    if wants(mut r, "load.formats") { took(mut r, try load_formats(mut r.trial))? }
+    if wants(mut r, "load.views") { took(mut r, try load_views(mut r.trial))? }
+    if wants(mut r, "load.outside") { took(mut r, try load_outside(mut r.trial))? }
+}
+
+/// What `look.wgsl` binds.
+priv fn look_layout() -> bgame.BindGroupLayout needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_bind_group_layout([
+        entry(0, bgame.STAGE_FRAGMENT, .Uniform(false))
+        entry(1, bgame.STAGE_FRAGMENT, .Texture {})
+        entry(2, bgame.STAGE_FRAGMENT, .Sampler(.Filtering))
+    ])?
+}
+
+/// Draws what `fragment` of `look.wgsl` sees of `from`, and compares it.
+priv fn show_look(mut t: Trial, label: str, fragment: str, from: bgame.TextureView, look: Look, how: bgame.SamplerDesc, within: Tolerance, want: (u32, u32) -> Option<[f64; 4]>) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Look)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = look_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = covering(s, fragment, [l.id()], .Rgba32Float)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let sampler = bgame.Gpu.create_sampler(how)?
+    defer bgame.Gpu.destroy_sampler(move sampler)
+    let uniform = look_buffer(look)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(2, sampler.bound()), bgame.bind(0, uniform.whole().bound()), bgame.bind(1, from.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, g.id(), [])
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, label, to, bgame.TextureOrigin {}, within, .Drawing, want)?
+}
+
+/// 4 by 4 texels with their column in red, their row in green, and what can't be mixed from those in blue.
+priv fn small_picture() -> bgame.Texture needs { bgame.Gpu } fails { bgame.GpuError } {
+    let x = texture(4, 4, .Rgba16Float, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST)?
+    errdefer bgame.Gpu.destroy_texture(move x)
+    upload(x, 0, 0) { x, y => small_texel(x, y) }?
+    x
+}
+priv fn small_texel(x: u32, y: u32) -> [f64; 4] { [x.to_f64(), y.to_f64(), ((x * 3 + y * 5) % 7).to_f64(), 1.0] }
+
+/// Which of 4 texels stands for texel `n`, which may lie outside.
+priv fn address(mode: bgame.AddressMode, n: i64) -> u32 {
+    match mode {
+        .ClampToEdge => std.num.clamp<i64>(n, 0, 3).to_u32()
+        .Repeat => (((n % 4) + 4) % 4).to_u32()
+        .MirrorRepeat => {
+            let m = ((n % 8) + 8) % 8
+            (if m < 4 { m } else { 7 - m }).to_u32()
+        }
+    }
+}
+
+/// The texel that pixel `n` shows. In texels its middle is at 0.75 * (n + 0.5) - 4, never on an edge.
+priv fn texel_of(n: u32) -> i64 { std.f64.floor(0.75 * (n.to_f64() + 0.5) - 4.0).to_i64() }
+
+/// From one picture's width left of it to two right of it, another mode for each direction.
+priv fn sampler_address(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = small_picture()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let modes: [bgame.AddressMode; 3] = [.ClampToEdge, .Repeat, .MirrorRepeat]
+    let look = Look { scale: [3.0 / 16.0, 3.0 / 16.0], shift: [-1.0, -1.0] }
+    for i in 0..3u64 {
+        let (u, v) = (modes[i], modes[(i + 1) % 3])
+        show_look(mut t, "$u across, $v down", "at_level", from.view(), look, bgame.SamplerDesc { address_u: u, address_v: v }, EXACT) { x, y =>
+            .Some(small_texel(address(u, texel_of(x)), address(v, texel_of(y))))
+        }?
+    }
+}
+
+/// Four pixels for each texel.
+priv const LARGER: Look = Look { scale: [0.0625, 0.0625] }
+
+/// The texel there, or the nearest one on the edge.
+priv fn kept_in(x: f64, y: f64) -> [f64; 4] { small_texel(std.num.clamp<f64>(x, 0.0, 3.0).to_u32(), std.num.clamp<f64>(y, 0.0, 3.0).to_u32()) }
+
+/// Mixed from the four texels around `x`, `y`, which count in texels.
+priv fn mixed(x: f64, y: f64) -> [f64; 4] {
+    let (left, top) = (std.f64.floor(x - 0.5), std.f64.floor(y - 0.5))
+    let (across, down) = (x - 0.5 - left, y - 0.5 - top)
+    let (a, b) = (kept_in(left, top), kept_in(left + 1.0, top))
+    let (c, d) = (kept_in(left, top + 1.0), kept_in(left + 1.0, top + 1.0))
+    each { i => (a[i] * (1.0 - across) + b[i] * across) * (1.0 - down) + (c[i] * (1.0 - across) + d[i] * across) * down }
+}
+
+/// `mag` is for mip 0, `min` for the smaller ones. Weights are eighths, which every card has.
+priv fn sampler_filter(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = small_picture()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let within = Tolerance { by: 0.03, why: "weights have 8 bits, and neighbors differ by up to 6" }
+    let filters: [bgame.FilterMode; 2] = [.Nearest, .Linear]
+    for mag in filters {
+        show_look(mut t, "larger, $mag", "at_level", from.view(), LARGER, bgame.SamplerDesc { mag, min: if mag is .Linear { .Nearest } else { .Linear } }, within) { x, y =>
+            .Some(if mag is .Linear { mixed((x.to_f64() + 0.5) / 4.0, (y.to_f64() + 0.5) / 4.0) } else { small_texel(x / 4, y / 4) })
+        }?
+    }
+    // The same texels as mip 1 of a larger one.
+    let deep = bgame.Gpu.create_texture(bgame.TextureDesc { width: 8, height: 8, mips: 2, format: .Rgba16Float, usage: usage_of(bgame.TEX_SAMPLED | bgame.TEX_COPY_DST) })?
+    defer bgame.Gpu.destroy_texture(move deep)
+    upload(deep, 0, 0) { _, _ => [100.0, 100.0, 100.0, 100.0] }?
+    upload(deep, 1, 0) { x, y => small_texel(x, y) }?
+    for min in filters {
+        show_look(mut t, "smaller, $min", "at_level", deep.view(), Look { level: 1.0, ..LARGER }, bgame.SamplerDesc { min, mag: if min is .Linear { .Nearest } else { .Linear } }, within) { x, y =>
+            .Some(if min is .Linear { mixed((x.to_f64() + 0.5) / 4.0, (y.to_f64() + 0.5) / 4.0) } else { small_texel(x / 4, y / 4) })
+        }?
+    }
+}
+
+/// Five mips of one color each: mip `n` is `10 n`.
+priv fn numbered_mips() -> bgame.Texture needs { bgame.Gpu } fails { bgame.GpuError } {
+    let x = bgame.Gpu.create_texture(bgame.TextureDesc { width: 16, height: 16, mips: 5, format: .Rgba16Float, usage: usage_of(bgame.TEX_SAMPLED | bgame.TEX_COPY_DST) })?
+    errdefer bgame.Gpu.destroy_texture(move x)
+    for mip in 0..5u32 { upload(x, mip, 0) { _, _ => [10.0 * mip.to_f64(), 1.0, 0.0, 1.0] }? }
+    x
+}
+
+/// Between two mips, cut to `lod_min` and `lod_max`, and counted from where the view begins.
+priv fn sampler_mips(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = numbered_mips()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let within = Tolerance { by: 0.08, why: "the level has 8 bits behind the point, and mips differ by 10" }
+    // Column `x` asks for level x / 4.
+    let look = Look { scale: [1.0 / 16.0, 1.0 / 16.0], level_step: 0.25 }
+    show_look(mut t, "mixed", "at_level", from.view(), look, bgame.SamplerDesc { mip: .Linear }, within) { x, _ => .Some([10.0 * (x.to_f64() / 4.0), 1.0, 0.0, 1.0]) }?
+    show_look(mut t, "the nearest", "at_level", from.view(), look, bgame.SamplerDesc {}, within) { x, _ =>
+        // Right between two, either is the nearest.
+        if x % 4 == 2 { .None } else { .Some([10.0 * std.f64.round((x.to_f64() / 4.0)), 1.0, 0.0, 1.0]) }
+    }?
+    show_look(mut t, "from 1 to 2.5", "at_level", from.view(), look, bgame.SamplerDesc { mip: .Linear, lod_min: 1.0, lod_max: 2.5 }, within) { x, _ => .Some([10.0 * std.num.clamp<f64>((x.to_f64() / 4.0), 1.0, 2.5), 1.0, 0.0, 1.0]) }?
+    let part = from.view_with(bgame.ViewDesc { base_mip: 2, mips: 2 })?
+    show_look(mut t, "a view of mips 2 and 3", "at_level", part, look, bgame.SamplerDesc { mip: .Linear }, within) { x, _ => .Some([20.0 + 10.0 * std.num.min<f64>((x.to_f64() / 4.0), 1.0), 1.0, 0.0, 1.0]) }?
+}
+
+/// The card picks the mip by how many texels lie between two pixels: four of them are mip 2, one is mip 0. Also with
+/// anisotropy, for nothing is slanted here.
+priv fn sampler_by_itself(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = numbered_mips()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let how = bgame.SamplerDesc { address_u: .Repeat, address_v: .Repeat }
+    let smooth = bgame.SamplerDesc { mag: .Linear, min: .Linear, mip: .Linear, anisotropy: 8, ..how }
+    let near = Tolerance { by: 1.0, why: "a tenth of a mip: cards measure the distance their own way" }
+    for (texels, mip) in [(1.0f32, 0.0f64), (2.0, 1.0), (4.0, 2.0)] {
+        let look = Look { scale: [texels / 16.0, texels / 16.0] }
+        show_look(mut t, "$texels texels for a pixel", "by_itself", from.view(), look, how, EXACT) { _, _ => .Some([10.0 * mip, 1.0, 0.0, 1.0]) }?
+        show_look(mut t, "$texels texels for a pixel, anisotropic", "by_itself", from.view(), look, smooth, near) { _, _ => .Some([10.0 * mip, 1.0, 0.0, 1.0]) }?
+    }
+}
+
+/// One texture in one draw with a sampler and without: in OpenGL those are two units.
+priv fn sampler_both_ways(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = small_picture()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let within = Tolerance { by: 0.03, why: "weights have 8 bits, and neighbors differ by up to 6" }
+    show_look(mut t, "mixed in red and green, exact in blue and alpha", "both_ways", from.view(), LARGER, bgame.SamplerDesc { mag: .Linear }, within) { x, y =>
+        let m = mixed((x.to_f64() + 0.5) / 4.0, (y.to_f64() + 0.5) / 4.0)
+        // Behind the fourth texel the exact one is outside: `load.outside` looks at that.
+        if x < 4 && y < 4 { .Some([m[0], m[1], x.to_f64(), y.to_f64()]) } else { .None }
+    }?
+}
+
+// --- Texel by texel --------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Texel { priv x: i32 = 0, priv y: i32 = 0, priv layer: i32 = 0, priv level: i32 = 0 }
+
+/// Draws what `fragment` of `load.wgsl` sees of `from`, and compares it.
+priv fn show_load(mut t: Trial, label: str, fragment: str, from: bgame.TextureView, at: Texel, within: Tolerance, want: (u32, u32) -> Option<[f64; 4]>) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Load)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let is_uint = from.format().is_uint()
+    let is_flat = from.part().dimension is .D2
+    // Each entry point has a texture of its own.
+    let binding: u32 = if is_uint { 3 } else if is_flat { 1 } else { 2 }
+    let l = bgame.Gpu.create_bind_group_layout([
+        entry(0, bgame.STAGE_FRAGMENT, .Uniform(false))
+        entry(binding, bgame.STAGE_FRAGMENT, .Texture { sample: if is_uint { .Uint } else { .UnfilterableFloat }, dimension: from.part().dimension })
+    ])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let format: bgame.TextureFormat = if is_uint { .Rgba32Uint } else { .Rgba32Float }
+    let p = covering(s, fragment, [l.id()], format)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let uniform = load_buffer(at.x, at.y, at.layer, at.level)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, uniform.whole().bound()), bgame.bind(binding, from.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to = target(format)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, g.id(), [])
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, label, to, bgame.TextureOrigin {}, within, .Drawing, want)?
+}
+
+/// Every format as a shader gets it: sRGB as light, blue and red in their places, 0, 0, 1 for what isn't there.
+priv fn load_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    for format in COLORS {
+        let from = texture(SIDE, SIDE, format, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST)?
+        defer bgame.Gpu.destroy_texture(move from)
+        upload(from, 0, 0) { x, y => pattern(format, x, y, 0, 0) }?
+        let within = if format.is_srgb() { Tolerance { by: 0.002, why: "half a step of 8 bits: cards look sRGB up in tables" } }
+            else if channels(format) == format.bytes_per_pixel().to_u64() { Tolerance { by: 0.000001, why: "cards divide by 255 in floats" } }
+            else { EXACT }
+        show_load(mut t, "$format", if format.is_uint() { "whole" } else { "flat_one" }, from.view(), Texel {}, within) { x, y => .Some(loaded(format, pattern(format, x, y, 0, 0))) }?
+    }
+}
+
+/// Four layers of three mips, where every texel says its layer, mip, column and row.
+priv fn told_texture() -> bgame.Texture needs { bgame.Gpu } fails { bgame.GpuError } {
+    let x = bgame.Gpu.create_texture(bgame.TextureDesc { width: 32, height: 32, layers: 4, mips: 3, format: .Rgba32Float, usage: usage_of(bgame.TEX_SAMPLED | bgame.TEX_COPY_DST) })?
+    errdefer bgame.Gpu.destroy_texture(move x)
+    for layer in 0..4u32 { for mip in 0..3u32 { upload(x, mip, layer) { x, y => told_texel(layer, mip, x, y) }? } }
+    x
+}
+priv fn told_texel(layer: u32, mip: u32, x: u32, y: u32) -> [f64; 4] { [layer.to_f64() + 1.0, mip.to_f64() + 1.0, x.to_f64(), y.to_f64()] }
+
+/// A view counts its mips and layers from where it begins, and one layer of many can be flat.
+priv fn load_views(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = told_texture()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let one = from.view_with(bgame.ViewDesc { base_layer: 2, base_mip: 1 })?
+    show_load(mut t, "layer 2 as a flat one from mip 1, its first", "flat_one", one, Texel {}, EXACT) { x, y => .Some(told_texel(2, 1, x, y)) }?
+    show_load(mut t, "layer 2 as a flat one from mip 1, its second", "flat_one", one, Texel { level: 1 }, EXACT) { x, y => if x < 8 && y < 8 { .Some(told_texel(2, 2, x, y)) } else { .None } }?
+    let some = from.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 1, layers: 2, base_mip: 1 })?
+    show_load(mut t, "layers 1 and 2, the second", "layered", some, Texel { layer: 1 }, EXACT) { x, y => .Some(told_texel(2, 1, x, y)) }?
+    show_load(mut t, "layers 1 and 2, the first and smaller", "layered", some, Texel { level: 1 }, EXACT) { x, y => if x < 8 && y < 8 { .Some(told_texel(1, 2, x, y)) } else { .None } }?
+    let single = from.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 3, layers: 1 })?
+    show_load(mut t, "a list of one layer", "layered", single, Texel { x: 5, y: 9 }, EXACT) { x, y => .Some(told_texel(3, 0, x + 5, y + 9)) }?
+    show_load(mut t, "how large a view is", "size_of", some, Texel { level: 1 }, EXACT) { _, _ => .Some([8.0, 8.0, 2.0, 2.0]) }?
+}
+
+/// Texels left of, below and behind a texture, and mips and layers that it doesn't have, are 0.
+priv fn load_outside(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = told_texture()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let one = from.view_with(bgame.ViewDesc { base_layer: 2 })?
+    show_load(mut t, "left and above", "flat_one", one, Texel { x: -8, y: -4 }, EXACT) { x, y => .Some(if x >= 8 && y >= 4 { told_texel(2, 0, x - 8, y - 4) } else { NOTHING }) }?
+    show_load(mut t, "right and below", "flat_one", one, Texel { x: 24, y: 28 }, EXACT) { x, y => .Some(if x < 8 && y < 4 { told_texel(2, 0, x + 24, y + 28) } else { NOTHING }) }?
+    show_load(mut t, "a mip too many", "flat_one", one, Texel { level: 3 }, EXACT) { _, _ => .Some(NOTHING) }?
+    show_load(mut t, "behind the end of a smaller mip", "flat_one", one, Texel { level: 2 }, EXACT) { x, y => .Some(if x < 8 && y < 8 { told_texel(2, 2, x, y) } else { NOTHING }) }?
+    let all = from.view()
+    show_load(mut t, "a layer too many", "layered", all, Texel { layer: 4 }, EXACT) { _, _ => .Some(NOTHING) }?
+    let some = from.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 0, layers: 2 })?
+    show_load(mut t, "a layer that only the texture has", "layered", some, Texel { layer: 2 }, EXACT) { _, _ => .Some(NOTHING) }?
+}
