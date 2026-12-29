@@ -1,1 +1,1 @@
-{ "shaders": [ { "file": "paint.wgsl" }, { "file": "mesh.wgsl" }, { "file": "count.wgsl" }, { "file": "look.wgsl" }, { "file": "work.wgsl" } ] }
+{ "shaders": [ { "file": "paint.wgsl" }, { "file": "mesh.wgsl" }, { "file": "count.wgsl" }, { "file": "look.wgsl" }, { "file": "work.wgsl" }, { "file": "rays.wgsl", "formats": ["dxil"] } ] }

@@ -75,6 +75,7 @@ priv fn submit(mut c: Card, list: bgame.CommandList, number: u64) needs { Dx12 }
     still_there(mut c)?
     sweep_chunks(mut c)
     sweep_views(mut c.views, c.done)
+    sweep_rays(mut c.rays, c.done)
     let opened = try open_list(mut c)
     let r = match opened {
         .Ok(r) => r
@@ -190,6 +191,9 @@ priv fn record(mut c: Card, list: bgame.CommandList) needs { Dx12 } {
                 Dx12.run_indirect(c.list, c.dispatches, c.buffers[slice.buffer().index()].memory, slice.offset())
             }
             .ClearBuffer { slice } => clear_buffer(mut c, slice)
+            .BuildRayMesh { mesh, from } => build_ray_mesh(mut c, mesh.index(), from, false)
+            .RefitRayMesh { mesh, from } => build_ray_mesh(mut c, mesh.index(), from, true)
+            .BuildRayScene { scene } => build_ray_scene(mut c, scene.index())
             .CopyBuffer { from, to } => {
                 let (f, t) = (from.buffer().index(), to.buffer().index())
                 want_buffer(mut c, f, IS_COPY_SRC)
@@ -212,8 +216,6 @@ priv fn record(mut c: Card, list: bgame.CommandList) needs { Dx12 } {
                 Dx12.copy_rows_out(c.list, c.buffers[to.buffer().index()].memory, to.offset(), layout.aligned_bpr().to_u32(), format_of(c.textures[f].desc.format),
                     c.textures[f].memory, part_index(c, f, at.mip, at.layer), at.x, at.y, layout.width(), layout.height())
             }
-            // Without `limits().rays` none of these comes.
-            .BuildRayMesh { .. } | .RefitRayMesh { .. } | .BuildRayScene { .. } => {}
         }
     }
 }
@@ -260,6 +262,7 @@ priv fn want_group(mut c: Card, group: u32, stages: u32) {
         match c.groups[group].uses[i] {
             .Buffer { index, need, stages: s } => if s.bits & stages != 0 { want_buffer(mut c, index, need) }
             .Texture { index, part, need, stages: s } => if s.bits & stages != 0 { want_texture(mut c, index, part, need) }
+            .Rays => want_rays(mut c)
         }
     }
 }
