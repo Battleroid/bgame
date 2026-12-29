@@ -74,12 +74,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let r = ready(o)?
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
-            .Vulkan => {
-                let card: bgame_vulkan.Choice = if o.software { .Software } else { .Best }
-                provide { bgame_windows.window.Win, bgame_vulkan.Vk } { provide { bgame_windows.window.Driver } {
-                    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { options: bgame_vulkan.Options { card } }), bgame.Gpu.Hosted } { all_cases(mut r)? }
-                } }
-            }
+            .Vulkan => if std.os.target() is .Windows {
+                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+            } else { fail bgame.GpuError.NoDevice }
         }
         result(r)?
     } catch {

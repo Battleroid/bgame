@@ -37,7 +37,7 @@ priv fn text_of(word: [u8]) -> str {
 
 /// Opens the driver, does a little of everything, closes it. Gives how many pictures were shown.
 priv fn one_life(w: bgame.OpenWindow, options: bgame_vulkan.Options) -> u32 needs { bgame.VkPlatform, bgame_vulkan.Vk } fails { bgame.GpuError } {
-    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { window: .Some(w), options }), bgame.Gpu.Hosted } { a_little_of_everything()? }
+    provide { bgame_vulkan.Driver(.Some(w), options), bgame.Gpu.Hosted } { a_little_of_everything()? }
 }
 
 priv fn a_little_of_everything() -> u32 needs { bgame.Gpu } fails { bgame.GpuError } {

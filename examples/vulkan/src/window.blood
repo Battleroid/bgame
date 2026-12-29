@@ -120,18 +120,33 @@ priv fn minimized(mut r: Report, z: Easel, mut frames: bgame.Frames, w: bgame.Op
     Hand.minimize(native, 1)
     Hand.sleep(300)
     listen(w)
+    // Nobody has told the surface yet. Some drivers notice, others show it to nobody, and none fails.
+    for n in 0u32..3 { let _ = show(z, mut frames, n)? }
     let shown: u32 = 0
-    for n in 0u32..5 { if show(z, mut frames, n)? { shown += 1 } }
-    // The driver may say it only when the first is shown.
-    r.same("more than one picture shown while minimized", shown > 1, false)
+    for (on, want) in [(true, 0u32), (false, 5)] {
+        if !on {
+            Hand.minimize(native, 0)
+            Hand.sleep(300)
+            listen(w)
+        }
+        let size = bgame.Window.state(w)
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: size.width, height: size.height })?
+        for n in 0u32..5 { if show(z, mut frames, n)? { shown += 1 } }
+        r.same(if on { "pictures shown while minimized" } else { "pictures shown once it is back" }, shown, want)
+    }
+    colors(mut r, w, native, 260, 240)
+
+    // Down and up again without a word: the size is the old one, so the backend finds its way back by itself.
+    Hand.minimize(native, 1)
+    Hand.sleep(300)
+    for n in 0u32..3 { let _ = show(z, mut frames, n)? }
     Hand.minimize(native, 0)
     Hand.sleep(300)
     shown = 0
-    // Nobody configured it again: the size is the old one.
     for n in 0u32..5 {
         listen(w)
         if show(z, mut frames, n)? { shown += 1 }
     }
-    r.same("pictures shown once it is back", shown, 5)
+    r.same("pictures shown once it is back, without a new configuration", shown, 5)
     colors(mut r, w, native, 260, 240)
 }

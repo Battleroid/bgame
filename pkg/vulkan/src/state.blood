@@ -17,7 +17,6 @@ priv linear struct State {
     priv heap: Heap
     /// What the driver said last.
     priv words: str = ""
-    priv strict: bool = false
     /// The device is gone, or it is unknown how much of a submission it did.
     priv lost: bool = false
 
@@ -58,16 +57,11 @@ priv linear struct State {
 
 priv const MAX_RESTING: u64 = 8
 
-priv fn open_window(w: bgame.OpenWindow) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } { open_state(.Some(w.id()), Options {})? }
-priv fn open_place(p: Place) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
-    let window: Option<bgame.WindowId> = if p.window is .Some(w) { .Some(w.id()) } else { .None }
-    open_state(window, p.options)?
-}
-
-priv fn open_state(window: Option<bgame.WindowId>, o: Options) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
-    let up = open_instance(window, o.validation)?
+priv fn open_state(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
+    let window: Option<bgame.WindowId> = if w is .Some(x) { .Some(x.id()) } else { .None }
+    let up = open_instance(window, o.debug)?
     errdefer close_instance(move up)
-    let card = choose(up, o.card)?
+    let card = choose(up, o.renderer)?
     let .Some(family) = card.family else { fail .NoDevice }
     let format = pick_format(up, card)?
     let d = open_device(up, card, family)?
@@ -86,7 +80,6 @@ priv fn open_state(window: Option<bgame.WindowId>, o: Options) -> std.sync.Mutex
         cache
         timeline
         heap: heap_new(types)
-        strict: o.validation is .Strict
         screen: screen_new(window, format)
         card: move card
         up: move up
@@ -124,7 +117,7 @@ priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
     while s.filling.try_pop() is .Some(c) { close_chunk(mut s, move c) }
     while s.flying.try_pop() is .Some(c) { close_chunk(mut s, move c) }
     while s.resting.try_pop() is .Some(c) { close_chunk(mut s, move c) }
-    let State { up, d, cache, timeline, heap, strict, buffers, textures, set_pools, slots, filling, flying, resting, .. } = move s
+    let State { up, d, cache, timeline, heap, buffers, textures, set_pools, slots, filling, flying, resting, .. } = move s
     Vec.drain_with(move buffers) { move b => no_buffer(move b) }
     Vec.drain_with(move textures) { move t => no_texture(move t) }
     Vec.drain_with(move set_pools) { move p => close_set_pool(d, move p) }
@@ -136,12 +129,12 @@ priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
     Vk.destroy_semaphore(d.table, d.handle, timeline)
     Vk.destroy_cache(d.table, d.handle, cache)
     Vk.destroy_device(d.table, d.handle)
-    let found = if strict && up.log is .Some(l) { Vk.log_count(l) } else { 0 }
+    let found = if up.log is .Some(l) { Vk.log_count(l) } else { 0 }
     close_instance(move up)
     nothing_found(found)
 }
 
-/// Traps with `Validation.Strict` when the validation layer found something. It is all on the standard error output.
+/// Traps with `Options.debug` when the validation layer found something. It is all on the standard error output.
 priv fn nothing_found(messages: u32) requires messages == 0 {}
 
 /// The driver's failure in the words of the contract. Keeps what it was for `Gpu.message()`.

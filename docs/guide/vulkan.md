@@ -3,10 +3,10 @@
 `pkg/vulkan/` is `GpuDriver` over Vulkan 1.2 or newer, the same code on Windows and Linux. What differs between them comes from `bgame.VkPlatform`.
 
 ```blood
-provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(w), bgame.Gpu.Hosted } { game(w)? } }
+provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? } }
 ```
 
-`DriverAt(Place { window, options })` is the same without a window or with `Options`: `card: .Software` for a driver that needs no card, `validation: .On` or `.Strict`. `cards()` lists what is there and the first thing that each lacks.
+`.None` draws offscreen. `Options { renderer: .Software }` takes a driver that needs no card, `debug: true` switches the validation layer on. `cards()` lists what is there and the first thing that each lacks.
 
 **A card needs** Vulkan 1.2 with timeline semaphores and dynamic rendering (part of 1.3, before that `VK_KHR_dynamic_rendering`). The rest is in `lacks` in `device.blood`.
 
@@ -48,5 +48,5 @@ blood build bgame_vulkan_tests.screen.main -o build/screen.exe
 - `examples/conformance` proves what is drawn. `examples/vulkan` tries what that can't see: a swapchain, resizing, minimizing, work in flight, frames without an allocation. `vulkan` draws to a headless surface, which NVIDIA's driver doesn't have, so there it stops with `NoDevice` after the first part. `screen` needs Windows: it opens a window on top of all others and reads its pixels from the screen.
 - **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. Run it after a change to how anything is made or freed.
 - **`software` without a software driver installed:** Chrome and Edge bring SwiftShader. Set `VK_DRIVER_FILES` to the `vk_swiftshader_icd.json` beside their program.
-- **`validation`** needs the validation layer (`vulkan-validationlayers` on Ubuntu) and fails `Unsupported` without it. All it says counts as a failure.
+- **`debug`** needs the validation layer (`vulkan-validationlayers` on Ubuntu) and fails `Unsupported` without it. When that said anything, the program traps as the driver closes.
 - **SwiftShader fails two cases of the conformance program,** and not because of this backend: `depth.bias` (it takes the step of a float at each pixel's depth, not at the triangle's largest) and `load.views` (`textureLoad` from a view that begins at mip 1 reads one mip further).

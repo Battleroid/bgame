@@ -32,28 +32,24 @@ priv fn made<T: std.Copy>(call: Call, move it: Option<T>, result: i32) -> T fail
     x
 }
 
-/// Which card to use.
+/// What draws.
 @derive(Copy, Eq, Show)
-pub enum Choice {
-    /// The fastest kind there is.
-    Best
-    /// One that is made of software, such as Mesa's or SwiftShader: slow, and the same everywhere.
+pub enum Renderer {
+    /// The fastest kind of card there is.
+    Card
+    /// A driver that needs none, such as Mesa's or SwiftShader: slow, and the same everywhere.
     Software
 }
 
-/// Whether Khronos' validation layer looks at every call. It has to be installed: `Driver` fails `Unsupported` without it.
-/// What it finds goes to the standard error output and to `Gpu.message()`.
+/// How `Driver` opens.
 @derive(Copy, Eq, Show)
-pub enum Validation {
-    Off
-    On
-    /// The program traps when the layer closes and anything was found. For tests.
-    Strict
+pub struct Options {
+    pub renderer: Renderer = .Card
+    /// Has Khronos' validation layer look at every call. It has to be installed: `Driver` fails `Unsupported` without it.
+    /// What it finds goes to the standard error output and to `Gpu.message()`, and the program traps when `Driver` closes
+    /// after it found anything.
+    pub debug: bool = false
 }
-
-/// How `DriverAt` opens.
-@derive(Copy, Eq, Show)
-pub struct Options { pub card: Choice = .Best, pub validation: Validation = .Off }
 
 /// A card as `cards` finds it.
 pub struct Card {
@@ -67,7 +63,7 @@ pub struct Card {
 
 /// All cards of this machine, whether bgame can use them or not: what to show when `Driver` fails `NoDevice`.
 pub fn cards() -> Vec<Card> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
-    let i = open_instance(.None, .Off)?
+    let i = open_instance(.None, false)?
     defer close_instance(move i)
     let found: Vec<Card> = []
     for a in adapters_of(i)? {
@@ -89,7 +85,7 @@ priv linear struct Instance {
 
 priv const VALIDATION_LAYER: str = "VK_LAYER_KHRONOS_validation"
 
-priv fn open_instance(window: Option<bgame.WindowId>, validation: Validation) -> Instance needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
+priv fn open_instance(window: Option<bgame.WindowId>, debug: bool) -> Instance needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
     let loader = try { bgame.VkPlatform.loader()? } catch { _ => fail .NoDevice }
     let .Some(table) = Vk.table_new(loader) else { fail .OutOfMemory }
     errdefer Vk.table_free(table)
@@ -102,7 +98,7 @@ priv fn open_instance(window: Option<bgame.WindowId>, validation: Validation) ->
     let layers: Vec<u8> = []
     if window is .Some(_) { for name in bgame.VkPlatform.instance_extensions() { push_name(mut extensions, name) } }
     let log: Option<LogHandle> = .None
-    if validation != .Off {
+    if debug {
         if !can_validate(table) { fail .Unsupported }
         push_name(mut layers, VALIDATION_LAYER)
         push_name(mut extensions, "VK_EXT_debug_utils")
@@ -275,13 +271,13 @@ priv fn rank(kind: u32) -> u32 {
     2
 }
 
-priv fn choose(i: Instance, choice: Choice) -> Adapter needs { Vk } fails { bgame.GpuError } {
+priv fn choose(i: Instance, renderer: Renderer) -> Adapter needs { Vk } fails { bgame.GpuError } {
     let best: Option<Adapter> = .None
     let most: u32 = 0
     for a in adapters_of(i)? {
         let c = card_of(i, a)
         let score = rank(c.info.kind)
-        if choice is .Software && c.info.kind != VK_PHYSICAL_DEVICE_TYPE_CPU || score <= most || lacks(i, c) is .Some(_) { continue }
+        if renderer is .Software && c.info.kind != VK_PHYSICAL_DEVICE_TYPE_CPU || score <= most || lacks(i, c) is .Some(_) { continue }
         most = score
         best = .Some(move c)
     }
