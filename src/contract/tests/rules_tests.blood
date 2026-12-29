@@ -41,7 +41,7 @@ test "samplers" {
 }
 
 test "bind group layouts" {
-    let a = LayoutEntry { binding: 0, stages: BOTH, kind: .Uniform(false) }
+    let a = LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .Uniform(false) }
     assert rule_of(try validate_layout([a, LayoutEntry { binding: 1, ..a }])) == .None
     assert rule_of(try validate_layout([a, a])) == .Some(.Duplicate)
     assert rule_of(try validate_layout([LayoutEntry { stages: ShaderStages.from_bits(0), ..a }])) == .Some(.Empty)
@@ -56,7 +56,7 @@ test "bind group layouts" {
 
 /// Tries to make a group of one binding.
 priv fn group_rule(kind: BindingKind, resource: Binding) -> Option<Rule> needs { Gpu } {
-    let stages = if kind is .Storage | .StorageTexture { .. } { WORK } else { BOTH }
+    let stages = if kind is .Storage | .StorageTexture { .. } { WORK } else { VERTEX_AND_FRAGMENT }
     let layout = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 3, stages, kind }]))
     let made = try Gpu.create_bind_group(layout, [bind(3, resource)])
     let rule = rule_of(made)

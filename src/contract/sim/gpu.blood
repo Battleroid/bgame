@@ -365,7 +365,7 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
     fn create_buffer(id: BufferId, desc: BufferDesc) fails { GpuError } {
         st.with { mut c =>
             sim_turn(mut c, .CreateBuffer)?
-            put(mut c.buffers, id.raw.index, SimBuffer { size: desc.size })
+            put_at(mut c.buffers, id.raw.index, SimBuffer { size: desc.size })
             c.live.buffers += 1
             c.calls.push(.CreateBuffer { id, desc })
         }
@@ -399,7 +399,7 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
     fn create_texture(id: TextureId, desc: TextureDesc) fails { GpuError } {
         st.with { mut c =>
             sim_turn(mut c, .CreateTexture)?
-            put(mut c.textures, id.raw.index, SimTexture { desc })
+            put_at(mut c.textures, id.raw.index, SimTexture { desc })
             c.live.textures += 1
             c.calls.push(.CreateTexture { id, desc })
         }
@@ -460,7 +460,7 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
         st.with { mut c =>
             sim_turn(mut c, .CreateRenderPipeline)?
             let i = render_info(desc)
-            put(mut c.pipelines, id.raw.index, SimPipeline { needs: i.buffers, count: i.buffer_count })
+            put_at(mut c.pipelines, id.raw.index, SimPipeline { needs: i.buffers, count: i.buffer_count })
             c.live.render_pipelines += 1
             c.calls.push(.CreateRenderPipeline(id))
         }
@@ -480,7 +480,7 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
     fn create_timestamps(id: TimestampSetId, count: u32) fails { GpuError } {
         st.with { mut c =>
             sim_turn(mut c, .CreateTimestamps)?
-            put(mut c.stamps, id.raw.index, Vec.filled(count.to_u64(), 0u64))
+            put_at(mut c.stamps, id.raw.index, Vec.filled(count.to_u64(), 0u64))
             c.live.timestamps += 1
             c.calls.push(.CreateTimestamps { id, count })
         }
@@ -514,7 +514,7 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
             if c.outdated { return .None }
             let .Some(z) = c.size else { return .None }
             let desc = TextureDesc { width: z.width, height: z.height, format: SIM_FORMAT, usage: TextureUsage { bits: TEX_RENDER_ATTACHMENT } }
-            put(mut c.textures, id.raw.index, SimTexture { desc })
+            put_at(mut c.textures, id.raw.index, SimTexture { desc })
             c.calls.push(.Acquire(id))
             .Some(z)
         }

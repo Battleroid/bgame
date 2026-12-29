@@ -167,7 +167,7 @@ priv fn refuse(bad: bool, e: GpuError) fails { GpuError } { if bad { fail e } }
 priv fn alive(s: HostState) fails { GpuError } { if s.lost { fail .DeviceLost } }
 
 /// Puts `value` at `index`, growing the list by one when it is new.
-priv fn put<T>(mut records: Vec<T>, index: u32, move value: T) {
+priv fn put_at<T>(mut records: Vec<T>, index: u32, move value: T) {
     if index.to_u64() < records.len() { records[index] = move value } else { records.push(move value) }
 }
 
@@ -352,7 +352,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             let most = s.limits.max_texture_size
             refuse(desc.width > most || desc.height > most || desc.layers > s.limits.max_texture_layers, misuse(.TooMany))?
             let id = TextureId { raw: slots_add(mut s.textures, s.scope) }
-            put(mut s.texture_descs, id.raw.index, desc)
+            put_at(mut s.texture_descs, id.raw.index, desc)
             id
         }
         try { GpuDriver.create_texture(id, desc)? } catch { e => { not_made(st, .Texture(id), e); fail e } }
@@ -394,7 +394,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
         let id = st.with { mut s =>
             alive(s)?
             let id = ShaderId { raw: slots_add(mut s.shaders, s.scope) }
-            put(mut s.shader_records, id.raw.index, shader_record(desc))
+            put_at(mut s.shader_records, id.raw.index, shader_record(desc))
             id
         }
         try { GpuDriver.create_shader(id, desc)? } catch { e => { not_made(st, .Shader(id), e); fail e } }
@@ -414,7 +414,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             BindGroupLayoutId { raw: slots_add(mut s.layouts, s.scope) }
         }
         try { GpuDriver.create_bind_group_layout(id, sorted)? } catch { e => { not_made(st, .Layout(id), e); fail e } }
-        st.with { mut s => put(mut s.layout_records, id.raw.index, move sorted) }
+        st.with { mut s => put_at(mut s.layout_records, id.raw.index, move sorted) }
         BindGroupLayout { id }
     }
     fn destroy_bind_group_layout(move l: BindGroupLayout) {
@@ -446,8 +446,8 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
                 check_outputs(s.shader_records[desc.shader.raw.index].entries[at].outputs, desc.targets)?
             }
             let id = RenderPipelineId { raw: slots_add(mut s.renders, s.scope) }
-            put(mut s.render_infos, id.raw.index, render_info(desc))
-            put(mut s.render_sizes, id.raw.index, move sizes)
+            put_at(mut s.render_infos, id.raw.index, render_info(desc))
+            put_at(mut s.render_sizes, id.raw.index, move sizes)
             id
         }
         try { GpuDriver.create_render_pipeline(id, desc)? } catch { e => { not_made(st, .Render(id), e); fail e } }
@@ -468,8 +468,8 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             let sizes: Vec<SizeNeed> = []
             let _ = check_entry(s, desc.shader, desc.entry, .Compute, desc.groups, mut sizes)?
             let id = ComputePipelineId { raw: slots_add(mut s.computes, s.scope) }
-            put(mut s.compute_infos, id.raw.index, compute_info(desc))
-            put(mut s.compute_sizes, id.raw.index, move sizes)
+            put_at(mut s.compute_infos, id.raw.index, compute_info(desc))
+            put_at(mut s.compute_sizes, id.raw.index, move sizes)
             id
         }
         try { GpuDriver.create_compute_pipeline(id, desc)? } catch { e => { not_made(st, .Compute(id), e); fail e } }
@@ -493,7 +493,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             alive(s)?
             refuse(!s.limits.timestamps, .Unsupported)?
             let id = TimestampSetId { raw: slots_add(mut s.timestamps, s.scope) }
-            put(mut s.stamps, id.raw.index, Vec.filled(count.to_u64(), 0u64))
+            put_at(mut s.stamps, id.raw.index, Vec.filled(count.to_u64(), 0u64))
             id
         }
         try { GpuDriver.create_timestamps(id, count)? } catch { e => { not_made(st, .Timestamps(id), e); fail e } }
@@ -595,7 +595,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             if d.width == 0 || d.height == 0 { return Option<TextureId>.None }
             let id = TextureId { raw: slots_add(mut s.textures, s.scope) }
             // No copy names it: that needs a use it doesn't have.
-            put(mut s.texture_descs, id.raw.index, frame_desc(d.width, d.height, format))
+            put_at(mut s.texture_descs, id.raw.index, frame_desc(d.width, d.height, format))
             Option.Some(id)
         }
         let .Some(id) = ready else { return .None }

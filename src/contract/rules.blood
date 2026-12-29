@@ -207,7 +207,7 @@ priv fn compute_info(d: ComputePipelineDesc) -> ComputePipelineInfo {
 priv fn check_list(mut s: HostState, list: CommandList) -> Option<GpuError> {
     let now = s.submitted + 1
     s.checks += 1
-    let w = Walk {}
+    let w = ListWalk {}
     for i in 0..list.commands.len() {
         let rule = check_command(mut s, mut w, list, list.commands[i], now)
         if rule is .Some(r) { return .Some(.Misuse { rule: r, command: i.to_u32() }) }
@@ -231,7 +231,7 @@ priv fn settle_slots(mut s: Slots, keep: bool) {
 }
 
 /// What is set at one place of the list.
-priv struct Walk {
+priv struct ListWalk {
     priv pass: Option<u32> = .None
     priv groups: [Option<BindGroupId>; 4] = [Option<BindGroupId>.None; 4]
     /// Places of the pipelines in their records.
@@ -261,10 +261,10 @@ priv fn uses(mut slots: Slots, id: ObjectId, now: u64) -> bool {
     true
 }
 
-priv fn check_command(mut s: HostState, mut w: Walk, list: CommandList, c: GpuCommand, now: u64) -> Option<Rule> {
+priv fn check_command(mut s: HostState, mut w: ListWalk, list: CommandList, c: GpuCommand, now: u64) -> Option<Rule> {
     match c {
         .BeginRender { pass } => {
-            w = Walk { pass: .Some(pass) }
+            w = ListWalk { pass: .Some(pass) }
             let p = list.passes[pass]
             let there = true
             for t in list.colors(pass) { there = uses(mut s.textures, t.view.texture.raw, now) && there }
@@ -278,7 +278,7 @@ priv fn check_command(mut s: HostState, mut w: Walk, list: CommandList, c: GpuCo
             stamps_rule(mut s, p.timestamps, now)
         }
         .BeginCompute { timestamps } => {
-            w = Walk {}
+            w = ListWalk {}
             stamps_rule(mut s, timestamps, now)
         }
         .SetRenderPipeline { pipeline } => {
@@ -388,7 +388,7 @@ priv fn offsets_rule(i: BindGroupInfo, offsets: [u32]) -> Option<Rule> {
 
 /// Every group that the pipeline has is set, made with the layout it has there, and its buffers are as
 /// large as the shaders think.
-priv fn groups_rule(s: HostState, mut w: Walk, needs: [BindGroupLayoutId; 4], sizes: [SizeNeed]) -> Option<Rule> {
+priv fn groups_rule(s: HostState, mut w: ListWalk, needs: [BindGroupLayoutId; 4], sizes: [SizeNeed]) -> Option<Rule> {
     if w.fits { return .None }
     for k in 0..w.count {
         let .Some(g) = w.groups[k] else { return .Some(.MissingBindGroup) }
@@ -405,7 +405,7 @@ priv fn groups_rule(s: HostState, mut w: Walk, needs: [BindGroupLayoutId; 4], si
 }
 
 /// What every draw needs. `vertices` and `instances`: the first, and how many.
-priv fn draw_rule(s: HostState, mut w: Walk, vertices: (u32, u32), instances: (u32, u32)) -> Option<Rule> {
+priv fn draw_rule(s: HostState, mut w: ListWalk, vertices: (u32, u32), instances: (u32, u32)) -> Option<Rule> {
     let .Some(at) = w.render else { return .Some(.NoPipeline) }
     let rule = groups_rule(s, mut w, s.render_infos[at].groups, s.render_sizes[at])
     if rule is .Some(_) { return rule }
@@ -419,14 +419,14 @@ priv fn draw_rule(s: HostState, mut w: Walk, vertices: (u32, u32), instances: (u
 }
 
 /// After `draw_rule`, for a draw with indices.
-priv fn index_rule(s: HostState, w: Walk, first: u32, count: u32) -> Option<Rule> {
+priv fn index_rule(s: HostState, w: ListWalk, first: u32, count: u32) -> Option<Rule> {
     let .Some(format) = w.index else { return .Some(.MissingIndexBuffer) }
     if w.render is .Some(at) && s.render_infos[at].strip { return .Some(.ConflictingUsage) }
     if (first.to_u64() + count.to_u64()) * format.byte_size() > w.index_size { return .Some(.OutOfBounds) }
     .None
 }
 
-priv fn dispatch_rule(s: HostState, mut w: Walk, size_from: Option<BufferId>) -> Option<Rule> {
+priv fn dispatch_rule(s: HostState, mut w: ListWalk, size_from: Option<BufferId>) -> Option<Rule> {
     let .Some(at) = w.compute else { return .Some(.NoPipeline) }
     let rule = groups_rule(s, mut w, s.compute_infos[at].groups, s.compute_sizes[at])
     if rule is .Some(_) { return rule }
@@ -489,7 +489,7 @@ priv fn writes(k: BindingKind) -> bool { k is .Storage | .StorageTexture { .. } 
 
 /// Whether one dispatch with these groups writes something that it also binds elsewhere, or takes
 /// its size from.
-priv fn writes_clash(s: HostState, w: Walk, size_from: Option<BufferId>) -> bool {
+priv fn writes_clash(s: HostState, w: ListWalk, size_from: Option<BufferId>) -> bool {
     for a in 0..w.count {
         let .Some(ga) = w.groups[a] else { continue }
         let ra = s.group_records[ga.raw.index]

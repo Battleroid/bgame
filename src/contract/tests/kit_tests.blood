@@ -41,7 +41,7 @@ priv fn shader() -> Shader needs { Gpu } {
     }))
 }
 
-priv const BOTH: ShaderStages = ShaderStages { bits: STAGE_VERTEX | STAGE_FRAGMENT }
+priv const VERTEX_AND_FRAGMENT: ShaderStages = ShaderStages { bits: STAGE_VERTEX | STAGE_FRAGMENT }
 priv const WORK: ShaderStages = ShaderStages { bits: STAGE_COMPUTE }
 
 priv linear struct Kit {
@@ -64,7 +64,7 @@ priv linear struct Kit {
 
 priv fn kit() -> Kit needs { Gpu } {
     let shader = shader()
-    let moves = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: BOTH, kind: .Uniform(true) }]))
+    let moves = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .Uniform(true) }]))
     let stores = must(try Gpu.create_bind_group_layout([
         LayoutEntry { binding: 2, stages: WORK, kind: .Storage }
         LayoutEntry { binding: 1, stages: WORK, kind: .ReadStorage }

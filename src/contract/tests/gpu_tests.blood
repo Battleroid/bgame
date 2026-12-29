@@ -420,7 +420,7 @@ test "nothing is written and also used otherwise" {
         c.dispatch_indirect(k.from.whole())
         assert broken(c.end()) == .None
 
-        let sees = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: BOTH, kind: .Texture { sample: .Depth } }]))
+        let sees = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .Texture { sample: .Depth } }]))
         defer Gpu.destroy_bind_group_layout(move sees)
         let seen = must(try Gpu.create_bind_group(sees, [bind(0, k.depth.view().bound())]))
         defer Gpu.destroy_bind_group(move seen)
