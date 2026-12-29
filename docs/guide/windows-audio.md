@@ -122,7 +122,16 @@ provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Capture } {
 - **Loss is found by the time of the samples,** not by Windows' flag for it. A virtual microphone set the flag on the packet before the hole, and on others that had none. A step of less than 1.5 ms isn't taken for one.
 - A bell may ring for nothing and then once for two packets, so an empty one isn't a failure.
 
-**How late:** from the time that Windows gives the last sample of a piece of 10 ms until a task that looks every millisecond has the piece (`mic late ID`, `mic late ID busy`). What the microphone takes before that, no program knows. In milliseconds, with Steam's virtual microphone, two runs of 7.5 seconds each:
+**How late:** from the time that Windows gives the last sample of a piece of 10 ms until a task that looks every millisecond has the piece (`mic late ID`, `mic late ID busy`). What the microphone takes before that, no program knows. In milliseconds, two runs of 7.5 seconds each. With a USB microphone, on Windows 11 with 32 cores:
+
+| | Half | 99 of 100 | Longest |
+|---|---|---|---|
+| task without a place | 1.1, 1.2 | 2.3, 3.0 | 3.5, 5.0 |
+| with `ThreadPlaces.take(.Sound)` | 1.1, 1.2 | 2.3, 2.7 | 3.0, 3.7 |
+| beside a busy thread for each core, without | 5.3, 1.0 | 33, 2.1 | 59, 25 |
+| beside them, with it | 1.0, 1.0 | 1.8, 1.8 | 2.5, 1.9 |
+
+The piece itself is 10 ms, so its first sample is 11 ms old by then. With Steam's virtual microphone:
 
 | | Half | 99 of 100 | Longest |
 |---|---|---|---|
@@ -131,7 +140,16 @@ provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Capture } {
 | beside a busy thread for each of 32 cores, without | 23, 12 | 53, 23 | 64, 35 |
 | beside them, with it | 11, 11 | 22, 22 | 32, 32 |
 
-About 10 of these are Windows' block. That microphone hands over up to three at once and loses 1 to 25% of what it hears, also for a program that does nothing else, so a real one should do better.
+That one hands over up to three blocks at once and loses 1 to 25% of what it hears, also for a program that does nothing else.
+
+**What else the USB microphone showed:**
+
+- **From `start` until it hears take 50 to 90 ms,** and with echo, noise or gain wished for, Windows then gives 40 ms of plain zeros. A game where one holds a key to talk loses the first word unless it listens before.
+- **Samples may be missing at the start.** 4 of 18 runs lacked 164 to 547. The only one looked at more closely had a hole of 11 ms straight after its first block, and nothing was lost after that.
+- **Windows' times of the blocks** vary by 0.6 ms, well below the 1.5 that count as a loss.
+- **The echo goes away.** Quiet tones from the loudspeaker (`mic echo ID default`) came in at -71 to -76 dB, and with `echo` at less than -100, from the first tone on. Not tried: loud sound, and a person who speaks at the same time.
+- **A wish isn't an order.** `noise` stayed on when nothing was wished for, and with `echo` alone `noise` and `gain` were on, too. Windows reported no failure, and `Mic.effects` told the truth each time.
+- From the time that `AudioFeed.delay` gives for a tone until the microphone's time for it were 41 to 43 ms in half of the cases: what loudspeaker, air and microphone take, and neither side of Windows knows of.
 
 How long a game is held up by each call, twenty times with that microphone (`mic calls ID`), in milliseconds:
 
@@ -147,4 +165,4 @@ How long a game is held up by each call, twenty times with that microphone (`mic
 
 `blood build tone.main -o build/tone.exe`, then `tone` for two seconds of a quiet tone and `tone x` for the other commands. Recordings hear every program that plays on that device, so measure on one that nobody uses. `tone devices` shows the IDs.
 
-`blood build mic.main -o build/mic.exe`, then `mic` says what there is. `devices` and `changes` open no microphone, everything else names the one it opens. `mic round MIC SPEAKER` sends clicks through a cable, or a virtual pair. Nothing that is heard is written anywhere.
+`blood build mic.main -o build/mic.exe`, then `mic` says what there is. `devices` and `changes` open no microphone, everything else names the one it opens. `mic echo MIC SPEAKER` plays quiet tones in a room and says how much of them is left. `mic round MIC SPEAKER` sends clicks through a cable, or a virtual pair. Nothing that is heard is written anywhere.
