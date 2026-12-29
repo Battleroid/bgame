@@ -45,6 +45,10 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     floats, defensive reads that never trap on malformed bytes).
   - `page.blood` — deterministic lockstep `Page`: delta-compressed state sync (`tell`/`hear` + the
     `num`/`vec`/`moved`/`timer`/`clock`/`chance` carries), ported from roundup2's `net.Page`.
+  - `audio.blood` — audio mixer core (`distance_gain` roll-off + equal-power `pan_gains` +
+    mono→stereo `mix`); the games layer `pkg/audio` DSP and synth voices on top.
+  - `ui.blood` — 2D layout (`UiRect` `inset`/`column`/`row`/`place`), the strip/grid/anchor math
+    behind menus and HUDs.
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
