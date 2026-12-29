@@ -163,6 +163,8 @@ pub extern service Win {
     priv fn event_set(e: Handle) -> bool = "bgame_win_event_set"
     priv fn wait(h: Handle, ms: u32) -> u32 = "bgame_win_wait"
     priv fn handle_close(h: Handle) -> bool = "bgame_win_handle_close"
+    /// The path of the running program: how long it is, or all of the room if it is longer. 0: an error.
+    priv fn program(mut out: [u16]) -> u32 = "bgame_win_program"
     priv fn last_error() -> u32 = "bgame_win_last_error"
     /// These are in `Ticks`, too, which a program without `Time` doesn't provide.
     priv fn ticks() -> u64 = "bgame_win_ticks"

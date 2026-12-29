@@ -1,0 +1,21 @@
+namespace bgame_linux
+
+test "the folder is what comes before the program's name" {
+    for (path, want) in [("/games/Größe 日本語/game", "/games/Größe 日本語"), ("/game", "/"), ("/a/game (deleted)", "/a")] {
+        assert (try folder_of(std.bytes.of_str(path))) == .Ok(want.clone())
+    }
+    assert (try folder_of(std.bytes.of_str("game"))) == .Err(.Refused)
+    // A name in an old alphabet.
+    assert (try folder_of(['/', 0xE9, '/', 'a'])) == .Err(.NotText)
+}
+
+@target(os: "linux")
+test "the folder of this very program, in whatever room it is asked for" {
+    provide { Kernel } {
+        provide { Program } {
+            let at = bgame.ProgramFolder.path()?
+            assert at.starts_with("/")
+            for room in [1u64, 8, 64] { assert (try program_folder(room)) == .Ok(at.clone()) }
+        }
+    }
+}

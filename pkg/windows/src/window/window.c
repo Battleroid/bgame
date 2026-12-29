@@ -367,6 +367,7 @@ HANDLE bgame_win_event(void) { return CreateEventW(NULL, TRUE, FALSE, NULL); }
 bool bgame_win_event_set(HANDLE event) { return SetEvent(event); }
 uint32_t bgame_win_wait(HANDLE handle, uint32_t ms) { return WaitForSingleObject(handle, ms); }
 bool bgame_win_handle_close(HANDLE handle) { return CloseHandle(handle); }
+uint32_t bgame_win_program(wchar_t* out, size_t room) { return GetModuleFileNameW(NULL, out, (DWORD)room); }
 uint32_t bgame_win_last_error(void) { return GetLastError(); }
 
 // A desktop that nobody sees, where neither the mouse nor the focus ever is. For tests: with one of its own, no thread

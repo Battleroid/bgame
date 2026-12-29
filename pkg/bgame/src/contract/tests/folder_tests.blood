@@ -1,0 +1,8 @@
+namespace bgame
+
+test "the folder of the program is what the test says, or the failure" {
+    provide { ProgramFolder.Sim(.Ok("/games/Größe")) } { assert (try ProgramFolder.path()) == .Ok("/games/Größe") }
+    for e in [FolderError.Refused, .NotText] {
+        provide { ProgramFolder.Sim(.Err(e)) } { assert (try ProgramFolder.path()) == .Err(e) }
+    }
+}
