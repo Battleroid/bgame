@@ -22,20 +22,22 @@ pub struct ShaderEntry {
     /// those backends hand it the first ones: `FIRST_REGISTER_D3D11`, `FIRST_SPACE_D3D12`.
     pub reads_first: bool = false
     /// What a vertex shader takes from vertex buffers.
-    pub inputs: [ShaderInput] = []
-    /// The `@location`s that a fragment shader draws to.
-    pub outputs: [u32] = []
+    pub inputs: [ShaderLocation] = []
+    /// What a fragment shader draws to: `location` is the place in `RenderPipelineDesc.targets`.
+    pub outputs: [ShaderLocation] = []
     /// Which of `ShaderDesc.slots` it uses, by their place there. A pipeline needs a layout for those.
     pub uses: [u32] = []
+    /// Which of `ShaderDesc.pairs`, for OpenGL.
+    pub pairs: [u32] = []
     pub spirv: [u8] = []
     pub dxil: [u8] = []
     pub dxbc: [u8] = []
     pub glsl: [u8] = []
 }
 
-/// D3D knows it as the semantic `LOC` with `location` as its index.
+/// WGSL's `@location`. D3D knows an input as the semantic `LOC` with this as its index.
 @derive(Copy, Eq, Show)
-pub struct ShaderInput {
+pub struct ShaderLocation {
     pub location: u32
     /// It wants whole numbers (`u32`, `vec4<u32>`), not floats.
     pub uint: bool = false
@@ -46,7 +48,8 @@ pub const FIRST_REGISTER_D3D11: u32 = 13
 /// Root constants at `b0` of this space.
 pub const FIRST_SPACE_D3D12: u32 = 15
 
-/// Where one binding of the module is found. Vulkan takes `group` and `binding` as they are.
+/// Where one binding of the module is found. Two entry points may have different things at one group and
+/// binding, and then there are two of these: `ShaderEntry.uses` tells which is meant. Vulkan takes `group` and `binding` as they are.
 @derive(Copy, Eq, Show)
 pub struct BindingSlot {
     pub group: u32
@@ -63,7 +66,8 @@ pub struct BindingSlot {
     /// D3D11 has no spaces: numbers of its own, the same in every stage.
     pub d3d11_register: u32
     /// The binding point of a uniform block, storage block or image, each counted by itself. Unused
-    /// for textures and samplers: those are in `pairs`.
+    /// for textures and samplers: those are in `pairs`. They are counted over the module, so a backend
+    /// compares them with what the card has, and fails `Unsupported`.
     pub gl_unit: u32
 }
 
@@ -105,16 +109,21 @@ pub fn ShaderDesc.validate(d: ShaderDesc) fails { GpuError } {
         if e.name.len() == 0 { fail misuse(.Empty) }
         for k in 0..i { if d.entries[k].name == e.name { fail misuse(.Duplicate) } }
         if e.spirv.len() + e.dxil.len() + e.dxbc.len() + e.glsl.len() == 0 { fail .MissingBlob(i.to_u32()) }
-        for u in e.uses { if u.to_u64() >= d.slots.len() { fail misuse(.OutOfBounds) } }
+        for k in 0..e.uses.len() {
+            if e.uses[k].to_u64() >= d.slots.len() { fail misuse(.OutOfBounds) }
+            let a = d.slots[e.uses[k]]
+            for j in 0..k {
+                let b = d.slots[e.uses[j]]
+                if a.group == b.group && a.binding == b.binding { fail misuse(.Duplicate) }
+            }
+        }
+        if e.pairs.len() > MAX_STAGE_TEXTURES.to_u64() { fail misuse(.TooMany) }
+        for u in e.pairs { if u.to_u64() >= d.pairs.len() { fail misuse(.OutOfBounds) } }
         for n in e.inputs { if n.location >= MAX_VERTEX_ATTRIBUTES { fail misuse(.TooMany) } }
-        for n in e.outputs { if n >= MAX_COLOR_TARGETS { fail misuse(.TooMany) } }
+        for n in e.outputs { if n.location >= MAX_COLOR_TARGETS { fail misuse(.TooMany) } }
         if e.workgroup[0] == 0 || e.workgroup[1] == 0 || e.workgroup[2] == 0 { fail misuse(.Empty) }
     }
-    for i in 0..d.slots.len() {
-        let s = d.slots[i]
-        if s.group >= MAX_BIND_GROUPS { fail misuse(.TooMany) }
-        for k in 0..i { if d.slots[k].group == s.group && d.slots[k].binding == s.binding { fail misuse(.Duplicate) } }
-    }
+    for s in d.slots { if s.group >= MAX_BIND_GROUPS { fail misuse(.TooMany) } }
     for p in d.pairs {
         if !has_slot(d.slots, p.texture_group, p.texture_binding, false) { fail misuse(.LayoutMismatch) }
         if p.sampler is .Some(s) && !has_slot(d.slots, s.0, s.1, true) { fail misuse(.LayoutMismatch) }
@@ -123,6 +132,6 @@ pub fn ShaderDesc.validate(d: ShaderDesc) fails { GpuError } {
 
 /// Whether that binding is a sampler, or else a texture.
 priv fn has_slot(slots: [BindingSlot], group: u32, binding: u32, sampler: bool) -> bool {
-    for s in slots { if s.group == group && s.binding == binding { return if sampler { s.kind is .Sampler(_) } else { s.kind is .Texture { .. } } } }
+    for s in slots { if s.group == group && s.binding == binding && (if sampler { s.kind is .Sampler(_) } else { s.kind is .Texture { .. } }) { return true } }
     false
 }

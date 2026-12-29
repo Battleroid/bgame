@@ -8,7 +8,8 @@ pub enum BindSource { Key(Key), Mouse(MouseButton), Pad(PadButton) }
 pub enum BindAction {
     /// Bits of `Input.held` and `Input.pressed`.
     Buttons(u32)
-    /// Added to `Input.move_x` while it's held.
+    /// How far `Input.move_x` goes while it's held. Two that go the same way count as the one that goes
+    /// farther, two against each other cancel out.
     MoveX(f32)
     MoveY(f32)
     /// `Input.choice`, 1 to 9.
@@ -67,12 +68,15 @@ pub fn Controls.resized(mut c: Controls, width: u32, height: u32) {
 }
 
 priv fn go_down(mut c: Controls, source: BindSource) {
+    // A bit that another key holds already isn't pressed anew.
+    let before: u32 = 0
+    for h in c.binds { if h.down && h.bind.action is .Buttons(bits) { before |= bits } }
     for h in mut c.binds {
         if h.bind.source != source { continue }
         h.down = true
         h.tapped = true
         match h.bind.action {
-            .Buttons(bits) => c.pressed |= bits
+            .Buttons(bits) => c.pressed |= bits & ~before
             .Choice(n) => c.choice = n
             .MoveX(_) | .MoveY(_) => {}
         }
@@ -122,25 +126,34 @@ priv fn past_dead(s: Two, dead: f32) -> Two {
     Two { x: s.x * k, y: s.y * k }
 }
 
+/// The strongest pull each way.
+@derive(Copy)
+priv struct Pull { priv down: f32 = 0.0, priv up: f32 = 0.0 }
+priv fn Pull.add(mut p: Pull, by: f32) {
+    p.down = std.num.min<f32>(p.down, by)
+    p.up = std.num.max<f32>(p.up, by)
+}
+
 /// The record of the next step. A tap counts for one step even when it was shorter than that, and a turn
 /// or a notch of the wheel counts once.
 pub fn Controls.take(mut c: Controls) -> Input {
     let (left, right) = (past_dead(c.left, c.dead), past_dead(c.right, c.dead))
     let i = Input { pressed: c.pressed, held: 0, choice: c.choice, move_x: left.x, move_y: left.y }
+    let (x, y) = (Pull {}, Pull {})
     for h in mut c.binds {
         if h.down || h.tapped {
             match h.bind.action {
                 .Buttons(bits) => i.held |= bits
-                .MoveX(by) => i.move_x += by
-                .MoveY(by) => i.move_y += by
+                .MoveX(by) => x.add(by)
+                .MoveY(by) => y.add(by)
                 .Choice(_) => {}
             }
         }
         h.tapped = false
     }
     // The limits that `Input.from_words` holds a record to.
-    i.move_x = std.num.clamp<f32>(i.move_x, -1.0, 1.0)
-    i.move_y = std.num.clamp<f32>(i.move_y, -1.0, 1.0)
+    i.move_x = std.num.clamp<f32>(i.move_x + x.down + x.up, -1.0, 1.0)
+    i.move_y = std.num.clamp<f32>(i.move_y + y.down + y.up, -1.0, 1.0)
     i.look_x = std.num.clamp<f32>(c.look.x - right.x * c.pad_turn * c.slow, -3.0, 3.0)
     i.look_y = std.num.clamp<f32>(c.look.y + right.y * c.pad_turn * c.slow, -3.0, 3.0)
     i.wheel = std.num.clamp<f32>(c.wheel, -12.0, 12.0)

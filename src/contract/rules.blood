@@ -3,8 +3,8 @@
 namespace bgame
 
 priv fn shader_record(desc: ShaderDesc) -> ShaderRecord {
-    let r = ShaderRecord { slots: desc.slots.to_vec() }
-    for e in desc.entries { r.entries.push(EntryRecord { name: e.name.to_owned(), stage: e.stage, uses: e.uses.to_vec(), inputs: e.inputs.to_vec(), outputs: e.outputs.to_vec() }) }
+    let r = ShaderRecord { slots: desc.slots.to_vec(), pairs: desc.pairs.to_vec() }
+    for e in desc.entries { r.entries.push(EntryRecord { name: e.name.to_owned(), stage: e.stage, uses: e.uses.to_vec(), inputs: e.inputs.to_vec(), outputs: e.outputs.to_vec(), pairs: e.pairs.to_vec() }) }
     r
 }
 
@@ -96,10 +96,11 @@ priv fn check_groups(s: HostState, groups: [BindGroupLayoutId]) fails { GpuError
     if groups.len() > MAX_BIND_GROUPS.to_u64() { fail misuse(.TooMany) }
     for g in groups { known(s, s.layouts, g.raw)? }
     for stage in [STAGE_VERTEX, STAGE_FRAGMENT, STAGE_COMPUTE] {
-        let (uniforms, buffers, images, textures, samplers) = (0u32, 0u32, 0u32, 0u32, 0u32)
+        let (uniforms, buffers, images, textures, samplers, written) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
         for g in groups {
             for e in s.layout_records[g.raw.index] {
                 if !e.stages.has(stage) { continue }
+                if writes(e.kind) { written += 1 }
                 match e.kind {
                     .Uniform(_) => uniforms += 1
                     .ReadStorage | .Storage => buffers += 1
@@ -110,7 +111,7 @@ priv fn check_groups(s: HostState, groups: [BindGroupLayoutId]) fails { GpuError
             }
         }
         if uniforms > MAX_STAGE_UNIFORMS || buffers > MAX_STAGE_STORAGE_BUFFERS || images > MAX_STAGE_STORAGE_TEXTURES
-            || textures > MAX_STAGE_TEXTURES || samplers > MAX_STAGE_SAMPLERS { fail misuse(.TooMany) }
+            || written > MAX_STAGE_WRITES || textures > MAX_STAGE_TEXTURES || samplers > MAX_STAGE_SAMPLERS { fail misuse(.TooMany) }
     }
 }
 
@@ -133,13 +134,29 @@ priv fn check_entry(s: HostState, shader: ShaderId, name: str, stage: ShaderStag
             if !found { fail misuse(.LayoutMismatch) }
             if slot.min_size > 0 { sizes.push(SizeNeed { group: slot.group, binding: slot.binding, bytes: slot.min_size }) }
         }
+        for p in e.pairs {
+            let pair = r.pairs[p]
+            let .Some(at) = pair.sampler else { continue }
+            let texture = given(s, groups, pair.texture_group, pair.texture_binding)
+            // Only floats that can be mixed go through a sampler that mixes.
+            if given(s, groups, at.0, at.1) is .Some(.Sampler(.Filtering)) && !(texture is .Some(.Texture { sample: .Float, .. })) {
+                fail misuse(.LayoutMismatch)
+            }
+        }
         return i
     }
     fail misuse(.NoSuchEntry)
 }
 
+/// What the layouts have at a binding.
+priv fn given(s: HostState, groups: [BindGroupLayoutId], group: u32, binding: u32) -> Option<BindingKind> {
+    if group.to_u64() >= groups.len() { return .None }
+    for l in s.layout_records[groups[group].raw.index] { if l.binding == binding { return .Some(l.kind) } }
+    .None
+}
+
 /// Every input of the vertex shader comes from a buffer, as the kind of number it wants.
-priv fn check_inputs(inputs: [ShaderInput], buffers: [VertexLayout]) fails { GpuError } {
+priv fn check_inputs(inputs: [ShaderLocation], buffers: [VertexLayout]) fails { GpuError } {
     for i in inputs {
         let found = false
         for b in buffers { for a in b.attributes { if a.location == i.location && a.format.is_uint() == i.uint { found = true } } }
@@ -148,10 +165,10 @@ priv fn check_inputs(inputs: [ShaderInput], buffers: [VertexLayout]) fails { Gpu
 }
 
 /// Every target that is written gets something from the fragment shader.
-priv fn check_outputs(outputs: [u32], targets: [ColorTarget]) fails { GpuError } {
+priv fn check_outputs(outputs: [ShaderLocation], targets: [ColorTarget]) fails { GpuError } {
     for i in 0..targets.len() {
         let found = targets[i].write == 0
-        for o in outputs { if o.to_u64() == i { found = true } }
+        for o in outputs { if o.location.to_u64() == i && o.uint == targets[i].format.is_uint() { found = true } }
         if !found { fail misuse(.LayoutMismatch) }
     }
 }
@@ -230,6 +247,7 @@ priv struct Walk {
     priv buffers: [u64; 8] = [0; 8]
     priv index: Option<IndexFormat> = .None
     priv index_size: u64 = 0
+    priv index_offset: u64 = 0
 }
 
 /// It is there, and in use until `now`.
@@ -252,6 +270,11 @@ priv fn check_command(mut s: HostState, mut w: Walk, list: CommandList, c: GpuCo
             for t in list.colors(pass) { there = uses(mut s.textures, t.view.texture.raw, now) && there }
             if p.depth is .Some(z) { there = uses(mut s.textures, z.view.texture.raw, now) && there }
             if !there { return .Some(.StaleHandle) }
+            for t in list.colors(pass) {
+                if s.frame != .Some(t.view.texture) { continue }
+                if !s.frame_drawn && t.load is .Load { return .Some(.NothingThere) }
+                s.frame_drawn = true
+            }
             stamps_rule(mut s, p.timestamps, now)
         }
         .BeginCompute { timestamps } => {
@@ -289,6 +312,7 @@ priv fn check_command(mut s: HostState, mut w: Walk, list: CommandList, c: GpuCo
         .SetIndexBuffer { slice, format } => {
             w.index = .Some(format)
             w.index_size = slice.size
+            w.index_offset = slice.offset
             stale_unless(uses(mut s.buffers, slice.buffer.raw, now))
         }
         .Draw { vertices, instances, first_vertex, first_instance } => draw_rule(s, mut w, (first_vertex, vertices), (first_instance, instances))
@@ -305,6 +329,8 @@ priv fn check_command(mut s: HostState, mut w: Walk, list: CommandList, c: GpuCo
             if !uses(mut s.buffers, slice.buffer.raw, now) { return .Some(.StaleHandle) }
             let rule = draw_rule(s, mut w, (0, 0), (0, 0))
             if rule is .Some(_) { return rule }
+            // OpenGL counts the first index from the start of the buffer, and nobody here knows it.
+            if w.index_offset != 0 { return .Some(.IndirectBase) }
             index_rule(s, w, 0, 0)
         }
         .Dispatch { .. } => dispatch_rule(s, mut w, .None)
@@ -312,6 +338,7 @@ priv fn check_command(mut s: HostState, mut w: Walk, list: CommandList, c: GpuCo
             if !uses(mut s.buffers, slice.buffer.raw, now) { return .Some(.StaleHandle) }
             dispatch_rule(s, mut w, .Some(slice.buffer))
         }
+        .ClearBuffer { slice } => stale_unless(uses(mut s.buffers, slice.buffer.raw, now))
         .CopyBuffer { from, to } => stale_unless(both(uses(mut s.buffers, from.buffer.raw, now), uses(mut s.buffers, to.buffer.raw, now)))
         .CopyTexture { from, from_at, to, to_at, width, height } => {
             if !both(uses(mut s.textures, from.raw, now), uses(mut s.textures, to.raw, now)) { return .Some(.StaleHandle) }
@@ -415,10 +442,17 @@ priv fn both(a: bool, b: bool) -> bool { a && b }
 priv fn stamps_rule(mut s: HostState, writes: Option<TimestampWrites>, now: u64) -> Option<Rule> {
     let .Some(t) = writes else { return .None }
     if t.set.raw.scope != s.scope { return .Some(.ForeignHandle) }
-    if !uses(mut s.timestamps, t.set.raw, now) { return .Some(.StaleHandle) }
-    let count = s.stamp_counts[t.set.raw.index]
-    if t.begin >= count || t.end >= count { return .Some(.OutOfBounds) }
-    if t.begin == t.end { .Some(.Duplicate) } else { .None }
+    let at = t.set.raw.index
+    if !slots_has(s.timestamps, t.set.raw) { return .Some(.StaleHandle) }
+    let before = s.timestamps.used[at]
+    if before != now && before > s.done { return .Some(.StillInUse) }
+    let _ = uses(mut s.timestamps, t.set.raw, now)
+    for n in [t.begin, t.end] {
+        if n.to_u64() >= s.stamps[at].len() { return .Some(.OutOfBounds) }
+        if s.stamps[at][n] == s.checks { return .Some(.Duplicate) }
+        s.stamps[at][n] = s.checks
+    }
+    .None
 }
 
 /// The group and all that is in it. What it holds is looked at once in a submission.

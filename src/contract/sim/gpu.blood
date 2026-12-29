@@ -18,7 +18,8 @@ pub service GpuTape {
     fn fail(kind: GpuCallKind, skip: u32, error: GpuError)
     /// With `false`, the card finishes nothing before `finish` or a wait.
     fn finish_at_once(on: bool)
-    /// The card is done with the submission of this number and all before.
+    /// The card is done with the submission of this number and all before. What waited for that is destroyed
+    /// at the next `destroy_*`, `submit`, `wait_fence` or `present`, and only then `live` counts it no more.
     fn finish(number: u64)
     fn lose_device()
     /// The window has another size: `acquire` gives nothing until the surface is configured again.
@@ -243,14 +244,24 @@ priv fn sim_run(mut c: SimCard, mut b: SimBound, list: CommandList, command: Gpu
         .SetVertexBuffer { slot, slice } => b.buffers[slot] = .Some(slice)
         .SetIndexBuffer { slice, format } => b.index = .Some((slice, format))
         .DrawIndexed { indices, first_index, base_vertex, .. } => return sim_indices(c, b, indices, first_index, base_vertex)
-        .DrawIndirect { slice } => if sim_word(c, slice, 2) != 0 || sim_word(c, slice, 3) != 0 { return .Some(.IndirectBase) }
+        .DrawIndirect { slice } => {
+            if sim_word(c, slice, 2) != 0 || sim_word(c, slice, 3) != 0 { return .Some(.IndirectBase) }
+            return sim_reach(c, b, sim_word(c, slice, 0).to_u64(), sim_word(c, slice, 1).to_u64())
+        }
         .DrawIndexedIndirect { slice } => {
             if sim_word(c, slice, 3) != 0 || sim_word(c, slice, 4) != 0 { return .Some(.IndirectBase) }
             let (indices, first) = (sim_word(c, slice, 0), sim_word(c, slice, 2))
             if b.index is .Some(i) && (first.to_u64() + indices.to_u64()) * i.1.byte_size() > i.0.size { return .Some(.OutOfBounds) }
+            let rule = sim_reach(c, b, 0, sim_word(c, slice, 1).to_u64())
+            if rule is .Some(_) { return rule }
             return sim_indices(c, b, indices, first, 0)
         }
         .DispatchIndirect { slice } => for i in 0..3u64 { if sim_word(c, slice, i) > MAX_WORKGROUPS { return .Some(.TooMany) } }
+        .ClearBuffer { slice } => {
+            let at = slice.buffer.raw.index
+            sim_fill_buffer(mut c.buffers[at])
+            for i in 0..slice.size { c.buffers[at].data[slice.offset + i] = 0 }
+        }
         .CopyBuffer { from, to } => {
             let (f, t) = (from.buffer.raw.index, to.buffer.raw.index)
             sim_fill_buffer(mut c.buffers[f])
@@ -298,8 +309,6 @@ priv fn sim_end(mut c: SimCard, list: CommandList, open: GpuCommand) {
 /// Every index of the draw finds its vertex in every buffer.
 priv fn sim_indices(c: SimCard, b: SimBound, indices: u32, first: u32, base: i32) -> Option<Rule> {
     let .Some(i) = b.index else { return .Some(.MissingIndexBuffer) }
-    let .Some(id) = b.pipeline else { return .Some(.NoPipeline) }
-    let p = c.pipelines[id.raw.index]
     let highest: i64 = -1
     for k in first.to_u64()..first.to_u64() + indices.to_u64() {
         let raw = match i.1 {
@@ -313,11 +322,18 @@ priv fn sim_indices(c: SimCard, b: SimBound, indices: u32, first: u32, base: i32
         if vertex < 0 { return .Some(.OutOfBounds) }
         highest = std.num.max<i64>(highest, vertex)
     }
-    if highest < 0 { return .None }
+    sim_reach(c, b, (highest + 1).to_u64(), 0)
+}
+
+/// So many vertices and instances are in every buffer of the pipeline.
+priv fn sim_reach(c: SimCard, b: SimBound, vertices: u64, instances: u64) -> Option<Rule> {
+    let .Some(id) = b.pipeline else { return .Some(.NoPipeline) }
+    let p = c.pipelines[id.raw.index]
     for k in 0..p.count {
         let need = p.needs[k]
         let .Some(s) = b.buffers[k] else { return .Some(.MissingVertexBuffer) }
-        if need.step is .Vertex && highest.to_u64() * need.stride + need.end > s.size { return .Some(.OutOfBounds) }
+        let count = if need.step is .Vertex { vertices } else { instances }
+        if count > 0 && (count - 1) * need.stride + need.end > s.size { return .Some(.OutOfBounds) }
     }
     .None
 }

@@ -69,9 +69,15 @@ pub enum Rule {
     ReadWriteConflict
     /// The surface has no size yet: `Gpu.configure_surface`.
     NotConfigured
+    /// The window's picture is loaded or presented before anything was drawn to it: nobody knows what is
+    /// in a new one.
+    NothingThere
     /// The last frame hasn't been presented.
     FrameOpen
-    /// Indirect arguments with a first vertex, base vertex or first instance other than 0.
+    /// An earlier submission still writes to this set of timestamps.
+    StillInUse
+    /// Indirect arguments with a first vertex, base vertex or first instance other than 0, or an index
+    /// buffer that isn't set from its start.
     IndirectBase
 }
 

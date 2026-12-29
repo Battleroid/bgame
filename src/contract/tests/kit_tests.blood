@@ -33,8 +33,8 @@ priv fn shader() -> Shader needs { Gpu } {
     must(try Gpu.create_shader(ShaderDesc {
         entries: [
             ShaderEntry { name: "draw", stage: .Vertex, uses: [0], spirv: CODE }
-            ShaderEntry { name: "stand", stage: .Vertex, uses: [0], inputs: [ShaderInput { location: 0 }], spirv: CODE }
-            ShaderEntry { name: "paint", stage: .Fragment, uses: [0], outputs: [0], spirv: CODE }
+            ShaderEntry { name: "stand", stage: .Vertex, uses: [0], inputs: [ShaderLocation { location: 0 }], spirv: CODE }
+            ShaderEntry { name: "paint", stage: .Fragment, uses: [0], outputs: [ShaderLocation { location: 0 }], spirv: CODE }
             ShaderEntry { name: "work", stage: .Compute, uses: [1, 2], spirv: CODE }
         ]
         slots

@@ -14,10 +14,15 @@ pub const MAX_DYNAMIC: u32 = 4
 pub const MAX_STAGE_UNIFORMS: u32 = 12
 pub const MAX_STAGE_STORAGE_BUFFERS: u32 = 8
 pub const MAX_STAGE_STORAGE_TEXTURES: u32 = 4
+/// `Storage` and `StorageTexture` together.
+pub const MAX_STAGE_WRITES: u32 = 8
 pub const MAX_STAGE_TEXTURES: u32 = 16
 pub const MAX_STAGE_SAMPLERS: u32 = 16
 /// Offsets of uniform and storage bindings, dynamic ones too, are multiples of this.
 pub const BINDING_ALIGN: u64 = 256
+/// Writes and copies to a `BUF_UNIFORM` buffer begin at a multiple of this, and have a multiple of it or end
+/// where the buffer does.
+pub const UNIFORM_ALIGN: u64 = 16
 /// Bytes a shader sees of one uniform binding, at most.
 pub const MAX_UNIFORM_SIZE: u64 = 65_536
 pub const MAX_WORKGROUPS: u32 = 65_535
@@ -69,6 +74,12 @@ pub struct BufferDesc {
     /// A multiple of 4.
     pub size: u64
     pub usage: BufferUsage
+}
+
+/// Whether so many bytes can be written there. That they fit is another question.
+priv fn takes(d: BufferDesc, offset: u64, size: u64) -> bool {
+    if !d.usage.has(BUF_UNIFORM) { return offset % 4 == 0 && size % 4 == 0 }
+    offset % UNIFORM_ALIGN == 0 && (size % UNIFORM_ALIGN == 0 || size % 4 == 0 && offset + size == d.size)
 }
 
 pub fn BufferDesc.validate(d: BufferDesc) fails { GpuError } {
@@ -336,7 +347,7 @@ pub struct DepthState {
     pub format: TextureFormat = .Depth32Float
     pub write: bool = true
     pub compare: CompareOp = .Less
-    /// Added to every depth, in the smallest steps it can hold there.
+    /// For triangles. Added to every depth, in the smallest steps it can hold there.
     pub bias: i32 = 0
     /// Added once more for each step the depth changes from pixel to pixel.
     pub bias_slope: f32 = 0.0
@@ -382,7 +393,10 @@ pub fn RenderPipelineDesc.validate(d: RenderPipelineDesc) fails { GpuError } {
             if !blend_ok(b.color) || !blend_ok(b.alpha) { fail misuse(.ConflictingUsage) }
         }
     }
-    if d.depth is .Some(s) && !s.format.is_depth() { fail misuse(.WrongFormat) }
+    if d.depth is .Some(s) {
+        if !s.format.is_depth() { fail misuse(.WrongFormat) }
+        if d.topology is .LineList && (s.bias != 0 || s.bias_slope != 0.0) { fail misuse(.ConflictingUsage) }
+    }
     let taken: u32 = 0
     for b in d.buffers {
         if b.attributes.len() == 0 || b.stride == 0 { fail misuse(.Empty) }
@@ -402,7 +416,7 @@ pub fn RenderPipelineDesc.validate(d: RenderPipelineDesc) fails { GpuError } {
 
 /// Linear light. For whole-number formats the whole number.
 @derive(Copy, Eq, Show)
-pub struct ClearColor { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 1.0 }
+pub struct ClearColor { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 0.0 }
 
 /// What a pass finds in a color target.
 @derive(Copy, Eq, Show)
@@ -436,9 +450,14 @@ pub struct DepthAttachment {
 }
 
 /// The pass notes the card's time in `set` when it begins and when it ends. Each gets a number of its
-/// own that nothing else in flight writes to.
+/// own in a submission, and no earlier submission still writes to the set: have one for each place of
+/// `Frames`.
 @derive(Copy, Eq, Show)
 pub struct TimestampWrites { pub set: TimestampSetId, pub begin: u32, pub end: u32 }
+
+/// To test against the depth and read it as a texture.
+@inline
+pub fn TextureView.read_only_depth(v: TextureView) -> DepthAttachment { DepthAttachment { view: v, load: .Load, read_only: true } }
 
 pub struct RenderPassDesc {
     pub colors: [ColorAttachment] = []

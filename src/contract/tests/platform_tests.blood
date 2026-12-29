@@ -124,8 +124,22 @@ test "two keys for one thing, and two against each other" {
     assert c.take().move_y == 1.0
     c.feed(.KeyUp { key: .Up })
     assert c.take().move_y == 1.0
+    c.feed(.KeyDown { key: .Up })
     c.feed(.KeyDown { key: .S })
     assert c.take().move_y == 0.0
+}
+
+test "a bit is pressed when it goes down, not when a second key holds it too" {
+    let c = controls()
+    c.feed(.KeyDown { key: .Space })
+    assert c.take().pressed == 1
+    c.feed(.PadDown { pad: 0, button: .South })
+    let i = c.take()
+    assert i.pressed == 0 && i.held == 1
+    c.feed(.KeyUp { key: .Space })
+    c.feed(.PadUp { pad: 0, button: .South })
+    c.feed(.PadDown { pad: 0, button: .South })
+    assert c.take().pressed == 1
 }
 
 test "a repeat isn't a press, and what is held ends with the focus" {

@@ -1,5 +1,6 @@
-/// Numbers as the bytes that a card reads, and back: 4 each, the smallest first. A record that a shader
-/// reads is packed with `@derive(bind.Pack)` instead.
+/// Numbers as the bytes that a card reads, and back: 4 each, the smallest first. A record with floats and
+/// whole numbers in it takes one call for each run of them. `@derive(bind.Pack)` is not for this: it makes
+/// small numbers shorter.
 namespace bgame
 
 /// Writes `from` to `out` from byte `at` on.

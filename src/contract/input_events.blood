@@ -61,6 +61,8 @@ pub enum InputEvent {
     AllReleased
 }
 
+/// The click that gives the window the focus isn't among them: it only means the window.
+///
 /// Events come in the order they happened in. Every `Down` without `repeat` has its `Up` later, or an
 /// `AllReleased` or `PadGone`; none comes twice.
 pub service InputEvents {

@@ -10,7 +10,7 @@ namespace bgame
 priv struct Slots {
     priv gens: Vec<u32> = []
     priv live: Vec<bool> = []
-    /// The last submission that uses it.
+    /// The last submission that uses it. An upload belongs to the one that comes next.
     priv used: Vec<u64> = []
     /// What the check of a recording changed in `used`: the place, and what was there.
     priv touched: Vec<(u32, u64)> = []
@@ -102,13 +102,15 @@ priv struct SizeNeed { priv group: u32, priv binding: u32, priv bytes: u64 }
 /// `checked`: the last recording that found all of it there.
 priv struct GroupRecord { priv entries: Vec<BindGroupEntry> = [], priv kinds: Vec<BindingKind> = [], priv info: BindGroupInfo = BindGroupInfo {}, priv checked: u64 = 0 }
 
-priv struct EntryRecord { priv name: str, priv stage: ShaderStage, priv uses: Vec<u32>, priv inputs: Vec<ShaderInput>, priv outputs: Vec<u32> }
-priv struct ShaderRecord { priv entries: Vec<EntryRecord> = [], priv slots: Vec<BindingSlot> = [] }
+priv struct EntryRecord { priv name: str, priv stage: ShaderStage, priv uses: Vec<u32>, priv inputs: Vec<ShaderLocation>, priv outputs: Vec<ShaderLocation>, priv pairs: Vec<u32> }
+priv struct ShaderRecord { priv entries: Vec<EntryRecord> = [], priv slots: Vec<BindingSlot> = [], priv pairs: Vec<SamplerPair> = [] }
 
 priv struct HostState {
     priv scope: u64
     priv limits: GpuLimits
     priv lost: bool = false
+    /// All submissions are done, and none will come.
+    priv closing: bool = false
     /// Numbers of the last submission, and of the last that is known to be done.
     priv submitted: u64 = 0
     /// How many recordings were checked.
@@ -123,7 +125,8 @@ priv struct HostState {
     priv renders: Slots = Slots {}
     priv computes: Slots = Slots {}
     priv timestamps: Slots = Slots {}
-    priv stamp_counts: Vec<u32> = []
+    /// For each number of a set, the last recording that writes to it.
+    priv stamps: Vec<Vec<u64>> = []
     priv texture_descs: Vec<TextureDesc> = []
     priv render_infos: Vec<RenderPipelineInfo> = []
     priv compute_infos: Vec<ComputePipelineInfo> = []
@@ -138,6 +141,8 @@ priv struct HostState {
     priv spare: Vec<Recording> = []
     priv surface: Option<SurfaceDesc> = .None
     priv frame: Option<TextureId> = .None
+    /// Something was submitted that draws to it.
+    priv frame_drawn: bool = false
 }
 
 priv fn host_new(limits: GpuLimits) -> HostState {
@@ -195,7 +200,7 @@ priv fn not_made(st: std.sync.Mutex<HostState>, what: Gone, e: GpuError) {
 /// for it, which is never longer than a few frames.
 priv fn take_gone(mut s: HostState) -> Option<Gone> {
     let .Some(first) = s.gone.front() else { return .None }
-    if first.until > s.done && !s.lost { return .None }
+    if first.until > s.done && !s.lost && !s.closing { return .None }
     let what = first.what
     let _ = s.gone.pop_front()
     free_place(mut s, what)
@@ -262,6 +267,7 @@ priv fn close_host(st: std.sync.Mutex<HostState>) needs { GpuDriver } {
         let waited = try GpuDriver.wait(last)
         if waited is .Err(_) { st.with { mut s => s.lost = true } }
     }
+    st.with { mut s => s.closing = true }
     sweep(st)
 }
 
@@ -320,9 +326,12 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
     fn write_buffer(b: Buffer, offset: u64, bytes: [u8]) fails { GpuError } {
         st.with { mut s => known(s, s.buffers, b.id.raw)? }
         if !b.desc.usage.has(BUF_COPY_DST) { fail misuse(.MissingUsage) }
+        if b.desc.usage.has(BUF_MAP_READ) { fail misuse(.ConflictingUsage) }
         if offset % 4 != 0 || bytes.len() % 4 != 0 { fail misuse(.Unaligned) }
         if !fits(offset, bytes.len(), b.desc.size) { fail misuse(.OutOfBounds) }
+        if !takes(b.desc, offset, bytes.len()) { fail misuse(.Unaligned) }
         if bytes.len() == 0 { return }
+        st.with { mut s => s.buffers.used[b.id.raw.index] = s.submitted + 1 }
         try { GpuDriver.write_buffer(b.id, offset, bytes)? } catch { e => failed(st, e)? }
     }
     fn read_buffer(b: Buffer, offset: u64, mut out: [u8]) fails { GpuError } {
@@ -360,6 +369,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
         if !in_texture(t.desc, at, layout.width(), layout.height()) { fail misuse(.OutOfBounds) }
         // The last row may end where its pixels do.
         if bytes.len() < layout.aligned_bpr() * (layout.height().to_u64() - 1) + layout.tight_bpr() { fail misuse(.OutOfBounds) }
+        st.with { mut s => s.textures.used[t.id.raw.index] = s.submitted + 1 }
         try { GpuDriver.write_texture(t.id, at, layout, bytes)? } catch { e => failed(st, e)? }
     }
 
@@ -483,7 +493,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             alive(s)?
             refuse(!s.limits.timestamps, .Unsupported)?
             let id = TimestampSetId { raw: slots_add(mut s.timestamps, s.scope) }
-            put(mut s.stamp_counts, id.raw.index, count)
+            put(mut s.stamps, id.raw.index, Vec.filled(count.to_u64(), 0u64))
             id
         }
         try { GpuDriver.create_timestamps(id, count)? } catch { e => { not_made(st, .Timestamps(id), e); fail e } }
@@ -511,14 +521,18 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
     }
     fn submit(move e: Encoder) -> Fence fails { GpuError } {
         let Encoder { rec } = move e
+        // Timestamps and nothing else ask for how far the card is.
+        catch_up(st)
         let fence = try {
             st.with { mut s =>
                 alive(s)?
                 refuse(rec.scope != s.scope, misuse(.ForeignHandle))?
                 // What it finds comes before what was found while recording: nothing was added after that.
+                let drawn = s.frame_drawn
                 let found = check_list(mut s, rec.list)
                 let broken = if found is .Some(_) { found } else { rec.error }
                 settle(mut s, broken is .None)
+                if broken is .Some(_) { s.frame_drawn = drawn }
                 if broken is .Some(x) { refuse(true, x)? }
                 s.submitted += 1
                 Fence { scope: s.scope, number: s.submitted }
@@ -566,10 +580,10 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             alive(s)?
             refuse(s.frame is .Some(_), misuse(.FrameOpen))?
             refuse(desc.width > s.limits.max_texture_size || desc.height > s.limits.max_texture_size, misuse(.TooMany))?
-            s.surface = .Some(desc)
+            s.surface = .None
         }
-        if desc.width == 0 || desc.height == 0 { return }
-        try { GpuDriver.configure_surface(desc)? } catch { e => failed(st, e)? }
+        if desc.width > 0 && desc.height > 0 { try { GpuDriver.configure_surface(desc)? } catch { e => failed(st, e)? } }
+        st.with { mut s => s.surface = .Some(desc) }
     }
     fn acquire() -> Option<SurfaceFrame> fails { GpuError } {
         let .Some(format) = GpuDriver.surface_format() else { fail .NoSurface }
@@ -590,13 +604,21 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             st.with { mut s => free_place(mut s, .Texture(id)) }
             return .None
         }
-        st.with { mut s => s.frame = .Some(id) }
+        st.with { mut s =>
+            s.frame = .Some(id)
+            s.frame_drawn = false
+        }
         .Some(SurfaceFrame { id, desc: frame_desc(z.width, z.height, format) })
     }
     fn present(move f: SurfaceFrame) fails { GpuError } {
         let SurfaceFrame { id, .. } = move f
         close_frame(st, id)
-        if st.with({ mut s => s.lost }) { fail .DeviceLost }
+        let (lost, drawn) = st.with { mut s => (s.lost, s.frame_drawn) }
+        if lost { fail .DeviceLost }
+        if !drawn {
+            GpuDriver.discard_frame(id)
+            fail misuse(.NothingThere)
+        }
         try { GpuDriver.present(id)? } catch { e => failed(st, e)? }
         sweep(st)
     }

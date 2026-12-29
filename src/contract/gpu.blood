@@ -22,10 +22,12 @@ pub service Gpu {
     /// Whatever the card still does with it is finished first. That goes for all of `destroy_*`, and
     /// none of them waits.
     fn destroy_buffer(move b: Buffer)
-    /// Needs `BUF_COPY_DST`; `offset` and the size are multiples of 4. It counts for everything that is
+    /// Needs `BUF_COPY_DST`, and isn't for `BUF_MAP_READ`; `offset` and the size are multiples of 4;
+    /// `BUF_UNIFORM` has more to it, see `UNIFORM_ALIGN`. It counts for everything that is
     /// submitted from now on, and for nothing that was before.
     fn write_buffer(b: Buffer, offset: u64, bytes: [u8]) fails { GpuError }
-    /// Needs `BUF_MAP_READ`. Fails `Busy` until the last submission that writes to it is done.
+    /// Needs `BUF_MAP_READ`. Fails `Busy` until the last submission that writes to it is done. Give it a
+    /// local array: with `mut r.field` of a `linear` struct Blood 0.0.26 says `LinearAtExit` when it builds.
     fn read_buffer(b: Buffer, offset: u64, mut out: [u8]) fails { GpuError }
 
     fn create_texture(desc: TextureDesc) -> Texture fails { GpuError }
@@ -64,7 +66,8 @@ pub service Gpu {
 
     /// Empty, with room that an earlier one had: after the first few frames recording allocates nothing.
     fn begin_encoder() -> Encoder
-    /// Hands all of it to the card, or none of it if it fails.
+    /// Hands all of it to the card. When it fails `Misuse` or because of a pipeline, none of it is done. Only
+    /// what `Gpu.Sim` finds in index buffers and indirect arguments comes too late for that.
     fn submit(move e: Encoder) -> Fence fails { GpuError }
     fn discard_encoder(move e: Encoder)
 
@@ -74,12 +77,15 @@ pub service Gpu {
     /// How many submissions the card isn't done with.
     fn in_flight() -> u64
 
-    /// `None` when the backend was opened without a window.
+    /// `None` when the backend was opened without a window. `Bgra8Unorm` or `Rgba8Unorm`, never an `Srgb`
+    /// one: what a shader writes is what the screen gets, so it turns light into sRGB itself.
     fn surface_format() -> Option<TextureFormat>
     /// Before the first `acquire`, and each time the window has another size. Not while a frame is open.
     fn configure_surface(desc: SurfaceDesc) fails { GpuError }
     /// The next picture to draw to. `None`: there is nothing to draw to right now, for the window is
-    /// minimized or its size is about to change. Leave the frame out and go on. It may wait for the screen.
+    /// minimized or its size is about to change. Leave the frame out and go on. It may wait for the screen,
+    /// but not when it gives `None`: a loop has to wait by itself then, with `Clock.wait_until`.
+    /// The first pass on it has to clear it.
     fn acquire() -> Option<SurfaceFrame> fails { GpuError }
     /// Shows it, after all that was submitted before.
     fn present(move f: SurfaceFrame) fails { GpuError }
@@ -102,7 +108,7 @@ pub service Gpu {
 /// is destroyed before the layer goes, after a `wait` for the last submission.
 ///
 /// `GpuError.DeviceLost` from any call ends it: from then on only `destroy_*`, `message` and
-/// `completed` come.
+/// `completed` come. A picture that was acquired then isn't given back: let go of it with the layer.
 pub service GpuDriver {
     fn limits() -> GpuLimits
     fn message() -> str
@@ -110,7 +116,8 @@ pub service GpuDriver {
     /// It holds zeros.
     fn create_buffer(id: BufferId, desc: BufferDesc) fails { GpuError }
     fn destroy_buffer(id: BufferId)
-    /// Before the next `submit`, after the last one.
+    /// Before the next `submit`, after the last one. `destroy_*` waits for that next one, so a copy that is
+    /// still on its way is safe. If none ever comes, drop it.
     fn write_buffer(id: BufferId, offset: u64, bytes: [u8]) fails { GpuError }
     /// The card is done with it.
     fn read_buffer(id: BufferId, offset: u64, mut out: [u8]) fails { GpuError }
@@ -147,8 +154,9 @@ pub service GpuDriver {
     /// The card is done with it. Nanoseconds.
     fn read_timestamps(id: TimestampSetId, first: u32, mut out: [u64]) fails { GpuError }
 
-    /// Does all of `list` or, when it fails, none. `fence.number()` is one more than at the last call,
-    /// also when that failed.
+    /// Look at the pipelines first: when one of them was turned down, fail before anything of `list` is
+    /// done. What fails later can't be taken back, so it is `DeviceLost`. `fence.number()` is one more than
+    /// at the last call, also when that failed.
     fn submit(list: CommandList, fence: Fence) fails { GpuError }
     /// `number()` of the last submission that is done, with all before it. 0: none. One that failed is done
     /// when those before it are.
@@ -157,7 +165,8 @@ pub service GpuDriver {
     fn wait(fence: Fence) fails { GpuError }
 
     fn surface_format() -> Option<TextureFormat>
-    /// Neither side is 0. The card may still draw to the old pictures.
+    /// Neither side is 0. The card may still draw to the old pictures. After a failure there is no surface
+    /// until the next call.
     fn configure_surface(desc: SurfaceDesc) fails { GpuError }
     /// `id` names the window's next picture until `present` or `discard_frame`. `None`: not now.
     fn acquire(id: TextureId) -> Option<SurfaceSize> fails { GpuError }

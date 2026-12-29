@@ -51,7 +51,7 @@ priv fn yard_step(mut t: std.Tape, mut y: Yard, mut real: Vec<Buffer>) -> bool n
             let (at, offset, size) = (t.pick(count), t.pick(40), t.pick(12))
             let bytes: [u8; 12] = [t.pick(256).to_u8(); 12]
             let got = rule_of(try Gpu.write_buffer(real[at], offset, bytes[0..size]))
-            let want: Option<Rule> = if offset % 4 != 0 || size % 4 != 0 { .Some(.Unaligned) } else if offset + size > YARD_SIZE { .Some(.OutOfBounds) } else { .None }
+            let want: Option<Rule> = if y.twins[at].can_read { .Some(.ConflictingUsage) } else if offset % 4 != 0 || size % 4 != 0 { .Some(.Unaligned) } else if offset + size > YARD_SIZE { .Some(.OutOfBounds) } else { .None }
             if got != want { return false }
             if want is .None { for i in 0..size { y.twins[at].bytes[offset + i] = bytes[i] } }
         }
@@ -120,7 +120,9 @@ priv fn yard_holds(mut t: std.Tape) -> bool needs { Gpu, GpuTape } {
         good = good && idle == y.sent - y.done
     }
     for b in move real { Gpu.destroy_buffer(move b) }
-    GpuTape.finish(y.sent)
+    // An upload waits for the submission after it.
+    good = good && broken(Gpu.begin_encoder()) == .None
+    GpuTape.finish(y.sent + 1)
     let last = buffer(4, BUF_COPY_DST)
     Gpu.destroy_buffer(move last)
     good && GpuTape.live() == GpuLive {}

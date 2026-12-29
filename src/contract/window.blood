@@ -71,7 +71,8 @@ pub service Window {
     /// What the system said about the last failure, for a log.
     fn message() -> str
     /// What happened next, or `None` when nothing more has. Ask until there is none, once for each frame:
-    /// this is what keeps the window alive, and what `InputEvents` gets its events from.
+    /// this is what keeps the window alive, and what `InputEvents` gets its events from. It never waits, also
+    /// not while somebody drags the window or its edge.
     fn poll(w: OpenWindow) -> Option<WindowEvent>
     fn state(w: OpenWindow) -> WindowState
     fn set_title(w: OpenWindow, title: str)
@@ -87,7 +88,8 @@ pub service WindowDriver {
     fn message() -> str
     fn open(id: WindowId, desc: WindowDesc) fails { WindowError }
     fn close(id: WindowId)
-    /// Takes in what the system has, when it has nothing left to give. The first events of a new window
+    /// Never waits. Windows keeps the thread of a window for itself while it is dragged, so there the window
+    /// needs a thread of its own. Takes in what the system has, when it has nothing left to give. The first events of a new window
     /// are `Scaled` and `Resized`, and `FocusGained` when it has that.
     fn poll(id: WindowId) -> Option<WindowEvent>
     fn set_title(id: WindowId, title: str)

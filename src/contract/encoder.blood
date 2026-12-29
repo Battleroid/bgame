@@ -51,9 +51,16 @@ pub fn Encoder.copy_buffer(mut e: Encoder, from: BufferSlice, to: BufferSlice) {
     if !e.rec.owns(from.buffer.raw) || !e.rec.owns(to.buffer.raw) { return }
     if !e.rec.expect(from.desc.usage.has(BUF_COPY_SRC) && to.desc.usage.has(BUF_COPY_DST), .MissingUsage) { return }
     if !e.rec.expect(from.size == to.size, .OutOfBounds) { return }
-    if !e.rec.expect(from.size % 4 == 0, .Unaligned) { return }
+    if !e.rec.expect(from.size % 4 == 0 && takes(to.desc, to.offset, to.size), .Unaligned) { return }
     if !e.rec.expect(from.buffer != to.buffer, .ReadWriteConflict) { return }
     e.rec.add(.CopyBuffer { from, to })
+}
+
+/// Fills it with zeros. Needs `BUF_COPY_DST`, and isn't for `BUF_MAP_READ`.
+pub fn Encoder.clear_buffer(mut e: Encoder, slice: BufferSlice) {
+    if !e.rec.owns(slice.buffer.raw) || !e.rec.expect(slice.desc.usage.has(BUF_COPY_DST), .MissingUsage) { return }
+    if !e.rec.expect(!slice.desc.usage.has(BUF_MAP_READ), .ConflictingUsage) { return }
+    if e.rec.expect(takes(slice.desc, slice.offset, slice.size), .Unaligned) { e.rec.add(.ClearBuffer { slice }) }
 }
 
 /// Copies `width` by `height` pixels between textures of one format.
@@ -200,7 +207,7 @@ pub fn RenderPass.draw_indirect(mut p: RenderPass, slice: BufferSlice) {
     if indirect_ok(mut p.rec, slice, DRAW_INDIRECT_SIZE) { p.rec.add(.DrawIndirect { slice }) }
 }
 
-/// `DRAW_INDEXED_INDIRECT_SIZE`
+/// `DRAW_INDEXED_INDIRECT_SIZE`. The index buffer is set from its start: say where to begin in the arguments.
 pub fn RenderPass.draw_indexed_indirect(mut p: RenderPass, slice: BufferSlice) {
     if indirect_ok(mut p.rec, slice, DRAW_INDEXED_INDIRECT_SIZE) { p.rec.add(.DrawIndexedIndirect { slice }) }
 }

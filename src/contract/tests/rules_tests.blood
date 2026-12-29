@@ -143,6 +143,8 @@ test "pipelines" {
         assert draw_with(RenderPipelineDesc { shader, vertex: "stand", groups: [group], depth: .Some(DepthState {}), buffers: [ints] }) == .Some(.LayoutMismatch)
         assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [color, color] }) == .Some(.LayoutMismatch)
         assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [color, ColorTarget { write: 0, ..color }] }) == .None
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [ColorTarget { format: .R32Uint }] }) == .Some(.LayoutMismatch)
+        assert draw_with(RenderPipelineDesc { shader, vertex: "draw", groups: [group], topology: .LineList, depth: .Some(DepthState { bias: 1 }) }) == .Some(.ConflictingUsage)
         let wide = ColorTarget { format: .Rgba32Float, blend: .Some(BLEND_ADD) }
         assert draw_with(RenderPipelineDesc { shader, vertex: "draw", fragment: .Some("paint"), groups: [group], targets: [wide] }) == .Some(.WrongFormat)
         let a = VertexAttribute { location: 0, format: .Float32x3, offset: 0 }
@@ -166,12 +168,59 @@ test "shaders" {
     assert rule_of(try ShaderDesc { entries: [e], slots: [slot] }.validate()) == .None
     assert rule_of(try ShaderDesc { entries: [] }.validate()) == .Some(.Empty)
     assert rule_of(try ShaderDesc { entries: [e, e] }.validate()) == .Some(.Duplicate)
-    assert rule_of(try ShaderDesc { entries: [e], slots: [slot, slot] }.validate()) == .Some(.Duplicate)
+    let other = ShaderEntry { name: "b", stage: .Compute, spirv: CODE, uses: [1] }
+    let both = BindingSlot { kind: .Storage, ..slot }
+    assert rule_of(try ShaderDesc { entries: [ShaderEntry { name: "a", stage: .Compute, spirv: CODE, uses: [0] }, other], slots: [slot, both] }.validate()) == .None
+    assert rule_of(try ShaderDesc { entries: [ShaderEntry { name: "a", stage: .Compute, spirv: CODE, uses: [0, 1] }], slots: [slot, both] }.validate()) == .Some(.Duplicate)
     assert (try ShaderDesc { entries: [ShaderEntry { name: "a", stage: .Compute }] }.validate()) == .Err(.MissingBlob { entry: 0 })
     assert rule_of(try ShaderDesc { entries: [ShaderEntry { name: "a", stage: .Compute, spirv: CODE, uses: [1] }], slots: [slot] }.validate()) == .Some(.OutOfBounds)
     let pair = SamplerPair { texture_group: 0, texture_binding: 0, gl_unit: 0 }
     assert rule_of(try ShaderDesc { entries: [e], slots: [slot], pairs: [pair] }.validate()) == .None
     assert rule_of(try ShaderDesc { entries: [e], slots: [slot], pairs: [SamplerPair { sampler: .Some((0, 1)), ..pair }] }.validate()) == .Some(.LayoutMismatch)
+}
+
+test "a sampler that mixes is only for textures that can be mixed" {
+    provide { Gpu.Sim } {
+        let slot = BindingSlot { group: 0, binding: 0, kind: .Texture { sample: .Float }, d3d12_register: 0, d3d12_space: 0, d3d11_register: 0, gl_unit: 0 }
+        let shader = Gpu.create_shader(ShaderDesc {
+            entries: [ShaderEntry { name: "a", stage: .Compute, spirv: CODE, uses: [0, 1], pairs: [0] }]
+            slots: [slot, BindingSlot { binding: 1, kind: .Sampler { kind: .Filtering }, ..slot }]
+            pairs: [SamplerPair { texture_group: 0, texture_binding: 0, sampler: .Some((0, 1)), gl_unit: 0 }]
+        })?
+        defer Gpu.destroy_shader(move shader)
+        for (sample, kind, want) in [
+            (SampleKind.Float, SamplerKind.Filtering, Option<Rule>.None)
+            (.UnfilterableFloat, .Filtering, .Some(.LayoutMismatch))
+            (.UnfilterableFloat, .NonFiltering, .None)
+        ] {
+            let layout = must(try Gpu.create_bind_group_layout([
+                LayoutEntry { binding: 0, stages: WORK, kind: .Texture { sample } }
+                LayoutEntry { binding: 1, stages: WORK, kind: .Sampler { kind } }
+            ]))
+            let made = try Gpu.create_compute_pipeline(ComputePipelineDesc { shader: shader.id(), entry: "a", groups: [layout.id()] })
+            let rule = rule_of(made)
+            match move made { .Ok(p) => Gpu.destroy_compute_pipeline(move p), .Err(_) => {} }
+            Gpu.destroy_bind_group_layout(move layout)
+            assert rule == want
+        }
+    }
+}
+
+test "no more is written in a stage than D3D11 has room for" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        for (extra, want) in [(1u32, Option<Rule>.None), (2, .Some(.TooMany))] {
+            let list: Vec<LayoutEntry> = [LayoutEntry { binding: i, stages: WORK, kind: .Storage } for i in 0..6u32]
+            for i in 0..extra { list.push(LayoutEntry { binding: 6 + i, stages: WORK, kind: .StorageTexture { format: .Rgba16Float } }) }
+            let more = must(try Gpu.create_bind_group_layout(list))
+            let made = try Gpu.create_compute_pipeline(ComputePipelineDesc { shader: k.shader.id(), entry: "work", groups: [k.stores.id(), more.id()] })
+            let rule = rule_of(made)
+            match move made { .Ok(p) => Gpu.destroy_compute_pipeline(move p), .Err(_) => {} }
+            Gpu.destroy_bind_group_layout(move more)
+            assert rule == want
+        }
+    }
 }
 
 test "numbers as bytes, and back" {

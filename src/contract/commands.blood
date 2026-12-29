@@ -5,7 +5,8 @@ namespace bgame
 
 @derive(Copy, Eq, Show)
 pub enum GpuCommand {
-    /// `list.pass(pass)` says into what. The viewport and the scissor are the whole target, and no
+    /// `list.pass(pass)` says into what. From here on everything that is set stays until the pass ends or it
+    /// is set anew, whatever the pipeline is, and it may be set before the pipeline. The viewport and the scissor are the whole target, and no
     /// pipeline, group or buffer is set.
     BeginRender { pass: u32 }
     EndRender
@@ -20,7 +21,7 @@ pub enum GpuCommand {
     /// `slice` has the arguments of one draw.
     DrawIndirect { slice: BufferSlice }
     DrawIndexedIndirect { slice: BufferSlice }
-    /// In a render pass and in a compute pass. It stays set when the pipeline changes. The offsets are
+    /// In a render pass and in a compute pass. The offsets are
     /// `list.offsets(at, count)`, for the group's dynamic bindings from the lowest number up.
     SetBindGroup { index: u32, group: BindGroupId, at: u32, count: u32 }
     BeginCompute { timestamps: Option<TimestampWrites> }
@@ -29,6 +30,8 @@ pub enum GpuCommand {
     /// It sees all that the dispatches before it wrote.
     Dispatch { x: u32, y: u32, z: u32 }
     DispatchIndirect { slice: BufferSlice }
+    /// With zeros.
+    ClearBuffer { slice: BufferSlice }
     /// Both have the same size.
     CopyBuffer { from: BufferSlice, to: BufferSlice }
     CopyTexture { from: TextureId, from_at: TextureOrigin, to: TextureId, to_at: TextureOrigin, width: u32, height: u32 }
