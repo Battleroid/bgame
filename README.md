@@ -19,7 +19,9 @@ Metal.
 - **M7 (engine depth)** backend-agnostic `Gpu` service: a game writes `needs { Gpu }` and calls
   `Gpu.clear` / `Gpu.present`; `main` builds one stateful layer (`Gpu.Vulkan`, `Gpu.D3d12`,
   `Gpu.D3d11`, or `Gpu.OpenGl`) over a `std.hot`-boxed per-backend state. All four backends render
-  the same `game_loop()` — no game code names a driver.
+  the same `game_loop()` — no game code names a driver. A separate `Targets` service adds offscreen
+  render targets (`create`/`bind`/`unbind`/`destroy`) on all four backends — render-to-texture.
+  `camera.blood` supplies the view/projection matrices for it.
 
 The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + perspective/look-at),
 `rng.blood` (SplitMix64 + `fork`), `app.blood` (fixed-timestep `Tick`/`Stepper`), and
@@ -30,8 +32,9 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     O(1) spawn/despawn/insert/remove with swap-remove and sparse patching.
   - `assets.blood` — `Sound` (16-bit PCM WAV parser) + `Mesh` (Wavefront OBJ parser with fan
     triangulation) + `std.sys.Fs` loaders; defensive `.None` on malformed input.
-  - `frame.blood` — declarative frame graph: passes name their read/write render targets, and
-    `compile` topologically orders them (refusing cycles). Render-to-texture execution is next.
+  - `frame.blood` — declarative frame graph: passes name their read/write render targets, `compile`
+    topologically orders them (refusing cycles), and `lifetimes` computes each target's
+    write→read span for transient-target allocation/aliasing.
 - **M9 (game-facing)** — deterministic primitives the games need:
   - `input.blood` — `Input` record + `Keyboard.poll` (VK → button/axis mapping with held/pressed
     edge detection) + `win32_key_down` (GetAsyncKeyState), ABI-compatible with roundup2/abyssal.
