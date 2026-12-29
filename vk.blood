@@ -50,6 +50,14 @@ const VK_SUBPASS_EXTERNAL: u32 = 0xFFFFFFFF
 const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x1
 const VK_WHOLE_SIZE: u64 = 0xFFFFFFFFFFFFFFFF
 const VK_SHARING_MODE_EXCLUSIVE: i32 = 0
+const VK_IMAGE_TYPE_2D: i32 = 1
+const VK_IMAGE_TILING_OPTIMAL: i32 = 0
+const VK_IMAGE_USAGE_SAMPLED_BIT: u32 = 0x4
+const VK_IMAGE_USAGE_TRANSFER_SRC_BIT: u32 = 0x1
+const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x1
+const VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL: i32 = 5
+const ST_IMAGE_CREATE_INFO: i32 = 10
+const ST_MEMORY_ALLOCATE_INFO: i32 = 5
 
 const ST_DEVICE_QUEUE_CREATE_INFO: i32 = 2
 const ST_DEVICE_CREATE_INFO: i32 = 3
@@ -475,12 +483,43 @@ struct SemaphoreCreateInfo { s_type: i32, p_next: u64, flags: u32 }
 @repr(C) @derive(Copy)
 struct FenceCreateInfo { s_type: i32, p_next: u64, flags: u32 }
 
+/// VkImageCreateInfo (88 bytes on x64). The extent is inlined as three u32 for a byte-exact layout.
+@repr(C) @derive(Copy)
+struct ImageCreateInfo {
+    s_type: i32
+    p_next: u64
+    flags: u32
+    image_type: i32
+    format: i32
+    ext_w: u32
+    ext_h: u32
+    ext_d: u32
+    mip_levels: u32
+    array_layers: u32
+    samples: i32
+    tiling: i32
+    usage: u32
+    sharing_mode: i32
+    qf_count: u32
+    p_qf: u64
+    initial_layout: i32
+}
+
+/// VkMemoryAllocateInfo (32 bytes).
+@repr(C) @derive(Copy)
+struct MemoryAllocateInfo { s_type: i32, p_next: u64, size: u64, mem_type: u32 }
+
+/// VkMemoryRequirements (24 bytes).
+@repr(C) @derive(Copy)
+struct MemoryRequirements { size: u64, alignment: u64, mem_type_bits: u32 }
+
 /// All the Vulkan handles + per-frame dispatch pointers that survive between frames. Boxed with
 /// `std.hot` and driven by the `Gpu.Vulkan` layer, so game code only ever sees `needs { Gpu }`.
 @derive(Copy, Eq)
 pub struct VkState {
     pub err: u8 = 0
     pub instance: u64 = 0
+    pub gipa: u64 = 0
     pub device: u64 = 0
     pub queue: u64 = 0
     pub swapchain: u64 = 0
@@ -506,6 +545,13 @@ pub struct VkState {
     pub fp_cmd_draw: u64 = 0
     pub fp_cmd_end_rp: u64 = 0
     pub fp_wait: u64 = 0
+    pub target_image: u64 = 0
+    pub target_view: u64 = 0
+    pub target_fb: u64 = 0
+    pub target_memory: u64 = 0
+    pub target_w: u32 = 0
+    pub target_h: u32 = 0
+    pub current_target: u64 = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +594,14 @@ extern service Vk {
     @indirect fn queue_present(fp: u64, queue: u64, info: PresentInfoKHR) -> i32
     @indirect fn acquire_next_image(fp: u64, device: u64, swapchain: u64, timeout: u64, semaphore: u64, fence: u64, mut image_index: u32) -> i32
     @indirect fn device_wait_idle(fp: u64, device: u64) -> i32
+    @indirect fn create_image(fp: u64, device: u64, info: ImageCreateInfo, alloc: u64, mut out: u64) -> i32
+    @indirect fn get_image_memory_requirements(fp: u64, device: u64, image: u64, mut reqs: MemoryRequirements)
+    @indirect fn allocate_memory(fp: u64, device: u64, info: MemoryAllocateInfo, alloc: u64, mut out: u64) -> i32
+    @indirect fn bind_image_memory(fp: u64, device: u64, image: u64, memory: u64, offset: u64) -> i32
+    @indirect fn destroy_image(fp: u64, device: u64, image: u64, alloc: u64)
+    @indirect fn free_memory(fp: u64, device: u64, memory: u64, alloc: u64)
+    @indirect fn destroy_image_view(fp: u64, device: u64, view: u64, alloc: u64)
+    @indirect fn destroy_framebuffer(fp: u64, device: u64, fb: u64, alloc: u64)
 }
 
 /// The self-authored C shim (`vk_shim.c`): embedded SPIR-V and a scratch allocator.
@@ -1118,6 +1172,7 @@ pub fn vk_init() -> VkState needs { std.Unsafe, Win32, Vk, VkShim } {
         VkState {
             err: 0,
             instance: instance,
+            gipa: gipa,
             device: device,
             queue: queue,
             swapchain: swapchain,
@@ -1147,12 +1202,22 @@ pub fn vk_init() -> VkState needs { std.Unsafe, Win32, Vk, VkShim } {
 }
 
 pub fn vk_clear(mut s: VkState, color: ClearColor) needs { std.Unsafe, Win32, Vk, VkShim } {
-        let image_index: u32 = 0
-        let acq = Vk.acquire_next_image(s.fp_acquire, s.device, s.swapchain, VK_WHOLE_SIZE, s.image_available, 0, mut image_index)
-        if acq != VK_SUCCESS { return }
-        s.image_index = image_index
-
-        let fb: u64 = std.ffi.MutPtr<u64>.from_raw(s.fb_buf).read_at(image_index.to_u64())
+        let fb: u64 = 0
+        let ext_w: u32 = s.extent_w
+        let ext_h: u32 = s.extent_h
+        let wait_count: u32 = 1
+        if s.current_target == 0 {
+            let image_index: u32 = 0
+            let acq = Vk.acquire_next_image(s.fp_acquire, s.device, s.swapchain, VK_WHOLE_SIZE, s.image_available, 0, mut image_index)
+            if acq != VK_SUCCESS { return }
+            s.image_index = image_index
+            fb = std.ffi.MutPtr<u64>.from_raw(s.fb_buf).read_at(image_index.to_u64())
+        } else {
+            fb = s.target_fb
+            ext_w = s.target_w
+            ext_h = s.target_h
+            wait_count = 0
+        }
 
         Vk.reset_command_buffer(s.fp_reset, s.cmd, 0)
 
@@ -1171,7 +1236,7 @@ pub fn vk_clear(mut s: VkState, color: ClearColor) needs { std.Unsafe, Win32, Vk
             p_next: 0,
             render_pass: s.render_pass,
             framebuffer: fb,
-            render_area: Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: Extent2D { width: s.extent_w, height: s.extent_h } },
+            render_area: Rect2D { offset: Offset2D { x: 0, y: 0 }, extent: Extent2D { width: ext_w, height: ext_h } },
             clear_value_count: 1,
             p_clear_values: clear,
         }
@@ -1189,7 +1254,7 @@ pub fn vk_clear(mut s: VkState, color: ClearColor) needs { std.Unsafe, Win32, Vk
         let submit = SubmitInfo {
             s_type: ST_SUBMIT_INFO,
             p_next: 0,
-            wait_semaphore_count: 1,
+            wait_semaphore_count: wait_count,
             p_wait_semaphores: wait_sem_arr,
             p_wait_dst_stage_mask: stage_mask,
             command_buffer_count: 1,
@@ -1224,20 +1289,153 @@ pub fn vk_shutdown(s: VkState) needs { std.Unsafe, Win32, Vk, VkShim } {
         let _ = Win32.destroy_window(s.hwnd)
 }
 
+/// Create an offscreen color target (handle 1; one target for now). Reuses the swapchain render
+/// pass because the format matches; memory type 0 is assumed device-local.
+pub fn vk_create_target(mut s: VkState, w: u32, h: u32) -> u64 needs { std.Unsafe, Win32, Vk, VkShim } {
+    if s.target_image != 0 { return 0 }
+    let img_info = ImageCreateInfo {
+        s_type: ST_IMAGE_CREATE_INFO,
+        p_next: 0,
+        flags: 0,
+        image_type: VK_IMAGE_TYPE_2D,
+        format: VK_FORMAT_B8G8R8A8_UNORM,
+        ext_w: w,
+        ext_h: h,
+        ext_d: 1,
+        mip_levels: 1,
+        array_layers: 1,
+        samples: VK_SAMPLE_COUNT_1_BIT,
+        tiling: VK_IMAGE_TILING_OPTIMAL,
+        usage: VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+        qf_count: 0,
+        p_qf: 0,
+        initial_layout: VK_IMAGE_LAYOUT_UNDEFINED,
+    }
+    let fp_create_image = Vk.get_instance_proc(s.gipa, s.instance, c"vkCreateImage")
+    let image: u64 = 0
+    if Vk.create_image(fp_create_image, s.device, img_info, 0, mut image) != VK_SUCCESS { return 0 }
+
+    let fp_reqs = Vk.get_instance_proc(s.gipa, s.instance, c"vkGetImageMemoryRequirements")
+    let reqs = MemoryRequirements { size: 0, alignment: 0, mem_type_bits: 0 }
+    Vk.get_image_memory_requirements(fp_reqs, s.device, image, mut reqs)
+
+    let mem_info = MemoryAllocateInfo {
+        s_type: ST_MEMORY_ALLOCATE_INFO,
+        p_next: 0,
+        size: reqs.size,
+        mem_type: 0,
+    }
+    let fp_alloc = Vk.get_instance_proc(s.gipa, s.instance, c"vkAllocateMemory")
+    let memory: u64 = 0
+    if Vk.allocate_memory(fp_alloc, s.device, mem_info, 0, mut memory) != VK_SUCCESS { return 0 }
+
+    let fp_bind = Vk.get_instance_proc(s.gipa, s.instance, c"vkBindImageMemory")
+    if Vk.bind_image_memory(fp_bind, s.device, image, memory, 0) != VK_SUCCESS { return 0 }
+
+    let iv_info = ImageViewCreateInfo {
+        s_type: ST_IMAGE_VIEW_CREATE_INFO,
+        p_next: 0,
+        flags: 0,
+        image: image,
+        view_type: VK_IMAGE_VIEW_TYPE_2D,
+        format: VK_FORMAT_B8G8R8A8_UNORM,
+        comp_r: 0,
+        comp_g: 0,
+        comp_b: 0,
+        comp_a: 0,
+        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    }
+    let fp_iv = Vk.get_instance_proc(s.gipa, s.instance, c"vkCreateImageView")
+    let view: u64 = 0
+    if Vk.create_image_view(fp_iv, s.device, iv_info, 0, mut view) != VK_SUCCESS { return 0 }
+
+    let fp_fb = Vk.get_instance_proc(s.gipa, s.instance, c"vkCreateFramebuffer")
+    let fb_info = FramebufferCreateInfo {
+        s_type: ST_FRAMEBUFFER_CREATE_INFO,
+        p_next: 0,
+        flags: 0,
+        render_pass: s.render_pass,
+        attachment_count: 1,
+        p_attachments: heap(view),
+        width: w,
+        height: h,
+        layers: 1,
+    }
+    let fb: u64 = 0
+    if Vk.create_framebuffer(fp_fb, s.device, fb_info, 0, mut fb) != VK_SUCCESS { return 0 }
+
+    s.target_image = image
+    s.target_view = view
+    s.target_fb = fb
+    s.target_memory = memory
+    s.target_w = w
+    s.target_h = h
+    1
+}
+
+pub fn vk_destroy_target(mut s: VkState, handle: u64) needs { std.Unsafe, Win32, Vk, VkShim } {
+    if handle == 0 || s.target_image == 0 { return }
+    let fp_destroy_image = Vk.get_instance_proc(s.gipa, s.instance, c"vkDestroyImage")
+    let fp_destroy_view = Vk.get_instance_proc(s.gipa, s.instance, c"vkDestroyImageView")
+    let fp_destroy_fb = Vk.get_instance_proc(s.gipa, s.instance, c"vkDestroyFramebuffer")
+    let fp_free = Vk.get_instance_proc(s.gipa, s.instance, c"vkFreeMemory")
+    Vk.destroy_image(fp_destroy_image, s.device, s.target_image, 0)
+    Vk.destroy_image_view(fp_destroy_view, s.device, s.target_view, 0)
+    Vk.destroy_framebuffer(fp_destroy_fb, s.device, s.target_fb, 0)
+    Vk.free_memory(fp_free, s.device, s.target_memory, 0)
+    s.target_image = 0
+    s.target_view = 0
+    s.target_fb = 0
+    s.target_memory = 0
+    s.current_target = 0
+}
+
+pub fn vk_bind_target(mut s: VkState, handle: u64) needs { std.Unsafe, Win32, Vk, VkShim } {
+    if handle != 0 && s.target_image != 0 { s.current_target = handle }
+}
+
+pub fn vk_unbind(mut s: VkState) needs { std.Unsafe, Win32, Vk, VkShim } {
+    s.current_target = 0
+}
+
 pub layer Gpu.Vulkan(move raw: u64): Gpu needs { std.Unsafe, Win32, Vk, VkShim } {
         fn clear(color: ClearColor) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_clear(mut s, color) } }
         fn present() { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_present(mut s) } }
 }
 
+pub layer Targets.Vulkan(move raw: u64): Targets needs { std.Unsafe, Win32, Vk, VkShim } {
+        fn create(w: u32, h: u32) -> u64 { std.hot.with_box_mut<VkState, u64>(raw) { s => vk_create_target(mut s, w, h) } }
+        fn destroy(handle: u64) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_destroy_target(mut s, handle) } }
+        fn bind(handle: u64) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_bind_target(mut s, handle) } }
+        fn unbind() { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_unbind(mut s) } }
+}
+
 pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         let s = vk_init()
         if s.err != 0 { return s.err }
+        let t = vk_create_target(mut s, 320, 240)
+        if t == 0 { return 30 }
         loop (frame: u64 = 0) {
             if frame >= 120 { break }
+            vk_bind_target(mut s, t)
+            vk_clear(mut s, ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
+            vk_unbind(mut s)
             vk_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
             vk_present(mut s)
             continue(frame + 1)
         }
+        vk_destroy_target(mut s, t)
         vk_shutdown(s)
         0
+}
+
+test "vulkan target struct sizes match the SDK" {
+    assert std.mem.size_of<ImageCreateInfo>() == 88
+    assert std.mem.size_of<MemoryAllocateInfo>() == 32
+    assert std.mem.size_of<MemoryRequirements>() == 24
 }

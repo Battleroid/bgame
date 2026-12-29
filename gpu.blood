@@ -14,3 +14,14 @@ service Gpu {
     /// Present the back buffer to the window.
     fn present()
 }
+
+/// Offscreen render targets (render-to-texture). Optional: a game `needs { Targets }` only when it
+/// renders into intermediate targets. `bind` redirects the next `Gpu.clear` into a target, `unbind`
+/// returns to the back buffer. The target is an opaque handle from `create`. Sampling/compositing a
+/// target is a follow-up; this proves the offscreen path.
+service Targets {
+    fn create(w: u32, h: u32) -> u64
+    fn destroy(handle: u64)
+    fn bind(handle: u64)
+    fn unbind()
+}
