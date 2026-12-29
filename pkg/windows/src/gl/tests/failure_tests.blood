@@ -21,8 +21,8 @@ priv fn render_refusal(s: bgame.Shader, d: bgame.RenderPipelineDesc) -> bgame.Gp
 
 @target(os: "windows") @tag("gpu")
 test "code that the driver turns down is told by name, in its words, before anything of the list is done" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let bad = drawing(EVERYWHERE, "#version 460 core\nlayout(location = 0) out vec4 color;\nvoid main() { color = nowhere; }\n", [], [], [], ONE_OUTPUT)
             defer bgame.Gpu.destroy_shader(move bad)
             assert render_refusal(bad, bgame.RenderPipelineDesc { shader: bad.id(), vertex: "", targets: RGBA8 }) == .ShaderRefused(1)
@@ -71,8 +71,8 @@ test "code that the driver turns down is told by name, in its words, before anyt
 
 @target(os: "windows") @tag("gpu")
 test "a shader without GLSL, and one that counts further than the card" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let other = must(try bgame.Gpu.create_shader(bgame.ShaderDesc { entries: [
                 bgame.ShaderEntry { name: "stand", stage: .Vertex, glsl: std.bytes.of_str(EVERYWHERE) }
                 bgame.ShaderEntry { name: "paint", stage: .Fragment, outputs: ONE_OUTPUT, spirv: [0, 0, 0, 0] }
@@ -93,8 +93,8 @@ test "a shader without GLSL, and one that counts further than the card" {
 
 @target(os: "windows") @tag("gpu")
 test "more targets than are kept, and things destroyed while the card is at them" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let all: Vec<bgame.Texture> = Vec.new_linear()
             for _ in 0..70u32 { all.push(picture(2, 1, .Rgba8Unorm)) }
             let back = readable(70 * 512)
@@ -128,12 +128,12 @@ test "more targets than are kept, and things destroyed while the card is at them
 
 @target(os: "windows") @tag("gpu")
 test "a start that fails halfway says why and leaves nothing open" {
-    provide { Gl } {
+    provide { Gl, bgame_windows.window.Win } {
         for _ in 0..3u32 {
             assert (why_not(Options { library: .Some("C:\\nowhere\\opengl32.dll") }) ?? "").contains("doesn't load")
             assert (why_not(Options { library: .Some("C:\\Windows\\System32\\kernel32.dll") }) ?? "").contains("the OpenGL library has no ")
         }
-        provide { TestDesk(false) } {
+        provide { bgame_windows.window.Driver } {
             assert (try open_and_leave(Options { library: .Some("C:\\nowhere\\opengl32.dll") })) == .Err(.NoDevice)
             assert (try open_and_leave(loud())) == .Ok(())
         }
@@ -146,8 +146,8 @@ priv fn open_and_leave(o: Options) needs { Gl, bgame.Win32Platform } fails { bga
 
 @target(os: "windows") @tag("gpu")
 test "two at once on a thread, and one that is lost stays lost and comes apart" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             // The ids are the outer one's, but to the inner card they are only numbers.
             let b = readable(16)
             defer bgame.Gpu.destroy_buffer(move b)

@@ -2,8 +2,8 @@ namespace bgame_windows.gl
 
 @target(os: "windows") @tag("gpu")
 test "every color format is cleared to what arithmetic says" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let half: [u8; 2] = [0x00, 0x38]
             let quarter: [u8; 2] = [0x00, 0x34]
             let three: [u8; 2] = [0x00, 0x42]
@@ -59,8 +59,8 @@ priv fn plain(s: bgame.Shader, d: bgame.RenderPipelineDesc) -> bgame.RenderPipel
 
 @target(os: "windows") @tag("gpu")
 test "row 0 is on top, and the viewport and scissor count from there" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let s = drawing(EVERYWHERE, WHERE, [], [], [], ONE_OUTPUT)
             defer bgame.Gpu.destroy_shader(move s)
             let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: RGBA8 })
@@ -103,8 +103,8 @@ priv const WHITE: str = """
 
 @target(os: "windows") @tag("gpu")
 test "y is up, and a front face is what WebGPU calls one" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let s = drawing(CORNER, WHITE, [], [], [], ONE_OUTPUT)
             defer bgame.Gpu.destroy_shader(move s)
             let t = picture(8, 8, .Rgba8Unorm)
@@ -131,8 +131,8 @@ test "y is up, and a front face is what WebGPU calls one" {
 
 @target(os: "windows") @tag("gpu")
 test "a flat value comes from the first corner" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let vertex = """
                 #version 460 core
                 layout(location = 0) flat out uint which;

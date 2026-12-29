@@ -6,11 +6,12 @@ namespace conformance
 
 /// Those that this program was built with.
 @derive(Copy, Eq)
-priv enum Backend { Sim }
+priv enum Backend { Sim, OpenGl }
 
 /// What it is called on the command line.
-priv const BACKENDS: [(str, Backend, bgame.GpuApi); 1] = [
+priv const BACKENDS: [(str, Backend, bgame.GpuApi); 2] = [
     ("sim", .Sim, .Simulated)
+    ("opengl", .OpenGl, .OpenGl)
 ]
 
 priv const USAGE: str = "conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
@@ -73,6 +74,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let r = ready(o)?
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
+            .OpenGl => provide { bgame_windows.gl.Gl, bgame_windows.window.Win } {
+                if bgame_windows.gl.why_not(bgame_windows.gl.Options { library: other_opengl(o.software) }) is .Some(why) { std.sys.Stdio.eprintln(why) }
+                provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, bgame_windows.gl.Options { library: other_opengl(o.software) }), bgame.Gpu.Hosted } { all_cases(mut r)? }
+            }
         }
         result(r)?
     } catch {
@@ -93,6 +98,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             1
         }
     }
+}
+
+/// Mesa's `opengl32.dll`, by its whole path in `BGAME_OPENGL`. Without that name nothing opens, so that no card passes for it.
+priv fn other_opengl(software: bool) -> Option<str> needs { std.sys.Env } {
+    if software { .Some(std.sys.Env.var("BGAME_OPENGL") ?? "BGAME_OPENGL names no library") } else { .None }
 }
 
 /// With the shaders that the backend takes.

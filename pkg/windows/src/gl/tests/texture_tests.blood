@@ -2,8 +2,8 @@ namespace bgame_windows.gl
 
 @target(os: "windows") @tag("gpu")
 test "uploads with gaps between the rows, into a corner of a mip of a layer, and copies between them" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             for format in [bgame.TextureFormat.Rgba8Unorm, .Bgra8Unorm, .Rgba8UnormSrgb, .Bgra8UnormSrgb, .R8Unorm, .Rg8Unorm, .R16Float, .Rg16Float, .Rgba16Float, .R32Float, .Rgba32Float, .R32Uint, .Rgba32Uint] {
                 for layers in [1u32, 3] { check_upload(format, layers) }
             }
@@ -42,8 +42,8 @@ priv fn check_upload(format: bgame.TextureFormat, layers: u32) needs { bgame.Gpu
 
 @target(os: "windows") @tag("gpu")
 test "samplers, views of mips and layers, and one texture on two units" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let read = """
                 #version 460 core
                 layout(local_size_x = 1) in;
@@ -134,8 +134,8 @@ priv fn check_close(got: [f32], at: u64, want: [f32; 4]) {
 
 @target(os: "windows") @tag("gpu")
 test "mips made by drawing each from the one before" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let fragment = """
                 #version 460 core
                 layout(binding = 2) uniform sampler2D above;
@@ -179,8 +179,8 @@ test "mips made by drawing each from the one before" {
 
 @target(os: "windows") @tag("gpu")
 test "a shader that compares leaves nothing behind when its sampler and texture go" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let fragment = """
                 #version 460 core
                 layout(binding = 0) uniform sampler2DShadow deep;

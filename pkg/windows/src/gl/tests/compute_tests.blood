@@ -2,8 +2,8 @@ namespace bgame_windows.gl
 
 @target(os: "windows") @tag("gpu")
 test "each dispatch sees what the one before wrote, and so does all that follows" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             // Doubles what is there and adds one, and says how long the list is.
             let double = """
                 #version 460 core
@@ -69,8 +69,8 @@ test "each dispatch sees what the one before wrote, and so does all that follows
 
 @target(os: "windows") @tag("gpu")
 test "compute writes textures, one layer or all, and a draw takes its numbers from a shader" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let fill = """
                 #version 460 core
                 layout(local_size_x = 1) in;
@@ -143,8 +143,8 @@ test "compute writes textures, one layer or all, and a draw takes its numbers fr
 
 @target(os: "windows") @tag("gpu")
 test "uniforms: dynamic offsets, the last short piece, and buffers written between submissions" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             // Two dynamic bindings and one that isn't, bound with 16 and 20 bytes of a block of 32.
             let sum = """
                 #version 460 core
@@ -200,8 +200,8 @@ test "uniforms: dynamic offsets, the last short piece, and buffers written betwe
 
 @target(os: "windows") @tag("gpu")
 test "times go forward, and one that was never noted is 0" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             assert bgame.Gpu.limits().timestamps
             let set = must(try bgame.Gpu.create_timestamps(6))
             defer bgame.Gpu.destroy_timestamps(move set)

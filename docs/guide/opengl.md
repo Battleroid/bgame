@@ -11,7 +11,7 @@ provide { bgame_windows.gl.Gl } {
 - **`Driver(window, options)`** takes `.None` to draw offscreen. `Gl` is the calls to the system, which only the program may give.
 - **`why_not(options)`** says in words why it doesn't open, for a layer can only fail `NoDevice`. It opens and closes everything once, so ask after a failure.
 - **`Options.debug`** makes a debug context. `DebugLog.next_message()` gives what it says, except notices. In the tests every message but one is a failure.
-- **`Options.library`** is the whole path of another `opengl32.dll`, such as Mesa's. For the tests set `LIBRARY` in `tests/kit_tests.blood`. Nobody has run it on Mesa yet, and a driver without `WGL_ARB_create_context_robustness` is refused.
+- **`Options.library`** is the whole path of another `opengl32.dll`, such as Mesa's; for that one also set `GALLIUM_DRIVER=llvmpipe`. `conformance opengl software` takes the path from `BGAME_OPENGL`, and the tests take theirs from `LIBRARY` in `tests/kit_tests.blood`. Nobody has run it on Mesa yet, and a driver without `WGL_ARB_create_context_robustness` is refused.
 
 | File | What |
 |---|---|
@@ -36,4 +36,4 @@ provide { bgame_windows.gl.Gl } {
 
 ## Tests
 
-`blood test pkg/windows/src/gl/tests/<file>.blood`, with `--show-output` to see what the driver said. They have `@tag("gpu")`. The one with a real window shows it for a moment.
+`blood test pkg/windows/src/gl/tests/<file>.blood`, with `--show-output` to see what the driver said. They have `@tag("gpu")`. Those with a window show it for a moment.

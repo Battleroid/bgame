@@ -45,7 +45,6 @@ pub extern service Gl {
 
     // --- Windows and contexts ---
     fn message_window() -> Option<bgame.Win32Window> = "bgame_gl_message_window"
-    fn test_window(w: i32, h: i32, shown: bool) -> Option<bgame.Win32Window> = "bgame_gl_test_window"
     fn test_resize(w: bgame.Win32Window, width: i32, height: i32) -> bool = "bgame_gl_test_resize"
     fn destroy_window(w: bgame.Win32Window) = "bgame_gl_destroy_window"
     fn get_dc(w: bgame.Win32Window) -> Option<Dc> = "bgame_gl_get_dc"

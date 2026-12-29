@@ -166,8 +166,7 @@ uint32_t bgame_gl_last_error(void) { return GetLastError(); }
 
 // "STATIC" is a class that every process has. A window for messages alone gets no broadcasts, so nobody has to answer them.
 HWND bgame_gl_message_window(void) { return CreateWindowExW(0, L"STATIC", L"", 0, 0, 0, 16, 16, HWND_MESSAGE, NULL, NULL, NULL); }
-// For the tests: one with a frame and a picture, shown or not.
-HWND bgame_gl_test_window(int32_t w, int32_t h, bool shown) { return CreateWindowExW(WS_EX_NOACTIVATE, L"STATIC", L"bgame gl", WS_POPUP | (shown ? WS_VISIBLE : 0), 32, 32, w, h, NULL, NULL, NULL, NULL); }
+// For the tests.
 bool bgame_gl_test_resize(HWND w, int32_t width, int32_t height) { return SetWindowPos(w, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); }
 void bgame_gl_destroy_window(HWND w) { DestroyWindow(w); }
 HDC bgame_gl_get_dc(HWND w) { return GetDC(w); }

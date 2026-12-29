@@ -10,8 +10,8 @@ priv const PIXEL_EACH: str = """
 
 @target(os: "windows") @tag("gpu")
 test "every vertex format reaches the shader as the number it says" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             // Each reads the same 16 bytes, once for the whole triangle.
             let bytes: [u8; 16] = [0x00, 0x3C, 0x00, 0xC0, 0x80, 0x7F, 0x00, 0x40, 0x00, 0x00, 0x80, 0x3F, 0x01, 0x02, 0xFF, 0x00]
             let raw = as_u32(bytes)
@@ -72,8 +72,8 @@ priv fn check_whole_attribute(format: bgame.VertexFormat, bytes: [u8], want: [u3
 
 @target(os: "windows") @tag("gpu")
 test "indices, first vertices and instances, and buffers that stay when the pipeline changes" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let vertex = """
                 #version 460 core
                 layout(location = 0) in uint corner;
@@ -143,8 +143,8 @@ test "indices, first vertices and instances, and buffers that stay when the pipe
 
 @target(os: "windows") @tag("gpu")
 test "blending, write masks and several targets at once" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let fragment = """
                 #version 460 core
                 layout(location = 0) out vec4 a;
@@ -211,8 +211,8 @@ priv fn check_near(got: [u8; 4], want: [u8; 4]) {
 
 @target(os: "windows") @tag("gpu")
 test "depth: compare, bias, no writes, and both ways to read it while it is attached" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let vertex = """
                 #version 460 core
                 layout(std140, binding = 2) uniform Where { vec4 at; };

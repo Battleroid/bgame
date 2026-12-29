@@ -128,15 +128,15 @@ priv fn lean_scene_frame(s: Scene, mut frames: bgame.Frames, n: u32) needs { bga
 
 @target(os: "windows") @tag("gpu")
 test "three frames in flight see their own numbers, and once warm they allocate nothing" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, Options { library: loud().library }), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, Options { library: loud().library }), bgame.Gpu.Hosted } {
             let s = scene()
             defer scene_free(move s)
             let frames = bgame.Frames.new(3)
             for n in 0..6u32 { must(try scene_frame(s, mut frames, n)) }
             for n in 6..200u32 { must(try lean_scene_frame(s, mut frames, n)) }
         }
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let s = scene()
             let frames = bgame.Frames.new(3)
             for n in 0..20u32 { must(try scene_frame(s, mut frames, n)) }
@@ -148,8 +148,8 @@ test "three frames in flight see their own numbers, and once warm they allocate 
 
 @target(os: "windows") @tag("gpu")
 test "a copy out of a texture leaves alone what is before it, after it and between its rows" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             let marks = buffer_u32(Vec.filled(384, 0xAAAA_AAAAu32), bgame.BUF_COPY_SRC)
             defer bgame.Gpu.destroy_buffer(move marks)
             let back = readable(1536)
@@ -174,8 +174,8 @@ test "a copy out of a texture leaves alone what is before it, after it and betwe
 
 @target(os: "windows") @tag("gpu")
 test "samplers of every kind are made" {
-    provide { Gl } {
-        provide { TestDesk(false), Driver(.None, loud()), bgame.Gpu.Hosted } {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
             for d in [
                 bgame.SamplerDesc { address_u: .Repeat, address_v: .MirrorRepeat, mag: .Linear, min: .Linear, mip: .Linear, anisotropy: 16 }
                 bgame.SamplerDesc { mag: .Linear, min: .Nearest, mip: .Linear, lod_min: 1.0, lod_max: 2.5 }
