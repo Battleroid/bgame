@@ -1,0 +1,1 @@
+{ "shaders": [ { "file": "paint.wgsl" }, { "file": "mesh.wgsl" }, { "file": "count.wgsl" }, { "file": "look.wgsl" }, { "file": "work.wgsl" } ] }

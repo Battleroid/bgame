@@ -1,0 +1,375 @@
+/// All that the layer holds, how it is opened and how it ends. Everything of the driver in it is linear: a way out of
+/// `open_card` that forgets one of them doesn't compile, and neither does a `close_card` that does.
+namespace bgame_windows.d3d12
+
+/// Pictures that a window's chain has.
+priv const PICTURES: u32 = 3
+
+/// What a failure leaves behind.
+priv struct Log {
+    /// The call that failed last, and what it said.
+    priv words: str = ""
+    /// Nothing is asked of the card any more.
+    priv lost: bool = false
+}
+
+/// An allocator can be used again when the card is done with submission `until`.
+priv linear struct Recorder { priv own: Own<Allocator>, priv until: u64 }
+
+/// The window's side. `pictures` lends one to `Card.textures` while a frame is open.
+priv linear struct Screen {
+    priv window: Option<bgame.Win32Window>
+    priv chain: Option<Own<Chain>>
+    priv pictures: Vec<Option<Own<Memory>>>
+    priv size: bgame.SurfaceSize
+    priv vsync: bool
+    /// The window can be shown at once, without waiting for the screen.
+    priv tears: bool
+    /// The texture that is the open frame, and which picture of the chain it is.
+    priv frame: Option<Frame>
+}
+@derive(Copy)
+priv struct Frame { priv texture: u32, priv place: u32 }
+
+priv linear struct Card {
+    priv log: Log
+    priv limits: bgame.GpuLimits
+    priv factory: Own<Factory>
+    priv device: Own<Device>
+    priv notes: Option<Own<Notes>>
+    priv queue: Own<Queue>
+    /// It goes to the number of each submission that is done.
+    priv timeline: Own<Timeline>
+    /// It says when the card has nothing left to do at all, pictures shown on the screen included.
+    priv quiet: Own<Timeline>
+    priv quiets: u64
+    /// Of the last submission, and of the last that is known to be done.
+    priv submitted: u64
+    priv done: u64
+    /// Ticks in a second.
+    priv frequency: u64
+    priv list: Own<Commands>
+    priv recorders: Vec<Recorder>
+    priv views: ViewHeap
+    priv samplers: SamplerHeap
+    /// Descriptors of the targets of one pass. A list takes them in at once, so the next pass can have the same places.
+    priv targets: Own<Heap>
+    priv depths: Own<Heap>
+    priv target_step: u32
+    /// Nothing but zeros, to clear buffers from.
+    priv zeros: Own<Memory>
+    priv draws: Own<Indirect>
+    priv indexed_draws: Own<Indirect>
+    priv dispatches: Own<Indirect>
+    priv chunks: Vec<Chunk>
+    priv uploads: Vec<Upload>
+    priv buffers: Vec<BufferSlot>
+    priv textures: Vec<TextureSlot>
+    priv sampler_states: Vec<Option<SamplerState>>
+    priv shaders: Vec<Option<ShaderCode>>
+    priv layouts: Vec<Vec<bgame.LayoutEntry>>
+    priv groups: Vec<GroupSlot>
+    priv renders: Vec<PipelineSlot>
+    priv computes: Vec<PipelineSlot>
+    priv stamps: Vec<StampSlot>
+    /// Barriers that wait for the next command that needs them.
+    priv barriers: Vec<Barrier>
+    /// Times that this submission notes: which set and which place.
+    priv stamped: Vec<(u32, u32)>
+    priv screen: Screen
+}
+
+// --- Failures --------------------------------------------------------------------------------
+
+priv const NOT_FAILED: i32 = 0
+
+/// Notes what `call` said, and what that means. `otherwise` is for an answer that says nothing about the card itself.
+priv fn wrong(mut l: Log, hr: i32, call: str, otherwise: bgame.GpuError) -> bgame.GpuError {
+    l.words = "$call failed with ${hex(hr.to_u32())}"
+    let e: bgame.GpuError = match hr.to_u32() {
+        // Removed, hung, reset, an error in the driver
+        0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020 => .DeviceLost
+        // Out of memory: E_OUTOFMEMORY and the same from DXGI's side
+        0x8007_000E | 0x8876_017C => .OutOfMemory
+        _ => otherwise
+    }
+    if e is .DeviceLost { l.lost = true }
+    e
+}
+
+priv fn hex(n: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out: Vec<u8> = b"0x"
+    for i in 0..8u32 { out.push(digits.byte((n >> (28 - i * 4) & 15).to_u64())) }
+    out.view_of().to_str() ?? ""
+}
+
+/// For a call that only says whether it worked.
+priv fn worked(mut l: Log, hr: i32, call: str, otherwise: bgame.GpuError) fails { bgame.GpuError } {
+    if hr < 0 { fail wrong(mut l, hr, call, otherwise) }
+}
+
+/// Every call that asks something of the card begins with this.
+priv fn alive(c: Card) fails { bgame.GpuError } { if c.log.lost { fail .DeviceLost } }
+
+// --- Opening ---------------------------------------------------------------------------------
+
+priv fn make_factory(mut l: Log, debug: bool) -> Own<Factory> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    if debug {
+        // It's an optional part of Windows, and a program that asked for it wants to know that it isn't there.
+        let .Some(d) = Dx12.debug(mut hr) else { fail .Unsupported }
+        Dx12.debug_on(d)
+        free(move d)
+    }
+    let .Some(f) = Dx12.factory(if debug { 1 } else { 0 }, mut hr) else { fail wrong(mut l, hr, "CreateDXGIFactory2", .NoDevice) }
+    f
+}
+
+/// What it is and how much memory it has. `.None`: it says it's no card.
+priv fn memory_of(a: Own<Adapter>, software: bool) -> Option<u64> needs { Dx12 } {
+    let (flags, memory, shared) = (0u32, 0u64, 0u64)
+    if Dx12.about(a, mut flags, mut memory, mut shared) < 0 || !software && flags & 2 != 0 { return .None }
+    .Some(std.num.max<u64>(memory, shared))
+}
+
+/// The device of `a`, if it can do what the contract promises, and the largest buffer it takes.
+priv fn try_device(mut l: Log, a: Own<Adapter>, software: bool) -> Option<Own<Device>> needs { Dx12 } {
+    let hr = NOT_FAILED
+    let .Some(d) = Dx12.device(a, mut hr) else {
+        let _ = wrong(mut l, hr, "D3D12CreateDevice", .NoDevice)
+        return .None
+    }
+    // The shaders are made for 6.0. All else that `desc.blood` promises, feature level 11.0 has.
+    if Dx12.shader_model(d) < 0x60 {
+        free(move d)
+        return .None
+    }
+    .Some(d)
+}
+
+/// What the documentation of D3D12 says about the largest resource: a quarter of the memory, from 128 MiB to 2 GiB.
+priv fn largest(memory: u64) -> u64 { std.num.clamp<u64>(memory / 4, 134_217_728, 2_147_483_648) & ~65_535u64 }
+
+/// The fastest card that will do, or the software one.
+priv fn make_device(mut l: Log, factory: Own<Factory>, software: bool, mut most: u64) -> Own<Device> needs { Dx12 } fails { bgame.GpuError } {
+    for place in 0..64u32 {
+        let hr = NOT_FAILED
+        let found = if software { Dx12.warp(factory, mut hr) } else { Dx12.card(factory, place, mut hr) }
+        let .Some(a) = found else { break }
+        let memory = memory_of(a, software)
+        let made: Option<Own<Device>> = if memory is .Some(_) { try_device(mut l, a, software) } else { .None }
+        free(move a)
+        if move made is .Some(d) {
+            most = largest(memory ?? 0)
+            return d
+        }
+        if software { break }
+    }
+    fail .NoDevice
+}
+
+/// Warnings that a target is cleared to another color than it was made for: that is slower, and nothing is wrong.
+priv const NO_COMPLAINT: [i32; 2] = [820, 821]
+
+priv fn make_notes(mut l: Log, device: Own<Device>) -> Own<Notes> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(n) = Dx12.notes(device, mut hr) else { fail wrong(mut l, hr, "QueryInterface(ID3D12InfoQueue)", .Unsupported) }
+    errdefer free(move n)
+    worked(mut l, Dx12.notes_leave_out(n, NO_COMPLAINT), "AddStorageFilterEntries", .Unsupported)?
+    n
+}
+
+priv fn make_queue(mut l: Log, device: Own<Device>) -> Own<Queue> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(q) = Dx12.queue(device, mut hr) else { fail wrong(mut l, hr, "CreateCommandQueue", .NoDevice) }
+    q
+}
+priv fn make_timeline(mut l: Log, device: Own<Device>) -> Own<Timeline> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(t) = Dx12.fence(device, mut hr) else { fail wrong(mut l, hr, "CreateFence", .NoDevice) }
+    t
+}
+priv fn make_recorder(mut l: Log, device: Own<Device>) -> Recorder needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(own) = Dx12.allocator(device, mut hr) else { fail wrong(mut l, hr, "CreateCommandAllocator", .OutOfMemory) }
+    Recorder { own, until: 0 }
+}
+priv fn free_recorder(move r: Recorder) needs { Dx12 } {
+    let Recorder { own, .. } = move r
+    free(move own)
+}
+/// Closed, as `submit` expects it.
+priv fn make_list(mut l: Log, device: Own<Device>, r: Recorder) -> Own<Commands> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(list) = Dx12.list(device, lend(r.own), mut hr) else { fail wrong(mut l, hr, "CreateCommandList", .OutOfMemory) }
+    errdefer free(move list)
+    worked(mut l, Dx12.list_close(list), "Close", .NoDevice)?
+    list
+}
+priv fn make_heap(mut l: Log, device: Own<Device>, kind: u32, count: u32, shown: bool) -> Own<Heap> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(h) = Dx12.heap(device, kind, count, if shown { 1 } else { 0 }, mut hr) else { fail wrong(mut l, hr, "CreateDescriptorHeap", .OutOfMemory) }
+    h
+}
+priv fn make_buffer(mut l: Log, device: Own<Device>, heap: u32, size: u64, flags: u32) -> Own<Memory> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let state = match heap { HEAP_UPLOAD => IS_GENERIC_READ, HEAP_READBACK => IS_COPY_DST, _ => IS_COMMON }
+    let .Some(b) = Dx12.buffer(device, heap, size, flags, state, mut hr) else { fail wrong(mut l, hr, "CreateCommittedResource", .OutOfMemory) }
+    b
+}
+priv fn map_buffer(mut l: Log, b: Own<Memory>, reads: bool) -> Mapped needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(m) = Dx12.map(b, if reads { 1 } else { 0 }, mut hr) else { fail wrong(mut l, hr, "Map", .OutOfMemory) }
+    m
+}
+priv fn make_indirect(mut l: Log, device: Own<Device>, kind: u32, size: u64) -> Own<Indirect> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(i) = Dx12.indirect(device, kind, size.to_u32(), mut hr) else { fail wrong(mut l, hr, "CreateCommandSignature", .OutOfMemory) }
+    i
+}
+
+/// Bytes of `Card.zeros`.
+priv const ZEROS: u64 = 1_048_576
+
+priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mutex<Card> needs { Dx12 } fails { bgame.GpuError } {
+    let log = Log {}
+    let software = o.renderer is .Software
+    let factory = make_factory(mut log, o.debug)?
+    errdefer free(move factory)
+    let most: u64 = 0
+    let device = make_device(mut log, factory, software, mut most)?
+    errdefer free(move device)
+    let notes: Option<Own<Notes>> = .None
+    errdefer free_if(move notes)
+    if o.debug {
+        let said = make_notes(mut log, device)?
+        free_if(std.mem.replace(mut notes, .Some(said)))
+    }
+    let queue = make_queue(mut log, device)?
+    errdefer free(move queue)
+    let frequency: u64 = 0
+    if Dx12.frequency(queue, mut frequency) < 0 { frequency = 0 }
+    let timeline = make_timeline(mut log, device)?
+    errdefer free(move timeline)
+    let quiet = make_timeline(mut log, device)?
+    errdefer free(move quiet)
+    let first = make_recorder(mut log, device)?
+    errdefer free_recorder(move first)
+    let list = make_list(mut log, device, first)?
+    errdefer free(move list)
+    let views = open_views(mut log, device)?
+    errdefer close_views(move views)
+    let samplers = open_samplers(mut log, device)?
+    errdefer close_samplers(move samplers)
+    let targets = make_heap(mut log, device, TARGETS, bgame.MAX_COLOR_TARGETS, false)?
+    errdefer free(move targets)
+    let depths = make_heap(mut log, device, DEPTHS, 1, false)?
+    errdefer free(move depths)
+    let zeros = make_buffer(mut log, device, HEAP_DEFAULT, ZEROS, 0)?
+    errdefer free(move zeros)
+    let draws = make_indirect(mut log, device, 0, bgame.DRAW_INDIRECT_SIZE)?
+    errdefer free(move draws)
+    let indexed_draws = make_indirect(mut log, device, 1, bgame.DRAW_INDEXED_INDIRECT_SIZE)?
+    errdefer free(move indexed_draws)
+    let dispatches = make_indirect(mut log, device, 2, bgame.DISPATCH_INDIRECT_SIZE)?
+    let recorders: Vec<Recorder> = Vec.new_linear()
+    recorders.push_linear(move first)
+    let target_step = Dx12.heap_step(device, TARGETS)
+    let tears = Dx12.can_tear(factory) != 0
+    let limits = bgame.GpuLimits {
+        api: .D3d12
+        max_texture_size: 16_384
+        max_texture_layers: 2048
+        max_buffer_size: most
+        // A raw view counts its words, 2 to the power of 27 at most.
+        max_storage_size: std.num.min<u64>(most, 536_870_912)
+        timestamps: frequency > 0
+    }
+    std.sync.Mutex.new(Card {
+        log
+        limits
+        factory: move factory
+        device: move device
+        notes: move notes
+        queue: move queue
+        timeline: move timeline
+        quiet: move quiet
+        quiets: 0
+        submitted: 0
+        done: 0
+        frequency
+        list: move list
+        recorders: move recorders
+        views: move views
+        samplers: move samplers
+        targets: move targets
+        depths: move depths
+        target_step
+        zeros: move zeros
+        draws: move draws
+        indexed_draws: move indexed_draws
+        dispatches: move dispatches
+        chunks: Vec.new_linear()
+        uploads: []
+        buffers: Vec.new_linear()
+        textures: Vec.new_linear()
+        sampler_states: []
+        shaders: []
+        layouts: []
+        groups: []
+        renders: Vec.new_linear()
+        computes: Vec.new_linear()
+        stamps: Vec.new_linear()
+        barriers: []
+        stamped: []
+        screen: Screen { window, chain: .None, pictures: Vec.new_linear(), size: bgame.SurfaceSize { width: 0, height: 0 }, vsync: true, tears, frame: .None }
+    })
+}
+
+// --- The end ---------------------------------------------------------------------------------
+
+/// Until the card has nothing left to do. What is shown on the screen counts, which no submission says anything about.
+priv fn wait_until_quiet(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
+    c.quiets += 1
+    worked(mut c.log, Dx12.signal(c.queue, c.quiet, c.quiets), "Signal", .DeviceLost)?
+    worked(mut c.log, Dx12.fence_wait(c.quiet, c.quiets), "SetEventOnCompletion", .DeviceLost)?
+    look(mut c)
+}
+
+/// Frees all of it. Gives how many others still hold the device: none, unless something was forgotten or another
+/// program object of this process has the same card open.
+priv fn close_card(move m: std.sync.Mutex<Card>) -> u32 needs { Dx12 } {
+    let c = std.sync.Mutex.into_inner(move m)
+    // A card that is gone does nothing any more.
+    let _ = try wait_until_quiet(mut c)
+    let Card { factory, device, notes, queue, timeline, quiet, list, recorders, views, samplers, targets, depths, zeros, draws, indexed_draws, dispatches, chunks, buffers, textures, renders, computes, stamps, screen, .. } = move c
+    free(move list)
+    recorders.drain_with { move r => free_recorder(move r) }
+    buffers.drain_with { move b => free_buffer(move b) }
+    // The open frame is a texture, too, and the chain can only go after its pictures.
+    textures.drain_with { move t => free_texture(move t) }
+    renders.drain_with { move p => free_pipeline(move p) }
+    computes.drain_with { move p => free_pipeline(move p) }
+    stamps.drain_with { move s => free_stamps(move s) }
+    chunks.drain_with { move k => free_chunk(move k) }
+    close_screen(move screen)
+    close_views(move views)
+    close_samplers(move samplers)
+    free(move targets)
+    free(move depths)
+    free(move zeros)
+    free(move draws)
+    free(move indexed_draws)
+    free(move dispatches)
+    free(move timeline)
+    free(move quiet)
+    free(move queue)
+    free_if(move notes)
+    free(move factory)
+    let Own { raw } = move device
+    Dx12.release(Com { raw })
+}
+
+/// The end of a layer.
+priv fn end_card(move m: std.sync.Mutex<Card>) needs { Dx12 } { let _ = close_card(move m) }

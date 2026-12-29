@@ -1,0 +1,283 @@
+/// Buffers, textures and times, and that a warm submission allocates nothing. Run by `on_tests.blood`.
+namespace bgame_windows.d3d12
+
+/// What a pixel of each format is, cleared to these numbers.
+priv fn cleared(f: bgame.TextureFormat) -> Vec<u8> {
+    let one: [u8; 4] = [0, 0, 128, 63]
+    match f {
+        .R8Unorm => [255]
+        .Rg8Unorm => [255, 51]
+        .Rgba8Unorm => [255, 51, 0, 102]
+        // 0.2 in linear light is 0.4845 in sRGB: 124. Alpha stays as it is.
+        .Rgba8UnormSrgb => [255, 124, 0, 102]
+        .Bgra8Unorm => [0, 51, 255, 102]
+        .Bgra8UnormSrgb => [0, 124, 255, 102]
+        .R16Float => [0, 60]
+        .Rg16Float => [0, 60, 102, 50]
+        .Rgba16Float => [0, 60, 102, 50, 0, 0, 102, 54]
+        .R32Float => one.to_vec()
+        .Rgba32Float => [0, 0, 128, 63, 205, 204, 76, 62, 0, 0, 0, 0, 205, 204, 204, 62]
+        .R32Uint => [1, 0, 0, 0]
+        .Rgba32Uint => [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        .Depth32Float => []
+    }
+}
+
+priv const FORMATS: [bgame.TextureFormat; 13] = [.R8Unorm, .Rg8Unorm, .Rgba8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .Bgra8UnormSrgb, .R16Float, .Rg16Float, .Rgba16Float, .R32Float, .Rgba32Float, .R32Uint, .Rgba32Uint]
+
+/// Every format is new with zeros, is cleared in one part and nowhere else, and is copied and written byte for byte.
+priv fn prove_formats() needs { bgame.Gpu } {
+    for f in FORMATS {
+        let d = bgame.TextureDesc { layers: 2, mips: 2, ..flat(6, 6, f, bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC | bgame.TEX_COPY_DST) }
+        let t = texture(d)
+        defer bgame.Gpu.destroy_texture(move t)
+        for b in read_part(t.id(), d, 1, 1) { assert b == 0 }
+        let e = bgame.Gpu.begin_encoder()
+        let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: must(try t.mip_view(1, 1)), load: .Clear(bgame.ClearColor { r: 1.0, g: 0.2, b: 0.0, a: 0.4 }) }] })
+        let e = r.end()
+        // One pixel of it goes to the first layer.
+        e.copy_texture(t.id(), bgame.TextureOrigin { mip: 1, layer: 1, x: 2, y: 2 }, t.id(), bgame.TextureOrigin { x: 5, y: 4 }, 1, 1)
+        let _ = must(try bgame.Gpu.submit(move e))
+        let want = cleared(f)
+        let size = want.len()
+        let small = read_part(t.id(), d, 1, 1)
+        assert small.len() == 9 * size
+        for i in 0..small.len() { assert small[i] == want[i % size] }
+        let large = read_part(t.id(), d, 0, 0)
+        for i in 0..large.len() { assert large[i] == if i / size == 4 * 6 + 5 { want[i % size] } else { 0 } }
+        // Written with rows further apart than they are long, to the middle.
+        let rows = must(try row_layout(3, 2, f.bytes_per_pixel()))
+        done(try bgame.Gpu.write_texture(t, bgame.TextureOrigin { layer: 1, x: 1, y: 3 }, rows, bytes_for(rows)))
+        let got = read_part(t.id(), d, 0, 1)
+        for y in 0..6u64 {
+            for x in 0..6 * size {
+                let inside = y >= 3 && y < 5 && x >= size && x < 4 * size
+                assert got[y * 6 * size + x] == if inside { sown((y - 3) * rows.aligned_bpr() + x - size) } else { 0 }
+            }
+        }
+    }
+}
+priv fn row_layout(width: u32, height: u32, size: u32) -> gpu.RowLayout fails { bgame.GpuError } { gpu.RowLayout.new(width, height, size, 64) ?? { fail .Unsupported } }
+priv fn sown(i: u64) -> u8 { (i * 7 % 251 + 1).to_u8() }
+priv fn bytes_for(r: gpu.RowLayout) -> Vec<u8> { [sown(i) for i in 0..r.total_bytes()] }
+
+/// Uploads and copies: their order, large ones, and that each submission sees what was written before it.
+priv fn prove_buffers() needs { bgame.Gpu } {
+    let bits = bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST | bgame.BUF_STORAGE
+    let a = buffer(64, bits)
+    defer bgame.Gpu.destroy_buffer(move a)
+    let b = buffer(64, bits)
+    defer bgame.Gpu.destroy_buffer(move b)
+    for x in read_words(a) { assert x == 0 }
+    write_words(a, 0, [1, 2, 3, 4])
+    // The later one wins where they overlap.
+    write_words(a, 8, [30, 40, 50])
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(must(try a.slice(4, 16)), must(try b.slice(32, 16)))
+    e.clear_buffer(must(try a.slice(0, 8)))
+    e.copy_buffer(must(try b.slice(32, 4)), must(try a.slice(60, 4)))
+    let first = must(try bgame.Gpu.submit(move e))
+    // It counts from the next submission on, so the copy above doesn't see it.
+    write_words(a, 4, [99])
+    let (x, y) = (read_words(a), read_words(b))
+    assert x[0] == 0 && x[1] == 99 && x[2] == 30 && x[3] == 40 && x[4] == 50 && x[15] == 2
+    assert y[8] == 2 && y[9] == 30 && y[10] == 40 && y[11] == 50 && y[7] == 0 && y[12] == 0
+    done(try bgame.Gpu.wait_fence(first))
+
+    // More than a chunk at once, cleared again in more than one piece.
+    let count: u64 = 1_500_000
+    let large = buffer(count * 4, bits)
+    defer bgame.Gpu.destroy_buffer(move large)
+    let words: Vec<u32> = [i.to_u32() * 3 for i in 0..count]
+    write_words(large, 0, words)
+    let e = bgame.Gpu.begin_encoder()
+    e.clear_buffer(must(try large.slice(400, 4_000_000)))
+    let _ = must(try bgame.Gpu.submit(move e))
+    let got = read_words(large)
+    assert got[99] == 297 && got[100] == 0 && got[1_000_099] == 0 && got[1_000_100] == 3_000_300 && got[count - 1] == (count.to_u32() - 1) * 3
+}
+
+priv fn prove_times() needs { bgame.Gpu } {
+    assert bgame.Gpu.limits().timestamps
+    let set = must(try bgame.Gpu.create_timestamps(6))
+    defer bgame.Gpu.destroy_timestamps(move set)
+    let t = texture(flat(256, 256, .Rgba8Unorm, bgame.TEX_RENDER_ATTACHMENT))
+    defer bgame.Gpu.destroy_texture(move t)
+    let e = bgame.Gpu.begin_encoder()
+    let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: t.view() }], timestamps: .Some(must(try set.writes(1, 0))) })
+    let c = r.end().begin_compute(bgame.ComputePassDesc { timestamps: .Some(must(try set.writes(3, 4))) })
+    let f = must(try bgame.Gpu.submit(c.end()))
+    done(try bgame.Gpu.wait_fence(f))
+    let out: [u64; 6] = [7; 6]
+    done(try bgame.Gpu.read_timestamps(set, 0, mut out))
+    // Two were never written.
+    assert out[2] == 0 && out[5] == 0
+    assert out[1] > 0 && out[0] >= out[1] && out[3] >= out[0] && out[4] >= out[3]
+    // All of it in less than ten seconds.
+    assert out[4] - out[1] < 10_000_000_000
+}
+
+/// More groups than the first heap has room for, then new ones in the places of old ones. What was made before stays right.
+priv fn prove_many_groups() needs { bgame.Gpu } {
+    let shader = shader_work()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let l = layout([entry(0, bgame.STAGE_COMPUTE, .Uniform(false)), entry(1, bgame.STAGE_COMPUTE, .ReadStorage), entry(2, bgame.STAGE_COMPUTE, .Storage)])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let add = buffer_of(bgame.BUF_UNIFORM, [5, 4, 0, 0])
+    defer bgame.Gpu.destroy_buffer(move add)
+    let bits = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC
+    let a = buffer_of(bits, [1, 2, 3, 4])
+    defer bgame.Gpu.destroy_buffer(move a)
+    let b = buffer(16, bits)
+    defer bgame.Gpu.destroy_buffer(move b)
+    let p = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "sum", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let first = group(l, [bgame.bind(0, add.whole().bound()), bgame.bind(1, a.whole().bound()), bgame.bind(2, b.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move first)
+    let all: Vec<bgame.BindGroup> = Vec.new_linear()
+    for i in 0..2100u64 {
+        let g = group(l, [bgame.bind(0, add.whole().bound()), bgame.bind(1, if i % 2 == 0 { a.whole().bound() } else { b.whole().bound() }), bgame.bind(2, if i % 2 == 0 { b.whole().bound() } else { a.whole().bound() })])
+        all.push_linear(move g)
+        // One is on its way while the heap changes under it.
+        if i % 700 == 0 { run_once(p.id(), first.id()) }
+    }
+    run_once(p.id(), all.view_linear()[2099].id())
+    // b has a + 5, then a has b + 5.
+    let (x, y) = (read_words(a), read_words(b))
+    assert y == [6u32, 7, 8, 9].to_vec() && x == [11u32, 12, 13, 14].to_vec()
+    all.drain_with { move g => bgame.Gpu.destroy_bind_group(move g) }
+}
+priv fn run_once(p: bgame.ComputePipelineId, g: bgame.BindGroupId) needs { bgame.Gpu } {
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p)
+    c.set_bind_group(0, g, [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+}
+
+/// What a frame has in it: uploads, a group made anew, a render pass, a compute pass, a copy.
+priv linear struct Scene {
+    priv paint: bgame.Shader
+    priv work: bgame.Shader
+    priv nothing: bgame.BindGroupLayout
+    priv look: bgame.BindGroupLayout
+    priv sums: bgame.BindGroupLayout
+    priv nobody: bgame.BindGroup
+    priv uniform: bgame.Buffer
+    priv from: bgame.Buffer
+    priv to: bgame.Buffer
+    priv target: bgame.Texture
+    priv picture: bgame.Texture
+    priv draws: bgame.RenderPipeline
+    priv adds: bgame.ComputePipeline
+}
+
+priv fn scene() -> Scene needs { bgame.Gpu } {
+    let (paint, work) = (shader_paint(), shader_work())
+    let nothing = layout([])
+    let look = layout([entry(2, VERTEX_AND_FRAGMENT, .Uniform(true))])
+    let sums = layout([entry(0, bgame.STAGE_COMPUTE, .Uniform(false)), entry(1, bgame.STAGE_COMPUTE, .ReadStorage), entry(2, bgame.STAGE_COMPUTE, .Storage)])
+    let nobody = group(nothing, [])
+    let draws = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: paint.id(), vertex: "cover", fragment: .Some("fill"), groups: [nothing.id(), look.id()], targets: [bgame.ColorTarget { format: .Rgba8Unorm }] }))
+    let adds = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: work.id(), entry: "sum", groups: [sums.id()] }))
+    let bits = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
+    let picture = texture(flat(16, 16, .Rgba8Unorm, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST))
+    Scene { paint, work, nothing, look, sums, nobody, uniform: buffer(512, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST), from: buffer(64, bits), to: buffer(64, bits), target: texture(flat(16, 16, .Rgba8Unorm, TARGET)), picture, draws, adds }
+}
+
+priv fn end_scene(move s: Scene) needs { bgame.Gpu } {
+    let Scene { paint, work, nothing, look, sums, nobody, uniform, from, to, target, picture, draws, adds } = move s
+    bgame.Gpu.destroy_shader(move paint)
+    bgame.Gpu.destroy_shader(move work)
+    bgame.Gpu.destroy_bind_group_layout(move nothing)
+    bgame.Gpu.destroy_bind_group_layout(move look)
+    bgame.Gpu.destroy_bind_group_layout(move sums)
+    bgame.Gpu.destroy_bind_group(move nobody)
+    bgame.Gpu.destroy_buffer(move uniform)
+    bgame.Gpu.destroy_buffer(move from)
+    bgame.Gpu.destroy_buffer(move to)
+    bgame.Gpu.destroy_texture(move target)
+    bgame.Gpu.destroy_texture(move picture)
+    bgame.Gpu.destroy_render_pipeline(move draws)
+    bgame.Gpu.destroy_compute_pipeline(move adds)
+}
+
+priv const PIXELS: [u8; 1024] = [90; 1024]
+priv const NUMBERS: [u8; 32] = [3; 32]
+
+priv fn draw_scene(s: Scene, rows: gpu.RowLayout) -> bgame.Fence needs { bgame.Gpu } {
+    done(try bgame.Gpu.write_buffer(s.uniform, 0, NUMBERS))
+    done(try bgame.Gpu.write_buffer(s.from, 0, NUMBERS))
+    done(try bgame.Gpu.write_texture(s.picture, bgame.TextureOrigin {}, rows, PIXELS))
+    let g = group(s.look, [bgame.bind(2, must(try s.uniform.slice(0, 32)).bound())])
+    let w = group(s.sums, [bgame.bind(0, must(try s.uniform.slice(0, 16)).bound()), bgame.bind(1, s.from.whole().bound()), bgame.bind(2, s.to.whole().bound())])
+    let e = bgame.Gpu.begin_encoder()
+    let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: s.target.view() }] })
+    r.set_pipeline(s.draws.id())
+    r.set_bind_group(0, s.nobody.id(), [])
+    for i in 0..8u32 {
+        r.set_bind_group(1, g.id(), [i % 2 * 256])
+        r.draw(3, 1, 0, i)
+    }
+    let c = r.end().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(s.adds.id())
+    c.set_bind_group(0, w.id(), [])
+    for _ in 0..4u32 { c.dispatch(1, 1, 1) }
+    let e = c.end()
+    e.copy_buffer(s.to.whole(), s.from.whole())
+    let f = must(try bgame.Gpu.submit(move e))
+    bgame.Gpu.destroy_bind_group(move g)
+    bgame.Gpu.destroy_bind_group(move w)
+    f
+}
+
+@budget(max_heap_allocs: 0)
+priv fn draw_warm(s: Scene, rows: gpu.RowLayout, mut frames: bgame.Frames) needs { bgame.Gpu } {
+    for _ in 0..20u32 {
+        let _ = must(try frames.begin())
+        frames.end(draw_scene(s, rows))
+    }
+}
+
+priv fn prove_warm() needs { bgame.Gpu } {
+    let s = scene()
+    defer end_scene(move s)
+    let rows = must(try bgame.TextureFormat.Rgba8Unorm.tight_rows(16, 16))
+    let frames = bgame.Frames.new(2)
+    for _ in 0..12u32 {
+        let _ = must(try frames.begin())
+        frames.end(draw_scene(s, rows))
+    }
+    draw_warm(s, rows, mut frames)
+}
+
+/// What the driver turns down comes back as an error, and everything goes on.
+priv fn prove_refusals() needs { bgame.Gpu } {
+    let bad: [u8; 40] = [68; 40]
+    let head: Vec<u8> = b"DXBC"
+    for i in 4..40u64 { head.push(i.to_u8()) }
+    let s = must(try bgame.Gpu.create_shader(bgame.ShaderDesc { entries: [
+        bgame.ShaderEntry { name: "other", stage: .Compute, spirv: bad }
+        bgame.ShaderEntry { name: "rubbish", stage: .Compute, dxil: bad }
+        bgame.ShaderEntry { name: "torn", stage: .Compute, dxil: head }
+    ] }))
+    defer bgame.Gpu.destroy_shader(move s)
+    assert refused(s.id(), "other") == bgame.GpuError.MissingBlob(0)
+    assert refused(s.id(), "rubbish") == bgame.GpuError.ShaderRefused(1)
+    assert refused(s.id(), "torn") == bgame.GpuError.PipelineRefused
+    assert bgame.Gpu.message().starts_with("CreateComputePipelineState failed with 0x")
+    assert bgame.Gpu.surface_format() is .None
+    // And it goes on.
+    let after = buffer_of(bgame.BUF_COPY_SRC, [8])
+    defer bgame.Gpu.destroy_buffer(move after)
+    assert read_words(after)[0] == 8
+}
+priv fn refused(shader: bgame.ShaderId, name: str) -> bgame.GpuError needs { bgame.Gpu } {
+    match try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader, entry: name }) {
+        .Ok(p) => {
+            bgame.Gpu.destroy_compute_pipeline(move p)
+            never<bgame.GpuError>("the driver took $name")
+        }
+        .Err(e) => e
+    }
+}

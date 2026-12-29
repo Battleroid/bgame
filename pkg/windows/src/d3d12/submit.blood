@@ -1,0 +1,348 @@
+/// A submission: uploads first, then every command in order, with the barriers each of them needs.
+namespace bgame_windows.d3d12
+
+/// What is set at one place of a pass.
+priv struct Bound {
+    priv groups: [Option<u32>; 4] = [Option<u32>.None; 4]
+    priv offsets: [[u32; 4]; 4] = [[0; 4]; 4]
+    /// Groups that the list doesn't know yet, a bit for each. A new root signature forgets all of them.
+    priv new_groups: u32 = 0
+    priv layout: Option<Ref<RootLayout>> = .None
+    priv pipeline: Option<u32> = .None
+    priv buffers: [Option<bgame.BufferSlice>; 8] = [Option<bgame.BufferSlice>.None; 8]
+    /// The same for vertex buffers. Their stride is the pipeline's, so a new one forgets them, too.
+    priv new_buffers: u32 = 0
+    /// First vertex and instance, as the shader sees them.
+    priv first: Option<(u32, u32)> = .None
+}
+
+/// Whether it is for a render pass or a compute pass.
+@derive(Copy)
+priv enum Kind { Draw, Compute }
+
+/// How far the card is. A fence at the end of all numbers says that the card is gone.
+priv fn look(mut c: Card) needs { Dx12 } {
+    let now = Dx12.fence_value(c.timeline)
+    if now == std.u64.MAX {
+        if !c.log.lost { let _ = wrong(mut c.log, Dx12.removed(c.device), "the card is gone, and GetDeviceRemovedReason", .DeviceLost) }
+        c.log.lost = true
+        c.done = c.submitted
+    } else { c.done = std.num.max<u64>(c.done, now) }
+}
+
+priv fn wait_for(mut c: Card, number: u64) needs { Dx12 } fails { bgame.GpuError } {
+    still_there(mut c)?
+    if c.done >= number { return }
+    worked(mut c.log, Dx12.fence_wait(c.timeline, number), "SetEventOnCompletion", .DeviceLost)?
+    still_there(mut c)?
+}
+
+/// An allocator that the card is done with, ready to be written to.
+priv fn take_recorder(mut c: Card) -> u32 needs { Dx12 } fails { bgame.GpuError } {
+    for i in 0..c.recorders.len_linear() {
+        if c.recorders[i].until > c.done { continue }
+        worked(mut c.log, Dx12.allocator_reset(lend(c.recorders[i].own)), "ID3D12CommandAllocator::Reset", .OutOfMemory)?
+        return i.to_u32()
+    }
+    let r = make_recorder(mut c.log, c.device)?
+    c.recorders.push_linear(move r)
+    c.recorders.len_linear().to_u32() - 1
+}
+
+/// Opens the list for this submission.
+priv fn open_list(mut c: Card) -> u32 needs { Dx12 } fails { bgame.GpuError } {
+    let r = take_recorder(mut c)?
+    worked(mut c.log, Dx12.list_reset(c.list, lend(c.recorders[r].own)), "ID3D12GraphicsCommandList::Reset", .OutOfMemory)?
+    r
+}
+
+priv fn submit(mut c: Card, list: bgame.CommandList, number: u64) needs { Dx12 } fails { bgame.GpuError } {
+    // It counts, also when it comes to nothing.
+    c.submitted = number
+    still_there(mut c)?
+    sweep_chunks(mut c)
+    sweep_views(mut c.views, c.done)
+    let opened = try open_list(mut c)
+    let r = match opened {
+        .Ok(r) => r
+        .Err(e) => {
+            // Nothing was done yet, so this number is over when those before it are.
+            if !(e is .DeviceLost) { worked(mut c.log, Dx12.signal(c.queue, c.timeline, number), "Signal", .DeviceLost)? }
+            fail e
+        }
+    }
+    Dx12.set_heaps(c.list, c.views.shown, c.samplers.heap)
+    copy_uploads(mut c)
+    record(mut c, list)
+    copy_stamps(mut c)
+    // A picture that is shown has to be in the common state, and nothing says that this was its last submission.
+    if c.screen.frame is .Some(f) { want_texture(mut c, f.texture, Part { mip: 0, mips: 1, layer: 0, layers: 1 }, IS_COMMON) }
+    flush(mut c)
+    worked(mut c.log, Dx12.list_close(c.list), "ID3D12GraphicsCommandList::Close", .DeviceLost)?
+    Dx12.execute(c.queue, c.list)
+    c.recorders[r].until = number
+    close_uploads(mut c)
+    worked(mut c.log, Dx12.signal(c.queue, c.timeline, number), "Signal", .DeviceLost)?
+}
+
+priv fn record(mut c: Card, list: bgame.CommandList) needs { Dx12 } {
+    let b = Bound {}
+    let times: Option<bgame.TimestampWrites> = .None
+    let pass: u32 = 0
+    let commands = list.commands()
+    for i in 0..commands.len() {
+        match commands[i] {
+            .BeginRender { pass: at } => {
+                b = Bound {}
+                pass = at
+                times = list.pass(at).timestamps
+                prepare_pass(mut c, list, i, at)
+                if times is .Some(t) { note_time(mut c, t.set.index(), t.begin) }
+                begin_render(mut c, list, at)
+            }
+            .EndRender => {
+                end_render(mut c, list, pass)
+                if times is .Some(t) { note_time(mut c, t.set.index(), t.end) }
+            }
+            .BeginCompute { timestamps } => {
+                b = Bound {}
+                times = timestamps
+                if times is .Some(t) { note_time(mut c, t.set.index(), t.begin) }
+            }
+            .EndCompute => if times is .Some(t) { note_time(mut c, t.set.index(), t.end) }
+            .SetBindGroup { index, group, at, count } => {
+                b.groups[index] = .Some(group.index())
+                b.new_groups |= 1u32 << index
+                let offsets = list.offsets(at, count)
+                for k in 0..offsets.len() { b.offsets[index][k] = offsets[k] }
+            }
+            .SetRenderPipeline { pipeline } => {
+                let p = pipeline.index()
+                Dx12.set_pipeline(c.list, c.renders[p].program)
+                Dx12.set_topology(c.list, c.renders[p].topology)
+                set_layout(mut c, mut b, .Draw, c.renders[p].layout)
+                b.pipeline = .Some(p)
+                b.new_buffers = 0xFF
+            }
+            .SetComputePipeline { pipeline } => {
+                let p = pipeline.index()
+                Dx12.set_pipeline(c.list, c.computes[p].program)
+                set_layout(mut c, mut b, .Compute, c.computes[p].layout)
+                b.pipeline = .Some(p)
+            }
+            .SetVertexBuffer { slot, slice } => {
+                b.buffers[slot] = .Some(slice)
+                b.new_buffers |= 1u32 << slot
+            }
+            .SetIndexBuffer { slice, format } => {
+                Dx12.set_indices(c.list, address_after(c.buffers[slice.buffer().index()].address, slice.offset()), slice.size().to_u32(), index_format(format))
+            }
+            .SetViewport { x, y, width, height } => Dx12.set_viewport(c.list, x, y, width, height)
+            .SetScissor { x, y, width, height } => Dx12.set_scissor(c.list, x, y, width, height)
+            .Draw { vertices, instances, first_vertex, first_instance } => {
+                ready_to_draw(mut c, mut b, first_vertex, first_instance)
+                Dx12.draw(c.list, vertices, instances, first_vertex, first_instance)
+            }
+            .DrawIndexed { indices, instances, first_index, base_vertex, first_instance } => {
+                // For a draw with indices the shader's number is the index and the base together.
+                ready_to_draw(mut c, mut b, base_vertex.to_u32(), first_instance)
+                Dx12.draw_indexed(c.list, indices, instances, first_index, base_vertex, first_instance)
+            }
+            .DrawIndirect { slice } => {
+                ready_to_draw(mut c, mut b, 0, 0)
+                Dx12.run_indirect(c.list, c.draws, c.buffers[slice.buffer().index()].memory, slice.offset())
+            }
+            .DrawIndexedIndirect { slice } => {
+                ready_to_draw(mut c, mut b, 0, 0)
+                Dx12.run_indirect(c.list, c.indexed_draws, c.buffers[slice.buffer().index()].memory, slice.offset())
+            }
+            .Dispatch { x, y, z } => {
+                ready_to_dispatch(mut c, mut b)
+                Dx12.dispatch(c.list, x, y, z)
+            }
+            .DispatchIndirect { slice } => {
+                want_buffer(mut c, slice.buffer().index(), IS_ARGUMENT)
+                ready_to_dispatch(mut c, mut b)
+                Dx12.run_indirect(c.list, c.dispatches, c.buffers[slice.buffer().index()].memory, slice.offset())
+            }
+            .ClearBuffer { slice } => clear_buffer(mut c, slice)
+            .CopyBuffer { from, to } => {
+                let (f, t) = (from.buffer().index(), to.buffer().index())
+                want_buffer(mut c, f, IS_COPY_SRC)
+                want_buffer(mut c, t, IS_COPY_DST)
+                flush(mut c)
+                Dx12.copy_buffer(c.list, c.buffers[t].memory, to.offset(), c.buffers[f].memory, from.offset(), from.size())
+            }
+            .CopyTexture { from, from_at, to, to_at, width, height } => {
+                let (f, t) = (from.index(), to.index())
+                want_texture(mut c, f, one_part(from_at), IS_COPY_SRC)
+                want_texture(mut c, t, one_part(to_at), IS_COPY_DST)
+                flush(mut c)
+                Dx12.copy_texture(c.list, c.textures[t].memory, part_index(c, t, to_at.mip, to_at.layer), to_at.x, to_at.y,
+                    c.textures[f].memory, part_index(c, f, from_at.mip, from_at.layer), from_at.x, from_at.y, width, height)
+            }
+            .CopyTextureToBuffer { from, at, to, layout } => {
+                let f = from.index()
+                want_texture(mut c, f, one_part(at), IS_COPY_SRC)
+                flush(mut c)
+                Dx12.copy_rows_out(c.list, c.buffers[to.buffer().index()].memory, to.offset(), layout.aligned_bpr().to_u32(), format_of(c.textures[f].desc.format),
+                    c.textures[f].memory, part_index(c, f, at.mip, at.layer), at.x, at.y, layout.width(), layout.height())
+            }
+        }
+    }
+}
+
+priv fn clear_buffer(mut c: Card, slice: bgame.BufferSlice) needs { Dx12 } {
+    let to = slice.buffer().index()
+    want_buffer(mut c, to, IS_COPY_DST)
+    flush(mut c)
+    let at: u64 = 0
+    while at < slice.size() {
+        let size = std.num.min<u64>(slice.size() - at, ZEROS)
+        Dx12.copy_buffer(c.list, c.buffers[to].memory, slice.offset() + at, lend(c.zeros), 0, size)
+        at += size
+    }
+}
+
+// --- Render passes ---------------------------------------------------------------------------
+
+/// Makes everything ready that the pass which begins at command `from` uses. Nothing within a pass both writes and reads
+/// one thing, so this can be done for all of it at once, before the first draw.
+priv fn prepare_pass(mut c: Card, list: bgame.CommandList, from: u64, pass: u32) needs { Dx12 } {
+    for t in list.colors(pass) { want_texture(mut c, t.view.texture().index(), part_of(t.view), IS_TARGET) }
+    if list.pass(pass).depth is .Some(z) {
+        let need = if z.read_only { texture_reads(z.view.desc()) } else { IS_DEPTH }
+        want_texture(mut c, z.view.texture().index(), part_of(z.view), need)
+    }
+    let commands = list.commands()
+    for i in from + 1..commands.len() {
+        match commands[i] {
+            .EndRender => break
+            .SetBindGroup { group, .. } => want_group(mut c, group.index(), bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT)
+            .SetVertexBuffer { slice, .. } => want_buffer(mut c, slice.buffer().index(), IS_CONSTANTS)
+            .SetIndexBuffer { slice, .. } => want_buffer(mut c, slice.buffer().index(), IS_INDEX)
+            .DrawIndirect { slice } | .DrawIndexedIndirect { slice } => want_buffer(mut c, slice.buffer().index(), IS_ARGUMENT)
+            _ => {}
+        }
+    }
+    flush(mut c)
+}
+
+/// What the group shows to one of `stages`.
+priv fn want_group(mut c: Card, group: u32, stages: u32) {
+    for i in 0..c.groups[group].uses.len() {
+        match c.groups[group].uses[i] {
+            .Buffer { index, need, stages: s } => if s.bits & stages != 0 { want_buffer(mut c, index, need) }
+            .Texture { index, part, need, stages: s } => if s.bits & stages != 0 { want_texture(mut c, index, part, need) }
+        }
+    }
+}
+
+priv fn begin_render(mut c: Card, list: bgame.CommandList, pass: u32) needs { Dx12 } {
+    let info = list.pass(pass)
+    let colors = list.colors(pass)
+    let first = Dx12.heap_cpu(c.targets)
+    for i in 0..colors.len() {
+        let v = colors[i].view
+        let at = part_of(v)
+        Dx12.view_color(c.device, c.textures[v.texture().index()].memory, format_of(v.format()), at.mip, at.layer, cpu_after(first, c.target_step, i.to_u32()))
+    }
+    let depth: Option<CpuPlace> = .None
+    if info.depth is .Some(z) {
+        let at = part_of(z.view)
+        let place = Dx12.heap_cpu(c.depths)
+        Dx12.view_depth(c.device, c.textures[z.view.texture().index()].memory, at.mip, at.layer, if z.read_only { 1 } else { 0 }, place)
+        depth = .Some(place)
+    }
+    Dx12.set_targets(c.list, colors.len().to_u32(), first, depth)
+    for i in 0..colors.len() {
+        if colors[i].load is .Clear(k) { Dx12.clear_color(c.list, cpu_after(first, c.target_step, i.to_u32()), k.r, k.g, k.b, k.a) }
+    }
+    if info.depth is .Some(z) && z.load is .Clear(to) && depth is .Some(place) { Dx12.clear_depth(c.list, place, to) }
+    Dx12.set_viewport(c.list, 0.0, 0.0, info.width.to_f32(), info.height.to_f32())
+    Dx12.set_scissor(c.list, 0, 0, info.width, info.height)
+}
+
+priv fn end_render(mut c: Card, list: bgame.CommandList, pass: u32) needs { Dx12 } {
+    for t in list.colors(pass) { if t.store is .Discard { discard(c, t.view) } }
+    if list.pass(pass).depth is .Some(z) && z.store is .Discard { discard(c, z.view) }
+}
+priv fn discard(c: Card, v: bgame.TextureView) needs { Dx12 } {
+    let (t, at) = (v.texture().index(), part_of(v))
+    Dx12.discard(c.list, c.textures[t].memory, part_index(c, t, at.mip, at.layer))
+}
+
+// --- Before a draw or a dispatch -------------------------------------------------------------
+
+/// A root signature forgets all that was set for another one.
+priv fn set_layout(mut c: Card, mut b: Bound, kind: Kind, layout: Ref<RootLayout>) needs { Dx12 } {
+    if b.layout is .Some(l) && l == layout { return }
+    match kind { .Draw => Dx12.draw_layout(c.list, layout), .Compute => Dx12.compute_layout(c.list, layout) }
+    b.layout = .Some(layout)
+    b.new_groups = 0xF
+    b.first = .None
+}
+
+/// Tells the list where the groups are that it doesn't know yet. Those that this pipeline doesn't have stay new.
+priv fn set_groups(c: Card, mut b: Bound, kind: Kind, p: PipelineSlot) needs { Dx12 } {
+    let has = (1u32 << p.plan.groups) - 1
+    if b.new_groups & has == 0 { return }
+    for g in 0..p.plan.groups {
+        if b.new_groups & 1u32 << g == 0 { continue }
+        let .Some(group) = b.groups[g] else { continue }
+        if p.plan.views[g] is .Some(place) && c.groups[group].views is .Some(run) { set_table(c, kind, place, card_after(c.views.card_at, c.views.step, run.0)) }
+        if p.plan.samplers[g] is .Some(place) && c.groups[group].samplers is .Some(set) {
+            set_table(c, kind, place, card_after(c.samplers.card_at, c.samplers.step, c.samplers.sets[set].at))
+        }
+    }
+    for m in p.plan.moving {
+        if b.new_groups & 1u32 << m.group == 0 { continue }
+        let .Some(group) = b.groups[m.group] else { continue }
+        let at = address_after(c.groups[group].moving[m.place], b.offsets[m.group][m.place].to_u64())
+        match kind { .Draw => Dx12.draw_constants(c.list, m.parameter, at), .Compute => Dx12.compute_constants(c.list, m.parameter, at) }
+    }
+    b.new_groups &= ~has
+}
+priv fn set_table(c: Card, kind: Kind, place: u32, at: CardPlace) needs { Dx12 } {
+    match kind { .Draw => Dx12.draw_table(c.list, place, at), .Compute => Dx12.compute_table(c.list, place, at) }
+}
+
+priv fn ready_to_draw(mut c: Card, mut b: Bound, first_vertex: u32, first_instance: u32) needs { Dx12 } {
+    let .Some(p) = b.pipeline else { return }
+    set_groups(c, mut b, .Draw, c.renders[p])
+    let count = c.renders[p].buffers
+    for i in 0..count {
+        if b.new_buffers & 1u32 << i == 0 { continue }
+        let .Some(s) = b.buffers[i] else { continue }
+        Dx12.set_vertices(c.list, i, address_after(c.buffers[s.buffer().index()].address, s.offset()), s.size().to_u32(), c.renders[p].strides[i])
+    }
+    b.new_buffers &= ~((1u32 << count) - 1)
+    if c.renders[p].plan.first is .Some(place) && b.first != .Some((first_vertex, first_instance)) {
+        Dx12.draw_first(c.list, place, first_vertex, first_instance)
+        b.first = .Some((first_vertex, first_instance))
+    }
+}
+
+/// A dispatch sees what those before it wrote, so what they share waits for them.
+priv fn ready_to_dispatch(mut c: Card, mut b: Bound) needs { Dx12 } {
+    let .Some(p) = b.pipeline else { return }
+    for g in 0..c.computes[p].plan.groups { if b.groups[g] is .Some(group) { want_group(mut c, group, bgame.STAGE_COMPUTE) } }
+    flush(mut c)
+    set_groups(c, mut b, .Compute, c.computes[p])
+}
+
+// --- Times -----------------------------------------------------------------------------------
+
+priv fn note_time(mut c: Card, set: u32, place: u32) needs { Dx12 } {
+    Dx12.stamp(c.list, c.stamps[set].heap, place)
+    c.stamped.push((set, place))
+}
+
+/// Brings the times that this submission noted to where the program can read them.
+priv fn copy_stamps(mut c: Card) needs { Dx12 } {
+    for i in 0..c.stamped.len() {
+        let (set, place) = c.stamped[i]
+        Dx12.stamps_out(c.list, c.stamps[set].heap, place, 1, c.stamps[set].memory, place.to_u64() * 8)
+    }
+    c.stamped.clear()
+}

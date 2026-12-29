@@ -1,0 +1,86 @@
+/// What the tests of this layer share: small things on the card, and a window that nobody sees.
+namespace bgame_windows.d3d12
+
+/// Traps.
+priv fn never<T: ?Discard>(why: str) -> T requires why.is_empty() { never<T>(why) }
+
+/// What a test counts on. Traps instead of failing, so nothing is left behind half made.
+priv fn must<T: ?Discard>(move r: Result<T, bgame.GpuError>) -> T needs { bgame.Gpu } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => never<T>("$e: ${bgame.Gpu.message()}")
+    }
+}
+priv fn done(move r: Result<(), bgame.GpuError>) needs { bgame.Gpu } { must(move r) }
+
+priv fn from_base64(s: str) -> Vec<u8> {
+    match try std.enc.base64_decode_vec(std.bytes.of_str(s), .Standard) {
+        .Ok(v) => v
+        .Err(_) => never<Vec<u8>>("not base64")
+    }
+}
+
+priv fn buffer(size: u64, bits: u32) -> bgame.Buffer needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_buffer(bgame.BufferDesc { size, usage: bgame.BufferUsage.from_bits(bits) }))
+}
+priv fn buffer_of(bits: u32, words: [u32]) -> bgame.Buffer needs { bgame.Gpu } {
+    let b = buffer(words.len() * 4, bits | bgame.BUF_COPY_DST)
+    write_words(b, 0, words)
+    b
+}
+priv fn write_words(b: bgame.Buffer, at: u64, words: [u32]) needs { bgame.Gpu } {
+    let bytes = Vec.zeroed_u8(words.len() * 4)
+    bgame.put_u32s(mut bytes, 0, words)
+    done(try bgame.Gpu.write_buffer(b, at, bytes))
+}
+priv fn floats(xs: [f32]) -> Vec<u32> { [bits(x) for x in xs] }
+priv fn bits(x: f32) -> u32 { std.f32.to_bits(x) }
+priv fn area(x0: u32, y0: u32, x1: u32, y1: u32) -> gpu.DeviceBox { gpu.DeviceBox.new(x0, y0, x1, y1) ?? never<gpu.DeviceBox>("no such area") }
+
+priv fn texture(d: bgame.TextureDesc) -> bgame.Texture needs { bgame.Gpu } { must(try bgame.Gpu.create_texture(d)) }
+priv fn flat(width: u32, height: u32, format: bgame.TextureFormat, bits: u32) -> bgame.TextureDesc {
+    bgame.TextureDesc { width, height, format, usage: bgame.TextureUsage.from_bits(bits) }
+}
+
+/// The whole of a mip of a layer, without gaps, once the card has done all that was asked of it.
+priv fn read_part(t: bgame.TextureId, d: bgame.TextureDesc, mip: u32, layer: u32) -> Vec<u8> needs { bgame.Gpu } {
+    let (w, h) = (bgame.mip_size(d.width, mip), bgame.mip_size(d.height, mip))
+    let rows = must(try d.format.copy_rows(w, h))
+    let back = buffer(rows.total_bytes() + 3 & ~3u64, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture_to_buffer(t, bgame.TextureOrigin { mip, layer }, back.whole(), rows)
+    let f = must(try bgame.Gpu.submit(move e))
+    done(try bgame.Gpu.wait_fence(f))
+    let all = Vec.zeroed_u8(back.size())
+    done(try bgame.Gpu.read_buffer(back, 0, mut all))
+    let out: Vec<u8> = []
+    for y in 0..h.to_u64() { for x in 0..rows.tight_bpr() { out.push(all[y * rows.aligned_bpr() + x]) } }
+    out
+}
+priv fn read(t: bgame.Texture) -> Vec<u8> needs { bgame.Gpu } { read_part(t.id(), t.desc(), 0, 0) }
+
+/// The words of a buffer that can be copied from.
+priv fn read_words(b: bgame.Buffer) -> Vec<u32> needs { bgame.Gpu } {
+    let back = buffer(b.size(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(b.whole(), back.whole())
+    let f = must(try bgame.Gpu.submit(move e))
+    done(try bgame.Gpu.wait_fence(f))
+    words_of(back)
+}
+priv fn words_of(back: bgame.Buffer) -> Vec<u32> needs { bgame.Gpu } {
+    let bytes = Vec.zeroed_u8(back.size())
+    done(try bgame.Gpu.read_buffer(back, 0, mut bytes))
+    let out: Vec<u32> = Vec.filled(back.size() / 4, 0u32)
+    bgame.take_u32s(bytes, 0, mut out)
+    out
+}
+/// As numbers of one pixel each, for formats with 4 bytes.
+priv fn as_words(bytes: Vec<u8>) -> Vec<u32> { [std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4] }
+
+priv fn stages(bits: u32) -> bgame.ShaderStages { bgame.ShaderStages.from_bits(bits) }
+priv fn entry(binding: u32, bits: u32, kind: bgame.BindingKind) -> bgame.LayoutEntry { bgame.LayoutEntry { binding, stages: stages(bits), kind } }
+priv fn layout(entries: [bgame.LayoutEntry]) -> bgame.BindGroupLayout needs { bgame.Gpu } { must(try bgame.Gpu.create_bind_group_layout(entries)) }
+priv fn group(l: bgame.BindGroupLayout, entries: [bgame.BindGroupEntry]) -> bgame.BindGroup needs { bgame.Gpu } { must(try bgame.Gpu.create_bind_group(l, entries)) }

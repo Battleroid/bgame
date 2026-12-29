@@ -1,0 +1,137 @@
+/// How a card begins and ends: nothing is left behind, a card that goes away says so, and the debug layer is asked for.
+namespace bgame_windows.d3d12
+
+/// How many hold the device of WARP, with a card of our own that was just closed.
+priv fn holders() -> u32 needs { Dx12 } fails { bgame.GpuError } { close_card(open_card(.None, ON_WARP)?) }
+
+/// A process has one device for each card, and everything made from it holds it. So whatever a layer forgets to release
+/// keeps that count up after it is gone.
+@target(os: "windows")
+test "life: nothing is left behind" {
+    provide { Dx12 } {
+        let before = holders()?
+        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } {
+            prove_paint()
+            prove_look()
+            prove_buffers()
+            prove_times()
+            prove_many_groups()
+            prove_refusals()
+            // Written, and never submitted.
+            let b = buffer_of(bgame.BUF_COPY_SRC, [1, 2, 3])
+            bgame.Gpu.destroy_buffer(move b)
+        }
+        assert holders()? == before
+    }
+}
+
+/// Takes WARP away from this process, as a driver that stops does.
+priv fn take_away() needs { Dx12 } fails { bgame.GpuError } {
+    let log = Log {}
+    let factory = make_factory(mut log, false)?
+    defer free(move factory)
+    let most: u64 = 0
+    let device = make_device(mut log, factory, true, mut most)?
+    defer free(move device)
+    let hr = NOT_FAILED
+    let .Some(later) = Dx12.device5(device, mut hr) else { fail .Unsupported }
+    Dx12.remove(later)
+    free(move later)
+}
+
+@target(os: "windows")
+test "life: a card that goes away" {
+    provide { Dx12 } {
+        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } {
+            let b = buffer(16, bgame.BUF_COPY_DST | bgame.BUF_COPY_SRC)
+            defer bgame.Gpu.destroy_buffer(move b)
+            let back = buffer(16, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+            defer bgame.Gpu.destroy_buffer(move back)
+            let e = bgame.Gpu.begin_encoder()
+            e.copy_buffer(b.whole(), back.whole())
+            let f = must(try bgame.Gpu.submit(move e))
+            done(try bgame.Gpu.wait_fence(f))
+            take_away()?
+            // Nobody has noticed yet: asking how far it is doesn't fail, and neither does it trap.
+            assert bgame.Gpu.in_flight() == 0
+            let out: [u8; 16] = [0; 16]
+            assert (try bgame.Gpu.read_buffer(back, 0, mut out)) is .Err(.DeviceLost)
+            assert (try bgame.Gpu.submit(bgame.Gpu.begin_encoder())) is .Err(.DeviceLost)
+            assert (try bgame.Gpu.wait_fence(f)) is .Ok(_)
+            assert bgame.Gpu.message().contains("GetDeviceRemovedReason failed with 0x887A00")
+        }
+        // Without the old one a new one works.
+        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_count() }
+    }
+}
+
+/// Without "Graphics Tools" it can't be switched on, and says so. With it nothing may be wrong.
+@target(os: "windows")
+test "life: debug layer" {
+    provide { Dx12 } {
+        let hr = NOT_FAILED
+        let there = Dx12.debug(mut hr)
+        let installed = there is .Some(_)
+        free_if(move there)
+        let ran = try {
+            provide { Offscreen(Options { debug: true, ..ON_WARP }), bgame.Gpu.Hosted } {
+                prove_paint()
+                prove_mesh()
+                prove_look()
+                prove_work()
+                prove_store()
+                prove_buffers()
+                prove_times()
+                prove_warm()
+                let found = Complaints.taken()
+                assert found == []
+            }
+            true
+        } catch { bgame.GpuError.Unsupported => false, _ => ? }
+        assert ran == installed
+    }
+}
+
+test "life: structures are as large as D3D12's" {
+    assert std.mem.size_of<Barrier>() == 32 && std.mem.size_of<Range>() == 20 && std.mem.size_of<TargetState>() == 40
+    assert std.mem.size_of<SamplerState>() == 52 && std.mem.size_of<Drawing>() == 392 && std.mem.size_of<Parameter>() == 20 && std.mem.size_of<Element>() == 20
+}
+
+test "life: runs of descriptors never overlap" (seed: u64, mut t: std.Tape) {
+    let room = room_new(256)
+    let taken: Vec<bool> = Vec.filled(256, false)
+    let held: Vec<(u32, u32)> = []
+    for _ in 0..400u32 {
+        if t.pick(3) > 0 {
+            let run = t.pick(5).to_u32()
+            let .Some(at) = room_take(mut room, run) else { continue }
+            for i in at..at + (1u32 << run) {
+                assert i < 256 && !taken[i]
+                taken[i] = true
+            }
+            held.push((at, run))
+        } else if held.len() > 0 {
+            let k = t.pick(held.len())
+            let (at, run) = held.swap_remove(k)?
+            for i in at..at + (1u32 << run) { taken[i] = false }
+            room_give(mut room, at, run)
+        }
+    }
+}
+
+test "life: ticks to nanoseconds" {
+    assert nanoseconds(0, 10_000_000) == 0 && nanoseconds(1, 10_000_000) == 100 && nanoseconds(25_000_001, 10_000_000) == 2_500_000_100
+    assert nanoseconds(1_000_000_000_000_000, 27_000_000) == 37_037_037_037_037_037
+}
+
+test "life: samplers in D3D12's numbers" {
+    let plain = sampler_state(bgame.SamplerDesc {})
+    assert plain.filter == 0 && plain.u == 3 && plain.compare == 1 && plain.anisotropy == 1
+    assert sampler_state(bgame.SamplerDesc { min: .Linear, mip: .Linear, address_u: .Repeat, address_v: .MirrorRepeat }).filter == 0x11
+    // D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT
+    let shadow = sampler_state(bgame.SamplerDesc { mag: .Linear, min: .Linear, compare: .Some(.LessEqual) })
+    assert shadow.filter == 0x94 && shadow.compare == 4
+    // D3D12_FILTER_ANISOTROPIC
+    let slanted = sampler_state(bgame.SamplerDesc { mag: .Linear, min: .Linear, mip: .Linear, anisotropy: 8 })
+    assert slanted.filter == 0x55 && slanted.anisotropy == 8
+}
