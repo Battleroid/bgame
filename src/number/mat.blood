@@ -16,7 +16,7 @@ pub fn Mat4.identity() -> Mat4 {
     ])
 }
 
-/// Right-handed perspective, `fov_y` radians high. Clip space is +Y down, with depth 0 at `near` and 1 at `far`.
+/// Right-handed perspective, `fov_y` radians high. Clip space is +Y up, as in WebGPU, with depth 0 at `near` and 1 at `far`.
 /// With `near` the larger one, depth is reversed.
 pub fn Mat4.perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4
     requires fov_y > 0.0 && fov_y < PI && aspect > 0.0 && near > 0.0 && far > 0.0 && near != far
@@ -25,7 +25,7 @@ pub fn Mat4.perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4
     let f = 1.0 / std.f32.tan(fov_y * 0.5)
     mat4([
         f / aspect, 0.0, 0.0, 0.0,
-        0.0, -f, 0.0, 0.0,
+        0.0, f, 0.0, 0.0,
         0.0, 0.0, far / (near - far), -1.0,
         0.0, 0.0, far * near / (near - far), 0.0,
     ])

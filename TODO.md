@@ -6,3 +6,6 @@ Work nobody has finished and no session owns. One bullet each: `**<prefix>: <tit
 - **feat: Metal.** `bgame_macos` is a skeleton until somebody has a Mac to look at it.
 - **feat: hot reload of code.** `src/assets/hotreload.blood` only compares file times. Blood can build a game's code as a library that is swapped while it runs (`blood guide ffi`, `--emit dylib`).
 - **feat: morph targets.** `Model.from_glb` refuses a mesh with `targets` and a clip that moves `weights`. Start in `read_part` in `src/assets/glb.blood`; faces need them, bodies don't.
+- **refactor: one count of steps.** `Tick` in `src/app/app.blood` (used by `src/world/scheduler.blood`) and `Step` in `src/net/step.blood` are the same thing. Keep `Step`, which can't overflow.
+- **fix: a camera's direction far from the origin.** `Camera.view` goes through a point ahead and back, which costs about 0.001 rad at 10 km. Use the rotation's own direction; recorded values in `src/number/golden_tests.blood` change with it.
+- **test: what must not compile.** Several misuses were tried by hand, such as a forged entity and an unfinished walk of a page. A script should build small programs that have to be refused.

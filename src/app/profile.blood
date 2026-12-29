@@ -2,6 +2,7 @@
 /// and a running FPS. Pure and deterministic, so a lockstep peer can report the same numbers.
 namespace bgame
 
+@derive(Copy)
 pub struct FrameTimer {
     pub avg: f32 = 0.0
     pub worst: f32 = 0.0

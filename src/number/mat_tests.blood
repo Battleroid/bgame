@@ -151,6 +151,11 @@ test "perspective maps the near plane to 0 and the far plane to 1" {
     assert std.f32.abs(p.transform_point(vec3(0.0, 0.0, -50.0)).z - 1.0) < 0.0001
 }
 
+test "what is above and to the right stays there in clip space" {
+    let p = Mat4.perspective(PI / 2.0, 1.0, 0.5, 50.0).transform_point(vec3(1.0, 2.0, -4.0))
+    check_near(vec3(p.x, p.y, 0.0), vec3(0.25, 0.5, 0.0), 0.0001)
+}
+
 test "a camera looks along -Z and projects straight ahead to the center" {
     let c = Camera { at: vec3(0.0, 0.0, 3.0), fov_y: PI / 2.0, aspect: 1.0 }
     check_near(c.forward(), vec3(0.0, 0.0, -1.0), 0.0001)

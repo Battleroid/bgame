@@ -115,9 +115,15 @@ test "golden: matrices and cameras" {
             far: r.range(50.0, 2000.0)
         }
         for x in c.view().m { check_in(mut h, x) }
-        for x in c.projection().m { check_in(mut h, x) }
-        for x in c.view_proj().m { check_in(mut h, x) }
-        check_in3(mut h, c.view_proj().transform_point(golden_point(mut r, 50.0)))
+        // Recorded when clip space was +Y down, so Y is turned over here and below.
+        let m = c.projection().m
+        m[5] = -m[5]
+        for x in m { check_in(mut h, x) }
+        let vp = c.view_proj().m
+        for i in [1u64, 5, 9, 13] { vp[i] = -vp[i] }
+        for x in vp { check_in(mut h, x) }
+        let p = c.view_proj().transform_point(golden_point(mut r, 50.0))
+        check_in3(mut h, vec3(p.x, -p.y, p.z))
         let up = golden_point(mut r, 1.0)
         for x in Mat4.look_at(at, golden_point(mut r, 50.0), up).m { check_in(mut h, x) }
     }
