@@ -127,56 +127,26 @@ fn obj_index(tok: str) -> Option<u32> {
     .Some((n - 1).to_u32())
 }
 
-// ---------------------------------------------------------------------------
-// Loading from disk (host file system)
-// ---------------------------------------------------------------------------
-
-/// Read a whole file as bytes.
-pub fn load_bytes(path: str) -> std.Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read(path)?
-}
-
-/// Load and parse a `.wav` into a `Sound`.
-pub fn load_sound(path: str) -> Option<Sound> needs { std.sys.Fs } {
-    let bytes = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => return .None
-    }
-    Sound.from_wav(std.Vec.view_of(bytes))
-}
-
-/// Load and parse a `.obj` into a `Mesh`.
-pub fn load_mesh(path: str) -> Option<Mesh> needs { std.sys.Fs } {
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => return .None
-        std.Malformed { .. } => return .None
-    }
-    Mesh.from_obj(text)
-}
-
 test "wav parser decodes 16-bit PCM" {
-    let w = std.bytes.Writer.new()
-    std.bytes.Writer.push_u32_be(mut w, WAV_RIFF)
-    std.bytes.Writer.push_u32_le(mut w, 0)
-    std.bytes.Writer.push_u32_be(mut w, WAV_WAVE)
-    std.bytes.Writer.push_u32_be(mut w, WAV_FMT)
-    std.bytes.Writer.push_u32_le(mut w, 16)
-    std.bytes.Writer.push_u16_le(mut w, 1)   // PCM
-    std.bytes.Writer.push_u16_le(mut w, 1)   // mono
-    std.bytes.Writer.push_u32_le(mut w, 44100)
-    std.bytes.Writer.push_u32_le(mut w, 88200)
-    std.bytes.Writer.push_u16_le(mut w, 2)   // block align
-    std.bytes.Writer.push_u16_le(mut w, 16)  // bits per sample
-    std.bytes.Writer.push_u32_be(mut w, WAV_DATA)
-    std.bytes.Writer.push_u32_le(mut w, 8)   // 4 samples * 2 bytes
-    std.bytes.Writer.push_u16_le(mut w, 0x0000)  // 0
-    std.bytes.Writer.push_u16_le(mut w, 0x4000)  // 16384
-    std.bytes.Writer.push_u16_le(mut w, 0xC000)  // -16384
-    std.bytes.Writer.push_u16_le(mut w, 0x7FFF)  // 32767
-    let .Some(snd) = Sound.from_wav(std.bytes.Writer.view_of(w)) else {
+    let w: Vec<u8> = []
+    w.push_u32_be(WAV_RIFF)
+    w.push_u32_le(0)
+    w.push_u32_be(WAV_WAVE)
+    w.push_u32_be(WAV_FMT)
+    w.push_u32_le(16)
+    w.push_u16_le(1)   // PCM
+    w.push_u16_le(1)   // mono
+    w.push_u32_le(44100)
+    w.push_u32_le(88200)
+    w.push_u16_le(2)   // block align
+    w.push_u16_le(16)  // bits per sample
+    w.push_u32_be(WAV_DATA)
+    w.push_u32_le(8)   // 4 samples * 2 bytes
+    w.push_u16_le(0x0000)  // 0
+    w.push_u16_le(0x4000)  // 16384
+    w.push_u16_le(0xC000)  // -16384
+    w.push_u16_le(0x7FFF)  // 32767
+    let .Some(snd) = Sound.from_wav(w.view_of()) else {
         assert false
         return
     }

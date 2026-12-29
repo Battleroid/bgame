@@ -1,0 +1,40 @@
+# Packages
+
+| Package | Folder | What |
+|---|---|---|
+| `bgame` | `/` | the core: contracts, math, chance, netcode, entities. Pure |
+| `triangle` | `examples/triangle/` | a program: the first four backends, Windows only |
+
+`workspace.blood` ties them together, so `blood check` and `blood test` cover all of them.
+
+## What a downloaded package may not do
+
+Blood is stricter with a package that somebody downloads than with the same code in its own workspace, and Blood Bank tests the downloaded one. `blood check` here doesn't show it; `node tools/bank-check.mjs` does.
+
+- **It never holds `std.Unsafe`.** No reading or writing through `Ptr` and `MutPtr`, no `@indirect` call, not even with `--allow-ffi`. Only the program itself may.
+- **It may not even mention a capability it wasn't given,** such as `std.sys.Fs` in a `needs`.
+- **Its test dependencies aren't fetched,** so `verify` is only used in files named `*_tests.blood`, which are skipped then. In a `test` inside another file it fails the check.
+- **Its `main` counts as a program's.** Programs live in `examples/`, each a package with an `entry`.
+
+## Calling a driver without `std.Unsafe`
+
+`extern service` is allowed with `--allow-ffi`. So the package brings a small C file that holds the function pointers and calls them, and all the rest is Blood:
+
+```c
+void bgame_vk_cmd_draw(const Table* t, VkCommandBuffer cmd, uint32_t n, uint32_t instances) { t->cmd_draw(cmd, n, instances, 0, 0); }
+```
+
+```blood
+@repr(transparent) pub struct Table { priv raw: u64 }     // a C pointer nobody can forge; Option<Table> is NULL
+extern service Vk { fn cmd_draw(t: Table, cmd: Commands, n: u32, instances: u32) = "bgame_vk_cmd_draw" }
+pub linear struct Device { priv t: Table }                // has to be closed, or it doesn't compile
+```
+
+`@repr(C)` structs go over as pointers and `[T]` as pointer and length. A struct that points to others is put together in C, on the stack.
+
+A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { Gpu.Vulkan(device) } { game() } }`.
+
+## A new package
+
+- A `///` description above `Package`: Blood Bank leaves a library without one out, since this repository also holds programs. At most 12 libraries.
+- `caps` always written, as few as it needs. FFI symbols one on a line, grouped by folder, so that branches merge.

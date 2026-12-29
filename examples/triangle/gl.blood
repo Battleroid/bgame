@@ -1,6 +1,6 @@
 /// M2: a native Win32 window with an OpenGL (WGL) context, drawing a colored triangle through
 /// `opengl32`/`gdi32` directly. Pure Blood over `extern service` — no Dawn, wgpu-native or SDL.
-namespace bgame
+namespace triangle
 
 // ---------------------------------------------------------------------------
 // Win32 types
@@ -203,7 +203,7 @@ pub fn win32_key_down(vk: u32) -> bool needs { Win32 } {
     Win32.get_async_key_state(vk.to_i32()) < 0
 }
 
-fn draw_frame(color: ClearColor) needs { Gl } {
+fn draw_frame(color: bgame.ClearColor) needs { Gl } {
     Gl.clear_color(color.r, color.g, color.b, color.a)
     Gl.clear(GL_COLOR_BUFFER_BIT)
     Gl.matrix_mode(GL_PROJECTION)
@@ -267,7 +267,7 @@ pub fn gl_init() -> GlState needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     GlState { err: 0, hwnd: hwnd, hdc: hdc, hglrc: hglrc }
 }
 
-pub fn gl_clear(mut s: GlState, color: ClearColor) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+pub fn gl_clear(mut s: GlState, color: bgame.ClearColor) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     draw_frame(color)
 }
 
@@ -333,12 +333,12 @@ pub fn gl_unbind(mut s: GlState) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     s.current_target = 0
 }
 
-pub layer Gpu.OpenGl(move raw: u64): Gpu needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
-    fn clear(color: ClearColor) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_clear(mut s, color) } }
+pub layer Gpu.OpenGl(move raw: u64): bgame.Gpu needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    fn clear(color: bgame.ClearColor) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_clear(mut s, color) } }
     fn present() { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_present(mut s) } }
 }
 
-pub layer Targets.OpenGl(move raw: u64): Targets needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+pub layer Targets.OpenGl(move raw: u64): bgame.Targets needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     fn create(w: u32, h: u32) -> u64 { std.hot.with_box_mut<GlState, u64>(raw) { s => gl_create_target(mut s, w, h) } }
     fn destroy(handle: u64) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_destroy_target(mut s, handle) } }
     fn bind(handle: u64) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_bind_target(mut s, handle) } }
@@ -353,9 +353,9 @@ pub fn gl_triangle() -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     loop (i: u64 = 0) {
         if i >= 120 { break }
         gl_bind_target(mut s, t)
-        gl_clear(mut s, ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
+        gl_clear(mut s, bgame.ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
         gl_unbind(mut s)
-        gl_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+        gl_clear(mut s, bgame.ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
         gl_present(mut s)
         continue(i + 1)
     }

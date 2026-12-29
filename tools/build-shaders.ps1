@@ -2,13 +2,13 @@ param(
     [string]$Dxc = 'A:\tmp\dxc\bin\x64\dxc.exe',
     [string]$Fxc = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe'
 )
-# Compile shaders/*.hlsl to SPIR-V (Vulkan) and DXIL (D3D12) with dxc, and DXBC (D3D11) with
+# Compile examples/triangle/shaders/*.hlsl to SPIR-V (Vulkan) and DXIL (D3D12) with dxc, and DXBC (D3D11) with
 # fxc, then regenerate vk_shim.c with every byte stream embedded (plus the scratch allocator).
 # Re-run whenever the HLSL changes. fxc (legacy DXBC) is used for D3D11 because dxc promotes
 # vs_5_0 to DXIL, which D3D11 cannot consume.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$shaders = Join-Path $root 'shaders'
+$shaders = Join-Path $root 'examples/triangle/shaders'
 
 # SPIR-V (Vulkan backend)
 & $Dxc -spirv -T vs_6_0 -E main (Join-Path $shaders 'vert.hlsl') -Fo (Join-Path $shaders 'vert.spv') | Out-Null
@@ -107,5 +107,5 @@ void bgame_trace_hex(const void* p, size_t n) {
 }
 "@
 
-[System.IO.File]::WriteAllText((Join-Path $root 'vk_shim.c'), $c)
+[System.IO.File]::WriteAllText((Join-Path $root 'examples/triangle/vk_shim.c'), $c)
 Write-Host "regenerated vk_shim.c (vert spv $($vertSpv.Length) B, frag spv $($fragSpv.Length) B, vert dxil $($vertDxil.Length) B, frag dxil $($fragDxil.Length) B, vert dxbc $($vertDxbc.Length) B, frag dxbc $($fragDxbc.Length) B)"
