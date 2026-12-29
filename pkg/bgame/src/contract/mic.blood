@@ -407,8 +407,10 @@ pub linear struct MicStream { priv id: ObjectId }
 pub service Mic {
     /// Those that are there. Nothing is listened to for it.
     fn list() -> Vec<MicInfo> fails { MicError }
-    /// Goes up each time a microphone comes or goes, by one or more, and once when the system is watched for that, soon after
-    /// the first call. So a game that lists them whenever this isn't what it was before the last list misses none.
+    /// Goes up, by one or more, when the list becomes another, as far as the system tells: a microphone comes or goes,
+    /// another one is the default, or one has a new name, which may take some seconds. And once when the system is watched
+    /// for that, soon after the first call. So a game keeps its list right by asking for it anew whenever this isn't what it
+    /// was before the last one. Only what is changed and changed back within those seconds may go by unseen.
     fn changes() -> u64
     /// Stopped: no microphone is touched before `start`, so one that isn't there is found then. One stream at a time:
     /// `Refused` while another is open, or when several before it still hold on to a device that doesn't answer. The two are
@@ -428,6 +430,28 @@ pub service Mic {
     fn state(s: MicStream) -> MicState
     /// What is really done to the sound right now. `Unknown` while nothing is heard.
     fn effects(s: MicStream) -> MicEffects
+}
+
+/// By how much `Mic.changes` goes up from one list to the next, for a driver that compares them: one for each microphone that
+/// came, went or has another name, and one if the default is another.
+pub fn mic_changes(old: [MicInfo], now: [MicInfo]) -> u64 {
+    let n: u64 = if mic_default(old) == mic_default(now) { 0 } else { 1 }
+    for x in now {
+        // New, unless it was there under the same name.
+        let same = false
+        for y in old { same = same || x.id == y.id && x.name == y.name }
+        if !same { n += 1 }
+    }
+    for y in old {
+        let there = false
+        for x in now { there = there || x.id == y.id }
+        if !there { n += 1 }
+    }
+    n
+}
+priv fn mic_default(all: [MicInfo]) -> Option<MicId> {
+    for x in all { if x.is_default { return .Some(x.id.clone()) } }
+    .None
 }
 
 /// A platform's microphones. `Mic.Hosted` calls `wake` and `close` only while a stream is open. Only `list` may take longer
