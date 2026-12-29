@@ -21,7 +21,7 @@ build/conformance.exe sim
 
 ## Add a backend
 
-A name in `BACKENDS` and a line in `go`, both in `main.blood`, and its package in `package.blood`.
+A name in `BACKENDS` and a line in the `match` of `main`, both in `main.blood`, and its package in `package.blood` with `allow_ffi: true`. The line stands in `main` itself, since Blood lets nobody else provide what calls C.
 
 ## Add a case
 

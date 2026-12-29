@@ -214,7 +214,7 @@ priv fn load_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } 
         let from = texture(SIDE, SIDE, format, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST)?
         defer bgame.Gpu.destroy_texture(move from)
         upload(from, 0, 0) { x, y => pattern(format, x, y, 0, 0) }?
-        let within = if format.is_srgb() { Tolerance { by: 0.002, why: "half a step of 8 bits: cards look sRGB up in tables" } }
+        let within = if format.is_srgb() { SRGB_TABLE }
             else if channels(format) == format.bytes_per_pixel().to_u64() { Tolerance { by: 0.000001, why: "cards divide by 255 in floats" } }
             else { EXACT }
         show_load(mut t, "$format", if format.is_uint() { "whole" } else { "flat_one" }, from.view(), Texel {}, within) { x, y => .Some(loaded(format, pattern(format, x, y, 0, 0))) }?

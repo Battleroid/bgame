@@ -85,7 +85,7 @@ priv fn compare_rows(mut t: Trial, label: str, format: bgame.TextureFormat, byte
         }
     }
     let count = channels(format)
-    let .Some(d) = compare(got, wanted, count, within.by) else { return }
+    let .Some(d) = compare(got, wanted, count, within) else { return }
     let words = "pixel ${d.x}, ${d.y}: got ${told(d.got, count)}, wanted ${told(d.want, count)}, ${allowed(within)}. ${d.count} of ${width * height} pixels are wrong"
     t.faults.push(Fault { label: label.clone(), words, pictures: .Some(Pair { got, want: wanted, channels: count }) })
 }

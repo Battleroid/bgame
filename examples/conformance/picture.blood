@@ -8,10 +8,17 @@ priv struct Picture { priv width: u32, priv height: u32, priv pixels: Vec<Option
 priv fn pixel_at(p: Picture, x: u32, y: u32) -> Option<[f64; 4]> { p.pixels[(y * p.width + x).to_u64()] }
 
 /// How far a number may be off, and why that much.
-priv struct Tolerance { priv by: f64, priv why: str }
+priv struct Tolerance {
+    priv by: f64
+    priv why: str
+    /// Red, green and blue are light, and `by` counts after both are turned back into sRGB.
+    priv in_srgb: bool = false
+}
 
 /// The numbers are copied, or are 0, 1 and others that every format on the way holds as they are.
 priv const EXACT: Tolerance = Tolerance { by: 0.0, why: "nothing on the way rounds" }
+/// D3D's rule for a table: turned back into sRGB, the light is at most half a step from the texel.
+priv const SRGB_TABLE: Tolerance = Tolerance { by: 0.00197, why: "half a step of 8 bits in sRGB: cards look light up in tables", in_srgb: true }
 /// Half a step is lost in the format itself, and D3D allows 0.6 of one when a float becomes a `Unorm`.
 priv const ONE_STEP: Tolerance = Tolerance { by: 0.00393, why: "one step of 8 bits: cards round a float to it their own way" }
 
@@ -114,14 +121,17 @@ priv struct Difference { priv x: u32, priv y: u32, priv got: [f64; 4], priv want
 
 /// The first pixel that is off in one of the first `count` channels, and how many are. A NaN is always off. What isn't in
 /// `want` is left out.
-priv fn compare(got: Picture, want: Picture, count: u64, by: f64) -> Option<Difference> {
+priv fn compare(got: Picture, want: Picture, count: u64, within: Tolerance) -> Option<Difference> {
     let found: Option<Difference> = .None
     let wrong: u64 = 0
     for y in 0..want.height {
         for x in 0..want.width {
             let (.Some(g), .Some(w)) = (pixel_at(got, x, y), pixel_at(want, x, y)) else { continue }
             let ok = true
-            for i in 0..count { if !(std.f64.abs(g[i] - w[i]) <= by) { ok = false } }
+            for i in 0..count {
+                let off = if within.in_srgb && i < 3 { to_srgb(g[i]) - to_srgb(w[i]) } else { g[i] - w[i] }
+                if !(std.f64.abs(off) <= within.by) { ok = false }
+            }
             if ok { continue }
             wrong += 1
             if found is .None { found = .Some(Difference { x, y, got: g, want: w, count: 0 }) }
