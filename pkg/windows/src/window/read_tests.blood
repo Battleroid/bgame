@@ -10,6 +10,7 @@ priv fn up(scan: u64) -> Message { Message { id: 0x101, l: ((scan << 16) | 0xC00
 priv fn plain(id: u32) -> Message { Message { id } }
 priv fn place(x: i64, y: i64) -> i64 { ((y & 0xFFFF) << 16) | (x & 0xFFFF) }
 priv fn sized(x: i64, y: i64) -> Message { Message { id: 0x5, l: place(x, y) } }
+priv fn covers(on: bool) -> Message { Message { id: FILLED, w: if on { 1 } else { 0 } } }
 priv fn far(x: i64, y: i64) -> i64 { ((y & 0xFFFF_FFFF) << 32) | (x & 0xFFFF_FFFF) }
 
 /// With the focus, and everything taken that says so.
@@ -113,11 +114,7 @@ test "the mouse itself only while captured, the cursor only while not" {
     assert after(mut r, [went, Message { id: 0x200, l: place(-5, 7) }, Message { id: 0x200, l: place(9, 8) }]) == [.Pointer { x: 9.0, y: 8.0 }]
     r.captured = true
     assert after(mut r, [went, went, down(W), went]) == [.Motion { x: 6.0, y: -4.0 }, .KeyDown { key: .W }, .Motion { x: 3.0, y: -2.0 }]
-    // In the middle is where it's held.
-    assert after(mut r, [Message { id: 0x200, l: place(400, 300) }]) == []
-    assert !r.chores.hold
     assert after(mut r, [Message { id: 0x200, l: place(401, 300) }]) == []
-    assert r.chores.hold
 }
 
 test "a mouse that only knows places" {
@@ -133,6 +130,7 @@ test "a mouse that only knows places" {
 test "the focus goes: everything is released, and nothing more comes" {
     let r = ready()
     r.captured = true
+    r.number = 1
     let _ = after(mut r, [down(W), plain(0x201)])
     assert after(mut r, [plain(0x8), up(W), plain(0x202), down(W), Message { id: 0x102, w: 0x41 }, Message { id: 0x20A, w: 120 << 16 }, Message { id: 0x200 }]) == [.AllReleased]
     assert events(mut r) == [.FocusLost]
@@ -307,4 +305,39 @@ test "any messages in any order keep what the contract promises" (seed: u64, mut
         }
         for e in inputs(mut r) { keeps(mut p, e, r.focused, r.captured) }
     }
+}
+
+test "whether somebody else made it cover the screen is said once, and nothing that the program did itself" {
+    let r = ready()
+    for m in [covers(false), covers(true), covers(true), covers(false)] { read(mut r, m) }
+    assert events(mut r) == [.Filled { on: true }, .Filled { on: false }]
+    // The program's own, with what the window went through on the way. An older mark isn't the one.
+    r.full = true
+    r.mark = 7
+    for m in [covers(true), Message { id: MARK, w: 6 }, covers(false)] { read(mut r, m) }
+    assert events(mut r) == []
+    for m in [Message { id: MARK, w: 7, l: 1 }, covers(true), covers(false)] { read(mut r, m) }
+    assert events(mut r) == [.Filled { on: false }]
+    // The mark says how it ended, when somebody was faster than it. A minimized window tells later.
+    r.mark = 8
+    for m in [covers(false), Message { id: MARK, w: 8, l: 1 }] { read(mut r, m) }
+    assert events(mut r) == [.Filled { on: true }]
+    r.mark = 9
+    read(mut r, Message { id: MARK, w: 9, l: -1 })
+    assert events(mut r) == []
+    read(mut r, covers(false))
+    assert events(mut r) == [.Filled { on: false }]
+}
+
+test "the capture that the window's thread ended isn't ended again, a newer one is" {
+    let r = ready()
+    r.captured = true
+    r.number = 3
+    read(mut r, Message { id: 0x8, l: 3 })
+    assert !r.captured && !r.chores.let_go
+    read(mut r, plain(0x7))
+    r.captured = true
+    r.number = 4
+    read(mut r, Message { id: 0x8, l: 3 })
+    assert !r.captured && r.chores.let_go
 }

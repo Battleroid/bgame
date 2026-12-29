@@ -1,19 +1,19 @@
 /// Tries what `examples/conformance` can't see of `bgame_vulkan`: a window's pictures, work in flight, allocations.
 /// Two programs, for only one of them needs Windows:
 ///
-///     main [software] [debug] [memory | lost | surface | date]
+///     main [software] [debug] [memory | lost | surface | date | hidden]
 ///     main cards
-///     screen.main [software] [debug] [memory | lost | surface | date]
+///     screen.main [software] [debug] [memory | lost | surface | date | hidden]
 ///
 /// `software` asks for a driver that needs no card. `debug` switches the validation layer on, and
 /// then the program traps at the end if that found an error. The other words let every call that can fail in that way do so once: out of memory, card lost, surface lost,
-/// swapchain out of date. That opens the driver up to 230 times.
+/// swapchain out of date. That opens the driver up to 230 times. `hidden`: the screen gives no picture back.
 ///
 /// `main` draws to Vulkan's headless surface, and `screen.main` to a window. NVIDIA's driver and Mesa on Windows have no
 /// headless surface: there `main` draws offscreen alone, says so, and `screen.main` does the rest.
 namespace bgame_vulkan_tests
 
-priv const USAGE: str = "main [software] [debug] [memory | lost | surface | date]\nmain cards\nscreen.main [software] [debug] [memory | lost | surface | date]"
+priv const USAGE: str = "main [software] [debug] [memory | lost | surface | date | hidden]\nmain cards\nscreen.main [software] [debug] [memory | lost | surface | date | hidden]"
 
 priv struct Order { priv options: bgame_vulkan.Options = bgame_vulkan.Options {}, priv fault: Option<str> = .None, priv cards: bool = false }
 
@@ -26,7 +26,7 @@ priv fn order_of(args: Vec<str>) -> Option<Order> {
 }
 priv fn is_fault(word: str) -> bool {
     for (kind, _, _) in FAULTS { if kind == word { return true } }
-    false
+    word == "hidden"
 }
 priv fn unclear() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(USAGE)
@@ -58,7 +58,7 @@ priv fn everywhere(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatfo
     if o.fault is .Some(word) {
         let w = open_window()?
         defer bgame.Window.close(move w)
-        all_faults(mut r, w, word, o.options)
+        if word == "hidden" { unseen(mut r, w, o.options)? } else { all_faults(mut r, w, word, o.options) }
         return
     }
     provide { bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { without_window(mut r)? }
@@ -78,7 +78,7 @@ priv fn at_a_window(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatf
     defer bgame.Window.close(move w)
     let .Some(native) = bgame.Win32Platform.native_window(w.id()) else { fail .NoSurface }
     if o.fault is .Some(word) {
-        provide { WindowPlatform } { all_faults(mut r, w, word, o.options) }
+        provide { WindowPlatform } { if word == "hidden" { unseen(mut r, w, o.options)? } else { all_faults(mut r, w, word, o.options) } }
         return
     }
     provide { bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } {

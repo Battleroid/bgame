@@ -159,7 +159,7 @@ VkPhysicalDevice bgame_vk_adapter(const Table* t, VkInstance instance, uint32_t 
 }
 
 typedef struct {
-    uint32_t api, kind, image_size, frame_width, frame_height, view_width, view_height, image_layers, uniform_range, storage_range, stage_storages, dynamic_uniforms, colors, outputs, outputs_combined;
+    uint32_t api, kind, image_size, frame_width, frame_height, view_width, view_height, image_layers, uniform_range, storage_range, stage_storages, colors, outputs, outputs_combined;
     float anisotropy, period;
     uint64_t allocation, buffer_size;
     uint8_t name[256];
@@ -176,7 +176,7 @@ void bgame_vk_adapter_info(const Table* t, VkPhysicalDevice adapter, uint32_t si
         .image_size = l->maxImageDimension2D, .frame_width = l->maxFramebufferWidth, .frame_height = l->maxFramebufferHeight,
         .view_width = l->maxViewportDimensions[0], .view_height = l->maxViewportDimensions[1], .image_layers = l->maxImageArrayLayers, .uniform_range = l->maxUniformBufferRange,
         .storage_range = l->maxStorageBufferRange, .stage_storages = l->maxPerStageDescriptorStorageBuffers,
-        .dynamic_uniforms = l->maxDescriptorSetUniformBuffersDynamic, .colors = l->maxColorAttachments, .outputs = l->maxFragmentOutputAttachments,
+        .colors = l->maxColorAttachments, .outputs = l->maxFragmentOutputAttachments,
         .outputs_combined = l->maxFragmentCombinedOutputResources, .anisotropy = l->maxSamplerAnisotropy, .period = l->timestampPeriod,
         .allocation = m3.maxMemoryAllocationSize, .buffer_size = m4.maxBufferSize };
     memcpy(out->name, p.properties.deviceName, sizeof out->name);

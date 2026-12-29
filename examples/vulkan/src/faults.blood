@@ -87,3 +87,33 @@ priv fn a_little_of_everything() -> u32 needs { bgame.Gpu } fails { bgame.GpuErr
     }
     shown
 }
+
+/// While nobody can see the window `present` waits once for the next picture, and `acquire` says `None` without waiting.
+priv fn unseen(mut r: Report, w: bgame.OpenWindow, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    // No call has this number, so none fails.
+    Sys.fail_at(std.u32.MAX, -2)
+    defer Sys.fail_at(0, 0)
+    provide { bgame_vulkan.Driver(.Some(w), options), bgame.Gpu.Hosted } {
+        let .Some(format) = bgame.Gpu.surface_format() else { fail .NoSurface }
+        let z = easel(format)?
+        defer put_away(move z)
+        let frames = bgame.Frames.new(2)
+        let size = bgame.SurfaceDesc { width: 240, height: 120 }
+        bgame.Gpu.configure_surface(size)?
+        for n in 0u32..3 { r.same("a picture is shown", show(z, mut frames, n)?, true) }
+        Sys.hide(1)
+        r.same("the one that was fetched before is shown", show(z, mut frames, 3)?, true)
+        r.same("nanoseconds that `present` waited", Sys.waited(), 100_000_000)
+        for n in 0u32..5 { r.same("a picture while nobody can see it", show(z, mut frames, n)?, false) }
+        r.same("nanoseconds with those that `acquire` waited", Sys.waited(), 100_000_000)
+        Sys.hide(0)
+        // The pictures before went by without a wait, so the screen may still be busy with them.
+        for _ in 0u32..100_000 {
+            if bgame.Gpu.acquire()? is .Some(f) {
+                bgame.Gpu.discard_frame(move f)
+                break
+            }
+        }
+        for n in 0u32..3 { r.same("a picture is shown again", show(z, mut frames, n)?, true) }
+    }
+}

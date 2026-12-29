@@ -223,6 +223,23 @@ test "no more is written in a stage than D3D11 has room for" {
     }
 }
 
+test "a pipeline has no more dynamic offsets than Vulkan promises, over all groups and stages" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let four = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: i, stages: WORK, kind: .Uniform(true) } for i in 0..MAX_DYNAMIC]))
+        defer Gpu.destroy_bind_group_layout(move four)
+        for (stages, kind, want) in [(WORK, BindingKind.Uniform(false), Option<Rule>.None), (WORK, .Uniform(true), .Some(.TooMany)), (VERTEX_AND_FRAGMENT, .Uniform(true), .Some(.TooMany))] {
+            let one = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages, kind }]))
+            let made = try Gpu.create_compute_pipeline(ComputePipelineDesc { shader: k.shader.id(), entry: "work", groups: [k.stores.id(), four.id(), four.id(), one.id()] })
+            let rule = rule_of(made)
+            match move made { .Ok(p) => Gpu.destroy_compute_pipeline(move p), .Err(_) => {} }
+            Gpu.destroy_bind_group_layout(move one)
+            assert rule == want
+        }
+    }
+}
+
 test "numbers as bytes, and back" {
     let bytes: [u8; 12] = [0; 12]
     put_f32s(mut bytes, 4, [1.5, -2.0])

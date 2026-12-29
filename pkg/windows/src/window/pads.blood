@@ -1,0 +1,216 @@
+/// Gamepads. A thread of their own asks for them, for `XInputGetState` can take milliseconds where there is none. What is
+/// new goes through a ring without a lock to `poll`. Windows starts the thread, but it is Blood from its first line on.
+namespace bgame_windows.window
+
+priv const PADS: u64 = 4
+/// So many changes wait for `poll` at most.
+priv const NEWS_ROOM: u64 = 256
+priv const NEWS_WORDS: u64 = 3
+/// After so many milliseconds the next empty place is looked at.
+priv const LOOK_EVERY: u64 = 250
+
+/// What a pad said, or `None` when it's gone. It changed after `since`, in `Win.ticks`: then it was last seen to be as it
+/// was told before.
+@derive(Copy, Eq, Show)
+priv struct News { priv slot: u32, priv since: u64, priv state: Option<PadState> }
+
+/// `written` and `taken` count news since the start. The thread alone writes the one, `poll` alone the other.
+priv struct NewsRing {
+    priv words: Vec<std.sync.Atomic<u64>>
+    priv written: std.sync.Atomic<u64>
+    priv taken: std.sync.Atomic<u64>
+}
+priv fn news_new() -> NewsRing {
+    NewsRing { words: Vec.zeroed_atomic_u64(NEWS_ROOM * NEWS_WORDS), written: std.sync.Atomic.new(0u64), taken: std.sync.Atomic.new(0u64) }
+}
+
+/// False when there is no room.
+priv fn news_put(q: NewsRing, n: News) -> bool {
+    let at = q.written.load(.Relaxed)
+    if at - q.taken.load(.Acquire) == NEWS_ROOM { return false }
+    let (here, s) = if n.state is .Some(s) { (1u64, s) } else { (0u64, PadState {}) }
+    let i = at % NEWS_ROOM * NEWS_WORDS
+    q.words[i].store(n.since, .Relaxed)
+    q.words[i + 1].store(n.slot.to_u64() | here << 8 | s.buttons.to_u64() << 16 | s.trigger_left.to_u64() << 32 | s.trigger_right.to_u64() << 40, .Relaxed)
+    q.words[i + 2].store(half(s.left_x) | half(s.left_y) << 16 | half(s.right_x) << 32 | half(s.right_y) << 48, .Relaxed)
+    // All of it is there before `poll` can see that it is.
+    q.written.store(at + 1, .Release)
+    true
+}
+priv fn news_take(q: NewsRing) -> Option<News> {
+    let at = q.taken.load(.Relaxed)
+    if at == q.written.load(.Acquire) { return .None }
+    let i = at % NEWS_ROOM * NEWS_WORDS
+    let (when, a, b) = (q.words[i].load(.Relaxed), q.words[i + 1].load(.Relaxed), q.words[i + 2].load(.Relaxed))
+    q.taken.store(at + 1, .Release)
+    let state = PadState {
+        buttons: low(a >> 16).to_u16(), trigger_left: ((a >> 32) & 0xFF).to_u8(), trigger_right: ((a >> 40) & 0xFF).to_u8()
+        left_x: whole(b), left_y: whole(b >> 16), right_x: whole(b >> 32), right_y: whole(b >> 48)
+    }
+    .Some(News { slot: (a & 0xFF).to_u32(), since: when, state: if (a >> 8) & 1 == 1 { .Some(state) } else { .None } })
+}
+@inline
+priv fn half(x: i16) -> u64 { bits_of(x.to_i64()) & 0xFFFF }
+@inline
+priv fn whole(x: u64) -> i16 { signed(low(x)).to_i16() }
+
+// --- The thread --------------------------------------------------------------------------------
+
+/// What the thread asks of Windows.
+priv service PadPort {
+    /// `None`: there is no pad in this place. The number counts its changes.
+    fn state(slot: u32) -> Option<(u32, PadState)>
+    /// As `News.since`.
+    fn ticks() -> u64
+    fn milliseconds() -> u64
+    /// For about 2 ms while there is a pad, or else for `LOOK_EVERY`. False at once when it's over.
+    fn rest(any: bool) -> bool
+}
+
+/// What the thread knows. Only what was put into the ring counts as told.
+@derive(Copy)
+priv struct Watch {
+    /// The number of the state that was told last, for each pad that is there.
+    priv told: [Option<u32>; 4] = [.None; 4]
+    /// When it was last seen to be like that.
+    priv seen: [u64; 4] = [0; 4]
+    /// It went, and nobody was told yet: there was no room.
+    priv gone: [bool; 4] = [false; 4]
+    /// From which place on to look for the next empty one, and when. `None`: at all of them, at the start.
+    priv turn: Option<u64> = .None
+    priv next: u64 = 0
+}
+
+/// Asks once for the pads that are there, and for one empty place if it's time.
+priv fn watch_round(mut w: Watch, q: NewsRing) needs { PadPort } {
+    let now = PadPort.milliseconds()
+    let look = w.turn is .None || now >= w.next
+    let empty = watch_empty(w)
+    for i in 0..PADS { if w.told[i] is .Some(_) || (look && (w.turn is .None || empty == .Some(i))) { watch_place(mut w, q, i) } }
+    if look {
+        w.turn = .Some(if w.turn is .Some(_) && empty is .Some(i) { (i + 1) % PADS } else { 0 })
+        w.next = now + LOOK_EVERY
+    }
+}
+priv fn watch_empty(w: Watch) -> Option<u64> {
+    let from = w.turn ?? 0
+    for n in 0..PADS {
+        let i = (from + n) % PADS
+        if w.told[i] is .None { return .Some(i) }
+    }
+    .None
+}
+priv fn watch_place(mut w: Watch, q: NewsRing, i: u64) needs { PadPort } {
+    let slot = i.to_u32()
+    let at = PadPort.ticks()
+    let said = PadPort.state(slot)
+    if said is .None && w.told[i] is .Some(_) { w.gone[i] = true }
+    if w.gone[i] {
+        // Before whatever pad is there by now.
+        if !news_put(q, News { slot, since: at, state: .None }) { return }
+        w.gone[i] = false
+        w.told[i] = .None
+    }
+    let .Some((number, state)) = said else { return }
+    if w.told[i] != .Some(number) {
+        let since = if w.told[i] is .Some(_) { w.seen[i] } else { at }
+        if !news_put(q, News { slot, since, state: .Some(state) }) { return }
+        w.told[i] = .Some(number)
+    }
+    w.seen[i] = at
+}
+priv fn watch_any(w: Watch) -> bool {
+    for t in w.told { if t is .Some(_) { return true } }
+    false
+}
+
+/// Until it's over.
+priv fn watch_pads(q: NewsRing) needs { PadPort } {
+    let w = Watch {}
+    loop {
+        watch_round(mut w, q)
+        if !PadPort.rest(watch_any(w)) { break }
+    }
+}
+
+/// All that the thread owns, handed over in a box when it starts. `over` belongs to the one that starts it.
+priv linear struct PadJob { news: std.sync.Shared<NewsRing>, over: Handle }
+
+priv layer PadsOnWindows(over: Handle, timer: Option<TimerHandle>): PadPort needs { Win } {
+    fn state(slot: u32) -> Option<(u32, PadState)> {
+        let s = PadReport {}
+        if Win.pad(slot, mut s) == 0 { .Some((s.number, s.state)) } else { .None }
+    }
+    fn ticks() -> u64 { Win.ticks() }
+    fn milliseconds() -> u64 { Win.milliseconds() }
+    fn rest(any: bool) -> bool {
+        if !any { return Win.wait(over, LOOK_EVERY.to_u32()) == STILL_CLOSED }
+        // Without that timer Windows wakes up only every 15 ms or so.
+        if timer is .Some(t) && Win.timer_wait(t, 20_000) { return Win.wait(over, 0) == STILL_CLOSED }
+        Win.wait(over, 2) == STILL_CLOSED
+    }
+}
+
+/// Where Windows starts the thread, with the box that holds its `PadJob`.
+@c_fn("bgame_win_pads_thread")
+pub fn pads_thread(raw: u64) -> u32 needs { Win } {
+    let .Some(job) = std.hot.try_box_into_inner<PadJob>(raw) else { return 1 }
+    let PadJob { news, over } = move job
+    let timer = Win.timer()
+    provide { PadsOnWindows(over, timer) } { news.with { q => watch_pads(q) } }
+    if timer is .Some(t) { Win.timer_close(t) }
+    std.sync.Shared.release(move news)
+    0
+}
+
+// --- The game's side ---------------------------------------------------------------------------
+
+/// The thread, while it runs.
+priv linear struct Pads { news: std.sync.Shared<NewsRing>, thread: Handle, over: Handle }
+
+priv fn pads_start() -> Pads needs { Win } fails { Fault } {
+    let .Some(over) = Win.event() else { fail Fault { what: .Pads, error: Win.last_error() } }
+    errdefer handle_shut(over)
+    let news = std.sync.Shared.new(news_new())
+    let job = PadJob { news: news.share(), over }
+    match move std.hot.try_box_new_shared(move job) {
+        .Ok(box) => {
+            if Win.pads_thread_new(box) is .Some(thread) { return Pads { news, thread, over } }
+            let error = Win.last_error()
+            match move std.hot.try_box_into_inner<PadJob>(box) { .Some(back) => job_drop(move back), .None => {} }
+            std.sync.Shared.release(move news)
+            fail Fault { what: .Pads, error }
+        }
+        // Blood has room for so many boxes at a time and no more. ERROR_OUTOFMEMORY
+        .Err(back) => {
+            job_drop(move back)
+            std.sync.Shared.release(move news)
+            fail Fault { what: .Pads, error: 14 }
+        }
+    }
+}
+priv fn handle_shut(h: Handle) needs { Win } { assert Win.handle_close(h) }
+priv fn job_drop(move job: PadJob) {
+    let PadJob { news, .. } = move job
+    std.sync.Shared.release(move news)
+}
+
+/// Ends the thread and waits for it.
+priv fn pads_end(move p: Pads) needs { Win } {
+    let Pads { news, thread, over } = move p
+    // None of these fails for a handle that is open.
+    assert Win.event_set(over)
+    assert Win.wait(thread, FOR_EVER) == 0
+    assert Win.handle_close(thread)
+    assert Win.handle_close(over)
+    std.sync.Shared.release(move news)
+}
+
+/// Tells the reader all that is new.
+priv fn news_read(q: NewsRing, mut r: Reader) {
+    // No more than there is room for, so that the thread can't keep a frame waiting.
+    for _ in 0..NEWS_ROOM {
+        let .Some(n) = news_take(q) else { break }
+        pad_said(mut r, n)
+    }
+}

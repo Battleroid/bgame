@@ -94,7 +94,6 @@ pub struct AdapterInfo {
     pub uniform_range: u32 = 0
     pub storage_range: u32 = 0
     pub stage_storages: u32 = 0
-    pub dynamic_uniforms: u32 = 0
     pub colors: u32 = 0
     pub outputs: u32 = 0
     pub outputs_combined: u32 = 0

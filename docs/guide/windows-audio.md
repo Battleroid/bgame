@@ -6,7 +6,7 @@
 provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Driver, bgame.Audio.Hosted } { game() }
 ```
 
-A game that downloads the package also allows its one callback: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_thread"] }`. `blood pkg add` prints the line.
+A game that downloads the package also allows its callbacks, as [windows.md](windows.md) says.
 
 | File in `pkg/windows/src/audio/` | What |
 |---|---|

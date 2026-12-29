@@ -9,9 +9,20 @@ priv service Hand {
     fn outside() -> Rect
     fn screen() -> Rect
     fn resize(width: i32, height: i32)
+    /// As a tool does that gives other programs' windows a frame, or takes it.
+    fn tamper(style: u32, to: Rect)
     /// Without giving the focus to another window, as a click on the button would.
     fn minimize()
+    /// The same way back.
+    fn unminimize()
     fn title_length() -> u32
+}
+
+priv fn show_as(w: Native, how: u32) needs { Win } {
+    let p = Placement {}
+    assert Win.placement(w, mut p) == 0
+    p.show = how
+    assert Win.set_placement(w, p) == 0
 }
 
 /// A desktop for one test alone. It has to be left and closed: `room_end`.
@@ -72,17 +83,16 @@ priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, H
     fn resize(width: i32, height: i32) {
         st.with { mut d => if d.live is .Some(v) { assert Win.place(v.w, Rect { right: width, bottom: height }, NO_MOVE | NO_ORDER | NO_FOCUS) == 0 } }
     }
-    fn minimize() {
-        st.with { mut d =>
-            let p = Placement {}
-            if d.live is .Some(v) {
-                assert Win.placement(v.w, mut p) == 0
-                // SW_SHOWMINNOACTIVE
-                p.show = 7
-                assert Win.set_placement(v.w, p) == 0
-            }
-        }
+    fn tamper(style: u32, to: Rect) {
+        st.with { mut d => if d.live is .Some(v) {
+            assert Win.set_style(v.w, style) == 0
+            assert Win.place(v.w, to, NO_ORDER | NO_FOCUS | NEW_FRAME) == 0
+        } }
     }
+    // SW_SHOWMINNOACTIVE
+    fn minimize() { st.with { mut d => if d.live is .Some(v) { show_as(v.w, 7) } } }
+    // SW_SHOWNOACTIVATE
+    fn unminimize() { st.with { mut d => if d.live is .Some(v) { show_as(v.w, 4) } } }
     // WM_GETTEXTLENGTH
     fn title_length() -> u32 { st.with { mut d => if d.live is .Some(v) { Win.send(v.w, 0x0E, 0, 0) } else { 0 } } }
 }
@@ -173,6 +183,72 @@ test "over the whole screen and back to where it was" {
 }
 
 @target(os: "windows")
+test "somebody else makes it cover the screen, and ends that" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let _ = polled(w)
+            let (style, screen) = (Hand.style(), Hand.screen())
+            let small_one = Rect { left: 10, top: 10, right: 410, bottom: 310 }
+            Hand.tamper(POPUP | CLIPS | VISIBLE, screen)
+            assert polled(w).contains(.Filled { on: true })
+            assert bgame.Window.state(w).fullscreen
+            Hand.tamper(style, small_one)
+            assert polled(w).contains(.Filled { on: false })
+            assert !bgame.Window.state(w).fullscreen
+
+            // The program ends what somebody else began.
+            Hand.tamper(POPUP | CLIPS | VISIBLE, screen)
+            let _ = polled(w)
+            bgame.Window.set_fullscreen(w, false)?
+            let e = polled(w)
+            assert e.len() == 1 && e[0] is .Resized { .. }
+            assert Hand.style() == style
+            assert bgame.Window.state(w).width == pixels(320, (bgame.Window.state(w).scale * 96.0).to_u32()).to_u32()
+
+            // Somebody else ends what the program began. What it did itself is no news.
+            bgame.Window.set_fullscreen(w, true)?
+            assert polled(w).len() == 1
+            // Without a frame it keeps to its screen.
+            Hand.resize(500, 400)
+            assert !polled(w).contains(.Filled { on: false })
+            assert bgame.Window.state(w).width == wide(screen).to_u32()
+            Hand.tamper(style, small_one)
+            assert polled(w).contains(.Filled { on: false })
+            bgame.Window.set_fullscreen(w, true)?
+            let _ = polled(w)
+            assert bgame.Window.state(w).fullscreen && bgame.Window.state(w).width == wide(screen).to_u32()
+
+            // What wasn't taken yet is older than what the program wants, but where the window goes back to isn't lost.
+            bgame.Window.set_fullscreen(w, false)?
+            let _ = polled(w)
+            Hand.tamper(POPUP | CLIPS | VISIBLE, screen)
+            bgame.Window.set_fullscreen(w, true)?
+            assert !polled(w).contains(.Filled { on: true })
+            assert bgame.Window.state(w).fullscreen
+            bgame.Window.set_fullscreen(w, false)?
+            let _ = polled(w)
+            assert !bgame.Window.state(w).fullscreen && bgame.Window.state(w).width < wide(screen).to_u32()
+
+            // Messages are lost, the window gets its frame back and is minimized: told once it's there again.
+            bgame.Window.set_fullscreen(w, true)?
+            let _ = polled(w)
+            for _ in 0..9000 { Hand.send(Message { id: 0x200 }) }
+            Hand.tamper(style, small_one)
+            Hand.minimize()
+            let _ = polled(w)
+            // Posted, so it has been answered when a later one has.
+            let since = Win.milliseconds()
+            while bgame.Window.state(w).width != 0 && Win.milliseconds() - since < 5000 { let _ = polled(w) }
+            Hand.unminimize()
+            assert polled(w).contains(.Filled { on: false })
+            assert !bgame.Window.state(w).fullscreen
+        }
+    }
+}
+
+@target(os: "windows")
 test "a frame that can't be dragged, and a title in any script" {
     provide { Win } {
         provide { Unseen, bgame.Window.Hosted } {
@@ -243,6 +319,9 @@ test "more messages than there is room for: nothing stays held, and the size is 
             let _ = polled(w)
             let said = typed_in()
             assert said.contains(.KeyDown { key: .W }) && said.contains(.AllReleased)
+            // The window's thread was asked how it is now, and answers soon.
+            let since = Win.milliseconds()
+            while bgame.Window.state(w).width == before.width && Win.milliseconds() - since < 5000 { let _ = polled(w) }
             assert bgame.Window.state(w).width > before.width
         }
     }

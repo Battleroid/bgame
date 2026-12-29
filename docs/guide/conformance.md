@@ -57,7 +57,7 @@ SwiftShader, the Vulkan driver in Chrome and Edge, misses two, and no other driv
 ## What it doesn't look at
 
 - A window: `surface.frame` runs on `Gpu.Sim`, and offscreen it only sees that `NoSurface` comes. A runner has no screen.
-- `Busy`, `ShaderRefused` and `PipelineRefused`, and the limits: as many dynamic offsets, attributes or bytes of a uniform as the contract allows.
+- `Busy`, `ShaderRefused` and `PipelineRefused`, and the limits: as many attributes or bytes of a uniform as the contract allows.
 - Layers in every combination: storage lists only as `Rgba8Unorm`, no whole numbers in a list, no depth with mips.
 - What the contract doesn't say, but the cases ask: that comparing samplers mix with linear filters (`depth.smooth`), that anisotropy picks the mip of the shorter way (`sampler.slanted`), and that a line stays on its pixels (`draw.lines`). Vulkan and OpenGL leave all three to the card.
 - Without `debug`: what the API itself would have said.

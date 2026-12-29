@@ -1,12 +1,12 @@
 /// How long the card needs for `speed.wgsl` in two builds, by turns, so that whatever else runs on it meets both alike.
 ///
-///     shader_speed <folder> <folder> [software]
+///     shader_speed <vulkan|d3d12|d3d11|opengl> <folder> <folder> [software]
 ///
-/// Each folder has `speed.json` and its SPIR-V. Ends with 0, with 1 when something fails or the two draw different
+/// Each folder has `speed.json` and the code for that backend. Ends with 0, with 1 when something fails or the two draw different
 /// pictures, and with 64 when it didn't understand.
 namespace shader_speed
 
-priv const USAGE: str = "shader_speed <folder> <folder> [software]\n"
+priv const USAGE: str = "shader_speed <vulkan|d3d12|d3d11|opengl> <folder> <folder> [software]\n"
 priv const WIDTH: u32 = 1920
 priv const HEIGHT: u32 = 1080
 /// Side of the landscape, as in `speed.wgsl`.
@@ -22,21 +22,41 @@ priv struct Unreadable { path: str }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    let software = args.len() == 3 && args[2] == "software"
-    if args.len() != 2 && !software {
+    let software = args.len() == 4 && args[3] == "software"
+    let api: Option<bgame.GpuApi> = if args.len() != 3 && !software { .None } else { match args[0] {
+        "vulkan" => .Some(.Vulkan)
+        "d3d12" => .Some(.D3d12)
+        "d3d11" => .Some(.D3d11)
+        "opengl" => .Some(.OpenGl)
+        _ => .None
+    } }
+    let .Some(api) = api else {
         std.sys.Stdio.eprintln(USAGE)
         return 64
     }
     try {
-        let (a, b) = (load(args[0])?, load(args[1])?)
-        let options = bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }
-        if std.os.target() is .Windows {
-            provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } { both(a, b)? } } }
-        } else if std.os.target() is .Linux {
-            provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } { both(a, b)? } } }
-        } else { fail bgame.GpuError.NoDevice }
+        let (a, b) = (load(args[1], api)?, load(args[2], api)?)
+        match api {
+            .Vulkan => if std.os.target() is .Windows {
+                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } } }
+            } else if std.os.target() is .Linux {
+                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } } }
+            } else { fail bgame.GpuError.NoDevice }
+            .D3d12 => if std.os.target() is .Windows {
+                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } }
+            } else { fail bgame.GpuError.NoDevice }
+            .D3d11 => if std.os.target() is .Windows {
+                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } }
+            } else { fail bgame.GpuError.NoDevice }
+            .OpenGl => if std.os.target() is .Windows {
+                // Mesa's `opengl32.dll`, as in `examples/conformance`.
+                let library: Option<str> = if software { .Some(std.sys.Env.var("BGAME_OPENGL") ?? "BGAME_OPENGL names no library") } else { .None }
+                provide { bgame_windows.gl.Gl, bgame_windows.window.Win } { provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, bgame_windows.gl.Options { library }), bgame.Gpu.Hosted } { both(a, b)? } }
+            } else { fail bgame.GpuError.NoDevice }
+            .Simulated => fail bgame.GpuError.NoDevice
+        }
     } catch {
-        Unreadable { path } => failed("$path is missing. Build it: node tools/shaders/build.mjs --formats spv --out <folder> examples/shaders/speed.wgsl")
+        Unreadable { path } => failed("$path is missing. Build it: node tools/shaders/build.mjs --out <folder> examples/shaders/speed.wgsl")
         bgame.ShaderFileError { file, entry, fault, .. } => failed("$file $entry: $fault")
         std.sys.IoError { kind, path } => failed("$path: $kind")
         e => failed("$e")
@@ -48,10 +68,10 @@ priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn load(folder: str) -> bgame.ShaderModule needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
+priv fn load(folder: str, api: bgame.GpuApi) -> bgame.ShaderModule needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
     let path = std.path.join(folder, "speed.json")
     let json = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unreadable { path } }
-    let map = bgame.ShaderMap.from_json(path, json, .Vulkan, bgame.ShaderLimits {})?
+    let map = bgame.ShaderMap.from_json(path, json, api, bgame.ShaderLimits {})?
     let codes = [read_code(std.path.join(folder, file))? for file in map.files()]
     map.with_code(move codes)?
 }
@@ -141,7 +161,8 @@ priv struct Times { priv paint: Vec<f64>, priv fill: Vec<f64> }
 priv fn both(a: bgame.ShaderModule, b: bgame.ShaderModule) -> u8 needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
     let first = race(a, b, "paint", "fill")?
     let second = race(a, b, "paint_lamp", "fill_lamp")?
-    if first == 0 { second } else { first }
+    let third = race(a, b, "paint_sum", "fill_sum")?
+    if first + second + third == 0 { 0 } else { 1 }
 }
 
 priv fn race(a: bgame.ShaderModule, b: bgame.ShaderModule, paint_name: str, fill_name: str) -> u8 needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
@@ -181,7 +202,8 @@ priv fn race(a: bgame.ShaderModule, b: bgame.ShaderModule, paint_name: str, fill
         for k in 0..2 {
             let is_first = (i.to_u64() + k) % 2 == 0
             let (paint, fill) = if is_first { once(one, things, times)? } else { once(two, things, times)? }
-            if i < WARM { continue }
+            // D3D11 gives 0 when the card's clock changed on the way.
+            if i < WARM || paint == 0.0 || fill == 0.0 { continue }
             if is_first { note(mut first, paint, fill) } else { note(mut second, paint, fill) }
         }
     }
@@ -209,6 +231,10 @@ priv fn note(mut t: Times, paint: f64, fill: f64) {
 priv fn tell(what: str, mut a: Vec<f64>, mut b: Vec<f64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     a.sort()
     b.sort()
+    if a.is_empty() || b.is_empty() {
+        std.sys.Stdio.write_out("$what: the card's clock never held still\n")?
+        return
+    }
     let (n, q) = (a.len() / 2, a.len() / 4)
     std.sys.Stdio.write_out("$what, us: ${tenth(a[n])} (${tenth(a[q])} to ${tenth(a[n + q])}), ${tenth(b[n])} (${tenth(b[q])} to ${tenth(b[n + q])}), ${tenth(b[n] / a[n] * 100.0)} %\n")?
 }

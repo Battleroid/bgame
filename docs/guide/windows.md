@@ -10,34 +10,71 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 
 `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
 
+A game that downloads the package also allows its two callbacks, the starts of the threads for sound and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
+
 | File | What |
 |---|---|
 | `window.c`, `vulkan.c`, `clock.c` | one function for each call, and what only C can be: the window's procedure and its thread |
 | `native.blood` | the same calls as Blood sees them |
 | `read.blood`, `keys.blood`, `text.blood` | messages to events. Pure, so tested without a window |
 | `desk.blood`, `layers.blood` | what is asked of Windows and when, and the layer |
+| `pads.blood` | the thread for gamepads, and the ring to `poll` |
 | `clock.blood` | `Time` |
 
 `pkg/windows/src/thread/` holds the places for a game's threads, for the loop (below) and for sound (`windows-audio.md`).
 
 `examples/window` writes everything that happens as text: `blood build window.main -o build/window.exe`.
 
-## Two threads
+## Three threads
 
-Windows keeps the thread of a window for itself while somebody drags it. So each window has a thread that does nothing but its messages, and the game's thread never waits for it in `poll`.
+Windows keeps the thread of a window for itself while somebody drags it. So each window has a thread that does nothing but its messages, and a second one asks for the pads. Both put what they find into a ring without a lock.
 
-- The procedure puts messages into a ring with room for 8192, without a lock. `poll` empties it when it has no event left. `desk.blood` never calls something in `take_in` that waits for the other thread: only `post`. Opening, titles, fullscreen and capture do wait, for the time of a message.
-- **When the ring is full,** messages are counted, not kept. Then the program hears `FocusLost` and `AllReleased`, size, scale and focus are asked for anew, and `FocusGained` follows if it has that. So a capture ends, too. A click on the close button may be lost that way.
+- **`poll` calls nothing of Windows.** It empties the rings when it has no event left. Most calls to the window system take a lock that all programs share, and a program that holds it and loses its turn keeps everyone waiting, whatever their priority. Two exceptions post a message: after messages were lost, and for a capture that began while word of a lost focus was on its way.
+- What needs an answer from Windows is asked by the window's thread, in `window.c`: where a key without a place lies, which Shift is up, whether the cursor is still in the middle, whether the window covers its screen.
+- Opening, titles, fullscreen and capture do wait for the window's thread, for the time of a message.
+- **When the ring is full,** messages are counted, not kept. Then the program hears `FocusLost` and `AllReleased`, and the window's thread is asked how all is now (`LOOK`): `FocusGained` follows if it has that. So a capture ends, too. A click on the close button may be lost that way.
 - 4096 input events wait for `InputEvents.next` at most. A program that takes none finds an `AllReleased`, the pads that came and went, and what came after.
-- The procedure answers by itself what can't wait: the size after a change of scale, the capture of the mouse while a button is down, the hidden cursor, and giving the cursor back when the focus goes. The last also works while the game hangs.
-- **Windows delivers what is sent before what is posted.** So each capture has a number: a `LET_GO` that was posted for one can't end the next. `COVER` asks whether the window still has no frame when it arrives, for the same reason.
+- The procedure does by itself what can't wait: the size after a change of scale, keeping to the whole screen, the capture of the mouse while a button is down, the hidden cursor, and giving the cursor back when the focus goes. The last also works while the game hangs.
+- **Windows delivers what is sent before what is posted.** So each capture has a number: a `LET_GO` that was posted for one can't end the next.
 - `capture_cursor` is refused while an event still waits that says the focus went, so that `Window.Hosted` and Windows agree.
+
+### How long a call takes
+
+Each call by itself, from a thread of a program at high priority that wakes 60 times a second, on Windows 11 with 32 threads of processor. 1500 times, those with a star 25 to 250 times. "Busy": more programs that only count than there are threads. In microseconds:
+
+| | half of them | 99 of 100 | worst | busy: 99 of 100 | busy: worst |
+|---|---|---|---|---|---|
+| emptying the ring | 0.6 | 1.5 | 5.5 | 0.2 | 0.6 |
+| `GetAsyncKeyState`, two | 12 | 134 | 410 | 147 | **19 010** |
+| `PostMessage` | 22 | 70 | 241 | 63 | **13 501** |
+| `GetSystemMetrics`, four | 4.5 | 10 | 46 | 2.4 | 6 |
+| `RegisterRawInputDevices` on and off* | 107 | 326 | 1845 | 615 | 1593 |
+| `XInputGetState`, one empty place* | 110 | 252 | **7631** | 117 | 130 |
+| the same, four* | 184 | **7744** | **13 385** | 238 | 243 |
+| counting for 100 us | 100 | 100 | 255 | 100 | 261 |
+
+The last line says that the thread itself had its turn. `poll` used to post four messages a second to look for pads, and asked for the keys in every frame in which a Shift was held.
+
+The slowest `poll` of `examples/window` at high priority, in runs of 540 frames. "Busy" here is 48 threads, a quarter of which make and destroy windows:
+
+| | calls in `poll` | none, as it is |
+|---|---|---|
+| alone, 2 and 8 runs | 58 to 67 us | 8 to 32 us |
+| busy, 3 and 12 runs | 1098 to 1448 us | 5 to 36 us |
+
+A thread that has no turn is late with everything, so `poll` can still end late when the whole program does.
+
+## Fullscreen
+
+`Filled` says that something else made the window cover its screen without a frame, or gave it a frame. The window's thread looks after each change of place, size or style. After `set_fullscreen` a `MARK` goes through the ring: what lies before it is about the program's own change, and it carries how the window is by then. A window that the program made fullscreen keeps to its screen until something gives it a frame. When somebody else began it, `set_fullscreen(false)` puts it into the middle at the size it was opened with.
+
+D3D11 and D3D12 switch off DXGI's own Alt+Enter.
 
 ## What Windows does and nobody expects
 
 - **Print Screen** only says when it goes up. **Pause** and Num Lock share a number; only one is marked as extended.
 - **AltGr** comes as left Control and right Alt with the same time. It's told as `AltRight` alone.
-- **Two Shifts at once:** the first that goes up isn't told. `take_in` asks for both while one is down.
+- **Two Shifts at once:** the first that goes up isn't told. So after one goes down the window's thread asks for both, every 10 ms while both are down.
 - **A second button** makes `SetCapture` send `WM_CAPTURECHANGED` from the window to itself. That one is no loss.
 - `SetWindowPlacement` takes the focus with `SW_SHOWNORMAL` and `SW_SHOWNOACTIVATE`, but not with `SW_SHOWNA`.
 - A minimized window keeps no new size. A fullscreen one is fitted to its screen when it comes back.
@@ -47,7 +84,13 @@ Windows keeps the thread of a window for itself while somebody drags it. So each
 
 ## Pads
 
-Through XInput, so four at most, and only pads that speak it. Asking for one that isn't there is slow, so the window's thread does that, once a second. Pads that are there are read in each `poll` that finds nothing left. A button that is already down when a pad comes, or when the focus does, counts from its next press.
+Through XInput, so four at most, and only pads that speak it. `pads.blood` has the thread that asks for them, because `XInputGetState` can take milliseconds where there is no pad. Those that are there are asked about 400 times a second, and one empty place every quarter of a second.
+
+- **Windows starts the thread, and it is Blood from its first line on,** as with sound. It isn't a task, which would end with the scope that started it.
+- **A change arrived 1.2 ms after it was made on average and 2.9 ms at worst,** and with all cores busy after 4 to 13 ms and 57 ms: 8 seconds each, twice, with a made-up pad below the Blood, in a program at normal priority. Nobody has tried a real one.
+- The ring has room for 256 changes. When it's full, the thread tries again with what the pad says then.
+- **A button that is already down when a pad comes, or when the focus does, counts from its next press.** What a pad said carries when it was last seen to be different, and the focus carries its time. So a press in the 2.5 ms after the focus came may not count either, or a longer time while the PC is busy.
+- `pads_tests.blood` plays the person with pads (`Played`), on every system.
 
 ## Clock
 
@@ -105,6 +148,6 @@ On a quiet computer, 5 ms of work give 17.1 to 17.4 ms with and without. With th
 
 ## Tests
 
-Each window of a test is on a desktop of its own (`CreateDesktop`), which nobody sees: `Unseen` in `window_tests.blood`. On the real one a window under the cursor gets `WM_MOUSEMOVE`, and may get the focus when another closes, so a test there fails now and then. Pads aren't read in tests, for they belong to no desktop. A window opens on the desktop of the thread that asks for it.
+Each window of a test is on a desktop of its own (`CreateDesktop`), which nobody sees: `Unseen` in `window_tests.blood`. On the real one a window under the cursor gets `WM_MOUSEMOVE`, and may get the focus when another closes, so a test there fails now and then. No window of a test starts the thread for pads, for they belong to no desktop. A window opens on the desktop of the thread that asks for it.
 
 One test needs the real desktop, because it holds the cursor. It runs only when the PC was left alone for a minute, and says so otherwise.

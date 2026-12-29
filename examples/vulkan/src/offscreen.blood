@@ -7,7 +7,6 @@ priv fn without_window(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails {
     big_upload(mut r)?
     churn(mut r)?
     quiet_frames(mut r)?
-    many_dynamic(mut r)?
 }
 
 priv const STORE: u32 = bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
@@ -165,33 +164,4 @@ priv fn quiet_frames(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { b
         if number(bytes, y * 64 + x) != want { wrong += 1 }
     } }
     r.same("wrong pixels after 184 frames without an allocation", wrong, 0)
-}
-
-/// A layout of as many as one may have.
-priv fn four(stages: u32) -> bgame.BindGroupLayout needs { bgame.Gpu } fails { bgame.GpuError } {
-    bgame.Gpu.create_bind_group_layout([bgame.LayoutEntry { binding: b, stages: bgame.ShaderStages.from_bits(stages), kind: .Uniform(true) } for b in 0u32..4])?
-}
-
-/// The contract lets a pipeline have more dynamic uniform buffers than some cards do. Then it says so, and the driver isn't
-/// asked.
-priv fn many_dynamic(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
-    let s = draw_shader()?
-    defer bgame.Gpu.destroy_shader(move s)
-    let both = four(bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT)?
-    defer bgame.Gpu.destroy_bind_group_layout(move both)
-    let vertex = four(bgame.STAGE_VERTEX)?
-    defer bgame.Gpu.destroy_bind_group_layout(move vertex)
-    let fragment = four(bgame.STAGE_FRAGMENT)?
-    defer bgame.Gpu.destroy_bind_group_layout(move fragment)
-    let made = try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [both.id(), vertex.id(), fragment.id(), fragment.id()], targets: [bgame.ColorTarget { format: .Rgba8Unorm }] })
-    match move made {
-        .Ok(p) => {
-            std.sys.Stdio.eprintln("16 dynamic uniform buffers in a pipeline: this card has them")
-            bgame.Gpu.destroy_render_pipeline(move p)
-        }
-        .Err(x) => {
-            r.same("too many dynamic uniform buffers", x, .Unsupported)
-            std.sys.Stdio.eprintln("16 dynamic uniform buffers in a pipeline: ${bgame.Gpu.message()}")
-        }
-    }
 }
