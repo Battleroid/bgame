@@ -17,5 +17,6 @@
   { "file": "most_compute.wgsl" },
   { "file": "most_dynamic.wgsl" },
   { "file": "hash.wgsl", "noContraction": true },
-  { "file": "hash.wgsl", "name": "hash_loose" }
+  { "file": "hash.wgsl", "name": "hash_loose" },
+  { "file": "own.wgsl" }
 ] }

@@ -10,6 +10,7 @@ import { OddStep, exactGlsl, exactSpirv } from './exact.mjs';
 import { globalsOf } from './module.mjs';
 import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
+import { sharedGlsl } from './own.mjs';
 import { OddShadow, shadowGlsl } from './shadow.mjs';
 import { reflect } from './spirv.mjs';
 
@@ -331,7 +332,7 @@ async function main() {
   if (missing) throw new Trouble(`--only: there is no shader ${missing}`);
 
   mkdirSync(out, { recursive: true });
-  const scratch = mkdtempSync(join(tmpdir(), 'bgame-shaders-')), at = gate(jobs), errors = [], report = [];
+  const scratch = mkdtempSync(join(tmpdir(), 'bgame-shaders-')), at = gate(jobs), errors = [], notes = [], report = [];
   const tell = (row, r) => { report.push({ ...row, ok: r.ok, seconds: Number((r.seconds ?? 0).toFixed(2)), ...(!r.ok && { error: r.text }) }); };
 
   async function build(shader) {
@@ -420,7 +421,7 @@ async function main() {
         const bent = e.seen.bindings.find((b) => b.glsl);
         if (bent) throw new Trouble(`${bent.name} would lie differently in memory: ${bent.glsl}. Leave out @align and @size and pad with members, and in uniforms write matrices with two rows as vectors`);
         const file = `${e.id}.${EXTENSIONS[e.stage]}`, r = await naga(deep ? 'glsl.wgsl' : wgsl, file, ...e.args.map((a, i) => (i === 1 && deep ? e.plain : a)), '--profile', 'core460', '--index-bounds-check-policy', 'Unchecked', '--image-load-bounds-check-policy', 'ReadZeroSkipWrite');
-        if (r.ok) { const text = glsl(shadowGlsl(plainGlsl(readFileSync(join(own, file), 'utf8'))), map, e.seen); put(e, 'glsl', exact.includes('glsl') ? exactGlsl(text) : text); }
+        if (r.ok) { const text = glsl(shadowGlsl(plainGlsl(readFileSync(join(own, file), 'utf8'))), map, e.seen); const { text: whole, left } = sharedGlsl(exact.includes('glsl') ? exactGlsl(text) : text); notes.push(...left.map((x) => `${name}, ${e.id}, glsl: ${x}`)); put(e, 'glsl', whole); }
         return r;
       },
     };
@@ -446,6 +447,7 @@ async function main() {
   const order = (r) => `${r.shader} ${r.entry} ${r.step}`;
   if (o.report) writeFileSync(o.report, JSON.stringify(report.sort((a, b) => (order(a) < order(b) ? -1 : 1)), null, 1));
   // What failed stays, to be looked at.
+  if (notes.length) console.log(notes.sort().join('\n'));
   if (errors.length) { console.error(errors.sort().join('\n\n')); console.error(`\n${errors.length} failed. What the compilers got is in ${scratch}`); return 1; }
   rmSync(scratch, { recursive: true, force: true });
   console.log(`${report.length} files and ${only.length} maps in ${out}`);

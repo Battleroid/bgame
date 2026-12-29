@@ -3,9 +3,9 @@ namespace conformance
 
 /// The WGSL files in `shaders/`.
 @derive(Copy, Eq)
-priv enum Wgsl { Rects, Count, Attributes, Targets, Look, Load, Depth, Groups, VertexReads, Steps, Shape, Arguments, Store, Looks, MostFragment, MostCompute, MostDynamic, Hash, HashLoose }
+priv enum Wgsl { Rects, Count, Attributes, Targets, Look, Load, Depth, Groups, VertexReads, Steps, Shape, Arguments, Store, Looks, MostFragment, MostCompute, MostDynamic, Hash, HashLoose, Own }
 
-priv const ALL_WGSL: [Wgsl; 19] = [.Rects, .Count, .Attributes, .Targets, .Look, .Load, .Depth, .Groups, .VertexReads, .Steps, .Shape, .Arguments, .Store, .Looks, .MostFragment, .MostCompute, .MostDynamic, .Hash, .HashLoose]
+priv const ALL_WGSL: [Wgsl; 20] = [.Rects, .Count, .Attributes, .Targets, .Look, .Load, .Depth, .Groups, .VertexReads, .Steps, .Shape, .Arguments, .Store, .Looks, .MostFragment, .MostCompute, .MostDynamic, .Hash, .HashLoose, .Own]
 
 priv fn file_of(w: Wgsl) -> str {
     match w {
@@ -28,6 +28,7 @@ priv fn file_of(w: Wgsl) -> str {
         .MostDynamic => "most_dynamic"
         .Hash => "hash"
         .HashLoose => "hash_loose"
+        .Own => "own"
     }
 }
 

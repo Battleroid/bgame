@@ -146,6 +146,23 @@ Core GLSL has no `textureLod` for lists and cubes of depths. For `textureSampleC
 - **A list of cubes without the extension** is looked at with `texture`, which in a fragment shader chooses the mip itself. That only matters if it has several.
 - A driver without the extension warns about it in the shader's log. That is no error.
 
+## Arrays of an invocation's own in OpenGL
+
+NVIDIA's OpenGL driver is slow with a `var<private>` array that is read or written at a changing place, such as the stack of a walk through a tree. In a compute shader `tools/shaders/own.mjs` puts such an array into `shared` memory, with a part for each invocation of the group. WGSL lets it begin with zeros or with what it is told, so the first thing that `main` does is to fill it. SPIR-V, DXIL and DXBC stay as they are.
+
+| RTX 4090, OpenGL, us | as naga writes it | in shared memory |
+|---|---|---|
+| `fill_stack` in `examples/shaders`: 32 numbers, 300 steps | 4770 | 2570 |
+| 4 numbers, 64 steps | 114 | 82 |
+| 16 vectors, 64 steps | 9900 | 285 |
+| 64 numbers, hardly used | 239 | 38 |
+
+Filling costs nothing one could measure: `fill_stack` takes 2660 us without it. On Mesa 26.3.3's llvmpipe, which works on the processor, `fill_stack` takes 66 % of the time, and the shaders of the next two rows as long as before. The last one goes from 2 to 16 ms: there the filling is most of the work.
+
+An array stays as it is, and the tool says so, if it is used as a whole (handed to a function or copied), if it lies in a struct, if it begins with several values, or if the shader's shared memory would come to more than 32768 bytes, which is what OpenGL promises. Those come first that stand first. `array<u32, 32>` in groups of 8 by 8 takes 8192. A place outside of the array was never right, but it can meet the array of another invocation here.
+
+An array inside of a function, `var stack: array<u32, 32>`, is left alone, and it is as slow. Fragment shaders have no shared memory.
+
 ## Every step rounded
 
 A driver may work out `a * b + c` in one step that rounds once, which is called contraction. It is faster and closer to the truth, but the last bit is another. `"noContraction": true` for a shader of a list forbids it, and `["spv", "dxil"]` only in these formats, for where the others cost too much:

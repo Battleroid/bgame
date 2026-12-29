@@ -11,6 +11,7 @@ import { agree } from './agree.mjs';
 import { OddStep, exactGlsl, exactSpirv } from './exact.mjs';
 import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { globalsOf } from './module.mjs';
+import { SHARED, sharedGlsl } from './own.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
 import { OddShadow, shadowGlsl } from './shadow.mjs';
 import { reflect } from './spirv.mjs';
@@ -598,6 +599,67 @@ test('what noContraction can not do is refused', () => {
   for (const line of ['unheard.of = a * b + c;', 'a * b + c;', 'while(a * b + c < 1.0) {']) assert.throws(() => exactGlsl(`#version 460 core\nvoid main() {\n    ${line}\n}\n`), OddStep, line);
   assert.throws(() => exactGlsl('#version 460 core\nunheard {\n'), OddStep);
   assert.throws(() => exactGlsl('#version 460 core\nvoid main() {\n    float a = unheard(b * c + d);\n}\n'), /does not know: unheard\(/);
+});
+
+test('in GLSL, an array of an invocation\'s own lies in shared memory in a compute shader', () => {
+  const code = `struct Node { at: vec3f, k: u32, on: bool, m: array<vec2f, 2> }
+var<private> list: array<u32, 16>;
+var<private> nodes: array<Node, 8>;
+var<private> grid: array<array<f32, 3>, 4>;
+var<private> begun: array<f32, 4> = array<f32, 4>(2.5, 2.5, 2.5, 2.5);
+var<private> several: array<f32, 2> = array<f32, 2>(1.0, 2.0);
+var<private> large: array<vec4f, 64>;
+var<private> whole: array<f32, 4>;
+var<private> known: array<f32, 4>;
+var<workgroup> turns: atomic<u32>;
+@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;
+fn sum(a: array<f32, 4>) -> f32 { return a[0] + a[3]; }
+fn walk(i: u32, k: u32) -> f32 {
+  list[i % 16u] = k; list[list[i % 16u] % 16u] += 2u;
+  nodes[i % 8u].at = vec3f(f32(i)); nodes[i32(i) % 8].m[i % 2u].y = 3.0; grid[i % 4u][list[i % 16u] % 3u] = f32(i) * 1.5 + 0.25;
+  whole[i % 4u] = 1.0; known[1] = 2.0; large[i % 64u] = vec4f(1.0);
+  if (nodes[(i + 3u) % 8u].on) { return 9.0; }
+  return nodes[i % 8u].at.x + grid[i % 4u][1] + begun[i % 4u] + several[i % 2u] + sum(whole) + known[1] + large[i % 7u].x + f32(list[(i + 1u) % 16u]);
+}
+@compute @workgroup_size(8, 4) fn go(@builtin(global_invocation_id) id: vec3u) { atomicAdd(&turns, 1u); o[id.x] = vec4f(walk(id.x, id.y)); }
+@fragment fn paint(@builtin(position) p: vec4f) -> @location(0) vec4f { return vec4f(walk(u32(p.x), 1u)); }`;
+  for (const noContraction of [false, true]) {
+    const r = works(listed(code, { noContraction })), glsl = r.text('s.go.glsl');
+    for (const line of ['shared uint list[512];', 'shared Node nodes[256];', 'shared float grid[128][3];', 'shared float begun[128];']) assert.ok(glsl.includes(`\n${noContraction ? 'precise ' : ''}${line}\n`), line);
+    assert.match(glsl, /\nvoid main\(\) \{\n    for \(uint own_place = 0u; own_place < 16u; own_place\+\+\) list\[own_place \* 32u \+ gl_LocalInvocationIndex\] = 0u;\n/);
+    assert.match(glsl, / begun\[own_place \* 32u \+ gl_LocalInvocationIndex\] = 2\.5;/);
+    assert.match(glsl, /    several\[|= several\[\(/);
+    // The places in the list that name others.
+    assert.equal(many(glsl, /\blist\[(?!512\])/g), many(glsl, /\blist\[[^\]]* \* 32u \+ gl_LocalInvocationIndex\]/g));
+    for (const [name, why] of [['large', `takes 32768 bytes for a group, and OpenGL promises ${SHARED} of shared memory, of which 16400 are taken`], ['several', 'begins with several values'], ['whole', 'is used as a whole']]) {
+      assert.ok(r.stdout.includes(`s, go, glsl: ${name} stays an array of each invocation's own, which can be slow in OpenGL: it ${why}`), `${name}: ${r.stdout}`);
+      assert.doesNotMatch(glsl, new RegExp(`shared \\w+ ${name}\\b`));
+    }
+    assert.doesNotMatch(glsl, /shared \w+ known/);
+    assert.doesNotMatch(r.text('s.paint.glsl'), /shared|own_place/);
+    assert.doesNotMatch(r.stdout, /paint|known/);
+  }
+  // Counted as std430 has it, with every index looked at.
+  const held = works(one(`enable wgpu_f64;
+struct Q { a: f32, b: f32, c: u32, d: u32 }
+struct D { f: f32, d: vec3<f64> }
+struct Held { list: array<u32, 32>, top: u32 }
+var<private> small: array<Q, 16>;
+var<private> wide: array<D, 160>;
+var<private> inner: array<array<f32, 32>, 2>;
+var<private> held: Held;
+var<private> given: array<f32, 8>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+fn push(q: ptr<private, array<f32, 8>>, i: u32) { (*q)[i & 7u] = 3.0; }
+@compute @workgroup_size(8, 8) fn quads(@builtin(global_invocation_id) id: vec3u) { small[id.x & 15u].a = 3.0; o[id.x] = small[id.y & 15u].a; }
+@compute @workgroup_size(4) fn doubles(@builtin(global_invocation_id) id: vec3u) { wide[id.x % 160u].f = 3.0; o[id.x] = wide[id.y % 160u].f; }
+@compute @workgroup_size(4) fn others(@builtin(global_invocation_id) id: vec3u) { inner[1][id.x & 31u] = 1.0; held.list[id.x & 31u] = 2u; push(&given, id.x); o[id.x] = inner[1][id.y & 31u] + f32(held.list[3]) + given[2]; }`, '--formats', 'glsl'));
+  assert.match(held.text('s.quads.glsl'), /\nshared Q small\[1024\];\n/);
+  assert.match(held.text('s.others.glsl'), /\nshared float inner\[8\]\[32\];\n/);
+  assert.match(held.text('s.others.glsl'), /inner\[1 \* 4u \+ gl_LocalInvocationIndex\]\[\(/);
+  for (const line of ['doubles, glsl: wide stays an array of each invocation\'s own, which can be slow in OpenGL: it takes 40960 bytes', 'others, glsl: the array in held stays an array of each invocation\'s own, which can be slow in OpenGL: it lies in a struct', 'others, glsl: given stays an array of each invocation\'s own, which can be slow in OpenGL: it is used as a whole']) assert.ok(held.stdout.includes(line), `${line}\n${held.stdout}`);
+  const plain = '#version 460 core\nlayout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;\n\nvoid main() {\n    return;\n}\n';
+  assert.deepEqual(sharedGlsl(plain), { text: plain, left: [] });
 });
 
 test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says', async () => {
