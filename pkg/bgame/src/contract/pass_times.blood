@@ -37,7 +37,7 @@ pub linear struct PassTimes<S: Copy + Eq + Storable> {
 }
 
 @derive(Copy)
-priv struct PassTime<S: Copy + Eq + Storable> { priv part: S, priv took: f64 }
+priv struct PassTime<S: Copy + Eq + Storable> { priv part: S, priv from: u64, priv to: u64 }
 
 priv linear struct TimeSet<S: Copy + Eq + Storable> {
     priv set: TimestampSet
@@ -139,11 +139,24 @@ priv fn PassTimes.take_oldest<S: Copy + Eq + Storable>(mut t: PassTimes<S>) -> b
 /// were none.
 pub fn PassTimes.of<S: Copy + Eq + Storable>(t: PassTimes<S>, part: S) -> f64 {
     let sum = 0.0f64
-    for p in t.last { if p.part == part { sum += p.took } }
+    for p in t.last { if p.part == part { sum += ms(p.to.saturating_sub(p.from)) } }
     sum
 }
 /// From the beginning of its first pass to the end of its last, with whatever lay between.
 pub fn PassTimes.all<S: Copy + Eq + Storable>(t: PassTimes<S>) -> f64 { t.all }
+/// The same for a section of the picture: from the beginning of the first pass of these parts to the end of their last. 0 when
+/// there were none.
+pub fn PassTimes.span<S: Copy + Eq + Storable>(t: PassTimes<S>, parts: [S]) -> f64 {
+    let (first, last) = (std.u64.MAX, 0u64)
+    for p in t.last {
+        let counts = false
+        for part in parts { if part == p.part { counts = true } }
+        if !counts { continue }
+        first = std.num.min<u64>(first, p.from)
+        last = std.num.max<u64>(last, p.to)
+    }
+    ms(last.saturating_sub(first))
+}
 /// How many of its passes found no place, because there were more than `new` was told.
 pub fn PassTimes.left_out<S: Copy + Eq + Storable>(t: PassTimes<S>) -> u32 { t.left_out }
 /// How many pictures were measured. It counts on when there are new times.
@@ -194,7 +207,7 @@ priv fn PassTimes.take<S: Copy + Eq + Storable>(mut t: PassTimes<S>, i: u64) nee
     for k in 0..n {
         let (from, to) = (t.read[k * 2], t.read[k * 2 + 1])
         if !t.has_run(i, k) { continue }
-        t.last.push(PassTime { part: t.sets.view_linear()[i].parts[k], took: ms(to.saturating_sub(from)) })
+        t.last.push(PassTime { part: t.sets.view_linear()[i].parts[k], from, to })
         first = std.num.min<u64>(first, from)
         last = std.num.max<u64>(last, to)
         t.sets[i].before[k] = from

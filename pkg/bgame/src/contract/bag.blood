@@ -62,10 +62,15 @@ pub fn GpuBag.create_texture(mut b: GpuBag, desc: TextureDesc) -> BagTexture nee
 pub fn GpuBag.create_sampler(mut b: GpuBag, desc: SamplerDesc) -> Binding needs { Gpu } fails { GpuError } { b.keep_sampler(Gpu.create_sampler(desc)?) }
 pub fn GpuBag.create_shader(mut b: GpuBag, desc: ShaderDesc) -> ShaderId needs { Gpu } fails { GpuError } { b.keep_shader(Gpu.create_shader(desc)?) }
 pub fn GpuBag.create_bind_group_layout(mut b: GpuBag, entries: [LayoutEntry]) -> BagLayout needs { Gpu } fails { GpuError } { b.keep_bind_group_layout(Gpu.create_bind_group_layout(entries)?) }
-/// With a layout that isn't in this bag: `bag.keep_bind_group(Gpu.create_bind_group(layout, entries)?)`
+/// With a layout of another bag: `bag.keep_bind_group(other.bind_group(layout, entries)?)`
 pub fn GpuBag.create_bind_group(mut b: GpuBag, layout: BagLayout, entries: [BindGroupEntry]) -> BindGroupId needs { Gpu } fails { GpuError } {
+    b.keep_bind_group(b.bind_group(layout, entries)?)
+}
+/// With a layout of this bag, for the caller to keep or destroy. For layouts that stay, in a bag of their own, and groups
+/// that come and go with the window's size in another.
+pub fn GpuBag.bind_group(b: GpuBag, layout: BagLayout, entries: [BindGroupEntry]) -> BindGroup needs { Gpu } fails { GpuError } {
     if layout.at >= b.layouts.len_linear() || b.layouts.view_linear()[layout.at].id != layout.id { fail misuse(.StaleHandle) }
-    b.keep_bind_group(Gpu.create_bind_group(b.layouts.view_linear()[layout.at], entries)?)
+    Gpu.create_bind_group(b.layouts.view_linear()[layout.at], entries)?
 }
 pub fn GpuBag.create_render_pipeline(mut b: GpuBag, desc: RenderPipelineDesc) -> RenderPipelineId needs { Gpu } fails { GpuError } { b.keep_render_pipeline(Gpu.create_render_pipeline(desc)?) }
 pub fn GpuBag.create_compute_pipeline(mut b: GpuBag, desc: ComputePipelineDesc) -> ComputePipelineId needs { Gpu } fails { GpuError } { b.keep_compute_pipeline(Gpu.create_compute_pipeline(desc)?) }

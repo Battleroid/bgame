@@ -109,6 +109,30 @@ test "what lies in another bag is turned down" {
     }
 }
 
+test "layouts that stay in one bag, and groups that come and go in another" {
+    provide { Gpu.Sim } {
+        let lasting = GpuBag.new()
+        defer lasting.free()
+        let layout = lasting.create_bind_group_layout([LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .Texture { sample: .Float } }])?
+        for side in [8u32, 16] {
+            let sized = GpuBag.new()
+            defer sized.free()
+            let seen = sized.create_texture(TextureDesc { width: side, height: side, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_SAMPLED) })?
+            let _ = sized.keep_bind_group(lasting.bind_group(layout, [bind(0, seen.view().bound())])?)
+            assert GpuTape.live().groups == 1
+            // Only the bag that has the layout makes it.
+            match try sized.bind_group(layout, []) {
+                .Ok(g) => {
+                    Gpu.destroy_bind_group(move g)
+                    assert false
+                }
+                .Err(e) => assert rule_of<u32>(.Err(e)) == .Some(.StaleHandle)
+            }
+        }
+        assert GpuTape.live().groups == 0
+    }
+}
+
 test "what outlives its bag is found out" {
     provide { Gpu.Sim } {
         let b = GpuBag.new()
