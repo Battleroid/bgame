@@ -208,15 +208,18 @@ test('formats have the names WebGPU gives them', () => {
 });
 
 test('only what a Vulkan device must be asked for is a capability', () => {
-  const fragment = (more, what) => one(`@group(0) @binding(0) var t: texture_1d<f32>;\n@group(0) @binding(1) var s: sampler;\n@fragment fn go(@location(0) x: vec4f${more}) -> @location(0) vec4f { return ${what}; }\n`);
-  const told = (r) => works(r).map('s').entries[0].capabilities;
-  assert.equal(told(fragment('', 'dpdxFine(x) + dpdyCoarse(x) + fwidthCoarse(x)')), undefined);
+  const fragment = (more, what) => `@group(0) @binding(0) var t: texture_1d<f32>;\n@group(0) @binding(1) var s: sampler;\n@fragment fn go(@location(0) x: vec4f${more}) -> @location(0) vec4f { return ${what}; }\n`;
+  // SPIR-V alone, in which `agree` has nothing to compare.
+  const told = (code) => { const r = one(code, '--formats', 'spv'); assert.equal(r.status, 0, r.stderr); return r.map('s').entries[0].capabilities; };
+  const fine = fragment('', 'dpdxFine(x) + dpdyCoarse(x) + fwidthCoarse(x)');
+  assert.equal(told(fine), undefined);
+  works(one(fine));
   assert.equal(told(fragment('', 'textureSample(t, s, x.x) * f32(textureDimensions(t))')), undefined);
-  assert.equal(told(one('@group(0) @binding(0) var t: texture_storage_1d<rgba8unorm, write>;\n@compute @workgroup_size(1) fn go() { textureStore(t, 0, vec4f(1)); }\n', '--formats', formats.replace(',glsl', ''))), undefined);
+  assert.equal(told('@group(0) @binding(0) var t: texture_storage_1d<rgba8unorm, write>;\n@compute @workgroup_size(1) fn go() { textureStore(t, 0, vec4f(1)); }\n'), undefined);
   assert.deepEqual(told(fragment(', @builtin(sample_index) i: u32', 'x * f32(i)')), ['SampleRateShading']);
-  const bytes = (what) => one(`@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(1) fn go() { o[0] = ${what}; }\n`, '--formats', 'spv');
+  const bytes = (what) => `@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(1) fn go() { o[0] = ${what}; }\n`;
   assert.deepEqual(told(bytes('pack4xU8(unpack4xU8(o[1]))')), ['Int8']);
-  assert.deepEqual(told(bytes('dot4U8Packed(o[1], o[2])')), ['DotProductInput4x8BitPacked', 'DotProduct'].sort());
+  assert.deepEqual(told(bytes('dot4U8Packed(o[1], o[2])')), ['DotProduct', 'DotProductInput4x8BitPacked']);
 });
 
 test('two sources for blending are one target', () => {
