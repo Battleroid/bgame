@@ -25,6 +25,14 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
 `rng.blood` (SplitMix64 + `fork`), `app.blood` (fixed-timestep `Tick`/`Stepper`), and
 `input.blood` (16-word `Input` record, ABI-compatible with roundup2/abyssal for lockstep netcode).
 
+- **M8 (engine depth, core)** — the reusable engine framework:
+  - `ecs.blood` — generational entity arena (`World`) + sparse-set component columns (`Column<T>`),
+    O(1) spawn/despawn/insert/remove with swap-remove and sparse patching.
+  - `assets.blood` — `Sound` (16-bit PCM WAV parser) + `Mesh` (Wavefront OBJ parser with fan
+    triangulation) + `std.sys.Fs` loaders; defensive `.None` on malformed input.
+  - `frame.blood` — declarative frame graph: passes name their read/write render targets, and
+    `compile` topologically orders them (refusing cycles). Render-to-texture execution is next.
+
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
 
