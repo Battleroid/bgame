@@ -387,13 +387,23 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
     }
     fn read_buffer(id: BufferId, offset: u64, mut out: [u8]) fails { GpuError } {
         let size = out.len()
-        let bytes = st.with { mut c =>
+        st.with { mut c =>
             sim_turn(mut c, .ReadBuffer)?
             sim_fill_buffer(mut c.buffers[id.raw.index])
             c.calls.push(.ReadBuffer { id, offset, size })
-            c.buffers[id.raw.index].data.view_of()[offset..offset + size].to_vec()
         }
-        let _ = std.slice.copy_bytes(mut out, bytes)
+        // A piece at a time: the block can't write to `out`, and a copy of it all would take from the heap.
+        let at: u64 = 0
+        while at < size {
+            let n = std.num.min(1024, size - at)
+            let piece = st.with { c =>
+                let bytes: [u8; 1024] = [0; 1024]
+                let _ = std.slice.copy_bytes(mut bytes, c.buffers[id.raw.index].data.view_of()[offset + at..offset + at + n])
+                bytes
+            }
+            let _ = std.slice.copy_bytes(mut out[at..at + n], piece[0..n])
+            at += n
+        }
     }
 
     fn create_texture(id: TextureId, desc: TextureDesc) fails { GpuError } {
