@@ -37,6 +37,17 @@ pub fn bench_assets_mips(mut b: std.perf.Bencher) -> u64 {
     sum
 }
 
+/// The same with plain means.
+pub fn bench_assets_plain_mips(mut b: std.perf.Bencher) -> u64 {
+    let pixels: Vec<u8> = Vec.from_fn(256 * 256 * 4, { i => (i * 37 % 251).to_u8() })
+    let sum: u64 = 0
+    while b.step() {
+        let p = Picture.from_rgba(pixels, 256, 256, PictureOptions { kind: .Color, filter: .Plain })
+        sum += p.bytes[p.bytes.len() - 1].to_u64()
+    }
+    sum
+}
+
 /// 512 frames of one voice at another rate.
 pub fn bench_assets_voice(mut b: std.perf.Bencher) -> u64 {
     let s = Sound { rate: 44100, channels: 1, samples: Vec.filled(44100, 0.25) }

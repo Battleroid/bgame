@@ -52,6 +52,13 @@ let hand = world.at(grip)                   // `grip` from m.find_node("Grip"), 
 - **A mesh without normals** has none here either; glTF wants flat ones then.
 - **An image used as color and as data** is two `ModelPicture`s, because the smaller sizes differ.
 
+## Smaller sizes of a picture
+
+- **`PictureFilter.ByKind`,** the default, is made for looking good: colors in linear light and weighed by alpha, directions with length 1, each size from the one before in full precision.
+- **`PictureFilter.Plain`** gives what a renderer gets that makes them on the card with a 2 x 2 box: the mean, for `Color` in linear light, each size from the rounded bytes of the one before, a middle to the even byte. Use it to match such a renderer. Cards round a little differently, so expect a difference of 1 or 2.
+- **Where a side is odd,** both weigh three pixels by how much of each is covered. A card that takes only two of them gives something else there.
+- **`levels: .Some(n)`** makes the first `n` sizes, the full one counted. More than `PictureOptions.level_count` is `PictureError.LevelCount` in `decode`, and traps in `from_rgba`, where the size is known beforehand.
+
 ## Limits
 
 Every count is checked against the bytes that are there or against a limit before memory is taken: `ModelLimits`, `PictureOptions`, `SoundLimits`, `ObjLimits`, `ShaderLimits`. The defaults suit files you made yourself. **Lower them for files from strangers,** because a small file may ask for much:
