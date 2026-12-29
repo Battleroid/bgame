@@ -1,0 +1,48 @@
+namespace bgame
+
+pub fn bench_mat_palette(mut b: std.perf.Bencher) -> u64 {
+    let r = Rng.new(1)
+    let joints = [Mat4.look_at(golden_point(mut r, 5.0), golden_point(mut r, 5.0), vec3(0.0, 1.0, 0.0)) for _ in 0u32..64]
+    let binds = [Mat4.look_at(golden_point(mut r, 5.0), golden_point(mut r, 5.0), vec3(0.0, 1.0, 0.0)) for _ in 0u32..64]
+    let out = Vec.filled(64, Mat4.identity())
+    while b.step() {
+        Mat4.mul_each(joints, binds, mut out)
+    }
+    out[5].m[3].to_bits().to_u64()
+}
+
+pub fn bench_noise_fbm_4096(mut b: std.perf.Bencher) -> u64 {
+    let n = Noise.new(mut Rng.new(1))
+    let out = Vec.filled(4096, 0.0f32)
+    while b.step() {
+        for i in 0u64..4096 { out[i] = n.fbm((i % 64).to_f32() * 0.13 - 3.0, (i / 64).to_f32() * 0.13 - 3.0, 5) }
+    }
+    out[77].to_bits().to_u64()
+}
+
+pub fn bench_noise_solid_4096(mut b: std.perf.Bencher) -> u64 {
+    let n = Noise.new(mut Rng.new(1))
+    let out = Vec.filled(4096, 0.0f32)
+    while b.step() {
+        for i in 0u64..4096 { out[i] = n.solid((i % 64).to_f32() * 0.13 - 3.0, 0.4, (i / 64).to_f32() * 0.13 - 3.0) }
+    }
+    out[77].to_bits().to_u64()
+}
+
+pub fn bench_noise_new(mut b: std.perf.Bencher) -> u64 {
+    let k: u64 = 0
+    while b.step() {
+        let n = Noise.new(mut Rng.new(k))
+        k = k.wrapping_add(1 + n.at(0.5, 0.5).to_bits().to_u64() % 2)
+    }
+    k
+}
+
+pub fn bench_noise_fbm_each_4096(mut b: std.perf.Bencher) -> u64 {
+    let n = Noise.new(mut Rng.new(1))
+    let xs = [(i % 64).to_f32() * 0.13 - 3.0 for i in 0u64..4096]
+    let zs = [(i / 64).to_f32() * 0.13 - 3.0 for i in 0u64..4096]
+    let out = Vec.filled(4096, 0.0f32)
+    while b.step() { n.fbm_each(xs, zs, 5, mut out) }
+    out[77].to_bits().to_u64()
+}

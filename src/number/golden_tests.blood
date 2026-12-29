@@ -41,7 +41,7 @@ test "golden: noise" {
     for _ in 0u32..3000 {
         let p = golden_point(mut r, 900.0)
         check_in(mut h, n.at(p.x, p.z))
-        check_in(mut h, n.fbm(p.x, p.z, 1 + r.below(8)))
+        check_in(mut h, n.fbm(p.x, p.z, Octaves(1 + r.below(8))))
         check_in(mut h, n.ridge(p.x, p.z, 4))
         check_in(mut h, n.solid(p.x, p.y, p.z))
         check_in(mut h, smooth(-200.0, 300.0, p.x))
@@ -64,9 +64,9 @@ test "golden: distances" {
         check_in(mut h, sd_plane(p, a.y))
         check_in3(mut h, closest_on_segment(p, a, b))
         let met = march(p, b.sub(p), 20.0, { q => sd_box(q, a, size) })
-        if met.hit {
-            check_in(mut h, met.t)
-            check_in3(mut h, met.at)
+        if met is .Some(hit) {
+            check_in(mut h, hit.t)
+            check_in3(mut h, hit.at)
         }
     }
     assert h == 9151281165559007936

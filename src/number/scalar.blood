@@ -1,0 +1,27 @@
+/// Plain numbers: the length of a step, and the small functions everything else is built from. Every function here is
+/// Blood's own arithmetic and trigonometry, no system library, so it gives the same bits on every system.
+namespace bgame
+
+/// Seconds in a step of a game: 1/60.
+pub const DT: f32 = 0.016666668
+pub const PI: f32 = 3.1415927
+pub const TAU: f32 = 6.2831855
+
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 requires lo <= hi { if x < lo { lo } else if x > hi { hi } else { x } }
+pub fn saturate(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// One step of moving `x` toward `goal`, closing most of the gap in `seconds`. At once if `seconds` is 0 or less.
+pub fn ease(x: f32, goal: f32, seconds: f32) -> f32 {
+    if seconds <= 0.0 { goal } else { mix(goal, x, std.f32.exp(-3.0 * DT / seconds)) }
+}
+
+/// The same direction, from -PI to PI.
+pub fn wrap_angle(a: f32) -> f32 { std.f32.rem_euclid(a + PI, TAU) - PI }
+
+/// 0 below `lo`, 1 above `hi`, smooth between. `lo` may be the larger one. A step if both are the same.
+pub fn smooth(lo: f32, hi: f32, x: f32) -> f32 {
+    if lo == hi { return if x < lo { 0.0 } else { 1.0 } }
+    let t = saturate((x - lo) / (hi - lo))
+    t * t * (3.0 - 2.0 * t)
+}

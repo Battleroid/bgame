@@ -1,0 +1,62 @@
+namespace bgame
+
+pub fn bench_particles_4096(mut b: std.perf.Bencher) -> u64 {
+    let r = Rng.new(1)
+    let p = Pool.new(4096)
+    for _ in 0u32..4096 { p.spawn(golden_point(mut r, 5.0), golden_point(mut r, 1.0), if r.chance(0.25) { 0.0 } else { 1000000.0 }) }
+    while b.step() { p.step(DT) }
+    p.get(9).at.x.to_bits().to_u64()
+}
+
+pub fn bench_particles_alive_4096(mut b: std.perf.Bencher) -> u64 {
+    let r = Rng.new(1)
+    let p = Pool.new(4096)
+    for _ in 0u32..4096 { p.spawn(golden_point(mut r, 5.0), golden_point(mut r, 1.0), if r.chance(0.25) { 0.0 } else { 1000000.0 }) }
+    let k: u64 = 0
+    while b.step() { k = k.wrapping_add(p.alive()) }
+    k
+}
+
+pub fn bench_path_64x64(mut b: std.perf.Bencher) -> u64 {
+    let r = Rng.new(23)
+    let g = NavGrid.new(64, 64, [i != 0 && i != 4095 && r.chance(0.25) for i in 0u32..4096])
+    let finder = PathFinder.new()
+    let k: u64 = 0
+    while b.step() {
+        if finder.find(g, Cell { id: 0 }, Cell { id: 4095 }) is .Some(p) { k = k.wrapping_add(p.len()) }
+    }
+    k
+}
+
+pub fn bench_scheduler_1000_waiting(mut b: std.perf.Bencher) -> u64 {
+    let s = Scheduler.new<u32>()
+    let fired: Vec<u32> = []
+    for i in 0u32..1000 { s.schedule(Tick { n: std.u64.MAX }, i) }
+    let tick: u64 = 0
+    let k: u64 = 0
+    while b.step() {
+        s.schedule(Tick { n: tick }, 7)
+        s.due(Tick { n: tick }, mut fired)
+        k = k.wrapping_add(fired.len())
+        tick += 1
+    }
+    k
+}
+
+/// The usual loop of a step: every position moves by its velocity.
+pub fn bench_columns_4096(mut b: std.perf.Bencher) -> u64 {
+    let w = World.new()
+    let at = Column.new<Vec3>()
+    let vel = Column.new<Vec3>()
+    for i in 0u32..4096 {
+        let e = w.spawn()
+        at.insert(e, vec3(i.to_f32(), 0.0, 0.0))
+        vel.insert(e, vec3(1.0, 2.0, 3.0))
+    }
+    while b.step() {
+        at.each { e, p =>
+            if vel.get(e) is .Some(v) { p = p.add(v.scale(DT)) }
+        }
+    }
+    at.values()[9].x.to_bits().to_u64()
+}

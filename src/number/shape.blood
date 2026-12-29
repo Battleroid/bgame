@@ -1,0 +1,132 @@
+/// Boxes, planes, rays and what a camera can see.
+namespace bgame
+
+/// A box along the axes. `Aabb.EMPTY` holds nothing until points are added.
+@derive(Copy, Eq)
+pub struct Aabb { pub min: Vec3, pub max: Vec3 }
+
+pub const Aabb.EMPTY: Aabb = Aabb {
+    min: Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+    max: Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY }
+}
+
+/// The box that reaches `half` to every side of `center`.
+pub fn Aabb.around(center: Vec3, half: Vec3) -> Aabb { Aabb { min: center.sub(half), max: center.add(half) } }
+
+/// The smallest box that holds this one and `p`.
+pub fn Aabb.with_point(b: Aabb, p: Vec3) -> Aabb { Aabb { min: b.min.min(p), max: b.max.max(p) } }
+
+pub fn Aabb.is_empty(b: Aabb) -> bool { !(b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z) }
+pub fn Aabb.center(b: Aabb) -> Vec3 { b.min.add(b.max).scale(0.5) }
+/// Half of its size.
+pub fn Aabb.half(b: Aabb) -> Vec3 { b.max.sub(b.min).scale(0.5) }
+
+/// Whether `p` is inside or on the surface.
+pub fn Aabb.contains(b: Aabb, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x && p.y >= b.min.y && p.y <= b.max.y && p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Whether two boxes share a point; touching counts.
+pub fn Aabb.overlaps(a: Aabb, b: Aabb) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z
+}
+
+/// The box around this one after `m` has moved, turned and scaled it: from a model's bounds to those in the world.
+pub fn Aabb.moved(b: Aabb, m: Mat4) -> Aabb {
+    if b.is_empty() { return b }
+    let h = b.half()
+    let a = m.m
+    let half = vec3(
+        (a[0] * h.x).abs() + (a[4] * h.y).abs() + (a[8] * h.z).abs(),
+        (a[1] * h.x).abs() + (a[5] * h.y).abs() + (a[9] * h.z).abs(),
+        (a[2] * h.x).abs() + (a[6] * h.y).abs() + (a[10] * h.z).abs(),
+    )
+    Aabb.around(m.transform_point(b.center()), half)
+}
+
+/// All points `p` with `normal · p + offset == 0`. `normal` has length 1 and points to the inner side.
+@derive(Copy, Eq)
+pub struct Plane { pub normal: Vec3, pub offset: f32 }
+
+/// How far `p` is on the inner side; negative on the other.
+pub fn Plane.distance(s: Plane, p: Vec3) -> f32 { s.normal.dot(p) + s.offset }
+
+/// From any multiple of its numbers. An endlessly far plane has no direction left: everything is on its inner side.
+priv fn side(x: f32, y: f32, z: f32, offset: f32) -> Plane {
+    let l = vec3(x, y, z).length()
+    if l < 1.0e-12 { return Plane { normal: Vec3 {}, offset: 1.0 } }
+    Plane { normal: vec3(x, y, z).scale(1.0 / l), offset: offset / l }
+}
+
+/// What a camera can see: the inner side of six planes, in the order left, right, two for top and bottom, near, far.
+@derive(Copy, Eq)
+pub struct Frustum { pub planes: [Plane; 6] }
+
+/// From a matrix that takes the world to clip space with depth 0 to 1.
+pub fn Frustum.from_view_proj(a: Mat4) -> Frustum {
+    let m = a.m
+    Frustum { planes: [
+        side(m[3] + m[0], m[7] + m[4], m[11] + m[8], m[15] + m[12]),
+        side(m[3] - m[0], m[7] - m[4], m[11] - m[8], m[15] - m[12]),
+        side(m[3] + m[1], m[7] + m[5], m[11] + m[9], m[15] + m[13]),
+        side(m[3] - m[1], m[7] - m[5], m[11] - m[9], m[15] - m[13]),
+        side(m[2], m[6], m[10], m[14]),
+        side(m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]),
+    ] }
+}
+
+/// False only if nothing of `b` can be seen. A box just past a corner may still answer true.
+pub fn Frustum.sees(f: Frustum, b: Aabb) -> bool {
+    if b.is_empty() { return false }
+    let c = b.center()
+    let h = b.half()
+    for s in f.planes {
+        let reach = h.x * s.normal.x.abs() + h.y * s.normal.y.abs() + h.z * s.normal.z.abs()
+        if s.distance(c) < -reach { return false }
+    }
+    true
+}
+
+/// A half-line. Distances along it are in lengths of `dir`: meters if that has length 1.
+@derive(Copy, Eq)
+pub struct Ray { pub from: Vec3, pub dir: Vec3 }
+
+pub fn Ray.at(r: Ray, t: f32) -> Vec3 { r.from.add(r.dir.scale(t)) }
+
+/// How far along the ray it enters `b`, if it does within `reach`. 0 from inside.
+pub fn Ray.meets_box(r: Ray, b: Aabb, reach: f32) -> Option<f32> {
+    let enter: f32 = 0.0
+    let leave = reach
+    for (from, dir, lo, hi) in [
+        (r.from.x, r.dir.x, b.min.x, b.max.x),
+        (r.from.y, r.dir.y, b.min.y, b.max.y),
+        (r.from.z, r.dir.z, b.min.z, b.max.z),
+    ] {
+        if dir == 0.0 {
+            // Along the faces: it stays between them or never gets there.
+            if !(from >= lo && from <= hi) { return .None }
+        } else {
+            let a = (lo - from) / dir
+            let z = (hi - from) / dir
+            enter = std.f32.max(enter, std.f32.min(a, z))
+            leave = std.f32.min(leave, std.f32.max(a, z))
+        }
+    }
+    if enter <= leave { .Some(enter) } else { .None }
+}
+
+/// How far along the ray it meets the triangle `a`, `b`, `c`, from either side, if it does within `reach`. A triangle
+/// without an area is never met.
+pub fn Ray.meets_triangle(r: Ray, a: Vec3, b: Vec3, c: Vec3, reach: f32) -> Option<f32> {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let p = r.dir.cross(ac)
+    let det = ab.dot(p)
+    if det == 0.0 { return .None }
+    let s = r.from.sub(a)
+    let u = s.dot(p) / det
+    let q = s.cross(ab)
+    let v = r.dir.dot(q) / det
+    let t = ac.dot(q) / det
+    if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t >= 0.0 && t <= reach { .Some(t) } else { .None }
+}

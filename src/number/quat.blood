@@ -1,0 +1,81 @@
+/// Turns, as quaternions of length 1. `turn` and `inverse` count on that length; `unit` restores it.
+namespace bgame
+
+/// A rotation, built from yaw (left positive), then pitch (up positive), then roll (right side down positive).
+@derive(Copy, Eq)
+pub struct Quat { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 1.0 }
+
+/// A turn by `angle` around `axis`, which has length 1.
+pub fn Quat.about(axis: Vec3, angle: f32) -> Quat requires axis.is_unit() {
+    let s = std.f32.sin(angle * 0.5)
+    Quat { x: axis.x * s, y: axis.y * s, z: axis.z * s, w: std.f32.cos(angle * 0.5) }
+}
+
+pub fn Quat.from_yaw_pitch_roll(yaw: f32, pitch: f32, roll: f32) -> Quat {
+    Quat.about(vec3(0.0, 1.0, 0.0), yaw)
+        .times(Quat.about(vec3(1.0, 0.0, 0.0), pitch))
+        .times(Quat.about(vec3(0.0, 0.0, -1.0), roll))
+}
+
+/// The shortest turn that takes the direction of `from` to that of `to`. For opposite ones, half a turn around some
+/// axis across them.
+pub fn Quat.from_to(from: Vec3, to: Vec3) -> Quat {
+    let a = from.unit()
+    let b = to.unit()
+    let lean = a.cross(b)
+    // Of almost opposite directions the cross product is mostly rounding. Only its part across `a` turns `a` around.
+    let axis = lean.sub(a.scale(lean.dot(a)))
+    let half = a.add(b)
+    // Half the square of `a + b` is 1 + a·b without the cancellation when they are nearly opposite.
+    let w = half.dot(half) * 0.5
+    if axis.dot(axis) + w * w < 1.0e-12 { return Quat.about(a.across(), PI) }
+    Quat { x: axis.x, y: axis.y, z: axis.z, w }.unit()
+}
+
+/// `a.times(b)` turns by `b` first, then by `a`.
+pub fn Quat.times(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+    }
+}
+
+pub fn Quat.inverse(q: Quat) -> Quat { Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w } }
+pub fn Quat.dot(a: Quat, b: Quat) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w }
+
+/// Length 1 again. No turn at all if there is nothing to restore.
+pub fn Quat.unit(q: Quat) -> Quat {
+    let l = q.dot(q).sqrt()
+    if l >= 0.000001 && l < std.f32.INFINITY { Quat { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l } } else { Quat {} }
+}
+
+/// Part of the way to `b`, the short way round: 0 is `a`, 1 is `b`. A little faster in the middle than at the ends;
+/// `slerp` turns evenly.
+pub fn Quat.toward(a: Quat, b: Quat, t: f32) -> Quat {
+    let s = if a.dot(b) < 0.0 { -t } else { t }
+    let r = 1.0 - t
+    Quat { x: a.x * r + b.x * s, y: a.y * r + b.y * s, z: a.z * r + b.z * s, w: a.w * r + b.w * s }.unit()
+}
+
+/// Part of the way to `b` at an even speed, the short way round: 0 is `a`, 1 is `b`.
+pub fn Quat.slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let same = a.dot(b)
+    let near = same.abs()
+    // So close that the angle has no sine left to divide by, and a straight line is the same.
+    if !(near < 0.9995) { return a.toward(b, t) }
+    let angle = std.f32.acos(near)
+    let sine = std.f32.sin(angle)
+    let r = std.f32.sin((1.0 - t) * angle) / sine
+    let s = std.f32.sin(t * angle) / sine * (if same < 0.0 { -1.0 } else { 1.0 })
+    Quat { x: a.x * r + b.x * s, y: a.y * r + b.y * s, z: a.z * r + b.z * s, w: a.w * r + b.w * s }.unit()
+}
+
+pub fn Quat.turn(q: Quat, v: Vec3) -> Vec3 {
+    let u = vec3(q.x, q.y, q.z)
+    let t = u.cross(v).scale(2.0)
+    v.add(t.scale(q.w)).add(u.cross(t))
+}
+pub fn Quat.forward(q: Quat) -> Vec3 { q.turn(vec3(0.0, 0.0, -1.0)) }
+pub fn Quat.right(q: Quat) -> Vec3 { q.turn(vec3(1.0, 0.0, 0.0)) }

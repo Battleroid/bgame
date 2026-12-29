@@ -1,0 +1,44 @@
+/// Vectors in meters: +X right, Y up, -Z forward, right-handed.
+namespace bgame
+
+@derive(Copy, Eq)
+pub struct Vec3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { vec3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn Vec3.scale(a: Vec3, s: f32) -> Vec3 { vec3(a.x * s, a.y * s, a.z * s) }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    vec3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+pub fn Vec3.length(a: Vec3) -> f32 { a.dot(a).sqrt() }
+pub fn Vec3.distance(a: Vec3, b: Vec3) -> f32 { a.sub(b).length() }
+pub fn Vec3.mix(a: Vec3, b: Vec3, t: f32) -> Vec3 { a.add(b.sub(a).scale(t)) }
+pub fn Vec3.is_finite(a: Vec3) -> bool { a.x.is_finite() && a.y.is_finite() && a.z.is_finite() }
+/// Whether its length is 1, give or take half a percent.
+pub fn Vec3.is_unit(a: Vec3) -> bool {
+    let l = a.dot(a)
+    l > 0.99 && l < 1.01
+}
+
+/// The smaller and the larger of each coordinate.
+pub fn Vec3.min(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f32.min(a.x, b.x), std.f32.min(a.y, b.y), std.f32.min(a.z, b.z)) }
+pub fn Vec3.max(a: Vec3, b: Vec3) -> Vec3 { vec3(std.f32.max(a.x, b.x), std.f32.max(a.y, b.y), std.f32.max(a.z, b.z)) }
+
+/// The same direction with length 1. A vector without a direction (shorter than a micrometer, or not finite) answers
+/// up, so callers never divide by zero.
+pub fn Vec3.unit(a: Vec3) -> Vec3 {
+    let l = a.length()
+    if l >= 0.000001 && l < std.f32.INFINITY { return a.scale(1.0 / l) }
+    // Too long to square, but still a direction.
+    if l == std.f32.INFINITY && a.is_finite() { return a.scale(1.0 / std.f32.MAX.sqrt()).unit() }
+    vec3(0.0, 1.0, 0.0)
+}
+
+/// Some direction at a right angle to `a`, always the same one for the same `a`.
+pub fn Vec3.across(a: Vec3) -> Vec3 {
+    let u = a.unit()
+    u.cross(if u.x.abs() < 0.7 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }).unit()
+}

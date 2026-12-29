@@ -13,7 +13,8 @@ test "golden: particles" {
         pool.step(DT)
         check_in(mut h, pool.alive().to_f32())
     }
-    for p in pool.items {
+    for i in 0..pool.size() {
+        let p = pool.get(i)
         check_in3(mut h, p.at)
         check_in3(mut h, p.vel)
         check_in(mut h, p.age)
@@ -24,6 +25,7 @@ test "golden: particles" {
 
 test "golden: paths, down to which of several shortest ones" {
     let r = Rng.new(23)
+    let finder = PathFinder.new()
     let h = SEAL
     for _ in 0u32..300 {
         let w = 1 + r.below(24)
@@ -34,8 +36,8 @@ test "golden: paths, down to which of several shortest ones" {
         for _ in 0u32..4 {
             let from = r.below(w * d)
             let to = r.below(w * d)
-            if g.astar(from, to) is .Some(p) {
-                for c in p { check_in(mut h, c.to_f32()) }
+            if finder.find(g, Cell { id: from }, Cell { id: to }) is .Some(p) {
+                for c in p { check_in(mut h, c.id.to_f32()) }
             }
             check_in(mut h, -1.0)
         }
@@ -65,11 +67,13 @@ test "golden: which slot a new entity gets" {
 
 test "golden: when events fire" {
     let r = Rng.new(31)
-    let s = Scheduler.new()
+    let s = Scheduler.new<u32>()
+    let fired: Vec<u32> = []
     let h = SEAL
     for tick in 0u64..500 {
-        for _ in 0u32..r.below(4) { s.schedule(tick + r.below(40).to_u64(), r.below(1000)) }
-        for id in s.due(tick) { check_in(mut h, id.to_f32()) }
+        for _ in 0u32..r.below(4) { s.schedule(Tick { n: tick + r.below(40).to_u64() }, r.below(1000)) }
+        s.due(Tick { n: tick }, mut fired)
+        for id in fired { check_in(mut h, id.to_f32()) }
         check_in(mut h, s.pending().to_f32())
     }
     assert h == 14740846232058889807

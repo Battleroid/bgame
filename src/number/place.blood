@@ -1,0 +1,39 @@
+/// Where something stands: a position, a turn and one scale for all axes.
+namespace bgame
+
+/// A model built around the origin is moved into the world by its place: scaled, then turned, then moved.
+@derive(Copy, Eq)
+pub struct Place {
+    pub at: Vec3 = Vec3 {}
+    pub rot: Quat = Quat {}
+    pub scale: f32 = 1.0
+}
+
+pub fn Place.identity() -> Place { Place {} }
+
+/// This place, given in the space of something at `at` turned by `rot`, in the space that one stands in.
+pub fn Place.within(p: Place, at: Vec3, rot: Quat) -> Place { p.inside(Place { at, rot }) }
+
+/// This place, given in the space of `parent`, in the space `parent` stands in.
+pub fn Place.inside(p: Place, parent: Place) -> Place {
+    Place { at: parent.place_point(p.at), rot: parent.rot.times(p.rot), scale: parent.scale * p.scale }
+}
+
+/// A point in this place's space, in the parent's space.
+pub fn Place.place_point(p: Place, v: Vec3) -> Vec3 { p.at.add(p.rot.turn(v.scale(p.scale))) }
+
+/// A direction in this place's space, in the parent's space (ignores position and scale).
+pub fn Place.place_dir(p: Place, v: Vec3) -> Vec3 { p.rot.turn(v) }
+
+/// The matrix that does what `place_point` does.
+pub fn Place.to_mat4(p: Place) -> Mat4 {
+    let x = p.rot.turn(vec3(p.scale, 0.0, 0.0))
+    let y = p.rot.turn(vec3(0.0, p.scale, 0.0))
+    let z = p.rot.turn(vec3(0.0, 0.0, p.scale))
+    mat4([
+        x.x, x.y, x.z, 0.0,
+        y.x, y.y, y.z, 0.0,
+        z.x, z.y, z.z, 0.0,
+        p.at.x, p.at.y, p.at.z, 1.0,
+    ])
+}

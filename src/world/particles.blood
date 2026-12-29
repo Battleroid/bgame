@@ -1,9 +1,8 @@
-/// A fixed pool of particles: spawn recycles the oldest slot (no allocation in a step), step moves
-/// and ages the live ones under constant velocity, and alive counts them. This is the reusable
-/// core of roundup2's `effects` and abyssal's `Scatter`; rendering reads the pool each frame.
+/// A fixed number of particles, each moving in a straight line until its time is up. Nothing is allocated after `new`.
+/// Moving and counting them is in `particles_kernel.blood`.
 namespace bgame
 
-/// One particle: a point moving at constant velocity, dying after `life` seconds.
+/// A point moving at constant velocity, gone after `life` seconds.
 @derive(Copy, Eq)
 pub struct Particle {
     pub at: Vec3 = Vec3 {}
@@ -14,70 +13,42 @@ pub struct Particle {
 
 pub fn Particle.alive(p: Particle) -> bool { p.age < p.life }
 
-/// A fixed-capacity ring of particles. `spawn` overwrites the oldest slot; `step` advances the live
-/// ones and ages them toward death.
-pub struct Pool {
-    pub items: std.Vec<Particle>
-    cursor: u64 = 0
-    cap: u64 = 0
+/// A particle taken apart, so that the pool has an array for each number and eight particles move at once. Public only
+/// because `std.SoA` hides the views of a private one from us too.
+@derive(Copy, std.SoA)
+pub struct Mote { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, age: f32, life: f32 }
+
+/// A ring of particles.
+pub struct Pool { priv motes: Mote.SoA, priv next: u64 }
+
+/// Room for `size` particles. One without any takes every `spawn` and shows nothing.
+pub fn Pool.new(size: u64) -> Pool {
+    let motes = Mote.SoA.with_capacity(size)
+    for _ in 0..size { motes.push(Mote { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, age: 0.0, life: 0.0 }) }
+    Pool { motes, next: 0 }
 }
 
-pub fn Pool.new(cap: u64) -> Pool {
-    let items: std.Vec<Particle> = std.Vec.new()
-    loop (i: u64 = 0) {
-        if i >= cap { break }
-        std.Vec.push(mut items, Particle { life: 0.0 })
-        continue(i + 1)
-    }
-    Pool { items: items, cursor: 0, cap: cap }
-}
+/// How many particles there is room for.
+pub fn Pool.size(p: Pool) -> u64 { p.motes.len() }
 
+/// Takes the place of the one that was spawned longest ago, also if that is still alive.
 pub fn Pool.spawn(mut p: Pool, at: Vec3, vel: Vec3, life: f32) {
-    p.items[p.cursor] = Particle { at: at, vel: vel, age: 0.0, life: life }
-    p.cursor += 1
-    if p.cursor >= p.cap { p.cursor = 0 }
+    if p.size() == 0 { return }
+    let mote = Mote { x: at.x, y: at.y, z: at.z, vx: vel.x, vy: vel.y, vz: vel.z, age: 0.0, life }
+    p.motes.set(p.next, mote) catch { NotFound { .. } => assert false }
+    p.next = if p.next + 1 == p.size() { 0 } else { p.next + 1 }
 }
 
-pub fn Pool.step(mut p: Pool, dt: f32) {
-    loop (i: u64 = 0) {
-        if i >= p.items.len() { break }
-        if p.items[i].age < p.items[i].life {
-            let at = p.items[i].at.add(p.items[i].vel.scale(dt))
-            p.items[i].at = at
-            p.items[i].age += dt
-        }
-        continue(i + 1)
+/// The particle in place `i`, alive or not.
+pub fn Pool.get(p: Pool, i: u64) -> Particle requires i < p.size() {
+    let m = p.motes.view_of()
+    Particle { at: vec3(m.x[i], m.y[i], m.z[i]), vel: vec3(m.vx[i], m.vy[i], m.vz[i]), age: m.age[i], life: m.life[i] }
+}
+
+/// Goes through those that are alive, to draw them.
+pub fn Pool.each_alive(p: Pool, f: Particle -> ()) {
+    for i in 0..p.size() {
+        let one = p.get(i)
+        if one.alive() { f(one) }
     }
-}
-
-pub fn Pool.alive(p: Pool) -> u64 {
-    let n: u64 = 0
-    loop (i: u64 = 0) {
-        if i >= p.items.len() { break }
-        if p.items[i].age < p.items[i].life { n += 1 }
-        continue(i + 1)
-    }
-    n
-}
-
-test "particles move, age, and die" {
-    let p = Pool.new(4)
-    p.spawn(vec3(0.0, 0.0, 0.0), vec3(1.0, 0.0, 0.0), 1.0)
-    p.spawn(vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.5)
-    assert p.alive() == 2
-    p.step(0.25)
-    assert p.alive() == 2
-    assert p.items[0].at.distance(vec3(0.25, 0.0, 0.0)) < 0.0001
-    assert std.f32.abs(p.items[1].age - 0.25) < 0.0001
-    p.step(0.5)  // the 0.5 s particle is now dead
-    assert p.alive() == 1
-}
-
-test "the ring recycles the oldest slot" {
-    let p = Pool.new(2)
-    p.spawn(vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 10.0)
-    p.spawn(vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 10.0)
-    p.spawn(vec3(2.0, 0.0, 0.0), vec3(0.0, 0.0, 0.0), 10.0)  // overwrites slot 0
-    assert p.items[0].at.distance(vec3(2.0, 0.0, 0.0)) < 0.0001
-    assert p.items[1].at.distance(vec3(1.0, 0.0, 0.0)) < 0.0001
 }

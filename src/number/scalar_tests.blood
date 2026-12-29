@@ -1,0 +1,55 @@
+namespace bgame
+
+test "a smooth step of no width is a step, not a NaN" {
+    assert smooth(2.0, 2.0, 1.9) == 0.0
+    assert smooth(2.0, 2.0, 2.0) == 1.0
+    assert smooth(2.0, 2.0, 2.1) == 1.0
+}
+
+test "smooth runs either way" {
+    assert smooth(0.0, 4.0, 2.0) == 0.5
+    assert smooth(4.0, 0.0, 1.0) > 0.5
+    assert smooth(4.0, 0.0, 9.0) == 0.0
+}
+
+test "easing in no time arrives, and never runs away" {
+    assert ease(3.0, 8.0, 0.0) == 8.0
+    assert ease(3.0, 8.0, -0.0) == 8.0
+    assert ease(3.0, 8.0, -1.0) == 8.0
+    let x: f32 = 0.0
+    for _ in 0u32..60 { x = ease(x, 1.0, 1.0) }
+    assert x > 0.94 && x < 0.96
+}
+
+test "wrapped angles stay in one turn and point the same way" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..500 {
+        let a = r.range(-100.0, 100.0)
+        let w = wrap_angle(a)
+        assert w >= -PI && w <= PI
+        assert std.f32.abs(std.f32.sin(w) - std.f32.sin(a)) < 0.0001
+        assert std.f32.abs(std.f32.cos(w) - std.f32.cos(a)) < 0.0001
+    }
+}
+
+test "every curve starts at 0, ends at 1 and has no jump" {
+    for c in [Curve.Linear, .InQuad, .OutQuad, .InOutQuad, .InCubic, .OutCubic, .InOutCubic, .OutBack, .OutElastic, .OutBounce] {
+        assert c.at(-1.0) == 0.0 && c.at(0.0) == 0.0
+        assert c.at(1.0) == 1.0 && c.at(2.0) == 1.0
+        let before = c.at(0.0)
+        for i in 1u32..=1000 {
+            let x = c.at(i.to_f32() / 1000.0)
+            assert std.f32.abs(x - before) < 0.02
+            before = x
+        }
+        assert std.f32.abs(c.at(0.0001)) < 0.01
+    }
+}
+
+test "curves have the shape of their name" {
+    assert Curve.InQuad.at(0.5) == 0.25 && Curve.OutQuad.at(0.5) == 0.75 && Curve.InOutQuad.at(0.5) == 0.5
+    assert Curve.InCubic.at(0.5) == 0.125 && Curve.OutCubic.at(0.5) == 0.875 && Curve.InOutCubic.at(0.5) == 0.5
+    let most: f32 = 0.0
+    for i in 0u32..=100 { most = std.f32.max(most, Curve.OutBack.at(i.to_f32() / 100.0)) }
+    assert most > 1.09 && most < 1.11
+}
