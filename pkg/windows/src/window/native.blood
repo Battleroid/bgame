@@ -163,6 +163,13 @@ pub extern service Win {
     priv fn event_set(e: Handle) -> bool = "bgame_win_event_set"
     priv fn wait(h: Handle, ms: u32) -> u32 = "bgame_win_wait"
     priv fn handle_close(h: Handle) -> bool = "bgame_win_handle_close"
+    /// Takes the console of the program that started this one.
+    priv fn terminal() -> u32 = "bgame_win_terminal"
+    /// What the program reads from or writes to, by `STD_INPUT_HANDLE` and the like.
+    priv fn stream(which: u32) -> Option<Handle> = "bgame_win_stream"
+    /// 0: it leads nowhere.
+    priv fn stream_kind(s: Handle) -> u32 = "bgame_win_stream_kind"
+    priv fn stream_set(which: u32, s: Handle) -> u32 = "bgame_win_stream_set"
     /// The path of the running program: how long it is, or all of the room if it is longer. 0: an error.
     priv fn program(mut out: [u16]) -> u32 = "bgame_win_program"
     priv fn last_error() -> u32 = "bgame_win_last_error"
@@ -210,4 +217,20 @@ pub shareable extern service Ticks {
     /// Steps of 100 ns. `false`: it didn't wait.
     priv fn timer_wait(t: TimerHandle, steps: u64) -> bool = "bgame_win_timer_wait"
     priv fn pause() = "bgame_win_pause"
+}
+
+/// A message box. Any thread may show one, so a test can close it from another.
+pub shareable extern service Box {
+    /// Shows a message box and waits until it is closed.
+    priv fn notice(@ptr title: [u16], @ptr text: [u16], kind: u32) -> u32 = "bgame_win_notice"
+    /// The next three are for tests.
+    priv fn notice_find(@ptr title: [u16]) -> Option<bgame.Win32Window> = "bgame_win_notice_find"
+    /// How many it wrote.
+    priv fn notice_text(box: bgame.Win32Window, mut out: [u16]) -> u32 = "bgame_win_notice_text"
+    priv fn notice_close(box: bgame.Win32Window) -> u32 = "bgame_win_notice_close"
+    /// These are in `Win`, too.
+    priv fn dpi_enter() -> Option<DpiContext> = "bgame_win_dpi_enter"
+    priv fn dpi_leave(before: DpiContext) = "bgame_win_dpi_leave"
+    /// Only for tests.
+    priv fn desktop_use(d: DesktopHandle) -> u32 = "bgame_win_desktop_use"
 }

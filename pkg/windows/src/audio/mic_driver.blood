@@ -167,31 +167,31 @@ priv fn mics_there() -> Vec<bgame.MicInfo> needs { Wasapi, Capture } fails { Fau
     let e = Wasapi.enumerator_new(mut hr)
     let e = made(.MakeEnumerator, e, hr)?
     defer Wasapi.enumerator_free(e)
+    mics_of(e)?
+}
+/// Those that are there now.
+priv fn mics_of(e: Enumerator) -> Vec<bgame.MicInfo> needs { Wasapi, Capture } fails { Fault } {
+    let hr: u32 = 0
     let usual = match Capture.usual(e, mut hr) {
         .Some(d) => {
             defer Wasapi.device_free(d)
             id_of(d)?
         }
-        .None => ""
+        // There may be none. Any other reason isn't an answer.
+        .None => if hr == 0x8007_0490 { "" } else { fail Fault { call: .FindDevice, code: hr } }
     }
-    [bgame.MicInfo { is_default: id == usual, id: bgame.MicId.from_text(id), name: name.clone() } for (id, name) in mics_all(e, true)?]
-}
-/// The ID of each that is there, with its name if that is wanted.
-priv fn mics_all(e: Enumerator, named: bool) -> Vec<(str, str)> needs { Wasapi, Capture } fails { Fault } {
-    let hr: u32 = 0
     let all = Capture.all(e, mut hr)
     let all = made(.ListDevices, all, hr)?
     defer Capture.all_free(all)
     let count: u32 = 0
     check(.ListDevices, Capture.count(all, mut count))?
-    let out: Vec<(str, str)> = []
+    let out: Vec<bgame.MicInfo> = []
     for i in 0..count {
         let d = Capture.item(all, i, mut hr)
         let d = made(.ListDevices, d, hr)?
         defer Wasapi.device_free(d)
         let id = id_of(d)?
-        let name = if named { name_of(d) ?? id.clone() } else { "" }
-        out.push((id, name))
+        out.push(bgame.MicInfo { is_default: id == usual, id: bgame.MicId.from_text(id), name: name_of(d) ?? id.clone() })
     }
     out
 }

@@ -1,0 +1,22 @@
+/// The terminal, for a program that is linked as one without a console.
+namespace bgame_windows.window
+
+/// From here on `std.sys.Stdio` writes to the terminal that the program was started from, such as for `--help`. What was
+/// already sent to a file or another program still goes there. False: it has a console already, or was started from
+/// nowhere that has one, and nothing changed. `docs/guide/windows.md` has what a terminal shows then.
+pub fn join_terminal() -> bool needs { Win } {
+    let before = [stream_open(which) for which in STREAMS]
+    if Win.terminal() != 0 { return false }
+    // Windows now has all three lead to the terminal, also a file that `cmd` had opened for the output.
+    for i in 0..STREAMS.len() { if before[i] is .Some(s) { let _ = Win.stream_set(STREAMS[i], s) } }
+    true
+}
+
+/// `STD_INPUT_HANDLE`, `STD_OUTPUT_HANDLE`, `STD_ERROR_HANDLE`: -10 to -12.
+priv const STREAMS: [u32; 3] = [0xFFFF_FFF6, 0xFFFF_FFF5, 0xFFFF_FFF4]
+
+/// Without a console a program may be given the number of one that it doesn't have.
+priv fn stream_open(which: u32) -> Option<Handle> needs { Win } {
+    let .Some(s) = Win.stream(which) else { return .None }
+    if Win.stream_kind(s) == 0 { .None } else { .Some(s) }
+}

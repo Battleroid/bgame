@@ -58,6 +58,16 @@ const MISTAKES = [
   ['most_fragment', 'return u_l;', 'return u_k;', 'bind.most_fragment'],
   ['most_fragment', '(t_p, s_p,', '(t_o, s_p,', 'bind.most_fragment'],
   ['most_fragment', '(t_p, s_p,', '(t_p, s_o,', 'bind.most_fragment'],
+  ['rays', 'ask.start, ask.way)', 'ask.start, -ask.way)', 'rays.against_walk rays.instances rays.many rays.order rays.rebuild rays.refit rays.triangle'],
+  ['rays', 'ask.least, ', '0.0, ', 'rays.triangle'],
+  ['rays', 'hit.barycentrics', 'hit.barycentrics.yx', 'rays.triangle'],
+  ['rays', 'ask.mask', '0xffu', 'rays.instances'],
+  ['rays', 'hit.instance_custom_data', 'hit.instance_index', 'rays.instances'],
+  ['rays', 'u32(hit.front_face)', 'u32(!hit.front_face)', 'rays.instances'],
+  ['rays', 'hit.world_to_object *', 'hit.object_to_world *', 'rays.instances'],
+  ['rays', 'corners[id.x] +=', 'corners[id.x] -=', 'rays.order'],
+  ['rays', '1u << i', '1u << (i ^ 1u)', 'rays.many'],
+  ['rays', 'ask.level)', '0)', 'rays.many'],
   ['rects', 'return seen.at;', 'return seen.at + vec4f(0.0, 0.0, 0.01, 0.0);', 'draw.place'],
   ['rects', 'vec4f(0.0, 1.0, 0.0, 1.0), front)', 'vec4f(0.0, 1.0, 0.0, 1.0), !front)', 'draw.cull'],
   ['rects', 'Two(seen.color, seen.color)', 'Two(seen.color, seen.color.yxzw)', 'blend.over'],
@@ -75,6 +85,10 @@ const args = process.argv.slice(2);
 const at = args.indexOf('--formats');
 const formats = at < 0 ? 'spv,dxil,dxbc,glsl' : args.splice(at, 2)[1];
 const [program, ...backend] = args;
+// Which of the formats this backend takes. A shader that has no code for it can't be spoiled there.
+const own = { vulkan: 'spv', d3d12: 'dxil', d3d11: 'dxbc', opengl: 'glsl' }[backend[0]];
+const list = JSON.parse(readFileSync(join(here, 'shaders/shaders.json'), 'utf8')).shaders;
+const mistakes = MISTAKES.filter(([file]) => list.some((s) => s.file === `${file}.wgsl` && (!s.formats || s.formats.includes(own))));
 if (!program || !backend.length || !formats) {
   console.error('node examples/conformance/prove.mjs <built program> <backend> [software] [--formats spv,dxil,dxbc,glsl]');
   process.exit(64);
@@ -98,7 +112,7 @@ async function prove([file, from, to, expected], folder) {
   writeFileSync(join(folder, `${file}.wgsl`), from === WITHOUT ? text : text.replace(from, () => to));
   // With all that the list says about it, and as often as it stands there.
   const source = join(folder, 'spoiled.list.json');
-  writeFileSync(source, JSON.stringify({ shaders: JSON.parse(readFileSync(join(here, 'shaders/shaders.json'), 'utf8')).shaders.filter((s) => s.file === `${file}.wgsl`).map((s) => (from === WITHOUT ? { ...s, [to]: undefined } : s)) }));
+  writeFileSync(source, JSON.stringify({ shaders: list.filter((s) => s.file === `${file}.wgsl`).map((s) => (from === WITHOUT ? { ...s, [to]: undefined } : s)) }));
   const built = await run(process.execPath, [join(root, 'tools/shaders/build.mjs'), '--out', folder, '--formats', formats, '--jobs', '2', source]);
   if (built.code) throw new Error(`the spoiled shader doesn't build: ${built.err || built.out}`);
   const noticed = (await failures(folder)).join(' ');
@@ -112,12 +126,12 @@ try {
   if (before.length) throw new Error(`these fail without a mistake: ${before.join(' ')}`);
   let next = 0;
   await Promise.all(Array.from({ length: backend.includes('software') ? Math.min(6, availableParallelism()) : 1 }, async () => {
-    while (next < MISTAKES.length) {
+    while (next < mistakes.length) {
       const n = next++;
-      const [file, from, to, expected] = MISTAKES[n];
+      const [file, from, to, expected] = mistakes[n];
       const what = from === WITHOUT ? `${file}: without ${to}` : `${file}: ${from.replaceAll('\n', ' ')} -> ${to.replaceAll('\n', ' ')}`;
       try {
-        const { fine, noticed } = await prove(MISTAKES[n], join(work, `${n}`));
+        const { fine, noticed } = await prove(mistakes[n], join(work, `${n}`));
         console.log(`${fine ? 'seen  ' : 'WRONG '}  ${what}: ${noticed || 'nobody noticed'}${fine ? '' : `, wanted ${expected}`}`);
         if (!fine) bad++;
       } catch (error) {
@@ -126,7 +140,8 @@ try {
       }
     }
   }));
-  console.log(`${MISTAKES.length} mistakes, ${bad} not seen as they should be`);
+  if (mistakes.length < MISTAKES.length) console.log(`${MISTAKES.length - mistakes.length} mistakes are in shaders that have no code for ${backend[0]}`);
+  console.log(`${mistakes.length} mistakes, ${bad} not seen as they should be`);
 } catch (error) {
   bad++;
   console.error(error.message);

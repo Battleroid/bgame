@@ -1,0 +1,28 @@
+/// `Notice.Sim`: keeps what was said, and nobody has to close it.
+namespace bgame
+
+@derive(Eq, Show)
+pub struct NoticeSaid { title: str, text: str }
+
+pub service NoticeTape {
+    /// What was shown, in order. What failed isn't there.
+    fn shown() -> Vec<NoticeSaid>
+    /// Every `show` from here on fails with this, or none with `None`.
+    fn refuse(why: Option<NoticeError>)
+}
+
+priv struct SimNotice { priv shown: Vec<NoticeSaid>, priv why: Option<NoticeError> }
+priv fn notice_new() -> std.sync.Mutex<SimNotice> { std.sync.Mutex.new(SimNotice { shown: [], why: .None }) }
+
+pub layer Notice.Sim: Notice, NoticeTape {
+    let st: std.sync.Mutex<SimNotice> = notice_new()
+
+    fn show(title: str, text: str) fails { NoticeError } {
+        st.with { mut n =>
+            if n.why is .Some(e) { fail e }
+            n.shown.push(NoticeSaid { title: title.replace("\0", ""), text: text.replace("\0", "") })
+        }
+    }
+    fn shown() -> Vec<NoticeSaid> { st.with { mut n => n.shown.clone() } }
+    fn refuse(why: Option<NoticeError>) { st.with { mut n => n.why = why } }
+}
