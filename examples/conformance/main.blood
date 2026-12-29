@@ -74,7 +74,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let r = ready(o)?
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
-            .D3d11 => provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+            // Elsewhere nothing of it is left to link.
+            .D3d11 => if std.os.target() is .Windows {
+                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+            } else { fail bgame.GpuError.NoDevice }
         }
         result(r)?
     } catch {
