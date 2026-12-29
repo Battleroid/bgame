@@ -44,9 +44,9 @@ test "a window opens, says its size and gets the focus" {
         let (id, name) = (hand_window(mut h), hand_atom(mut h, "_NET_WM_NAME"))
         assert std.bytes.to_str(hand_property(mut h, id, name))? == "Größe – 窓"
         bgame.Window.set_title(w, "")
-        assert hand_property(mut h, id, name).is_empty()
+        assert hand_sees(mut h, id, name, [])
         bgame.Window.set_title(w, "ein \u{1F3AE} Spiel")
-        assert std.bytes.to_str(hand_property(mut h, id, name))? == "ein \u{1F3AE} Spiel"
+        assert hand_sees(mut h, id, name, std.bytes.of_str("ein \u{1F3AE} Spiel"))
     }
 }
 
@@ -268,12 +268,12 @@ test "a window with one size has that one again after fullscreen" {
         let limits = hand_property(mut h, window, WM_NORMAL_HINTS)
         assert u32_at(limits, 0) == 0x30 && u32_at(limits, 20) == 640 && u32_at(limits, 32) == 480
         bgame.Window.set_fullscreen(w, true)?
-        assert u32_at(hand_property(mut h, window, WM_NORMAL_HINTS), 0) == 0
+        assert hand_sees(mut h, window, WM_NORMAL_HINTS, Vec.zeroed_u8(72))
         put_place(mut h.out, window, 0, 0, h.link.screen.width, h.link.screen.height)
         hand_do(mut h)
         assert heard(w, .Resized { width: h.link.screen.width, height: h.link.screen.height })
         bgame.Window.set_fullscreen(w, false)?
-        assert hand_property(mut h, window, WM_NORMAL_HINTS) == limits
+        assert hand_sees(mut h, window, WM_NORMAL_HINTS, limits)
     }
 }
 
@@ -297,7 +297,7 @@ test "a captured mouse moves without end, and the cursor comes back to its place
         let held = hand_pointer(mut h)
         assert held.0 < 640 && held.1 < 480
         bgame.Window.capture_cursor(w, false)?
-        assert hand_pointer(mut h) == (30, 40)
+        assert hand_finds(mut h, (30, 40))
         let _ = settle(w)
         hand_move(mut h, 10, 0, false)
         assert_heard(settle(w), [bgame.InputEvent.Pointer { x: 40.0, y: 40.0 }])
@@ -326,7 +326,7 @@ test "when the focus goes everything is let go, the cursor too" {
         assert !bgame.Window.state(w).captured
         assert bgame.InputEvents.next() == .Some(.AllReleased)
         assert bgame.InputEvents.next() == .None
-        assert hand_pointer(mut h) == (30, 40)
+        assert hand_finds(mut h, (30, 40))
         hand_press(mut h, 3, 25)
         hand_press(mut h, 5, 1)
         // Without the focus there is nothing.

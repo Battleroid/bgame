@@ -62,6 +62,14 @@ priv fn hand_pointer(mut h: Hand) -> (i32, i32) needs { X11 } {
     assert link_wait(mut h.link, mut h.out)
     (i16_at(link_said(h.link), 16), i16_at(link_said(h.link), 18))
 }
+/// Whether the pointer comes to be there. The server may hear the window's connection after this one.
+priv fn hand_finds(mut h: Hand, place: (i32, i32)) -> bool needs { X11, Kernel } {
+    for _ in 0..200 {
+        if hand_pointer(mut h) == place { return true }
+        let _ = Kernel.sleep_until(Kernel.now() + 5_000_000)
+    }
+    false
+}
 /// The window under the pointer, or 0. Without a window manager there is nothing in between.
 priv fn hand_window(mut h: Hand) -> u32 needs { X11 } {
     hand_move(mut h, 5, 5, true)
@@ -80,6 +88,14 @@ priv fn hand_property(mut h: Hand, window: u32, name: u32) -> Vec<u8> needs { X1
     assert link_wait(mut h.link, mut h.out)
     let b = link_said(h.link)
     b[32..32 + property_len(b, b[1])].to_vec()
+}
+/// Whether a property comes to be `want`, for the same reason.
+priv fn hand_sees(mut h: Hand, window: u32, name: u32, want: [u8]) -> bool needs { X11, Kernel } {
+    for _ in 0..200 {
+        if hand_property(mut h, window, name)[..] == want { return true }
+        let _ = Kernel.sleep_until(Kernel.now() + 5_000_000)
+    }
+    false
 }
 priv fn hand_settings(mut h: Hand, text: str) needs { X11 } {
     put_text(mut h.out, h.link.screen.root, RESOURCE_MANAGER, STRING, std.bytes.of_str(text))
