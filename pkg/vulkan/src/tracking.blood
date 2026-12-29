@@ -72,7 +72,8 @@ priv fn masks(uses: u32) -> (u32, u32) {
 /// How a buffer, or one mip of one layer, stands after all that was recorded so far.
 @derive(Copy, Eq, Show)
 priv struct Track {
-    /// The last write. After a change of layout for a read it is that read, which later ones go behind.
+    /// The last write. After a change of layout for a read it is that read, which later ones go behind. Of something new it
+    /// is what the card did with the same memory before.
     priv wrote: u32 = 0
     /// The reads that a barrier has shown that write to.
     priv shown: u32 = 0
@@ -121,9 +122,9 @@ priv struct ImageTrack {
 }
 
 /// `parts` gets its room at once, so that nothing allocates later.
-priv fn image_track(mips: u32, layers: u32) -> ImageTrack {
+priv fn image_track(mips: u32, layers: u32, before: u32) -> ImageTrack {
     let many = mips.to_u64() * layers.to_u64()
-    ImageTrack { parts: if many > 1 { Vec.filled(many, Track {}) } else { [] }, mips, layers }
+    ImageTrack { whole: Track { wrote: before }, parts: if many > 1 { Vec.filled(many, Track {}) } else { [] }, mips, layers }
 }
 
 priv fn track_image(mut t: ImageTrack, image: ImageHandle, part: Part, uses: u32, layout: u32, mut b: Barrier) {
@@ -172,6 +173,13 @@ priv fn join_parts(mut t: ImageTrack, layout: u32) {
     if w.wrote == 0 { w.shown = 0 }
     t.whole = w
     t.split = false
+}
+
+/// All that has to be over before the memory of the image is used for something else.
+priv fn uses_of(t: ImageTrack) -> u32 {
+    let uses = t.whole.wrote | t.whole.read
+    if t.split { for p in t.parts { uses |= p.wrote | p.read } }
+    uses
 }
 
 /// The accesses are filled in when the barrier is recorded and known as a whole.

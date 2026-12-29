@@ -123,8 +123,8 @@ priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
     Vec.drain_with(move stamps) { move x => free_stamps(d, move x) }
     Vec.drain_with(move slots) { move x => close_slot(d, move x) }
     Vec.drain_with(move texture_states) { move t => free_state(d, move t) }
-    Vec.drain_with(move textures) { move t => free_texture(d, mut heap, move t) }
-    Vec.drain_with(move buffers) { move b => free_buffer(d, mut heap, move b) }
+    Vec.drain_with(move textures) { move t => free_texture(d, mut heap, move t, 0) }
+    Vec.drain_with(move buffers) { move b => free_buffer(d, mut heap, move b, 0) }
     Vec.drain_with(move filling) { move c => close_chunk(d, mut heap, move c) }
     Vec.drain_with(move flying) { move c => close_chunk(d, mut heap, move c) }
     Vec.drain_with(move resting) { move c => close_chunk(d, mut heap, move c) }

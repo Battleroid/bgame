@@ -26,10 +26,13 @@ priv linear struct Block {
     /// Made for one thing that is too big to share.
     priv single: bool = false
     priv holes: Vec<Hole> = []
+    /// How the card used what had a place in it before (`USE_*`). That the program saw those submissions end says that they
+    /// ended, but it shows their writes to nobody. So whatever comes to that place begins with a barrier behind them.
+    priv uses: u32 = 0
 }
 
-/// Part of a block. Goes back with `give_back`.
-priv linear struct Room { priv block: u32, priv at: u64, priv size: u64, priv memory: MemoryHandle, priv mapped: Option<MappedHandle> }
+/// Part of a block. Goes back with `give_back`. `uses`: how the card used the place before.
+priv linear struct Room { priv uses: u32, priv block: u32, priv at: u64, priv size: u64, priv memory: MemoryHandle, priv mapped: Option<MappedHandle> }
 
 priv linear struct Heap { priv blocks: Vec<Block>, priv types: AdapterMemory }
 
@@ -82,7 +85,7 @@ priv fn take_room(d: Device, mut h: Heap, needs: Needs, keep: Keep, images: bool
 priv fn take_from(mut b: Block, i: u32, needs: Needs) -> Option<Room> {
     let .Some(memory) = b.memory else { return .None }
     let .Some(at) = take_hole(mut b.holes, needs.size, needs.align) else { return .None }
-    .Some(Room { block: i, at, size: needs.size, memory, mapped: b.mapped })
+    .Some(Room { uses: b.uses, block: i, at, size: needs.size, memory, mapped: b.mapped })
 }
 
 /// Gives its place.
@@ -107,15 +110,17 @@ priv fn add_block(d: Device, mut h: Heap, size: u64, kind: u32, images: bool, si
     h.blocks[at].keep = keep
     h.blocks[at].images = images
     h.blocks[at].single = single
+    h.blocks[at].uses = 0
     h.blocks[at].holes.clear()
     h.blocks[at].holes.push(Hole { at: 0, size })
     at
 }
 
+/// `uses`: how the card used it last.
 /// A block that nothing uses then stays for the next one. A second such block of its kind goes back to the driver.
-priv fn give_back(d: Device, mut h: Heap, move room: Room) needs { Vk } {
-    let Room { block, at, size, .. } = move room
-    return_hole(mut h.blocks[block].holes, at, size)
+priv fn give_back(d: Device, mut h: Heap, move room: Room, uses: u32) needs { Vk } {
+    let block = room.block
+    put_back(mut h.blocks[block], move room, uses)
     let (kind, keep, images, single) = (h.blocks[block].kind, h.blocks[block].keep, h.blocks[block].images, h.blocks[block].single)
     if !is_empty(h.blocks[block]) { return }
     let another = false
@@ -123,6 +128,12 @@ priv fn give_back(d: Device, mut h: Heap, move room: Room) needs { Vk } {
         if i != block.to_u64() && h.blocks[i].memory is .Some(_) && h.blocks[i].kind == kind && h.blocks[i].keep == keep && h.blocks[i].images == images && !h.blocks[i].single && is_empty(h.blocks[i]) { another = true }
     }
     if single || another { free_block(d, mut h.blocks[block]) }
+}
+
+priv fn put_back(mut b: Block, move room: Room, uses: u32) {
+    let Room { at, size, .. } = move room
+    return_hole(mut b.holes, at, size)
+    b.uses |= uses
 }
 
 priv fn is_empty(b: Block) -> bool { b.holes.len() == 1 && b.holes[0].size == b.size }

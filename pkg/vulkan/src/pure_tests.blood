@@ -72,7 +72,7 @@ priv const WAYS: [(u32, u32); 7] = [
 test "each mip of each layer gets the barriers it needs, and leaves the layout it has" (seed: u64, mut t: std.Tape) {
     let (mips, layers) = (t.pick(4).to_u32() + 1, t.pick(4).to_u32() + 1)
     let image = ImageHandle { raw: 1 }
-    let track = image_track(mips, layers)
+    let track = image_track(mips, layers, 0)
     // Beside it the same for each part alone, in plain words: layout, the write that counts, reads since, reads that saw it.
     let (layout, wrote, read, saw) = ([VK_IMAGE_LAYOUT_UNDEFINED; 16], [0u32; 16], [0u32; 16], [0u32; 16])
     for _ in 0u32..40 {
@@ -138,6 +138,41 @@ test "a draw sees nothing that only a compute shader can, and the other way arou
     assert read_uses(compute) & DRAW_USES == 0 && USE_STORAGE & DRAW_USES == 0
     for kind in [bgame.BindingKind.Uniform(false), .ReadStorage] { assert buffer_uses(bgame.LayoutEntry { binding: 0, stages: both, kind }) & COMPUTE_USES == 0 }
     assert read_uses(both) & COMPUTE_USES == 0
+}
+
+priv fn no_place() -> Room requires false { no_place() }
+priv fn taken(mut b: Block, needs: Needs) -> Room { match take_from(mut b, 0, needs) { .Some(r) => r, .None => no_place() } }
+
+test "what comes to a used place waits for all that the card did there" {
+    let b = Block { memory: .Some(MemoryHandle { raw: 1 }), size: 4096, holes: [Hole { at: 0, size: 4096 }] }
+    let needs = Needs { size: 1024, align: 256, types: 1 }
+    // New memory: nothing to wait for.
+    let first = taken(mut b, needs)
+    assert first.uses == 0
+    let t = Track { wrote: first.uses }
+    let bar = Barrier {}
+    let _ = track_use(mut t, USE_COPY_TO, 0, mut bar)
+    assert bar.after == 0
+    let _ = track_use(mut t, USE_STORAGE, 0, mut bar)
+    let _ = track_use(mut t, USE_READ_VERTEX, 0, mut bar)
+    put_back(mut b, move first, t.wrote | t.read)
+
+    // A buffer: its first copy goes behind the write and the read.
+    let second = taken(mut b, needs)
+    let (t, bar) = (Track { wrote: second.uses }, Barrier {})
+    let _ = track_use(mut t, USE_COPY_TO, 0, mut bar)
+    assert bar.before == USE_STORAGE | USE_READ_VERTEX && bar.after == USE_COPY_TO
+    assert masks(bar.before).1 & WRITING_ACCESSES == VK_ACCESS_SHADER_WRITE_BIT
+    // An image: its first layout does. It was used in parts, and all of them count.
+    let image = image_track(2, 1, second.uses)
+    let bar = Barrier {}
+    track_image(mut image, ImageHandle { raw: 1 }, Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT, mips: 2 }, USE_COPY_TO, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mut bar)
+    assert bar.before == USE_STORAGE | USE_READ_VERTEX && bar.images.len() == 1
+    track_image(mut image, ImageHandle { raw: 1 }, Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT }, USE_COLOR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, mut bar)
+    assert uses_of(image) & (USE_COPY_TO | USE_COLOR) == USE_COPY_TO | USE_COLOR
+    put_back(mut b, move second, uses_of(image))
+    assert b.uses & USE_COLOR != 0 && is_empty(b)
+    let Block { .. } = move b
 }
 
 test "each use has a stage, and a write has an access that writes" {

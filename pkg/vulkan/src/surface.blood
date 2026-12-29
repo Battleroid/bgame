@@ -152,7 +152,7 @@ priv fn take_images(mut s: State, swapchain: SwapchainHandle) needs { Vk } fails
     let r: i32 = 0
     let format = s.screen.format ?? bgame.TextureFormat.Bgra8Unorm
     while Vk.swapchain_image(s.d.table, s.d.handle, swapchain, s.screen.images.len().to_u32(), mut r) is .Some(image) {
-        let state = TextureState { image, format, part: Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT }, track: image_track(1, 1) }
+        let state = TextureState { image, format, part: Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT }, track: image_track(1, 1, 0) }
         let whole = state.part
         // Made here, so that no frame has to.
         let seen = try view_of(s.d, mut state, VK_IMAGE_VIEW_TYPE_2D, whole)

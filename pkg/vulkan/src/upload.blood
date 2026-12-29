@@ -57,7 +57,7 @@ priv fn take_rested(mut s: State, size: u64) -> Option<Chunk> {
 
 priv fn close_chunk(d: Device, mut h: Heap, move c: Chunk) needs { Vk } {
     let Chunk { object, .. } = move c
-    free_buffer(d, mut h, .Some(move object))
+    free_buffer(d, mut h, .Some(move object), 0)
 }
 
 /// The submission `number` reads what was staged so far.
