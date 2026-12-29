@@ -9,7 +9,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-enum { ROOM = 8192, HOLD = WM_APP, PROBE, END };
+// The messages of our own: `desk.blood` has them too.
+enum { ROOM = 8192, HOLD = WM_APP, LET_GO, MEND, COVER, PROBE, END, NO_FOCUS = -1 };
 
 typedef struct { uint32_t id, time; uint64_t w; int64_t l; } Message;
 
@@ -19,8 +20,9 @@ typedef struct {
     HANDLE thread, ready;
     DWORD error, style;
     const wchar_t* title;
-    // The window's thread alone.
-    BOOL held;
+    // The window's thread alone: which capture holds the cursor, or 0. A number, so that a late message about an
+    // earlier one can't end it.
+    uint32_t held;
     // The ring: `head` is written by the window's thread, `tail` by the one that takes.
     _Alignas(64) uint32_t head;
     _Alignas(64) uint32_t tail;
@@ -35,7 +37,7 @@ static void push(Window* w, uint32_t id, uint64_t wp, int64_t lp) {
     __atomic_store_n(&w->head, head + 1, __ATOMIC_RELEASE);
 }
 
-static void let_go(Window* w) { w->held = FALSE; ClipCursor(NULL); }
+static void let_go(Window* w) { w->held = 0; ClipCursor(NULL); }
 
 // One pixel in the middle: from there no edge, corner or other window is in reach. The clip alone moves the cursor
 // only when the mouse moves next.
@@ -98,12 +100,27 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         if ((wp & 0xFFF0) == SC_KEYMENU) return 0;
         break;
     case HOLD:
-        if (!wp) { if (w->held) { let_go(w); SetCursor(LoadCursorW(NULL, IDC_ARROW)); } return TRUE; }
-        // 2 only mends what is held already.
-        if (GetFocus() != h || (wp == 2 && !w->held) || !hold(h)) return FALSE;
-        w->held = TRUE;
+        if (GetFocus() != h) return NO_FOCUS;
+        if (!hold(h)) { DWORD error = GetLastError(); ClipCursor(NULL); return error ? error : ERROR_GEN_FAILURE; }
+        w->held = (uint32_t)wp;
         SetCursor(NULL);
+        return 0;
+    case LET_GO:
+        if (!w->held || w->held != wp) return FALSE;
+        let_go(w);
+        SetCursor(LoadCursorW(NULL, IDC_ARROW));
         return TRUE;
+    case MEND:
+        if (w->held && w->held == wp) hold(h);
+        return 0;
+    // Asks for the frame here, because it may be back since this was posted.
+    case COVER: {
+        MONITORINFO m = { .cbSize = sizeof m };
+        if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_POPUP)) return 0;
+        return GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)
+            && SetWindowPos(h, NULL, m.rcMonitor.left, m.rcMonitor.top, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) ? 0 : GetLastError();
+    }
     // Asking for a pad that isn't there takes long, so it is done here.
     case PROBE: {
         XINPUT_STATE s;
@@ -140,7 +157,7 @@ uint32_t bgame_win_register(void) {
 }
 
 void bgame_win_finish(Window* w) {
-    if (w->hwnd) PostMessageW(w->hwnd, END, 0, 0);
+    if (w->hwnd) SendMessageW(w->hwnd, END, 0, 0);
     if (w->thread) { WaitForSingleObject(w->thread, INFINITE); CloseHandle(w->thread); }
     if (w->ready) CloseHandle(w->ready);
     _aligned_free(w);

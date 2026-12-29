@@ -2,8 +2,16 @@
 namespace bgame_windows.window
 
 // Messages of our own to the window's thread, `window.c`.
+/// Holds the cursor for the capture of this number. Answers 0, NO_FOCUS or an error.
 priv const HOLD: u32 = 0x8000
-priv const PROBE: u32 = 0x8001
+/// Ends that capture, and no other. Answers 1 if it was still held.
+priv const LET_GO: u32 = 0x8001
+/// Puts the cursor back into the middle.
+priv const MEND: u32 = 0x8002
+/// Fits the window to its screen, if it has no frame. Answers 0 or an error.
+priv const COVER: u32 = 0x8003
+priv const PROBE: u32 = 0x8004
+priv const NO_FOCUS_THERE: u32 = 0xFFFF_FFFF
 
 priv const OVERLAPPED: u32 = 0x00CF_0000
 /// WS_THICKFRAME and WS_MAXIMIZEBOX
@@ -20,8 +28,6 @@ priv const NO_ORDER: u32 = 0x04
 priv const NO_FOCUS: u32 = 0x10
 priv const NEW_FRAME: u32 = 0x20
 priv const SHOW: u32 = 0x40
-/// Doesn't wait for the window's thread.
-priv const LATER: u32 = 0x4000
 
 /// ERROR_CLASS_ALREADY_EXISTS: from the window before.
 priv const CLASS_IS_THERE: u32 = 1410
@@ -45,6 +51,8 @@ priv struct Kept {
     priv place: Option<Placement> = .None
     /// Where the cursor was before the capture.
     priv cursor: Point = Point {}
+    /// The last capture.
+    priv number: u32 = 0
 }
 
 /// What was being done when it failed.
@@ -133,6 +141,10 @@ priv fn must(mut f: Fault, what: Doing, error: u32) fails { bgame.WindowError } 
 /// Shuts it, waits for its thread, and gives the cursor back if it is still held.
 priv fn shut(move v: Live, k: Kept, mut r: Reader, mut f: Fault) needs { Win } {
     if r.captured { uncapture(v, k, mut r, mut f) }
+    // What was held ends with the window.
+    for slot in 0u32..PADS.to_u32() { pad_gone(mut r, slot) }
+    focus(mut r, false)
+    settle(mut r)
     let Live { w, .. } = move v
     Win.finish(w)
 }
@@ -164,10 +176,9 @@ priv fn pixels(n: u32, dpi: u32) -> i32 {
 
 /// Over the whole screen, without a frame.
 priv fn cover(w: Native, mut f: Fault) needs { Win } fails { bgame.WindowError } {
-    let s = screen_of(w, mut f)?
     let was = Win.style(w)
     must(mut f, .FrameOff, Win.set_style(w, POPUP | CLIPS | (was & VISIBLE)))?
-    let error = Win.place(w, s.all, NO_ORDER | NO_FOCUS | NEW_FRAME)
+    let error = Win.send(w, COVER, 0, 0)
     if error != 0 {
         let _ = went(mut f, .FrameBack, Win.set_style(w, was))
         // What failed first is what counts, not how the way back went.
@@ -226,12 +237,11 @@ priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, 
         k.place = .Some(placement_of(w, mut f)?)
         cover(w, mut f)?
     }
-    r = reader_new()
+    reader_again(mut r)
     screens(mut r)
     // The sizes on the way here are nobody's business.
     let batch: [Message; 64] = [Message {}; 64]
     while Win.take(w, mut batch) > 0 {}
-    r.events.push_back(.Scaled { scale: Win.dpi(w).to_f32() / 96.0 })
     look(w, mut r, mut f)
     must(mut f, .Show, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | SHOW | if showing == .Behind { NO_FOCUS | NO_ORDER } else { 0 }))?
     Live { id, w, style }
@@ -241,9 +251,12 @@ priv fn capture(v: Live, mut k: Kept, mut r: Reader, mut f: Fault) needs { Win }
     let at = Point {}
     must(mut f, .AskCursor, Win.cursor(mut at))?
     must(mut f, .MouseOn, Win.raw_mouse(v.w, true))?
-    if Win.send(v.w, HOLD, 1, 0) == 0 {
+    k.number = k.number.wrapping_add(1)
+    if k.number == 0 { k.number = 1 }
+    let error = Win.send(v.w, HOLD, k.number.to_u64(), 0)
+    if error != 0 {
         let _ = went(mut f, .MouseOff, Win.raw_mouse(v.w, false))
-        f = Fault { what: .NoFocus }
+        f = if error == NO_FOCUS_THERE { Fault { what: .NoFocus } } else { Fault { what: .Hold, error } }
         fail .Refused
     }
     k.cursor = at
@@ -253,10 +266,9 @@ priv fn capture(v: Live, mut k: Kept, mut r: Reader, mut f: Fault) needs { Win }
 
 priv fn uncapture(v: Live, k: Kept, mut r: Reader, mut f: Fault) needs { Win } {
     r.captured = false
-    // It comes back to where it was, and says so.
+    // It comes back to where it was, and says so. When the focus went before this, it's in another program's hands.
     r.pointer = .None
-    let _ = Win.send(v.w, HOLD, 0, 0)
-    let _ = went(mut f, .CursorBack, Win.set_cursor(k.cursor))
+    if Win.send(v.w, LET_GO, k.number.to_u64(), 0) == 1 { let _ = went(mut f, .CursorBack, Win.set_cursor(k.cursor)) }
     let _ = went(mut f, .MouseOff, Win.raw_mouse(v.w, false))
 }
 
@@ -266,17 +278,15 @@ priv fn do_chores(v: Live, k: Kept, mut r: Reader, mut f: Fault) needs { Win } {
     r.chores = Chores {}
     if c.let_go {
         // The window's thread did it when the focus went, unless the capture came after that.
-        let _ = went(mut f, .LetGo, Win.post(v.w, HOLD, 0, 0))
+        let _ = went(mut f, .LetGo, Win.post(v.w, LET_GO, k.number.to_u64(), 0))
         let _ = went(mut f, .MouseOff, Win.raw_mouse(v.w, false))
     }
-    if c.hold && r.captured { let _ = went(mut f, .Hold, Win.post(v.w, HOLD, 2, 0)) }
+    if c.hold && r.captured { let _ = went(mut f, .Hold, Win.post(v.w, MEND, k.number.to_u64(), 0)) }
     if c.refit {
         screens(mut r)
         if k.place is .Some(_) {
-            let s = Screen {}
-            if went(mut f, .Screen, Win.screen(v.w, mut s)) {
-                let _ = went(mut f, .Cover, Win.place(v.w, s.all, NO_ORDER | NO_FOCUS | LATER))
-            }
+            // A minimized window doesn't keep a new size, so that waits until it's back.
+            if Win.minimized(v.w) { r.chores.refit = true } else { let _ = went(mut f, .Cover, Win.post(v.w, COVER, 0, 0)) }
         }
     }
 }
@@ -316,16 +326,18 @@ priv fn take_in(v: Live, k: Kept, mut r: Reader, mut f: Fault, mut probed: u64) 
         if n < 64 { break }
     }
     if Win.lost(v.w) > 0 {
-        let_all_go(mut r)
+        // The focus may have gone and come back among them, and the capture with it.
+        focus(mut r, false)
         look(v.w, mut r, mut f)
         focus(mut r, Win.focused(v.w))
         r.chores.refit = true
-        r.chores.hold = r.captured
+        settle(mut r)
     }
-    if both_shifts(r) {
+    if a_shift(r) {
         // VK_LSHIFT, VK_RSHIFT
         if !Win.is_down(0xA0) { key_up(mut r, SHIFT_LEFT) }
         if !Win.is_down(0xA1) { key_up(mut r, SHIFT_RIGHT) }
+        settle(mut r)
     }
     read_pads(v.w, mut r, mut f, mut probed)
     do_chores(v, k, mut r, mut f)
@@ -406,6 +418,10 @@ priv fn desk_fullscreen(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win }
 priv fn desk_capture(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } fails { bgame.WindowError } {
     if d.live is .Some(v) && v.id == id {
         if on == d.r.captured { return }
+        if on && !focus_stays(d.r) {
+            d.fault = Fault { what: .NoFocus }
+            fail .Refused
+        }
         if on { capture(v, mut d.kept, mut d.r, mut d.fault)? } else { uncapture(v, d.kept, mut d.r, mut d.fault) }
     }
 }

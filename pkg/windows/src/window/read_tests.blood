@@ -183,6 +183,43 @@ test "a program that takes no input keeps the last of it, and nothing stays held
     assert inputs(mut r)[0] == .AllReleased
 }
 
+/// Full up to the last place.
+priv fn full() -> Reader {
+    let r = ready()
+    while r.inputs.len() < INPUT_ROOM { say(mut r, .Wheel { x: 0.0, y: 1.0 }) }
+    r
+}
+
+test "a full queue: no half of anything, and pads are still told" {
+    let r = full()
+    read(mut r, up(0x137))
+    assert inputs(mut r) == [.AllReleased]
+
+    let r = full()
+    pad_seen(mut r, 1, PadState {})
+    pad_seen(mut r, 1, PadState { buttons: 0x3000 })
+    pad_seen(mut r, 1, PadState {})
+    pad_gone(mut r, 1)
+    assert inputs(mut r) == [.PadConnected { pad: 1 }, .AllReleased, .PadGone { pad: 1 }]
+}
+
+test "the cursor isn't held while an event still says that the focus went" {
+    let r = ready()
+    assert focus_stays(r)
+    for id in [0x8u32, 0x7] { read(mut r, plain(id)) }
+    assert r.focused && !focus_stays(r)
+    let _ = events(mut r)
+    assert focus_stays(r)
+}
+
+test "asked to close many times is asked once, and a screen at its own scale is said once" {
+    let r = reader_new()
+    scaled(mut r, 144)
+    scaled(mut r, 144)
+    for _ in 0..500 { read(mut r, plain(0x10)) }
+    assert events(mut r) == [.Scaled { scale: 1.5 }, .CloseAsked]
+}
+
 test "every key has its place, and none has two" {
     let seen: Vec<bgame.Key> = []
     for scan in 0..SCANS {
@@ -261,7 +298,7 @@ test "any messages in any order keep what the contract promises" (seed: u64, mut
             0 => pad_gone(mut r, t.pick(4).to_u32())
             1 => pad_seen(mut r, t.pick(4).to_u32(), PadState { buttons: t.pick(65536).to_u16(), left_x: (t.pick(65536).to_i64() - 32768).to_i16(), trigger_left: t.pick(256).to_u8() })
             2 => if r.focused { r.captured = !r.captured }
-            3 => let_all_go(mut r)
+            3 => focus(mut r, false)
             _ => {
                 // Few keys, so that they meet again.
                 let l = (t.pick(65536) | (t.pick(4) << 16) | (t.pick(65536) << 32) | if t.bool() { 0x1D_0000 } else { 0x11C_0000 } | if t.bool() { 0x4000_0000 } else { 0 })

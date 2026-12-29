@@ -33,7 +33,7 @@ priv struct Reader {
     priv width: u32 = 0
     priv height: u32 = 0
     /// Dots an inch.
-    priv dpi: u32 = 96
+    priv dpi: u32 = 0
     /// By the number of its place.
     priv held: [bool; 512] = [false; 512]
     /// A bit for each button that is down, in the order of `bgame.MouseButton`.
@@ -51,12 +51,14 @@ priv struct Reader {
     priv all: Point = Point {}
     priv pads: [Pad; 4] = [Pad {}; 4]
     priv chores: Chores = Chores {}
+    /// There was no more room in `inputs`: `settle`.
+    priv flooded: bool = false
     priv events: std.VecDeque<bgame.WindowEvent>
     priv inputs: std.VecDeque<bgame.InputEvent>
 }
 
 priv fn reader_new() -> Reader {
-    Reader { events: std.VecDeque.with_capacity<bgame.WindowEvent>(64), inputs: std.VecDeque.with_capacity<bgame.InputEvent>(INPUT_ROOM + 1) }
+    Reader { events: std.VecDeque.with_capacity<bgame.WindowEvent>(256), inputs: std.VecDeque.with_capacity<bgame.InputEvent>(INPUT_ROOM + 1) }
 }
 
 @inline
@@ -83,14 +85,27 @@ priv fn forget(mut r: Reader) {
     }
 }
 
+/// For a new window. What was said about the one before stays until somebody takes it.
+priv fn reader_again(mut r: Reader) {
+    let inputs = std.mem.replace(mut r.inputs, std.VecDeque.new<bgame.InputEvent>())
+    r = Reader { events: std.VecDeque.with_capacity<bgame.WindowEvent>(256), inputs: move inputs }
+}
+
+@inline
+priv fn about_a_pad(e: bgame.InputEvent) -> bool { e is .PadConnected(_) | .PadGone(_) }
+
+/// Pads that come and go are always told: who missed one would never know.
 priv fn say(mut r: Reader, e: bgame.InputEvent) {
-    if r.inputs.len() >= INPUT_ROOM {
-        r.inputs.clear()
-        forget(mut r)
-        r.inputs.push_back(.AllReleased)
-        return
-    }
-    r.inputs.push_back(e)
+    if r.inputs.len() >= INPUT_ROOM && !about_a_pad(e) { r.flooded = true } else { r.inputs.push_back(e) }
+}
+
+/// After whatever says something. Nobody takes the events: all go but those about pads, and nothing is held.
+priv fn settle(mut r: Reader) {
+    if !r.flooded { return }
+    r.flooded = false
+    for _ in 0..r.inputs.len() { if r.inputs.pop_front() is .Some(e) && about_a_pad(e) { r.inputs.push_back(e) } }
+    forget(mut r)
+    r.inputs.push_back(.AllReleased)
 }
 
 priv fn move_on(mut r: Reader, x: f32, y: f32) {
@@ -135,6 +150,8 @@ priv fn focus(mut r: Reader, on: bool) {
     }
     if r.captured { r.chores.let_go = true }
     r.captured = false
+    // Who knows where it is when the focus comes back.
+    r.pointer = .None
     forget(mut r)
     r.events.push_back(.FocusLost)
     say(mut r, .AllReleased)
@@ -168,9 +185,21 @@ priv fn key_up(mut r: Reader, scan: u64) {
     say(mut r, .KeyUp { key })
 }
 
-/// While both are down, Windows doesn't tell which one goes up first. Whoever reads asks for them then.
+/// While both are down, Windows doesn't tell which one goes up first. Whoever reads asks for them as long as one is.
 @inline
-priv fn both_shifts(r: Reader) -> bool { r.held[SHIFT_LEFT] && r.held[SHIFT_RIGHT] }
+priv fn a_shift(r: Reader) -> bool { r.held[SHIFT_LEFT] || r.held[SHIFT_RIGHT] }
+
+/// Whether the window has the focus, and no event that waits says it went in between.
+priv fn focus_stays(r: Reader) -> bool {
+    for i in 0..r.events.len() { if r.events.get(i) is .Some(e) && e is .FocusLost { return false } }
+    r.focused
+}
+
+/// One is enough, however often somebody clicks while the program is busy.
+priv fn close_asked(mut r: Reader) {
+    for i in 0..r.events.len() { if r.events.get(i) is .Some(e) && e is .CloseAsked { return } }
+    r.events.push_back(.CloseAsked)
+}
 
 @inline
 priv fn button_at(i: u32) -> bgame.MouseButton {
@@ -213,21 +242,24 @@ priv fn mouse_went(mut r: Reader, flags: u64, far: u64) {
     }
 }
 
-/// Everything that is held is let go, one after the other: messages were lost, and an `Up` may be among them.
-priv fn let_all_go(mut r: Reader) {
-    for scan in 0..SCANS { if r.held[scan] { key_up(mut r, scan) } }
-    for i in 0u32..5 { button_up(mut r, i) }
-}
-
 /// The scan code of a key's message.
 @inline
 priv fn scan_in(m: Message) -> u64 { (bits_of(m.l) >> 16) & 0x1FF }
 
 priv fn read(mut r: Reader, m: Message) {
+    read_one(mut r, m)
+    settle(mut r)
+}
+
+priv fn read_one(mut r: Reader, m: Message) {
     let l = bits_of(m.l)
     match m.id {
         // WM_MOVE
-        0x0003 => if r.captured { r.chores.hold = true }
+        0x0003 => {
+            // Perhaps to another screen.
+            r.chores.refit = true
+            if r.captured { r.chores.hold = true }
+        }
         // WM_SIZE, and SIZE_MINIMIZED
         0x0005 => {
             if m.w == 1 { resized(mut r, 0, 0) } else { resized(mut r, low(l), high_half(l)) }
@@ -237,7 +269,7 @@ priv fn read(mut r: Reader, m: Message) {
         0x0007 => focus(mut r, true)
         0x0008 => focus(mut r, false)
         // WM_CLOSE
-        0x0010 => r.events.push_back(.CloseAsked)
+        0x0010 => close_asked(mut r)
         // WM_MOUSEACTIVATE, over HTCLIENT
         0x0021 => if !r.focused && low(l) == 1 { r.click = high_half(l) }
         // WM_DISPLAYCHANGE
@@ -320,7 +352,6 @@ priv fn pad_seen(mut r: Reader, slot: u32, s: PadState) requires slot.to_u64() <
     p.sticks = sticks
     p.triggers = triggers
     p.told = (before.told | (s.buttons & ~before.buttons)) & s.buttons
-    // First all is kept, then told: telling may be what makes the reader forget.
     r.pads[i] = p
     for n in 0..14 {
         let bit = PAD_BITS[n]
@@ -329,4 +360,5 @@ priv fn pad_seen(mut r: Reader, slot: u32, s: PadState) requires slot.to_u64() <
     }
     for n in 0..4 { if sticks[n] != before.sticks[n] { say(mut r, .PadMoved { pad: slot, axis: STICKS[n], value: stick(sticks[n]) }) } }
     for n in 0..2 { if triggers[n] != before.triggers[n] { say(mut r, .PadMoved { pad: slot, axis: TRIGGERS[n], value: triggers[n].to_f32() / 255.0 }) } }
+    settle(mut r)
 }

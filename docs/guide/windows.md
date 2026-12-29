@@ -24,18 +24,21 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 
 Windows keeps the thread of a window for itself while somebody drags it. So each window has a thread that does nothing but its messages, and the game's thread never waits for it in `poll`.
 
-- The procedure puts messages into a ring with room for 8192, without a lock. `poll` empties it when it has no event left. `desk.blood` never calls something in `take_in` that waits for the other thread: only `post`, and `place` with `LATER`. Opening, titles, fullscreen and capture do wait, for the time of a message.
-- **When the ring is full,** messages are counted, not kept. Then everything held is let go, and size, scale and focus are asked for anew. A click on the close button may be lost that way.
-- 4096 input events wait for `InputEvents.next` at most. A program that takes none finds an `AllReleased` and what came after it.
+- The procedure puts messages into a ring with room for 8192, without a lock. `poll` empties it when it has no event left. `desk.blood` never calls something in `take_in` that waits for the other thread: only `post`. Opening, titles, fullscreen and capture do wait, for the time of a message.
+- **When the ring is full,** messages are counted, not kept. Then the program hears `FocusLost` and `AllReleased`, size, scale and focus are asked for anew, and `FocusGained` follows if it has that. So a capture ends, too. A click on the close button may be lost that way.
+- 4096 input events wait for `InputEvents.next` at most. A program that takes none finds an `AllReleased`, the pads that came and went, and what came after.
 - The procedure answers by itself what can't wait: the size after a change of scale, the capture of the mouse while a button is down, the hidden cursor, and giving the cursor back when the focus goes. The last also works while the game hangs.
+- **Windows delivers what is sent before what is posted.** So each capture has a number: a `LET_GO` that was posted for one can't end the next. `COVER` asks whether the window still has no frame when it arrives, for the same reason.
+- `capture_cursor` is refused while an event still waits that says the focus went, so that `Window.Hosted` and Windows agree.
 
 ## What Windows does and nobody expects
 
 - **Print Screen** only says when it goes up. **Pause** and Num Lock share a number; only one is marked as extended.
 - **AltGr** comes as left Control and right Alt with the same time. It's told as `AltRight` alone.
-- **Two Shifts at once:** the first that goes up isn't told. `take_in` asks for both while both are down.
+- **Two Shifts at once:** the first that goes up isn't told. `take_in` asks for both while one is down.
 - **A second button** makes `SetCapture` send `WM_CAPTURECHANGED` from the window to itself. That one is no loss.
 - `SetWindowPlacement` takes the focus with `SW_SHOWNORMAL` and `SW_SHOWNOACTIVATE`, but not with `SW_SHOWNA`.
+- A minimized window keeps no new size. A fullscreen one is fitted to its screen when it comes back.
 - `ClipCursor` alone moves the cursor only when the mouse moves next.
 - `MapVirtualKey` gives the arrows the places of the number pad.
 - **A program that starts in the background doesn't get the focus,** so no `FocusGained` comes. Wait for it before `capture_cursor`.
@@ -54,7 +57,7 @@ Through XInput, so four at most, and only pads that speak it. Asking for one tha
 | high-resolution timer, 5.3 ms | 0.27 ms | 0.75 ms | 2.7 ms |
 | high-resolution timer, 2 ms | 0.51 ms | 1.15 ms | 2.0 ms |
 
-`wait_until` itself, over 600 frames: 0.6 us late on average, 242 us at worst.
+`wait_until` itself: 0.6 us late on average over 600 frames, 242 us at worst. With every core busy, 29 us on average over 300 frames and 2.5 ms at worst: then Windows gives the core to somebody else.
 
 ## Tests
 

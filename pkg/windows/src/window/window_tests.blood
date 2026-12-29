@@ -9,6 +9,8 @@ priv service Hand {
     fn outside() -> Rect
     fn screen() -> Rect
     fn resize(width: i32, height: i32)
+    /// Without giving the focus to another window, as a click on the button would.
+    fn minimize()
     fn title_length() -> u32
 }
 
@@ -47,6 +49,17 @@ priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, H
     }
     fn resize(width: i32, height: i32) {
         st.with { mut d => if d.live is .Some(v) { assert Win.place(v.w, Rect { right: width, bottom: height }, NO_MOVE | NO_ORDER | NO_FOCUS) == 0 } }
+    }
+    fn minimize() {
+        st.with { mut d =>
+            let p = Placement {}
+            if d.live is .Some(v) {
+                assert Win.placement(v.w, mut p) == 0
+                // SW_SHOWMINNOACTIVE
+                p.show = 7
+                assert Win.set_placement(v.w, p) == 0
+            }
+        }
     }
     // WM_GETTEXTLENGTH
     fn title_length() -> u32 { st.with { mut d => if d.live is .Some(v) { Win.send(v.w, 0x0E, 0, 0) } else { 0 } } }
@@ -101,8 +114,7 @@ test "resized, minimized, put back, asked to close" {
             Hand.resize(700, 500)
             assert sizes(w) == 1
             assert bgame.Window.state(w).width > before.width
-            // SC_MINIMIZE
-            Hand.send(Message { id: 0x112, w: 0xF020 })
+            Hand.minimize()
             assert polled(w).contains(.Resized { width: 0, height: 0 })
             Hand.send(Message { id: 0x10 })
             assert polled(w) == [.CloseAsked]
@@ -213,7 +225,7 @@ test "more messages than there is room for: nothing stays held, and the size is 
             let before = bgame.Window.state(w)
             let _ = polled(w)
             let said = typed_in()
-            assert said.contains(.KeyDown { key: .W }) && said.contains(.KeyUp { key: .W })
+            assert said.contains(.KeyDown { key: .W }) && said.contains(.AllReleased)
             assert bgame.Window.state(w).width > before.width
         }
     }
@@ -254,7 +266,13 @@ test "one window at a time, and the next after it" {
         provide { Unseen, bgame.Window.Hosted } {
             for _ in 0..3 {
                 let w = bgame.Window.open(small())?
+                let _ = polled(w)
+                Hand.send(plain(0x7))
+                Hand.send(down(W))
+                let _ = polled(w)
+                // What is held when it closes is let go.
                 bgame.Window.close(move w)
+                assert typed_in() == [.KeyDown { key: .W }, .AllReleased]
             }
         }
     }
