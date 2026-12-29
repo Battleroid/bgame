@@ -64,6 +64,8 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     deterministic replays.
   - `hotreload.blood` — asset hot-reload `Watcher` (mtime tracking + `mtime_of` via `std.sys.Fs`).
   - `camera.blood` — `Camera` (view/projection/view-proj matrices from yaw/pitch/fov/aspect).
+  - `session.blood` — lockstep `Session` (`Role` host/guest + seed/tick/rng) + `Page.predict`
+    (ahead-of-host prediction).
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
