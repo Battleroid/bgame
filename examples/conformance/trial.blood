@@ -3,8 +3,7 @@
 namespace conformance
 
 priv struct Trial {
-    priv modules: Vec<Module>
-    priv code: Code
+    priv modules: Vec<bgame.ShaderModule>
     /// The backend draws and computes. `Gpu.Sim` doesn't: there a case only has to keep the rules, and what copies, uploads
     /// and clears leave is all that is compared.
     priv draws: bool
@@ -26,9 +25,9 @@ priv struct Pair { priv got: Picture, priv want: Picture, priv channels: u64 }
 @derive(Copy, Eq)
 priv enum Needs { Drawing, MemoryOnly }
 
-priv fn shader(t: Trial, w: Wgsl) -> bgame.Shader needs { bgame.Gpu } fails { bgame.GpuError } { make_shader(module(t, w), t.code, "")? }
+priv fn shader(t: Trial, w: Wgsl) -> bgame.Shader needs { bgame.Gpu } fails { bgame.GpuError } { module(t, w).create()? }
 
-priv fn module(t: Trial, w: Wgsl) -> view Module {
+priv fn module(t: Trial, w: Wgsl) -> view bgame.ShaderModule {
     let at: u64 = 0
     for i in 0..ALL_WGSL.len() { if ALL_WGSL[i] == w { at = i } }
     t.modules[at]

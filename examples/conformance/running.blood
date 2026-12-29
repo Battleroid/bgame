@@ -129,7 +129,7 @@ priv fn pipeline_ready(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError 
 
 /// A shader may lack this backend's code for an entry point. Only a pipeline that asks for that one fails.
 priv fn pipeline_missing_code(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
-    let s = make_shader(module(t, .Rects), t.code, "show_side")?
+    let s = make_without(module(t, .Rects), "show_side")?
     defer bgame.Gpu.destroy_shader(move s)
     let good = rects(s, Rects {})?
     defer bgame.Gpu.destroy_render_pipeline(move good)
