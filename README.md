@@ -22,7 +22,7 @@ every system.
 | `src/number/` | vectors, quaternions, matrices, placement, cameras, distance functions and ray marching, seeded noise, chance that forks by system |
 | `src/world/` | entities with sparse columns, a particle pool, events by tick, A* on a grid |
 | `src/net/` | one player's input in 16 words, bit-packed wire format, state sync that sends only what differs, host and guest in lockstep, replays |
-| `src/assets/` | WAV and OBJ from bytes, a mixer, settings, changed files |
+| `src/assets/` | GLB models with skins and clips, poses, PNG and JPEG with mip chains, WAV, OBJ, a mixer, settings, changed files |
 
 `examples/triangle/` is a program with the four backends as they are today.
 

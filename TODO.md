@@ -5,3 +5,4 @@ Work nobody has finished and no session owns. One bullet each: `**<prefix>: <tit
 - **feat: frame graph that runs.** `src/app/frame.blood` orders passes and knows how long each target lives, but nothing carries it out. Start once the GPU contract has a backend.
 - **feat: Metal.** `bgame_macos` is a skeleton until somebody has a Mac to look at it.
 - **feat: hot reload of code.** `src/assets/hotreload.blood` only compares file times. Blood can build a game's code as a library that is swapped while it runs (`blood guide ffi`, `--emit dylib`).
+- **feat: morph targets.** `Model.from_glb` refuses a mesh with `targets` and a clip that moves `weights`. Start in `read_part` in `src/assets/glb.blood`; faces need them, bodies don't.

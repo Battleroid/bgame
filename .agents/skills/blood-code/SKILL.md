@@ -40,3 +40,7 @@ Add one line for each thing that cost you more than a few minutes: what you saw,
 - `Rng.new(1).next()` refused: a `mut` receiver has to be a local or a field, never a call's result.
 - `@budget(max_heap_allocs: 0)` traps at the allocation itself, also in a helper several calls down. Take a few steps first, so that vectors have their size.
 - `region`, `move`, `linear`, `view` and `from` are taken; pick another name for a field.
+- `m is not bound` after `if try f() is .Ok(m)`: write `if (try f()) is .Ok(m)`.
+- `no method` on a type of your own: a `priv fn Type.name` is only seen in its own file. Between files, use a free `priv fn`.
+- `@std.Json(raw)` wants a `str` with a default, not an `Option`.
+- Several `blood test --fuzz` at once wait for each other: give each its own `--db FOLDER`.

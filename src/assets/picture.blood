@@ -1,0 +1,218 @@
+/// PNG and JPEG into bytes a GPU takes: RGBA, all sizes of the mip chain, rows as far apart as the copy wants them.
+/// Unpacking is Blood's own `image` package.
+namespace bgame
+
+/// What the numbers in a picture stand for. It decides how smaller sizes are made.
+@derive(Copy, Eq, Show)
+pub enum PictureKind {
+    /// Colors as on a screen (sRGB), with alpha. Mixed in linear light, and see-through pixels don't stain the others.
+    /// Belongs in an sRGB texture.
+    Color
+    /// Four separate numbers, such as roughness and metalness
+    Data
+    /// Directions, 0 to 255 for -1 to 1. Smaller sizes have length 1 again.
+    Normal
+}
+
+/// How the rows lie in memory.
+@derive(Copy, Eq, Show)
+pub enum RowPacking {
+    /// No gaps, for an API that is handed the bytes and copies them itself
+    Tight
+    /// Rows begin at multiples of 256 and sizes at multiples of 512, as a copy from a GPU buffer into a texture needs
+    ForCopy
+}
+
+@derive(Copy, Eq, Show)
+pub struct PictureOptions {
+    pub kind: PictureKind
+    /// Every size down to 1 x 1, not only the full one
+    pub mips: bool = true
+    pub packing: RowPacking = .ForCopy
+    pub max_pixels: u64 = 67_108_864
+}
+
+@derive(Copy, Eq, Show)
+pub enum PictureError {
+    /// Neither PNG nor JPEG, or a rare form of them
+    Unsupported
+    /// It is damaged or cut off
+    Damaged
+    /// More pixels than the caller or the `image` package allows. The package stops at 256 MiB of unpacked rows, which
+    /// an RGBA PNG of 8192 x 8192 just misses.
+    TooBig { width: u32, height: u32 }
+}
+
+/// One size of a picture. Row `y` begins at `offset + y * bytes_per_row` and has `width * 4` bytes.
+@derive(Copy, Eq, Show)
+pub struct PictureLevel { pub width: u32, pub height: u32, pub offset: u64, pub bytes_per_row: u32 }
+
+pub struct Picture {
+    pub kind: PictureKind
+    /// The full size first, then each half as wide and high as the one before
+    pub levels: Vec<PictureLevel>
+    /// Red, green, blue, alpha, top row first
+    pub bytes: Vec<u8>
+}
+
+/// Needs nothing but the bytes, so many can be made at once: see `docs/guide/assets.md`.
+pub fn Picture.decode(packed: [u8], options: PictureOptions) -> Picture fails { PictureError } {
+    let png = packed.len() >= 4 && packed[0..4].eq(b"\x89PNG")
+    let jpeg = packed.len() >= 2 && packed[0..2].eq(b"\xff\xd8")
+    if !png && !jpeg { fail .Unsupported }
+    // A PNG may come in thousands of small chunks. Each takes at least 12 bytes, so the file itself is the limit.
+    let full = image.decode(packed, image.Caps { max_pixels: options.max_pixels, max_chunks: packed.len() / 12 + 1 }) catch {
+        image.Error.Malformed => fail .Damaged
+        image.Error.Unsupported => fail .Unsupported
+        image.Error.PixelLimit { w, h } => fail .TooBig { width: w, height: h }
+    }
+    Picture.from_rgba(full.pixels, full.w, full.h, options)
+}
+
+/// From pixels a game made itself: red, green, blue, alpha, top row first, no gaps.
+pub fn Picture.from_rgba(pixels: [u8], width: u32, height: u32, options: PictureOptions) -> Picture
+    requires width > 0 && height > 0 && pixels.len() == width.to_u64() * height.to_u64() * 4
+{
+    let (levels, size) = plan_levels(width, height, options)
+    let out = Picture { kind: options.kind, levels, bytes: Vec.zeroed_u8(size) }
+    let row = width.to_u64() * 4
+    for y in 0..height.to_u64() {
+        out.bytes.copy_from_slice(y * out.levels[0].bytes_per_row.to_u64(), pixels, y * row, row)
+    }
+    if out.levels.len() > 1 { shrink_all(pixels, mut out) }
+    out
+}
+
+/// The sizes, where each begins, and how many bytes they take together.
+priv fn plan_levels(width: u32, height: u32, options: PictureOptions) -> (Vec<PictureLevel>, u64) {
+    let (row_to, level_to): (u64, u64) = match options.packing { .Tight => (4, 4), .ForCopy => (256, 512) }
+    let levels: Vec<PictureLevel> = []
+    let (w, h) = (width, height)
+    let at: u64 = 0
+    loop {
+        let per_row = round_up(w.to_u64() * 4, row_to)
+        levels.push(PictureLevel { width: w, height: h, offset: at, bytes_per_row: per_row.to_u32() })
+        at = round_up(at + per_row * h.to_u64(), level_to)
+        if !options.mips || (w == 1 && h == 1) { break }
+        w = std.num.max(w / 2, 1)
+        h = std.num.max(h / 2, 1)
+    }
+    (levels, at)
+}
+
+priv fn round_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+// ---------------------------------------------------------------------------
+// Smaller sizes
+// ---------------------------------------------------------------------------
+
+/// sRGB and linear light. `to_light` has the light of each byte, `edges` the light where one byte turns into the next.
+priv struct LightTable { to_light: [f32; 256], edges: [f32; 255] }
+
+priv fn light_of(s: f32) -> f32 { if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) } }
+
+priv fn light_table() -> LightTable {
+    let t = LightTable { to_light: [0.0; 256], edges: [0.0; 255] }
+    for i in 0u32..256 { t.to_light[i] = light_of(i.to_f32() / 255.0) }
+    for i in 0u32..255 { t.edges[i] = light_of((i.to_f32() + 0.5) / 255.0) }
+    t
+}
+
+/// The byte whose light is nearest, as sRGB counts: by halving, eight comparisons.
+@inline
+priv fn byte_of_light(t: LightTable, light: f32) -> u8 {
+    let at: u32 = 0
+    let step: u32 = 128
+    while step > 0 {
+        if light >= t.edges[at + step - 1] { at += step }
+        step /= 2
+    }
+    at.to_u8()
+}
+
+/// Which pixels of a longer row make pixel `i` of one half as long: up to three, and how much of each. An odd row of
+/// 2n + 1 has no even halves, so each new pixel takes 2 + 1/n old ones and shares those at its edges.
+@derive(Copy)
+priv struct Taps { from: u64, count: u64, share: [f32; 3] }
+
+priv fn taps(i: u64, long: u64, short: u64) -> Taps {
+    if long == 1 { return Taps { from: 0, count: 1, share: [1.0, 0.0, 0.0] } }
+    if long % 2 == 0 { return Taps { from: i * 2, count: 2, share: [0.5, 0.5, 0.0] } }
+    let whole = long.to_f32()
+    Taps { from: i * 2, count: 3, share: [(short - i).to_f32() / whole, short.to_f32() / whole, (i + 1).to_f32() / whole] }
+}
+
+/// Fills every level but the first. Each comes from the one before in full precision, not from its rounded bytes.
+priv fn shrink_all(pixels: [u8], mut p: Picture) {
+    let table = light_table()
+    let kind = p.kind
+    let above: Vec<f32> = []
+    for k in 1..p.levels.len() {
+        let (big, small) = (p.levels[k - 1], p.levels[k])
+        let below: Vec<f32> = Vec.with_capacity(small.width.to_u64() * small.height.to_u64() * 4)
+        for y in 0..small.height.to_u64() {
+            let ty = taps(y, big.height.to_u64(), small.height.to_u64())
+            for x in 0..small.width.to_u64() {
+                let tx = taps(x, big.width.to_u64(), small.width.to_u64())
+                let sum = PixelSum {}
+                for j in 0..ty.count {
+                    for i in 0..tx.count {
+                        let at = ((ty.from + j) * big.width.to_u64() + tx.from + i) * 4
+                        let c = if k == 1 { unpack(pixels, at, kind, table) } else { [above[at], above[at + 1], above[at + 2], above[at + 3]] }
+                        sum.add(c, ty.share[j] * tx.share[i], kind)
+                    }
+                }
+                let c = sum.mean(kind)
+                for n in 0..4 { below.push(c[n]) }
+                let to = small.offset + y * small.bytes_per_row.to_u64() + x * 4
+                for n in 0..3 {
+                    p.bytes[to + n] = match kind {
+                        .Color => byte_of_light(table, c[n])
+                        .Data => unit_to_u8(c[n])
+                        .Normal => unit_to_u8(c[n] * 0.5 + 0.5)
+                    }
+                }
+                p.bytes[to + 3] = unit_to_u8(c[3])
+            }
+        }
+        above = below
+    }
+}
+
+@inline
+priv fn unpack(px: [u8], at: u64, kind: PictureKind, t: LightTable) -> [f32; 4] {
+    let a = px[at + 3].to_f32() / 255.0
+    match kind {
+        .Color => [t.to_light[px[at]], t.to_light[px[at + 1]], t.to_light[px[at + 2]], a]
+        .Data => [px[at].to_f32() / 255.0, px[at + 1].to_f32() / 255.0, px[at + 2].to_f32() / 255.0, a]
+        .Normal => [px[at].to_f32() / 127.5 - 1.0, px[at + 1].to_f32() / 127.5 - 1.0, px[at + 2].to_f32() / 127.5 - 1.0, a]
+    }
+}
+
+/// Pixels being mixed: once each by its share, and for colors once more by its share times how solid it is.
+@derive(Copy)
+priv struct PixelSum { plain: [f32; 4] = [0.0; 4], solid: [f32; 3] = [0.0; 3] }
+
+@inline
+priv fn PixelSum.add(mut s: PixelSum, c: [f32; 4], share: f32, kind: PictureKind) {
+    for n in 0..4 { s.plain[n] += c[n] * share }
+    if kind is .Color {
+        for n in 0..3 { s.solid[n] += c[n] * share * c[3] }
+    }
+}
+
+@inline
+priv fn PixelSum.mean(s: PixelSum, kind: PictureKind) -> [f32; 4] {
+    let a = s.plain[3]
+    match kind {
+        .Data => s.plain
+        // Where nothing can be seen the plain mean stays, so that a filter reaching in still finds a sensible color.
+        .Color => if a > 0.0 { [s.solid[0] / a, s.solid[1] / a, s.solid[2] / a, a] } else { s.plain }
+        .Normal => {
+            let v = vec3(s.plain[0], s.plain[1], s.plain[2])
+            // Directions that cancel out leave the flat one.
+            let n = if v.length() < 0.0001 { vec3(0.0, 0.0, 1.0) } else { v.unit() }
+            [n.x, n.y, n.z, a]
+        }
+    }
+}

@@ -1,0 +1,368 @@
+/// glTF's JSON, field by field as the specification names them, and the lists of numbers it points into.
+/// Only `glb.blood` uses this. Everything here is still a claim of the file: nothing is trusted until it is checked.
+namespace bgame
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfDoc {
+    asset: GltfAsset
+    extensions_required: Vec<str> = []
+    scene: Option<u32> = .None
+    scenes: Vec<GltfScene> = []
+    nodes: Vec<GltfNode> = []
+    meshes: Vec<GltfMesh> = []
+    materials: Vec<GltfMaterial> = []
+    textures: Vec<GltfTexture> = []
+    images: Vec<GltfImage> = []
+    samplers: Vec<GltfSampler> = []
+    skins: Vec<GltfSkin> = []
+    animations: Vec<GltfAnimation> = []
+    accessors: Vec<GltfAccessor> = []
+    buffer_views: Vec<GltfView> = []
+    buffers: Vec<GltfBuffer> = []
+    @std.Json(raw) extras: str = ""
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfAsset { version: str, min_version: Option<str> }
+
+@derive(std.Json)
+priv struct GltfScene { nodes: Vec<u32> = [] }
+
+@derive(std.Json)
+priv struct GltfNode {
+    name: str = ""
+    children: Vec<u32> = []
+    mesh: Option<u32> = .None
+    skin: Option<u32> = .None
+    matrix: Option<Vec<f32>> = .None
+    translation: Option<Vec<f32>> = .None
+    rotation: Option<Vec<f32>> = .None
+    scale: Option<Vec<f32>> = .None
+    @std.Json(raw) extras: str = ""
+}
+
+@derive(std.Json)
+priv struct GltfMesh { name: str = "", primitives: Vec<GltfPrimitive>, @std.Json(raw) extras: str = "" }
+
+@derive(std.Json)
+priv struct GltfPrimitive {
+    attributes: GltfAttributes
+    indices: Option<u32> = .None
+    material: Option<u32> = .None
+    mode: u32 = 4
+    @std.Json(raw) targets: str = ""
+}
+
+@derive(std.Json)
+priv struct GltfAttributes {
+    @std.Json(rename: "POSITION") position: Option<u32> = .None
+    @std.Json(rename: "NORMAL") normal: Option<u32> = .None
+    @std.Json(rename: "TANGENT") tangent: Option<u32> = .None
+    @std.Json(rename: "TEXCOORD_0") uvs: Option<u32> = .None
+    @std.Json(rename: "TEXCOORD_1") uvs2: Option<u32> = .None
+    @std.Json(rename: "COLOR_0") color: Option<u32> = .None
+    @std.Json(rename: "JOINTS_0") joints: Option<u32> = .None
+    @std.Json(rename: "WEIGHTS_0") weights: Option<u32> = .None
+    @std.Json(rename: "JOINTS_1") more_joints: Option<u32> = .None
+}
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfMaterial {
+    name: str = ""
+    pbr_metallic_roughness: GltfPbr = GltfPbr {}
+    normal_texture: Option<GltfMap> = .None
+    occlusion_texture: Option<GltfMap> = .None
+    emissive_texture: Option<GltfMap> = .None
+    emissive_factor: Vec<f32> = [0.0, 0.0, 0.0]
+    alpha_mode: GltfAlpha = .Opaque
+    alpha_cutoff: f32 = 0.5
+    double_sided: bool = false
+    extensions: GltfMaterialExtensions = GltfMaterialExtensions {}
+    @std.Json(raw) extras: str = ""
+}
+
+@derive(std.Json, Copy) @std.Json(rename_all: "UPPERCASE")
+priv enum GltfAlpha { Opaque, Mask, Blend }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfPbr {
+    base_color_factor: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    base_color_texture: Option<GltfMap> = .None
+    metallic_factor: f32 = 1.0
+    roughness_factor: f32 = 1.0
+    metallic_roughness_texture: Option<GltfMap> = .None
+}
+
+/// `scale` belongs to a normal map, `strength` to an occlusion map.
+@derive(std.Json, Copy) @std.Json(rename_all: "camelCase")
+priv struct GltfMap { index: u32, tex_coord: u32 = 0, scale: f32 = 1.0, strength: f32 = 1.0 }
+
+@derive(std.Json, Copy)
+priv struct GltfMaterialExtensions { @std.Json(rename: "KHR_materials_emissive_strength") emissive: Option<GltfEmissive> = .None }
+
+@derive(std.Json, Copy) @std.Json(rename_all: "camelCase")
+priv struct GltfEmissive { emissive_strength: f32 = 1.0 }
+
+@derive(std.Json, Copy)
+priv struct GltfTexture { sampler: Option<u32>, source: Option<u32> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfImage { name: str = "", uri: Option<str>, buffer_view: Option<u32> }
+
+@derive(std.Json, Copy) @std.Json(rename_all: "camelCase")
+priv struct GltfSampler { mag_filter: u32 = 9729, min_filter: u32 = 9987, wrap_s: u32 = 10497, wrap_t: u32 = 10497 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfSkin { name: str = "", joints: Vec<u32>, inverse_bind_matrices: Option<u32> }
+
+@derive(std.Json)
+priv struct GltfAnimation {
+    name: str = ""
+    channels: Vec<GltfChannel>
+    samplers: Vec<GltfKeys>
+    @std.Json(raw) extras: str = ""
+}
+
+@derive(std.Json)
+priv struct GltfChannel { sampler: u32, target: GltfTarget }
+
+@derive(std.Json)
+priv struct GltfTarget { node: Option<u32>, path: str }
+
+@derive(std.Json, Copy)
+priv struct GltfKeys { input: u32, output: u32, interpolation: GltfInterpolation = .Linear }
+
+@derive(std.Json, Copy) @std.Json(rename_all: "UPPERCASE")
+priv enum GltfInterpolation { Step, Linear, CubicSpline }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfAccessor {
+    buffer_view: Option<u32> = .None
+    byte_offset: u64 = 0
+    component_type: u32
+    normalized: bool = false
+    count: u32
+    @std.Json(rename: "type") shape: GltfShape
+    sparse: Option<GltfSparse> = .None
+}
+
+@derive(std.Json, Copy, Eq) @std.Json(rename_all: "UPPERCASE")
+priv enum GltfShape { Scalar, Vec2, Vec3, Vec4, Mat2, Mat3, Mat4 }
+
+@derive(std.Json, Copy)
+priv struct GltfSparse { count: u32, indices: GltfSparseIndices, values: GltfSparseValues }
+
+@derive(std.Json, Copy) @std.Json(rename_all: "camelCase")
+priv struct GltfSparseIndices { buffer_view: u32, byte_offset: u64 = 0, component_type: u32 }
+
+@derive(std.Json, Copy) @std.Json(rename_all: "camelCase")
+priv struct GltfSparseValues { buffer_view: u32, byte_offset: u64 = 0 }
+
+@derive(std.Json, Copy) @std.Json(rename_all: "camelCase")
+priv struct GltfView { buffer: u32, byte_offset: u64 = 0, byte_length: u64, byte_stride: Option<u32> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct GltfBuffer { uri: Option<str>, byte_length: u64 }
+
+/// The JSON, and the binary chunk behind it.
+priv struct GltfFile {
+    doc: GltfDoc
+    bin: [u8]
+    /// Where `bin` begins in the file
+    bin_at: u64
+}
+
+// ---------------------------------------------------------------------------
+// Lists of numbers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum Component { I8, U8, I16, U16, U32, F32 }
+
+priv fn component_of(code: u32, spot: ModelSpot) -> Component fails { ModelError } {
+    match code {
+        5120 => .I8
+        5121 => .U8
+        5122 => .I16
+        5123 => .U16
+        5125 => .U32
+        5126 => .F32
+        _ => fail .Invalid { spot, expected: "a component type from 5120 to 5126" }
+    }
+}
+
+priv fn Component.byte_size(c: Component) -> u64 {
+    match c { .I8 | .U8 => 1, .I16 | .U16 => 2, .U32 | .F32 => 4 }
+}
+
+priv fn GltfShape.width(s: GltfShape) -> u64 {
+    match s { .Scalar => 1, .Vec2 => 2, .Vec3 => 3, .Vec4 | .Mat2 => 4, .Mat3 => 9, .Mat4 => 16 }
+}
+
+/// An accessor whose every element is known to lie inside the file.
+priv struct NumberList {
+    spot: ModelSpot
+    /// From the first element on; empty when all are 0 until `sparse` changes some
+    data: [u8]
+    stride: u64
+    component: Component
+    normalized: bool
+    width: u64
+    count: u64
+    /// How many of them are read: all, unless the user needs only the first
+    wanted: u64
+    sparse: Option<SparseList> = .None
+}
+
+@derive(Copy)
+priv struct SparseList { count: u64, places: [u8], place_type: Component, values: [u8] }
+
+/// A buffer view, and where it begins in the file.
+priv fn gltf_view(f: GltfFile, index: u32, spot: ModelSpot) -> ([u8], u64) from { f } fails { ModelError } {
+    let .Some(v) = f.doc.buffer_views.get_view(index.to_u64()) else { fail .Missing { spot, part: .BufferView, index } }
+    let here = ModelSpot { part: .BufferView, index }
+    if v.buffer != 0 { fail .Unsupported { spot: here, feature: "a buffer outside of the file" } }
+    let len = f.bin.len()
+    if v.byte_offset > len || v.byte_length > len - v.byte_offset { fail .OutOfRange { spot: here } }
+    (f.bin[v.byte_offset..v.byte_offset + v.byte_length], f.bin_at + v.byte_offset)
+}
+
+/// `count` elements of `size` bytes from `offset` on, if they are all there.
+priv fn elements(bytes: [u8], offset: u64, stride: u64, size: u64, count: u64, spot: ModelSpot) -> [u8] fails { ModelError } {
+    // `stride` is at most 252 and `count` fits in 32 bits, so nothing here can overflow.
+    if offset > bytes.len() { fail .OutOfRange { spot } }
+    if count > 0 && (count - 1) * stride + size > bytes.len() - offset { fail .OutOfRange { spot } }
+    bytes[offset..]
+}
+
+/// Checks an accessor. `shape` is what its user needs, `spot` is that user.
+priv fn gltf_numbers(f: GltfFile, index: u32, shape: GltfShape, spot: ModelSpot) -> NumberList from { f } fails { ModelError } {
+    let .Some(a) = f.doc.accessors.get_view(index.to_u64()) else { fail .Missing { spot, part: .Accessor, index } }
+    let here = ModelSpot { part: .Accessor, index }
+    if a.shape != shape { fail .Invalid { spot, expected: shape_name(shape) } }
+    let component = component_of(a.component_type, here)?
+    if a.normalized && component is .U32 | .F32 { fail .Invalid { spot: here, expected: "no `normalized` with 32 bits" } }
+    if shape is .Mat2 | .Mat3 | .Mat4 && !(component is .F32) { fail .Unsupported { spot: here, feature: "a matrix that isn't made of floats" } }
+    let count = a.count.to_u64()
+    if count == 0 { fail .Invalid { spot: here, expected: "at least one element" } }
+    let size = component.byte_size() * shape.width()
+    let stride = size
+    let data: [u8] = f.bin[0..0]
+    if a.buffer_view is .Some(v) {
+        let (bytes, _) = gltf_view(f, v, here)?
+        if f.doc.buffer_views[v].byte_stride is .Some(s) {
+            if s.to_u64() < size || s > 252 { fail .Invalid { spot: here, expected: "a stride from the element's size to 252" } }
+            stride = s.to_u64()
+        }
+        data = elements(bytes, a.byte_offset, stride, size, count, here)?
+    }
+    let sparse: Option<SparseList> = .None
+    if a.sparse is .Some(s) {
+        let changed = s.count.to_u64()
+        if changed == 0 || changed > count { fail .Invalid { spot: here, expected: "1 to `count` sparse elements" } }
+        let place_type = component_of(s.indices.component_type, here)?
+        if !is_whole(place_type) { fail .Invalid { spot: here, expected: "sparse indices without a sign" } }
+        let wide = place_type.byte_size()
+        let (places, _) = gltf_view(f, s.indices.buffer_view, here)?
+        let (values, _) = gltf_view(f, s.values.buffer_view, here)?
+        sparse = .Some(SparseList {
+            count: changed
+            places: elements(places, s.indices.byte_offset, wide, wide, changed, here)?
+            place_type
+            values: elements(values, s.values.byte_offset, size, size, changed, here)?
+        })
+    }
+    NumberList { spot: here, data, stride, component, normalized: a.normalized, width: shape.width(), count, wanted: count, sparse }
+}
+
+priv fn shape_name(s: GltfShape) -> str {
+    match s {
+        .Scalar => "an accessor of SCALAR"
+        .Vec2 => "an accessor of VEC2"
+        .Vec3 => "an accessor of VEC3"
+        .Vec4 => "an accessor of VEC4"
+        .Mat2 => "an accessor of MAT2"
+        .Mat3 => "an accessor of MAT3"
+        .Mat4 => "an accessor of MAT4"
+    }
+}
+
+priv fn is_whole(c: Component) -> bool { c is .U8 | .U16 | .U32 }
+
+priv fn whole_at(d: [u8], at: u64, c: Component) -> u32 requires is_whole(c) {
+    match c {
+        .U8 => d[at].to_u32()
+        .U16 => std.bytes.load_u16_le(d, at).to_u32()
+        _ => std.bytes.load_u32_le(d, at)
+    }
+}
+
+/// One number, `normalized` ones from -1 or 0 to 1.
+@inline
+priv fn number_at(d: [u8], at: u64, c: Component, normalized: bool) -> f32 {
+    match c {
+        .F32 => std.f32.from_bits(std.bytes.load_u32_le(d, at))
+        .U8 => { let x = d[at].to_f32(); if normalized { x / 255.0 } else { x } }
+        .I8 => { let x = d[at].to_i8().to_f32(); if normalized { std.f32.max(x / 127.0, -1.0) } else { x } }
+        .U16 => { let x = std.bytes.load_u16_le(d, at).to_f32(); if normalized { x / 65535.0 } else { x } }
+        .I16 => { let x = std.bytes.load_i16_le(d, at).to_f32(); if normalized { std.f32.max(x / 32767.0, -1.0) } else { x } }
+        .U32 => std.bytes.load_u32_le(d, at).to_f32()
+    }
+}
+
+/// Appends the wanted elements to `out`. All numbers are finite, or it fails.
+priv fn push_floats(l: NumberList, mut out: Vec<f32>) fails { ModelError } {
+    let start = out.len()
+    let total = l.wanted * l.width
+    out.reserve(total)
+    let size = l.component.byte_size()
+    if l.data.is_empty() {
+        for _ in 0..total { out.push(0.0) }
+    } else {
+        for i in 0..l.wanted {
+            for k in 0..l.width { out.push(number_at(l.data, i * l.stride + k * size, l.component, l.normalized)) }
+        }
+    }
+    if l.sparse is .Some(s) {
+        for i in 0..s.count {
+            let place = sparse_place(l, s, i)?
+            if place >= l.wanted { break }
+            for k in 0..l.width {
+                out[start + place * l.width + k] = number_at(s.values, (i * l.width + k) * size, l.component, l.normalized)
+            }
+        }
+    }
+    for x in out.view_of()[start..] {
+        if !std.f32.is_finite(x) { fail .Invalid { spot: l.spot, expected: "finite numbers" } }
+    }
+}
+
+/// Appends all elements to `out`, as the whole numbers they are.
+priv fn push_wholes(l: NumberList, mut out: Vec<u32>) fails { ModelError } {
+    if !is_whole(l.component) || l.normalized { fail .Invalid { spot: l.spot, expected: "whole numbers without a sign" } }
+    let start = out.len()
+    let total = l.count * l.width
+    out.reserve(total)
+    let size = l.component.byte_size()
+    if l.data.is_empty() {
+        for _ in 0..total { out.push(0) }
+    } else {
+        for i in 0..l.count {
+            for k in 0..l.width { out.push(whole_at(l.data, i * l.stride + k * size, l.component)) }
+        }
+    }
+    if l.sparse is .Some(s) {
+        for i in 0..s.count {
+            let place = sparse_place(l, s, i)?
+            for k in 0..l.width { out[start + place * l.width + k] = whole_at(s.values, (i * l.width + k) * size, l.component) }
+        }
+    }
+}
+
+priv fn sparse_place(l: NumberList, s: SparseList, i: u64) -> u64 fails { ModelError } {
+    let wide = s.place_type.byte_size()
+    let place = whole_at(s.places, i * wide, s.place_type).to_u64()
+    let rising = i == 0 || whole_at(s.places, (i - 1) * wide, s.place_type) < place
+    if place >= l.count || !rising { fail .Invalid { spot: l.spot, expected: "rising sparse indices below `count`" } }
+    place
+}

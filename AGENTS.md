@@ -14,6 +14,7 @@ Read what covers the area you touch before you start. This file is only the inde
 | `docs/contracts.md` | always: units, conventions between packages, who owns which folder |
 | `docs/guide/packages.md` | anything in a `package.blood`, native code, or a new package |
 | `docs/guide/bank.md` | the label on Blood Bank, or a failing `bank-check` |
+| `docs/guide/assets.md` | models, animation, pictures, sound, settings: anything in `src/assets/` |
 | `docs/guide/build-and-test.md` | building, running, testing, tools and their versions |
 | `docs/guide/network.md` | `src/net/`, replays, or a game that several play |
 
