@@ -5,7 +5,7 @@
 | File | What |
 |---|---|
 | `bits.blood` | `Pen` and `Reader`: whole bits and exponential Golomb numbers |
-| `step.blood` | `Step`, `Age`, `StateHash` |
+| `step.blood` | `Age`, `StateHash`. `Step` is in `app/app.blood` |
 | `page.blood` | the state as a row of whole numbers, told as what differs from an older row |
 | `input.blood` | one player's input for one step in 16 words, `Seat` |
 | `session.blood` | `Host`, `Joining`, `Guest` |

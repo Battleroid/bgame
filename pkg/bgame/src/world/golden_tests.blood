@@ -70,9 +70,9 @@ test "golden: when events fire" {
     let s = Scheduler.new<u32>()
     let fired: Vec<u32> = []
     let h = SEAL
-    for tick in 0u64..500 {
-        for _ in 0u32..r.below(4) { s.schedule(Tick { n: tick + r.below(40).to_u64() }, r.below(1000)) }
-        s.due(Tick { n: tick }, mut fired)
+    for tick in 0u32..500 {
+        for _ in 0u32..r.below(4) { s.schedule(Step { n: tick + r.below(40) }, r.below(1000)) }
+        s.due(Step { n: tick }, mut fired)
         for id in fired { check_in(mut h, id.to_f32()) }
         check_in(mut h, s.pending().to_f32())
     }
