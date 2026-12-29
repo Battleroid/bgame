@@ -89,6 +89,26 @@ priv fn bounded(words: [u32], at: u32, limit: f32) -> f32 {
     if std.f32.is_nan(x) { 0.0 } else { clamp(x, -limit, limit) }
 }
 
+/// Write one player's record into `words` at `player * IN_WORDS` (16 words). The inverse of
+/// `from_words`, so a run can be recorded and replayed bit-for-bit.
+pub fn Input.to_words(i: Input, mut words: [u32], player: u32) {
+    let from = player * IN_WORDS
+    if words.len() < from + IN_WORDS { return }
+    words[(from + IN_VERSION).to_u64()] = if i.gone { 0 } else { INPUT_ABI }
+    words[(from + IN_HELD).to_u64()] = i.held
+    words[(from + IN_PRESSED).to_u64()] = i.pressed
+    words[(from + IN_CHOICE).to_u64()] = i.choice
+    words[(from + IN_LOOKX).to_u64()] = std.f32.to_bits(i.look_x)
+    words[(from + IN_LOOKY).to_u64()] = std.f32.to_bits(i.look_y)
+    words[(from + IN_HANDX).to_u64()] = std.f32.to_bits(i.hand_x)
+    words[(from + IN_HANDY).to_u64()] = std.f32.to_bits(i.hand_y)
+    words[(from + IN_MOVEX).to_u64()] = std.f32.to_bits(i.move_x)
+    words[(from + IN_MOVEY).to_u64()] = std.f32.to_bits(i.move_y)
+    words[(from + IN_WHEEL).to_u64()] = std.f32.to_bits(i.wheel)
+    words[(from + IN_POINTX).to_u64()] = std.f32.to_bits(i.point_x)
+    words[(from + IN_POINTY).to_u64()] = std.f32.to_bits(i.point_y)
+}
+
 // ---------------------------------------------------------------------------
 // Keyboard/mouse -> Input record (host polling)
 // ---------------------------------------------------------------------------
@@ -185,4 +205,16 @@ test "bad input is pulled into range or refused, and a missing player does nothi
     assert i.is_pressed(BTN_SIGHT) && !i.is_pressed(BTN_USE)
     assert Input.from_words(words, 1) == Option.Some(Input { gone: true })
     assert Input.from_words(words, 3).is_none()
+}
+
+test "to_words and from_words round-trip" {
+    let i = Input { held: BTN_USE, pressed: BTN_FIRE, choice: 4, move_x: 0.5, move_y: -1.0, look_x: 0.1, wheel: 0.3, point_x: 0.7 }
+    let words: [u32; 16] = [0; 16]
+    Input.to_words(i, mut words, 0)
+    let .Some(j) = Input.from_words(words, 0) else {
+        assert false
+        return
+    }
+    assert j.held == i.held && j.pressed == i.pressed && j.choice == i.choice
+    assert j.move_x == i.move_x && j.move_y == i.move_y && j.wheel == i.wheel && j.point_x == i.point_x
 }
