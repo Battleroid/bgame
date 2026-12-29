@@ -1,0 +1,175 @@
+/// The graphics card. `Gpu` is what a game asks for with `needs { Gpu }`; `GpuDriver` is what a
+/// backend gives. `Gpu.Hosted` stands between them:
+///
+///     provide { bgame_vulkan.Driver(w), Gpu.Hosted } { game()? }     // the card
+///     provide { Gpu.Sim } { game()? }                                     // a test
+///
+/// `Gpu.Hosted` makes and opens every handle, checks every rule and waits to destroy what the card
+/// still uses. A backend therefore never sees a handle and couldn't make one: it gets ids that were
+/// made for it, and calls that are known to be right. A game never sees the driver, for a function
+/// has only the services that it names in `needs`. docs/guide/gpu.md has the whole of it, and what
+/// each call is on each of the four APIs.
+///
+/// Neither service is `shareable`: Blood refuses a worker that calls them. Encoders can go to workers.
+namespace bgame
+
+pub service Gpu {
+    fn limits() -> GpuLimits
+    /// What the driver said about the last thing that failed, for a log. Empty when it said nothing.
+    fn message() -> str
+
+    fn create_buffer(desc: BufferDesc) -> Buffer fails { GpuError }
+    /// Whatever the card still does with it is finished first. That goes for all of `destroy_*`, and
+    /// none of them waits.
+    fn destroy_buffer(move b: Buffer)
+    /// Needs `BUF_COPY_DST`, and isn't for `BUF_MAP_READ`; `offset` and the size are multiples of 4;
+    /// `BUF_UNIFORM` has more to it, see `UNIFORM_ALIGN`. It counts for everything that is
+    /// submitted from now on, and for nothing that was before.
+    fn write_buffer(b: Buffer, offset: u64, bytes: [u8]) fails { GpuError }
+    /// Needs `BUF_MAP_READ`. Fails `Busy` until the last submission that writes to it is done. Give it a
+    /// local array: with `mut r.field` of a `linear` struct Blood 0.0.26 says `LinearAtExit` when it builds.
+    fn read_buffer(b: Buffer, offset: u64, mut out: [u8]) fails { GpuError }
+
+    fn create_texture(desc: TextureDesc) -> Texture fails { GpuError }
+    fn destroy_texture(move t: Texture)
+    /// Puts `layout.width()` by `layout.height()` pixels at `at`. Needs `TEX_COPY_DST`. Rows may be any
+    /// distance apart: `format.tight_rows(width, height)` for no gap. It counts as `write_buffer` does.
+    fn write_texture(t: Texture, at: TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) fails { GpuError }
+
+    fn create_sampler(desc: SamplerDesc) -> Sampler fails { GpuError }
+    fn destroy_sampler(move s: Sampler)
+
+    fn create_shader(desc: ShaderDesc) -> Shader fails { GpuError }
+    fn destroy_shader(move s: Shader)
+
+    fn create_bind_group_layout(entries: [LayoutEntry]) -> BindGroupLayout fails { GpuError }
+    fn destroy_bind_group_layout(move l: BindGroupLayout)
+    /// One entry for each of the layout's, in any order.
+    fn create_bind_group(layout: BindGroupLayout, entries: [BindGroupEntry]) -> BindGroup fails { GpuError }
+    fn destroy_bind_group(move g: BindGroup)
+
+    /// May come back before the driver is done with it. To use it then waits for the driver.
+    fn create_render_pipeline(desc: RenderPipelineDesc) -> RenderPipeline fails { GpuError }
+    fn destroy_render_pipeline(move p: RenderPipeline)
+    /// Whether it can be used without a wait. Fails when the driver turned it down.
+    fn render_pipeline_ready(p: RenderPipeline) -> bool fails { GpuError }
+    fn create_compute_pipeline(desc: ComputePipelineDesc) -> ComputePipeline fails { GpuError }
+    fn destroy_compute_pipeline(move p: ComputePipeline)
+    fn compute_pipeline_ready(p: ComputePipeline) -> bool fails { GpuError }
+
+    /// Fails `Unsupported` without `GpuLimits.timestamps`.
+    fn create_timestamps(count: u32) -> TimestampSet fails { GpuError }
+    fn destroy_timestamps(move t: TimestampSet)
+    /// Nanoseconds since some moment that stays the same. Fails `Busy` until the last submission that
+    /// writes to the set is done, so keep a set for each frame in flight. One that was never written is 0.
+    fn read_timestamps(t: TimestampSet, first: u32, mut out: [u64]) fails { GpuError }
+
+    /// Empty, with room that an earlier one had: after the first few frames recording allocates nothing.
+    fn begin_encoder() -> Encoder
+    /// Hands all of it to the card. When it fails `Misuse` or because of a pipeline, none of it is done. Only
+    /// what `Gpu.Sim` finds in index buffers and indirect arguments comes too late for that.
+    fn submit(move e: Encoder) -> Fence fails { GpuError }
+    fn discard_encoder(move e: Encoder)
+
+    /// Whether the card is done with that submission.
+    fn poll_fence(fence: Fence) -> bool
+    fn wait_fence(fence: Fence) fails { GpuError }
+    /// How many submissions the card isn't done with.
+    fn in_flight() -> u64
+
+    /// `None` when the backend was opened without a window. `Bgra8Unorm` or `Rgba8Unorm`, never an `Srgb`
+    /// one: what a shader writes is what the screen gets, so it turns light into sRGB itself.
+    fn surface_format() -> Option<TextureFormat>
+    /// Before the first `acquire`, and each time the window has another size. Not while a frame is open.
+    fn configure_surface(desc: SurfaceDesc) fails { GpuError }
+    /// The next picture to draw to. `None`: there is nothing to draw to right now, for the window is
+    /// minimized or its size is about to change. Leave the frame out and go on. It may wait for the screen,
+    /// but not when it gives `None`: a loop has to wait by itself then, with `Clock.wait_until`.
+    /// The first pass on it has to clear it.
+    fn acquire() -> Option<SurfaceFrame> fails { GpuError }
+    /// Shows it, after all that was submitted before.
+    fn present(move f: SurfaceFrame) fails { GpuError }
+    /// Gives it back unseen, when something failed on the way.
+    fn discard_frame(move f: SurfaceFrame)
+}
+
+/// A backend. Implement this and nothing else:
+///
+///     pub layer Driver(w: bgame.OpenWindow): bgame.GpuDriver needs { bgame.VkPlatform, .. } fails { bgame.GpuError } {
+///         let st: .. = open_all(w)?
+///         defer close_all(st, w)
+///
+/// That last step borrows the window until the end, so nobody can close it before.
+///
+/// Whoever calls it has checked all that `Rule` names. The ids are its own to use as keys: see
+/// `ids.blood`. All calls come from the thread that provided the layer.
+///
+/// `destroy_*` comes when the card is done with it, so it can free at once. What is left at the end
+/// is destroyed before the layer goes, after a `wait` for the last submission.
+///
+/// `GpuError.DeviceLost` from any call ends it: from then on only `destroy_*`, `message` and
+/// `completed` come. A picture that was acquired then isn't given back: let go of it with the layer.
+pub service GpuDriver {
+    fn limits() -> GpuLimits
+    fn message() -> str
+
+    /// It holds zeros.
+    fn create_buffer(id: BufferId, desc: BufferDesc) fails { GpuError }
+    fn destroy_buffer(id: BufferId)
+    /// Before the next `submit`, after the last one. `destroy_*` waits for that next one, so a copy that is
+    /// still on its way is safe. If none ever comes, drop it.
+    fn write_buffer(id: BufferId, offset: u64, bytes: [u8]) fails { GpuError }
+    /// The card is done with it.
+    fn read_buffer(id: BufferId, offset: u64, mut out: [u8]) fails { GpuError }
+
+    /// It holds zeros.
+    fn create_texture(id: TextureId, desc: TextureDesc) fails { GpuError }
+    fn destroy_texture(id: TextureId)
+    /// `bytes` has at least `aligned_bpr * (height - 1) + tight_bpr` of `layout`.
+    fn write_texture(id: TextureId, at: TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) fails { GpuError }
+
+    fn create_sampler(id: SamplerId, desc: SamplerDesc) fails { GpuError }
+    fn destroy_sampler(id: SamplerId)
+
+    /// `desc` is gone after the call: keep what the pipelines need of it.
+    fn create_shader(id: ShaderId, desc: ShaderDesc) fails { GpuError }
+    fn destroy_shader(id: ShaderId)
+
+    fn create_bind_group_layout(id: BindGroupLayoutId, entries: [LayoutEntry]) fails { GpuError }
+    fn destroy_bind_group_layout(id: BindGroupLayoutId)
+    /// `entries` go by their number, as the layout's do in `create_bind_group_layout`.
+    fn create_bind_group(id: BindGroupId, layout: BindGroupLayoutId, entries: [BindGroupEntry]) fails { GpuError }
+    fn destroy_bind_group(id: BindGroupId)
+
+    /// May finish the work on other threads, as `render_pipeline_ready` says. `submit` waits for it.
+    fn create_render_pipeline(id: RenderPipelineId, desc: RenderPipelineDesc) fails { GpuError }
+    fn destroy_render_pipeline(id: RenderPipelineId)
+    fn render_pipeline_ready(id: RenderPipelineId) -> bool fails { GpuError }
+    fn create_compute_pipeline(id: ComputePipelineId, desc: ComputePipelineDesc) fails { GpuError }
+    fn destroy_compute_pipeline(id: ComputePipelineId)
+    fn compute_pipeline_ready(id: ComputePipelineId) -> bool fails { GpuError }
+
+    fn create_timestamps(id: TimestampSetId, count: u32) fails { GpuError }
+    fn destroy_timestamps(id: TimestampSetId)
+    /// The card is done with it. Nanoseconds.
+    fn read_timestamps(id: TimestampSetId, first: u32, mut out: [u64]) fails { GpuError }
+
+    /// Look at the pipelines first: when one of them was turned down, fail before anything of `list` is
+    /// done. What fails later can't be taken back, so it is `DeviceLost`. `fence.number()` is one more than
+    /// at the last call, also when that failed.
+    fn submit(list: CommandList, fence: Fence) fails { GpuError }
+    /// `number()` of the last submission that is done, with all before it. 0: none. One that failed is done
+    /// when those before it are.
+    fn completed() -> u64
+    /// Until `completed()` is at least `fence.number()`.
+    fn wait(fence: Fence) fails { GpuError }
+
+    fn surface_format() -> Option<TextureFormat>
+    /// Neither side is 0. The card may still draw to the old pictures. After a failure there is no surface
+    /// until the next call.
+    fn configure_surface(desc: SurfaceDesc) fails { GpuError }
+    /// `id` names the window's next picture until `present` or `discard_frame`. `None`: not now.
+    fn acquire(id: TextureId) -> Option<SurfaceSize> fails { GpuError }
+    fn present(id: TextureId) fails { GpuError }
+    fn discard_frame(id: TextureId)
+}

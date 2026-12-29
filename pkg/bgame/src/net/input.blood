@@ -2,7 +2,7 @@
 /// and defensive. What is out of range is pulled in and not-a-number counts as 0, so nothing a peer
 /// sends can break a run. The words are the same in every game that uses them.
 ///
-/// `Controls`, beside the live input service in `src/contract/`, fills it from keys, a mouse and pads.
+/// `Controls`, beside the live input service in `pkg/bgame/src/contract/`, fills it from keys, a mouse and pads.
 namespace bgame
 
 @derive(Copy, Eq, Show)

@@ -1,0 +1,35 @@
+/// What Vulkan needs of the system it runs on, so that `bgame_vulkan` knows of none.
+///
+/// The three below are Vulkan's own handles. C makes them: an `extern service` says so in its signature,
+/// `fn create_instance(..) -> Option<bgame.VkInstance>`, where `None` is NULL, and takes them as they are.
+/// Blood code can't make one, and can do nothing with one but hand it on.
+namespace bgame
+
+/// `PFN_vkGetInstanceProcAddr`
+@repr(transparent)
+@derive(Copy, Eq, Show)
+pub struct VkLoader { priv raw: u64 }
+/// `VkInstance`
+@repr(transparent)
+@derive(Copy, Eq, Show)
+pub struct VkInstance { priv raw: u64 }
+/// `VkSurfaceKHR`. Only on systems where a pointer has 64 bits is it one, and those are the ones there are.
+@repr(transparent)
+@derive(Copy, Eq, Show)
+pub struct VkSurface { priv raw: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum VkPlatformError {
+    /// No Vulkan on this machine.
+    NoLoader
+    SurfaceRefused
+}
+
+pub service VkPlatform {
+    /// Stays good for as long as the layer.
+    fn loader() -> VkLoader fails { VkPlatformError }
+    /// What `vkCreateInstance` has to enable for a window, `VK_KHR_surface` with it.
+    fn instance_extensions() -> Vec<str>
+    /// `window` is open and stays so. Whoever asked destroys it, before the instance.
+    fn create_surface(instance: VkInstance, window: WindowId) -> VkSurface fails { VkPlatformError }
+}

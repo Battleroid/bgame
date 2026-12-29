@@ -1,0 +1,76 @@
+namespace bgame
+
+/// Sends an encoder to a worker, which records and gives it back as what it made.
+priv fn record_there(k: Names, desk: std.sync.Channel<Encoder>) -> Option<Encoder> needs { std.tasks.Tasks } {
+    scope {
+        let work = fork {
+            match try desk.recv() {
+                .Ok(e) => Option.Some(record(k, move e, 1))
+                .Err(_) => Option<Encoder>.None
+            }
+        }
+        work.join_ok()
+    }
+}
+
+test "an encoder is recorded on a worker and comes back" {
+    provide { Gpu.Sim, std.tasks.PoolTasks } {
+        let k = kit()
+        defer kit_free(move k)
+        let desk = std.sync.Channel.new<Encoder>(1)
+        defer std.sync.Channel.close_drain(move desk) { move e => Gpu.discard_encoder(move e) }
+        match desk.send(Gpu.begin_encoder()) { .Ok(_) => {}, .Err(.Closed(e) | .Full(e)) => Gpu.discard_encoder(move e) }
+        let made = record_there(names(k), desk)
+        match move made {
+            .Some(e) => assert broken(move e) == .None
+            .None => assert false
+        }
+    }
+}
+
+/// Writes the numbers from 0 on, then closes the feed.
+priv fn feed_there(ends: std.sync.Channel<AudioFeed>, count: u64) -> bool {
+    match try ends.recv() {
+        .Ok(feed) => {
+            let next: u64 = 0
+            while next < count {
+                let some: [f32; 34] = [0.0; 34]
+                for i in 0..34u64 { some[i] = (next + i).to_f32() }
+                next += feed.write(some[0..std.num.min<u64>(34, count - next)]) * 2
+            }
+            feed.close()
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+/// Reads until it is over. Gives how many samples came, or `None` when one was wrong.
+priv fn hear_all(mut tap: AudioTap) -> Option<u64> {
+    let heard: u64 = 0
+    let good = true
+    while !tap.is_over() {
+        let out: [f32; 26] = [0.0; 26]
+        let got = tap.read(mut out) * 2
+        for i in 0..got { if out[i] != (heard + i).to_f32() { good = false } }
+        heard += got
+    }
+    if good { .Some(heard) } else { .None }
+}
+
+test "two threads: all that is fed on the one is heard on the other, in order" {
+    provide { std.tasks.PoolTasks } {
+        let ends = std.sync.Channel.new<AudioFeed>(1)
+        defer std.sync.Channel.close_drain(move ends) { move f => f.close() }
+        let (feed, tap) = audio_ring(AudioDesc { room: 64 })
+        defer tap.close()
+        match ends.send(move feed) { .Ok(_) => {}, .Err(.Closed(f) | .Full(f)) => f.close() }
+        let heard = scope {
+            let fed = fork { feed_there(ends, 200_000) }
+            let heard = hear_all(mut tap)
+            assert fed.join_ok()
+            heard
+        }
+        assert heard == .Some(200_000)
+    }
+}

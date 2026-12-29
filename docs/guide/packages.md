@@ -2,7 +2,10 @@
 
 | Package | Folder | What |
 |---|---|---|
-| `bgame` | `/` | the core: contracts, math, chance, netcode, entities. Pure |
+| `bgame` | `pkg/bgame/` | the core: contracts, math, chance, netcode, entities. Pure |
+| `bgame_vulkan` | `pkg/vulkan/` | Vulkan, for Windows and Linux |
+| `bgame_windows` | `pkg/windows/` | window, input, clock, sound, D3D12, D3D11, OpenGL: each a folder in `src/` and a namespace of its own |
+| `bgame_linux` | `pkg/linux/` | X11, ALSA, and the surface for Vulkan |
 | `triangle` | `examples/triangle/` | a program: the first four backends, Windows only |
 | `bgame_macos` | `pkg/macos/` | a skeleton: `open()` fails with `Unsupported`, on every machine. Nobody has a Mac to build it on |
 
@@ -16,6 +19,7 @@ Blood is stricter with a package that somebody downloads than with the same code
 - **It may not even mention a capability it wasn't given,** such as `std.sys.Fs` in a `needs`.
 - **Its test dependencies aren't fetched,** so `verify` is only used in files named `*_tests.blood`, which are skipped then. In a `test` inside another file it fails the check.
 - **Its `main` counts as a program's.** Programs live in `examples/`, each a package with an `entry`.
+- **No package of ours at the root of the repository:** the ones beside it couldn't depend on it once downloaded (`must resolve to a subdirectory`). So the core is in `pkg/bgame/`.
 
 ## Calling a driver without `std.Unsafe`
 
@@ -33,9 +37,9 @@ pub linear struct Device { priv t: Table }                // has to be closed, o
 
 `@repr(C)` structs go over as pointers and `[T]` as pointer and length. A struct that points to others is put together in C, on the stack.
 
-A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { Gpu.Vulkan(device) } { game() } }`.
+A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { bgame_vulkan.Driver(w), Gpu.Hosted } { game() } }`.
 
 ## A new package
 
 - A `///` description above `Package`: Blood Bank leaves a library without one out as soon as a program lives outside `examples/`, and then takes at most 12 packages.
-- `caps` always written, as few as it needs. FFI symbols one on a line, grouped by folder, so that branches merge.
+- `caps` always written, as few as it needs. FFI symbols one on a line, grouped by folder, so that branches merge: several tracks write in `pkg/windows/package.blood` at once, each under its own comment.

@@ -1,0 +1,299 @@
+/// Random calls against small models that know nothing of how `Gpu.Hosted` does it.
+namespace bgame
+
+// --- Buffers: what is in them, and when they go ----------------------------------------------
+
+/// What the model knows of one buffer.
+priv struct Twin { priv bytes: Vec<u8>, priv can_read: bool, priv busy_until: u64 = 0 }
+
+priv struct TwinYard {
+    priv twins: Vec<Twin> = []
+    /// Numbers of the last submission and the last one done.
+    priv sent: u64 = 0
+    priv done: u64 = 0
+    /// Buffers that were destroyed while the card used them, by what they wait for.
+    priv gone: Vec<u64> = []
+}
+
+priv const YARD_SIZE: u64 = 32
+
+priv fn yard_done(mut y: TwinYard, number: u64) {
+    y.done = std.num.max<u64>(y.done, number)
+    let done = y.done
+    y.gone.retain { until => until > done }
+}
+
+/// One random call. `false`: the `Gpu` said something else than the model.
+priv fn yard_step(mut t: std.Tape, mut y: TwinYard, mut real: Vec<Buffer>) -> bool needs { Gpu, GpuTape } {
+    let count = real.len()
+    match t.pick(7) {
+        0 => {
+            if count >= 5 { return true }
+            let can_read = t.bool()
+            let bits = if can_read { BUF_MAP_READ | BUF_COPY_DST } else { BUF_COPY_SRC | BUF_COPY_DST | BUF_VERTEX }
+            real.push_linear(buffer(YARD_SIZE, bits))
+            y.twins.push(Twin { bytes: Vec.zeroed_u8(YARD_SIZE), can_read })
+        }
+        1 => {
+            if count == 0 { return true }
+            let at = t.pick(count)
+            // The last takes its place, in both.
+            let .Some(b) = (try real.swap_remove(at)).ok() else { return false }
+            let .Some(twin) = (try y.twins.swap_remove(at)).ok() else {
+                Gpu.destroy_buffer(move b)
+                return false
+            }
+            Gpu.destroy_buffer(move b)
+            if twin.busy_until > y.done { y.gone.push(twin.busy_until) }
+        }
+        2 => {
+            if count == 0 { return true }
+            let (at, offset, size) = (t.pick(count), t.pick(40), t.pick(12))
+            let bytes: [u8; 12] = [t.pick(256).to_u8(); 12]
+            let got = rule_of(try Gpu.write_buffer(real[at], offset, bytes[0..size]))
+            let want: Option<Rule> = if y.twins[at].can_read { .Some(.ConflictingUsage) } else if offset % 4 != 0 || size % 4 != 0 { .Some(.Unaligned) } else if offset + size > YARD_SIZE { .Some(.OutOfBounds) } else { .None }
+            if got != want { return false }
+            if want is .None { for i in 0..size { y.twins[at].bytes[offset + i] = bytes[i] } }
+        }
+        3 => {
+            // Several copies in one submission. Each breaks a rule or not, and one that does undoes all.
+            if count < 2 { return true }
+            let e = Gpu.begin_encoder()
+            let after: Vec<Vec<u8>> = [w.bytes.clone() for w in y.twins]
+            let touched: Vec<u64> = []
+            let want: Option<(Rule, u32)> = .None
+            for n in 0..t.pick(4).to_u32() {
+                let (from, to) = (t.pick(count), t.pick(count))
+                let (a, b, size) = (t.pick(5) * 4, t.pick(5) * 4, t.pick(4) * 4 + 4)
+                e.copy_buffer(must(try real[from].slice(a, size)), must(try real[to].slice(b, size)))
+                if want is .Some(_) { continue }
+                if y.twins[from].can_read { want = .Some((.MissingUsage, n)) }
+                else if from == to { want = .Some((.ReadWriteConflict, n)) }
+                else {
+                    for i in 0..size { after[to][b + i] = after[from][a + i] }
+                    touched.push(from)
+                    touched.push(to)
+                }
+            }
+            if broken(move e) != want { return false }
+            if want is .Some(_) { return true }
+            y.sent += 1
+            for i in touched { y.twins[i].busy_until = y.sent }
+            for i in 0..count { y.twins[i].bytes = after[i].clone() }
+        }
+        4 => {
+            let number = y.done + t.pick(3)
+            GpuTape.finish(number)
+            yard_done(mut y, std.num.min<u64>(number, y.sent))
+        }
+        5 => {
+            if count == 0 { return true }
+            let at = t.pick(count)
+            let out: [u8; 32] = [0; 32]
+            let got = try Gpu.read_buffer(real[at], 0, mut out)
+            let twin = y.twins[at]
+            if !twin.can_read { return rule_of(got) == .Some(.MissingUsage) }
+            if twin.busy_until > y.done { return got == .Err(.Busy) }
+            if got is .Err(_) { return false }
+            for i in 0..YARD_SIZE { if out[i] != twin.bytes[i] { return false } }
+        }
+        _ => {
+            GpuTape.fail(.Submit, 0, .OutOfMemory)
+            // It takes a number, and that is all it does.
+            if (try Gpu.submit(Gpu.begin_encoder())) != .Err(.OutOfMemory) { return false }
+            y.sent += 1
+        }
+    }
+    true
+}
+
+priv fn yard_holds(mut t: std.Tape) -> bool needs { Gpu, GpuTape } {
+    GpuTape.finish_at_once(false)
+    let y = TwinYard {}
+    let real = Vec.new_linear<Buffer>()
+    let good = true
+    for _ in 0..t.pick(40) {
+        if !good { continue }
+        good = yard_step(mut t, mut y, mut real)
+        // Whatever is asked next lets go of what is done.
+        let idle = Gpu.in_flight()
+        good = good && idle == y.sent - y.done
+    }
+    for b in move real { Gpu.destroy_buffer(move b) }
+    // An upload waits for the submission after it.
+    good = good && broken(Gpu.begin_encoder()) == .None
+    GpuTape.finish(y.sent + 1)
+    let last = buffer(4, BUF_COPY_DST)
+    Gpu.destroy_buffer(move last)
+    good && GpuTape.live() == GpuLive {}
+}
+
+test "random work with buffers: contents, waits and errors are those of the model" {
+    verify.property(seed: 11, trials: 400) { mut t => provide { Gpu.Sim } { yard_holds(mut t) } }
+}
+
+// --- Passes: any calls in any order ----------------------------------------------------------
+
+/// What a pass has set, by the model.
+@derive(Copy)
+priv struct Desk { priv pipeline: bool = false, priv group: bool = false, priv corners: u64 = 0, priv indices: u64 = 0 }
+
+/// Random calls in a render pass. Gives the first rule they break.
+priv fn desk_calls(mut t: std.Tape, k: Kit, mut p: RenderPass) -> Option<(Rule, u32)> {
+    let d = Desk {}
+    let want: Option<Rule> = .None
+    let at: u32 = 1
+    for _ in 0..t.pick(12) {
+        let first = want
+        match t.pick(6) {
+            0 => {
+                p.set_pipeline(k.draw.id())
+                d.pipeline = true
+            }
+            1 => {
+                let offset = t.pick(6).to_u32() * 128
+                p.set_bind_group(0, k.look.id(), [offset])
+                if offset % 256 != 0 { want = .Some(.Unaligned) } else { d.group = true }
+            }
+            2 => {
+                let size = t.pick(4) * 12 + 12
+                p.set_vertex_buffer(0, must(try k.corners.slice(0, size)))
+                d.corners = size
+            }
+            3 => {
+                p.set_index_buffer(k.indices.whole(), .U16)
+                d.indices = 24
+            }
+            4 => {
+                let (vertices, from) = (t.pick(4), t.pick(3))
+                p.draw(vertices.to_u32(), 1, from.to_u32(), 0)
+                if !d.pipeline { want = .Some(.NoPipeline) }
+                else if !d.group { want = .Some(.MissingBindGroup) }
+                else if d.corners == 0 { want = .Some(.MissingVertexBuffer) }
+                else if vertices > 0 && (from + vertices) * 12 > d.corners { want = .Some(.OutOfBounds) }
+            }
+            _ => {
+                let (indices, from) = (t.pick(14), t.pick(3))
+                p.draw_indexed(indices.to_u32(), 1, from.to_u32(), 0, 0)
+                if !d.pipeline { want = .Some(.NoPipeline) }
+                else if !d.group { want = .Some(.MissingBindGroup) }
+                else if d.corners == 0 { want = .Some(.MissingVertexBuffer) }
+                else if d.indices == 0 { want = .Some(.MissingIndexBuffer) }
+                else if (from + indices) * 2 > d.indices { want = .Some(.OutOfBounds) }
+            }
+        }
+        // Only the first counts, and it has the number of the command it would have been.
+        if first is .Some(_) { want = first } else if want is .None { at += 1 }
+    }
+    if want is .Some(r) { .Some((r, at)) } else { .None }
+}
+
+test "random calls in a pass break the rule that the model says, at the command it says" {
+    verify.property(seed: 12, trials: 400) { mut t =>
+        provide { Gpu.Sim } {
+            let k = kit()
+            let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+            let want = desk_calls(mut t, k, mut p)
+            let got = broken(p.end())
+            kit_free(move k)
+            got == want
+        }
+    }
+}
+
+// --- The ring --------------------------------------------------------------------------------
+
+test "the ring gives back what was put in, whatever the sizes" {
+    verify.property(seed: 13, trials: 300) { mut t =>
+        let channels = t.pick(3).to_u32() + 1
+        let (feed, tap) = audio_ring(AudioDesc { room: 64, channels })
+        let each = channels.to_u64()
+        let (put, got) = (0u64, 0u64)
+        let good = true
+        for _ in 0..t.pick(60) {
+            if t.bool() {
+                let some: [f32; 100] = [0.0; 100]
+                for i in 0..100u64 { some[i] = (put + i).to_f32() }
+                let size = t.pick(101)
+                let free = 64 - (put - got) / each
+                let took = feed.write(some[0..size])
+                if took != std.num.min<u64>(free, size / each) { good = false }
+                put += took * each
+            } else {
+                let size = t.pick(90 / each + 1) * each
+                let part: Vec<f32> = Vec.filled(size, -1.0f32)
+                let took = tap.read(mut part)
+                if took != std.num.min<u64>((put - got) / each, size / each) { good = false }
+                for i in 0..size {
+                    let want = if i < took * each { (got + i).to_f32() } else { 0.0 }
+                    if part[i] != want { good = false }
+                }
+                got += took * each
+            }
+        }
+        feed.close()
+        tap.close()
+        good
+    }
+}
+
+// --- The person at the window ----------------------------------------------------------------
+
+/// Random things a person does, passed on as they come. Every key that went down comes up once.
+priv fn person_holds(mut t: std.Tape, w: OpenWindow) -> bool needs { Window, WindowTape, InputEvents } {
+    let c = controls()
+    let held: Vec<Key> = []
+    let keys: [Key; 3] = [.W, .S, .Space]
+    let captured = false
+    for _ in 0..t.pick(40) {
+        let key = keys[t.pick(3)]
+        match t.pick(7) {
+            0 => WindowTape.act(.KeyDown { key })
+            1 => WindowTape.act(.KeyDown { key, repeat: true })
+            2 => WindowTape.act(.KeyUp { key })
+            3 => WindowTape.happen(.FocusLost)
+            4 => WindowTape.happen(.FocusGained)
+            5 => WindowTape.act(.Motion { x: 1.0, y: 0.0 })
+            _ => captured = (try Window.capture_cursor(w, true)) is .Ok(_)
+        }
+        while Window.poll(w) is .Some(e) { if e is .FocusLost { captured = false } }
+        while InputEvents.next() is .Some(e) {
+            c.feed(e)
+            match e {
+                .KeyDown { key: k, repeat } => {
+                    if held.contains(k) != repeat { return false }
+                    if !repeat { held.push(k) }
+                }
+                .KeyUp(k) => {
+                    if !held.contains(k) { return false }
+                    held.retain { h => h != k }
+                }
+                .AllReleased => held.clear()
+                .Motion { .. } => if !captured { return false }
+                _ => return false
+            }
+        }
+        if !Window.state(w).focused && !held.is_empty() { return false }
+        let _ = c.take()
+        let i = c.take()
+        let forward: f32 = if held.contains(.W) { 1.0 } else { 0.0 }
+        let back: f32 = if held.contains(.S) { 1.0 } else { 0.0 }
+        if i.move_y != forward - back || (i.held == 1) != held.contains(.Space) || i.pressed != 0 { return false }
+    }
+    true
+}
+
+test "whatever a person does, what is held is what the events said" {
+    verify.property(seed: 14, trials: 300) { mut t =>
+        provide { Window.Sim } {
+            match try Window.open(WindowDesc { title: "a" }) {
+                .Ok(w) => {
+                    let good = person_holds(mut t, w)
+                    Window.close(move w)
+                    good
+                }
+                .Err(_) => false
+            }
+        }
+    }
+}

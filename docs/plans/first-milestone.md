@@ -65,7 +65,7 @@ You: "i want this to make use of blood's advantages full send, no slop work, no 
 
 ```
 workspace.blood            members, toolchain 0.0.26
-package.blood, src/        bgame: core and service contracts, no FFI, caps []
+pkg/bgame/                 bgame: core and service contracts, no FFI, caps []
 pkg/vulkan/                bgame_vulkan: shared by Windows and Linux
 pkg/windows/               bgame_windows: window, input, audio, D3D12, D3D11, OpenGL
 pkg/linux/                 bgame_linux: X11 window, input, ALSA audio, Vulkan surface
@@ -78,7 +78,7 @@ examples/                  programs (triangle, conformance); the only place with
 - Linux libraries are opened at run time, so checking and linking need no development packages.
 - Until their tracks replace them, the first four backends live in `examples/triangle/`, a program, which may use `std.Unsafe`.
 - Every manifest gets a `///` description. Blood Bank requires that once a repo also holds programs, and allows at most 12 sibling packages.
-- The core stays the package at the root, which keeps its Blood Bank page.
+- The core is in `pkg/bgame/`, not at the root: a downloaded package can't depend on one at the root of its repository. Its Blood Bank page moves with it.
 
 ## Work
 
@@ -117,9 +117,9 @@ A  contracts drafted ───────────┘                       
 | 7 | Windows window and input: resize, close, fullscreen, DPI, raw mouse, wheel, gamepad, frame clock | `pkg/windows/window/` | B |
 | 8 | Windows sound: WASAPI | `pkg/windows/audio/` | B |
 | 9 | Linux: X11, input, ALSA, Vulkan surface | `pkg/linux/` | B; pictures need 1 |
-| 10 | Assets: GLB with skins and clips, PNG, WAV | `src/assets/` | nothing |
-| 11 | Core, numbers: math, noise, sdf, rng, ecs, particles, path | `src/number/`, `src/world/` | nothing |
-| 12 | Core, network: bits, page, session, replay, input records | `src/net/` | nothing |
+| 10 | Assets: GLB with skins and clips, PNG, WAV | `pkg/bgame/src/assets/` | nothing |
+| 11 | Core, numbers: math, noise, sdf, rng, ecs, particles, path | `pkg/bgame/src/number/`, `pkg/bgame/src/world/` | nothing |
+| 12 | Core, network: bits, page, session, replay, input records | `pkg/bgame/src/net/` | nothing |
 | 13 | CI: Windows and Linux, `bank-check`, nightly run on the newest Blood, macOS skeleton | `.github/`, `pkg/macos/` | nothing |
 
 - Backends are rewritten to the contract, not wrapped. All four start together. A contract problem that one finds goes to the coordinator, who changes it once for all.

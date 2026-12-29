@@ -18,12 +18,20 @@ What the packages agree on. The coordinator owns this file; everyone else asks. 
 
 | Folder | Track |
 |---|---|
-| root manifests, `AGENTS.md`, `docs/contracts.md`, `src/app/`, `src/contract/` once merged | coordinator |
-| `src/number/`, `src/world/` | core: numbers and world |
-| `src/net/` | core: network |
-| `src/assets/` | assets |
+| root manifests, `AGENTS.md`, `docs/contracts.md`, `pkg/bgame/src/app/`, `pkg/bgame/src/contract/`, `docs/guide/gpu.md` | coordinator |
+| `pkg/bgame/src/number/`, `pkg/bgame/src/world/` | core: numbers and world |
+| `pkg/bgame/src/net/` | core: network |
+| `pkg/bgame/src/assets/` | assets |
 | `.github/`, `pkg/macos/`, `docs/guide/ci.md` | CI and macOS |
 | `tools/shaders/`, `docs/guide/shaders.md` | shader tool |
+| `pkg/vulkan/` | Vulkan |
+| `pkg/windows/src/d3d12/` | D3D12 |
+| `pkg/windows/src/d3d11/` | D3D11 |
+| `pkg/windows/src/gl/` | OpenGL |
+| `pkg/windows/src/window/` | Windows: window, input, clock |
+| `pkg/windows/src/audio/` | Windows: sound |
+| `pkg/linux/` | Linux |
+| `examples/conformance/` | conformance |
 | `examples/triangle/` | nobody: the first backends, taken apart by the tracks that replace them |
 
-The other tracks of the plan get their folders here when they start. All files of the core are in namespace `bgame`, whatever their folder. A change to a public name that another track uses goes through the coordinator.
+`pkg/windows/package.blood` is written by five tracks: each adds lines only under its own comment. All files of the core are in namespace `bgame`, whatever their folder; the parts of `bgame_windows` have a namespace each, such as `bgame_windows.d3d12`. A change to a public name that another track uses goes through the coordinator.

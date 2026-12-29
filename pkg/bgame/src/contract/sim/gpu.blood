@@ -1,0 +1,550 @@
+/// `Gpu.Sim`: a card made of memory, for tests. The rules it goes by are those of every backend, as
+/// `Gpu.Hosted` checks them. What it adds: copies, uploads, clears and timestamps really happen, so they
+/// can be read back; it follows index buffers and indirect arguments; and `GpuTape` says what
+/// was asked of it, makes it slow, makes it fail and takes the card away.
+///
+/// It draws no triangles and runs no shaders.
+namespace bgame
+
+pub bundle Gpu.Sim = { GpuDriver.Sim, Gpu.Hosted }
+
+/// What a test sees of the simulated card, and what it can do to it.
+pub service GpuTape {
+    /// All that the driver was asked since the start or the last `clear`.
+    fn calls() -> Vec<GpuCall>
+    /// Keeps the room, so a test can count allocations.
+    fn clear()
+    /// The next call of that kind fails, after `skip` more that don't.
+    fn fail(kind: GpuCallKind, skip: u32, error: GpuError)
+    /// With `false`, the card finishes nothing before `finish` or a wait.
+    fn finish_at_once(on: bool)
+    /// The card is done with the submission of this number and all before. What waited for that is destroyed
+    /// at the next `destroy_*`, `submit`, `wait_fence` or `present`, and only then `live` counts it no more.
+    fn finish(number: u64)
+    fn lose_device()
+    /// The window has another size: `acquire` gives nothing until the surface is configured again.
+    fn move_edges(width: u32, height: u32)
+    /// The bytes of the picture that was presented last, row by row.
+    fn shown() -> Vec<u8>
+    fn live() -> GpuLive
+}
+
+@derive(Copy, Eq, Show)
+pub enum GpuCallKind { CreateBuffer, CreateTexture, CreateSampler, CreateShader, CreateBindGroupLayout, CreateBindGroup, CreateRenderPipeline, CreateComputePipeline, CreateTimestamps, WriteBuffer, WriteTexture, ReadBuffer, Submit, Wait, ConfigureSurface, Acquire, Present }
+
+@derive(Copy, Eq, Show)
+pub enum GpuCall {
+    CreateBuffer { id: BufferId, desc: BufferDesc }
+    DestroyBuffer { id: BufferId }
+    WriteBuffer { id: BufferId, offset: u64, size: u64 }
+    ReadBuffer { id: BufferId, offset: u64, size: u64 }
+    CreateTexture { id: TextureId, desc: TextureDesc }
+    DestroyTexture { id: TextureId }
+    WriteTexture { id: TextureId, at: TextureOrigin, width: u32, height: u32 }
+    CreateSampler { id: SamplerId, desc: SamplerDesc }
+    DestroySampler { id: SamplerId }
+    CreateShader { id: ShaderId }
+    DestroyShader { id: ShaderId }
+    CreateBindGroupLayout { id: BindGroupLayoutId }
+    DestroyBindGroupLayout { id: BindGroupLayoutId }
+    CreateBindGroup { id: BindGroupId, layout: BindGroupLayoutId }
+    DestroyBindGroup { id: BindGroupId }
+    CreateRenderPipeline { id: RenderPipelineId }
+    DestroyRenderPipeline { id: RenderPipelineId }
+    CreateComputePipeline { id: ComputePipelineId }
+    DestroyComputePipeline { id: ComputePipelineId }
+    CreateTimestamps { id: TimestampSetId, count: u32 }
+    DestroyTimestamps { id: TimestampSetId }
+    /// The commands of a submission stand before it, one call each.
+    Command { command: GpuCommand }
+    Submit { number: u64 }
+    ConfigureSurface { desc: SurfaceDesc }
+    Acquire { id: TextureId }
+    Present { id: TextureId }
+    DiscardFrame { id: TextureId }
+}
+
+/// How many of each the driver holds.
+@derive(Copy, Eq, Show)
+pub struct GpuLive {
+    pub buffers: u32 = 0
+    pub textures: u32 = 0
+    pub samplers: u32 = 0
+    pub shaders: u32 = 0
+    pub layouts: u32 = 0
+    pub groups: u32 = 0
+    pub render_pipelines: u32 = 0
+    pub compute_pipelines: u32 = 0
+    pub timestamps: u32 = 0
+}
+
+priv const SIM_LIMITS: GpuLimits = GpuLimits {
+    api: .Simulated
+    max_texture_size: 8192
+    max_texture_layers: 2048
+    max_buffer_size: 268_435_456
+    max_storage_size: 134_217_728
+    timestamps: true
+}
+priv const SIM_FORMAT: TextureFormat = .Bgra8Unorm
+
+@derive(Copy)
+priv struct SimFault { priv kind: GpuCallKind, priv skip: u32, priv error: GpuError }
+
+/// `data` is empty until something is in it: until then it's all zeros.
+priv struct SimBuffer { priv size: u64 = 0, priv data: Vec<u8> = [] }
+priv struct SimTexture { priv desc: TextureDesc, priv data: Vec<u8> = [] }
+priv struct SimPipeline { priv needs: [VertexNeed; 8] = [VertexNeed {}; 8], priv count: u32 = 0 }
+
+/// What a draw finds set.
+priv struct SimBound {
+    priv pipeline: Option<RenderPipelineId> = .None
+    priv buffers: [Option<BufferSlice>; 8] = [Option<BufferSlice>.None; 8]
+    priv index: Option<(BufferSlice, IndexFormat)> = .None
+}
+
+priv struct SimCard {
+    priv calls: Vec<GpuCall> = []
+    priv faults: Vec<SimFault> = []
+    priv live: GpuLive = GpuLive {}
+    priv buffers: Vec<SimBuffer> = []
+    priv textures: Vec<SimTexture> = []
+    priv pipelines: Vec<SimPipeline> = []
+    priv stamps: Vec<Vec<u64>> = []
+    priv at_once: bool = true
+    priv submitted: u64 = 0
+    priv done: u64 = 0
+    priv lost: bool = false
+    priv time: u64 = 0
+    priv words: str = ""
+    priv size: Option<SurfaceSize> = .None
+    /// The window has moved since the surface was configured.
+    priv outdated: bool = false
+    priv shown: Vec<u8> = []
+}
+
+priv fn sim_open() -> std.sync.Mutex<SimCard> { std.sync.Mutex.new(SimCard {}) }
+
+/// Every handle is linear, and `Gpu.Hosted` destroys what is left: nothing stays.
+priv fn sim_close(st: std.sync.Mutex<SimCard>) { st.with { mut c => assert c.live == GpuLive {} } }
+
+/// Fails if the test wants this call to, or the card is gone.
+priv fn sim_turn(mut c: SimCard, kind: GpuCallKind) fails { GpuError } {
+    if c.lost { fail .DeviceLost }
+    for i in 0..c.faults.len() {
+        if c.faults[i].kind != kind { continue }
+        if c.faults[i].skip > 0 {
+            c.faults[i].skip -= 1
+            return
+        }
+        let .Some(hit) = (try c.faults.remove(i)).ok() else { return }
+        let error = hit.error
+        if error is .DeviceLost { c.lost = true }
+        c.words = "simulated: $error"
+        fail error
+    }
+}
+
+// --- Memory ----------------------------------------------------------------------------------
+
+priv fn sim_mip_bytes(d: TextureDesc, mip: u32) -> u64 {
+    mip_size(d.width, mip).to_u64() * mip_size(d.height, mip).to_u64() * d.format.bytes_per_pixel().to_u64()
+}
+
+priv fn sim_layer_bytes(d: TextureDesc) -> u64 {
+    let all: u64 = 0
+    for m in 0..d.mips { all += sim_mip_bytes(d, m) }
+    all
+}
+
+/// Where a mip of a layer begins. Layer by layer, the largest mip first.
+priv fn sim_place(d: TextureDesc, mip: u32, layer: u32) -> u64 {
+    let at = layer.to_u64() * sim_layer_bytes(d)
+    for m in 0..mip { at += sim_mip_bytes(d, m) }
+    at
+}
+
+priv fn sim_fill_buffer(mut b: SimBuffer) { if b.data.is_empty() { b.data = Vec.zeroed_u8(b.size) } }
+priv fn sim_fill_texture(mut t: SimTexture) {
+    if t.data.is_empty() { t.data = Vec.zeroed_u8(sim_layer_bytes(t.desc) * t.desc.layers.to_u64()) }
+}
+
+/// Rows `y` to `y + height` of a texture: where the first begins, and how far apart they are.
+priv fn sim_rows(d: TextureDesc, at: TextureOrigin) -> (u64, u64) {
+    let pixel = d.format.bytes_per_pixel().to_u64()
+    let pitch = mip_size(d.width, at.mip).to_u64() * pixel
+    (sim_place(d, at.mip, at.layer) + at.y.to_u64() * pitch + at.x.to_u64() * pixel, pitch)
+}
+
+priv fn sim_srgb(x: f32) -> f32 {
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }
+}
+
+priv fn sim_unorm(x: f32) -> u8 { std.f32.round(std.num.clamp<f32>(x, 0.0, 1.0) * 255.0).to_u8() }
+
+/// A pixel of `color`, as a card stores it.
+priv fn sim_pixel(f: TextureFormat, color: ClearColor) -> [u8; 16] {
+    let out: [u8; 16] = [0; 16]
+    let c: [f32; 4] = [color.r, color.g, color.b, color.a]
+    if f.is_srgb() { for i in 0..3u64 { c[i] = sim_srgb(std.num.clamp<f32>(c[i], 0.0, 1.0)) } }
+    let count: u64 = match f {
+        .R8Unorm | .R16Float | .R32Float | .R32Uint | .Depth32Float => 1
+        .Rg8Unorm | .Rg16Float => 2
+        _ => 4
+    }
+    let each = f.bytes_per_pixel().to_u64() / count
+    for i in 0..count {
+        let from = if f is .Bgra8Unorm | .Bgra8UnormSrgb && i < 3 { 2 - i } else { i }
+        if f.is_uint() { std.bytes.store_u32_le_slice(mut out, i * 4, c[from].to_u32()) }
+        else if each == 4 { std.bytes.store_u32_le_slice(mut out, i * 4, std.f32.to_bits(c[from])) }
+        else if each == 2 {
+            let half = c[from].to_f16().to_bits()
+            out[i * 2] = (half & 0xFF).to_u8()
+            out[i * 2 + 1] = (half >> 8).to_u8()
+        } else { out[i] = sim_unorm(c[from]) }
+    }
+    out
+}
+
+/// Fills what `v` shows with one pixel, or with rubbish after a `Discard`.
+priv fn sim_fill(mut c: SimCard, v: TextureView, pixel: [u8; 16]) {
+    let at = v.texture.raw.index
+    sim_fill_texture(mut c.textures[at])
+    let size = v.of.format.bytes_per_pixel().to_u64()
+    let from = sim_place(v.of, v.part.base_mip, v.part.base_layer)
+    let count = sim_mip_bytes(v.of, v.part.base_mip) / size
+    for i in 0..count { for k in 0..size { c.textures[at].data[from + i * size + k] = pixel[k] } }
+}
+
+priv const SIM_RUBBISH: [u8; 16] = [0xCD; 16]
+
+priv fn sim_stamp(mut c: SimCard, set: TimestampSetId, at: u32) {
+    c.time += 1000
+    c.stamps[set.raw.index][at] = c.time
+}
+
+// --- Commands --------------------------------------------------------------------------------
+
+/// `count` little-endian words of a buffer.
+priv fn sim_word(c: SimCard, s: BufferSlice, word: u64) -> u32 {
+    let b = c.buffers[s.buffer.raw.index]
+    if b.data.is_empty() { 0 } else { std.bytes.load_u32_le(b.data, s.offset + word * 4) }
+}
+
+priv fn sim_run(mut c: SimCard, mut b: SimBound, list: CommandList, command: GpuCommand) -> Option<Rule> {
+    match command {
+        .BeginRender { pass } => {
+            b = SimBound {}
+            for t in list.colors(pass) { if t.load is .Clear(color) { sim_fill(mut c, t.view, sim_pixel(t.view.format(), color)) } }
+            let p = list.passes[pass]
+            if p.depth is .Some(z) && z.load is .Clear(depth) { sim_fill(mut c, z.view, sim_pixel(z.view.format(), ClearColor { r: depth })) }
+            if p.timestamps is .Some(t) { sim_stamp(mut c, t.set, t.begin) }
+        }
+        .SetRenderPipeline { pipeline } => b.pipeline = .Some(pipeline)
+        .SetVertexBuffer { slot, slice } => b.buffers[slot] = .Some(slice)
+        .SetIndexBuffer { slice, format } => b.index = .Some((slice, format))
+        .DrawIndexed { indices, first_index, base_vertex, .. } => return sim_indices(c, b, indices, first_index, base_vertex)
+        .DrawIndirect { slice } => {
+            if sim_word(c, slice, 2) != 0 || sim_word(c, slice, 3) != 0 { return .Some(.IndirectBase) }
+            return sim_reach(c, b, sim_word(c, slice, 0).to_u64(), sim_word(c, slice, 1).to_u64())
+        }
+        .DrawIndexedIndirect { slice } => {
+            if sim_word(c, slice, 3) != 0 || sim_word(c, slice, 4) != 0 { return .Some(.IndirectBase) }
+            let (indices, first) = (sim_word(c, slice, 0), sim_word(c, slice, 2))
+            if b.index is .Some(i) && (first.to_u64() + indices.to_u64()) * i.1.byte_size() > i.0.size { return .Some(.OutOfBounds) }
+            let rule = sim_reach(c, b, 0, sim_word(c, slice, 1).to_u64())
+            if rule is .Some(_) { return rule }
+            return sim_indices(c, b, indices, first, 0)
+        }
+        .DispatchIndirect { slice } => for i in 0..3u64 { if sim_word(c, slice, i) > MAX_WORKGROUPS { return .Some(.TooMany) } }
+        .ClearBuffer { slice } => {
+            let at = slice.buffer.raw.index
+            sim_fill_buffer(mut c.buffers[at])
+            for i in 0..slice.size { c.buffers[at].data[slice.offset + i] = 0 }
+        }
+        .CopyBuffer { from, to } => {
+            let (f, t) = (from.buffer.raw.index, to.buffer.raw.index)
+            sim_fill_buffer(mut c.buffers[f])
+            sim_fill_buffer(mut c.buffers[t])
+            for i in 0..from.size { c.buffers[t].data[to.offset + i] = c.buffers[f].data[from.offset + i] }
+        }
+        .CopyTexture { from, from_at, to, to_at, width, height } => {
+            let (f, t) = (from.raw.index, to.raw.index)
+            sim_fill_texture(mut c.textures[f])
+            sim_fill_texture(mut c.textures[t])
+            let (f0, fp) = sim_rows(c.textures[f].desc, from_at)
+            let (t0, tp) = sim_rows(c.textures[t].desc, to_at)
+            let row = width.to_u64() * c.textures[f].desc.format.bytes_per_pixel().to_u64()
+            for y in 0..height.to_u64() { for i in 0..row { c.textures[t].data[t0 + y * tp + i] = c.textures[f].data[f0 + y * fp + i] } }
+        }
+        .CopyTextureToBuffer { from, at, to, layout } => {
+            let (f, t) = (from.raw.index, to.buffer.raw.index)
+            sim_fill_texture(mut c.textures[f])
+            sim_fill_buffer(mut c.buffers[t])
+            let (f0, fp) = sim_rows(c.textures[f].desc, at)
+            for y in 0..layout.height().to_u64() {
+                for i in 0..layout.tight_bpr() { c.buffers[t].data[to.offset + y * layout.aligned_bpr() + i] = c.textures[f].data[f0 + y * fp + i] }
+            }
+        }
+        .BeginCompute { timestamps } => if timestamps is .Some(t) { sim_stamp(mut c, t.set, t.begin) }
+        .EndRender | .EndCompute | .SetViewport { .. } | .SetScissor { .. } | .Draw { .. } | .SetBindGroup { .. } | .SetComputePipeline { .. } | .Dispatch { .. } => {}
+    }
+    .None
+}
+
+/// What a pass does when it ends. `open` is the number of the command that began it.
+priv fn sim_end(mut c: SimCard, list: CommandList, open: GpuCommand) {
+    match open {
+        .BeginRender { pass } => {
+            for t in list.colors(pass) { if t.store is .Discard { sim_fill(mut c, t.view, SIM_RUBBISH) } }
+            let p = list.passes[pass]
+            if p.depth is .Some(z) && z.store is .Discard { sim_fill(mut c, z.view, SIM_RUBBISH) }
+            if p.timestamps is .Some(t) { sim_stamp(mut c, t.set, t.end) }
+        }
+        .BeginCompute { timestamps } => if timestamps is .Some(t) { sim_stamp(mut c, t.set, t.end) }
+        _ => {}
+    }
+}
+
+/// Every index of the draw finds its vertex in every buffer.
+priv fn sim_indices(c: SimCard, b: SimBound, indices: u32, first: u32, base: i32) -> Option<Rule> {
+    let .Some(i) = b.index else { return .Some(.MissingIndexBuffer) }
+    let highest: i64 = -1
+    for k in first.to_u64()..first.to_u64() + indices.to_u64() {
+        let raw = match i.1 {
+            .U32 => sim_word(c, i.0, k)
+            .U16 => {
+                let word = sim_word(c, i.0, k / 2)
+                if k % 2 == 0 { word & 0xFFFF } else { word >> 16 }
+            }
+        }
+        let vertex = raw.to_i64() + base.to_i64()
+        if vertex < 0 { return .Some(.OutOfBounds) }
+        highest = std.num.max<i64>(highest, vertex)
+    }
+    sim_reach(c, b, (highest + 1).to_u64(), 0)
+}
+
+/// So many vertices and instances are in every buffer of the pipeline.
+priv fn sim_reach(c: SimCard, b: SimBound, vertices: u64, instances: u64) -> Option<Rule> {
+    let .Some(id) = b.pipeline else { return .Some(.NoPipeline) }
+    let p = c.pipelines[id.raw.index]
+    for k in 0..p.count {
+        let need = p.needs[k]
+        let .Some(s) = b.buffers[k] else { return .Some(.MissingVertexBuffer) }
+        let count = if need.step is .Vertex { vertices } else { instances }
+        if count > 0 && (count - 1) * need.stride + need.end > s.size { return .Some(.OutOfBounds) }
+    }
+    .None
+}
+
+priv fn sim_submit(mut c: SimCard, list: CommandList, fence: Fence) fails { GpuError } {
+    // It counts on, also when this one fails.
+    c.submitted = fence.number
+    if c.at_once { c.done = fence.number }
+    sim_turn(mut c, .Submit)?
+    let bound = SimBound {}
+    let open: GpuCommand = .EndRender
+    for i in 0..list.commands.len() {
+        let command = list.commands[i]
+        c.calls.push(.Command(command))
+        if command is .BeginRender { .. } | .BeginCompute { .. } { open = command }
+        if command is .EndRender | .EndCompute { sim_end(mut c, list, open) }
+        if sim_run(mut c, mut bound, list, command) is .Some(rule) { fail .Misuse { rule, command: i.to_u32() } }
+    }
+    c.calls.push(.Submit(fence.number))
+}
+
+pub layer GpuDriver.Sim: GpuDriver, GpuTape {
+    let st: std.sync.Mutex<SimCard> = sim_open()
+    defer sim_close(st)
+
+    fn limits() -> GpuLimits { SIM_LIMITS }
+    fn message() -> str { st.with { mut c => c.words.clone() } }
+
+    fn create_buffer(id: BufferId, desc: BufferDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateBuffer)?
+            put_at(mut c.buffers, id.raw.index, SimBuffer { size: desc.size })
+            c.live.buffers += 1
+            c.calls.push(.CreateBuffer { id, desc })
+        }
+    }
+    fn destroy_buffer(id: BufferId) {
+        st.with { mut c =>
+            c.buffers[id.raw.index] = SimBuffer {}
+            c.live.buffers -= 1
+            c.calls.push(.DestroyBuffer(id))
+        }
+    }
+    fn write_buffer(id: BufferId, offset: u64, bytes: [u8]) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .WriteBuffer)?
+            sim_fill_buffer(mut c.buffers[id.raw.index])
+            c.buffers[id.raw.index].data.copy_from_slice(offset, bytes, 0, bytes.len())
+            c.calls.push(.WriteBuffer { id, offset, size: bytes.len() })
+        }
+    }
+    fn read_buffer(id: BufferId, offset: u64, mut out: [u8]) fails { GpuError } {
+        let size = out.len()
+        let bytes = st.with { mut c =>
+            sim_turn(mut c, .ReadBuffer)?
+            sim_fill_buffer(mut c.buffers[id.raw.index])
+            c.calls.push(.ReadBuffer { id, offset, size })
+            c.buffers[id.raw.index].data.view_of()[offset..offset + size].to_vec()
+        }
+        let _ = std.slice.copy_bytes(mut out, bytes)
+    }
+
+    fn create_texture(id: TextureId, desc: TextureDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateTexture)?
+            put_at(mut c.textures, id.raw.index, SimTexture { desc })
+            c.live.textures += 1
+            c.calls.push(.CreateTexture { id, desc })
+        }
+    }
+    fn destroy_texture(id: TextureId) {
+        st.with { mut c =>
+            c.textures[id.raw.index].data = []
+            c.live.textures -= 1
+            c.calls.push(.DestroyTexture(id))
+        }
+    }
+    fn write_texture(id: TextureId, at: TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .WriteTexture)?
+            sim_fill_texture(mut c.textures[id.raw.index])
+            let (first, pitch) = sim_rows(c.textures[id.raw.index].desc, at)
+            for y in 0..layout.height().to_u64() {
+                c.textures[id.raw.index].data.copy_from_slice(first + y * pitch, bytes, y * layout.aligned_bpr(), layout.tight_bpr())
+            }
+            c.calls.push(.WriteTexture { id, at, width: layout.width(), height: layout.height() })
+        }
+    }
+
+    fn create_sampler(id: SamplerId, desc: SamplerDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateSampler)?
+            c.live.samplers += 1
+            c.calls.push(.CreateSampler { id, desc })
+        }
+    }
+    fn destroy_sampler(id: SamplerId) { st.with { mut c => c.live.samplers -= 1; c.calls.push(.DestroySampler(id)) } }
+    fn create_shader(id: ShaderId, desc: ShaderDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateShader)?
+            c.live.shaders += 1
+            c.calls.push(.CreateShader(id))
+        }
+    }
+    fn destroy_shader(id: ShaderId) { st.with { mut c => c.live.shaders -= 1; c.calls.push(.DestroyShader(id)) } }
+    fn create_bind_group_layout(id: BindGroupLayoutId, entries: [LayoutEntry]) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateBindGroupLayout)?
+            c.live.layouts += 1
+            c.calls.push(.CreateBindGroupLayout(id))
+        }
+    }
+    fn destroy_bind_group_layout(id: BindGroupLayoutId) { st.with { mut c => c.live.layouts -= 1; c.calls.push(.DestroyBindGroupLayout(id)) } }
+    fn create_bind_group(id: BindGroupId, layout: BindGroupLayoutId, entries: [BindGroupEntry]) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateBindGroup)?
+            c.live.groups += 1
+            c.calls.push(.CreateBindGroup { id, layout })
+        }
+    }
+    fn destroy_bind_group(id: BindGroupId) { st.with { mut c => c.live.groups -= 1; c.calls.push(.DestroyBindGroup(id)) } }
+
+    fn create_render_pipeline(id: RenderPipelineId, desc: RenderPipelineDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateRenderPipeline)?
+            let i = render_info(desc)
+            put_at(mut c.pipelines, id.raw.index, SimPipeline { needs: i.buffers, count: i.buffer_count })
+            c.live.render_pipelines += 1
+            c.calls.push(.CreateRenderPipeline(id))
+        }
+    }
+    fn destroy_render_pipeline(id: RenderPipelineId) { st.with { mut c => c.live.render_pipelines -= 1; c.calls.push(.DestroyRenderPipeline(id)) } }
+    fn render_pipeline_ready(id: RenderPipelineId) -> bool { true }
+    fn create_compute_pipeline(id: ComputePipelineId, desc: ComputePipelineDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateComputePipeline)?
+            c.live.compute_pipelines += 1
+            c.calls.push(.CreateComputePipeline(id))
+        }
+    }
+    fn destroy_compute_pipeline(id: ComputePipelineId) { st.with { mut c => c.live.compute_pipelines -= 1; c.calls.push(.DestroyComputePipeline(id)) } }
+    fn compute_pipeline_ready(id: ComputePipelineId) -> bool { true }
+
+    fn create_timestamps(id: TimestampSetId, count: u32) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateTimestamps)?
+            put_at(mut c.stamps, id.raw.index, Vec.filled(count.to_u64(), 0u64))
+            c.live.timestamps += 1
+            c.calls.push(.CreateTimestamps { id, count })
+        }
+    }
+    fn destroy_timestamps(id: TimestampSetId) { st.with { mut c => c.live.timestamps -= 1; c.calls.push(.DestroyTimestamps(id)) } }
+    fn read_timestamps(id: TimestampSetId, first: u32, mut out: [u64]) {
+        for i in 0..out.len() { out[i] = st.with { mut c => c.stamps[id.raw.index][first.to_u64() + i] } }
+    }
+
+    fn submit(list: CommandList, fence: Fence) fails { GpuError } { st.with { mut c => sim_submit(mut c, list, fence)? } }
+    fn completed() -> u64 { st.with { mut c => c.done } }
+    fn wait(fence: Fence) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .Wait)?
+            c.done = std.num.max<u64>(c.done, fence.number)
+        }
+    }
+
+    fn surface_format() -> Option<TextureFormat> { .Some(SIM_FORMAT) }
+    fn configure_surface(desc: SurfaceDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .ConfigureSurface)?
+            c.size = .Some(SurfaceSize { width: desc.width, height: desc.height })
+            c.outdated = false
+            c.calls.push(.ConfigureSurface(desc))
+        }
+    }
+    fn acquire(id: TextureId) -> Option<SurfaceSize> fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .Acquire)?
+            if c.outdated { return .None }
+            let .Some(z) = c.size else { return .None }
+            let desc = TextureDesc { width: z.width, height: z.height, format: SIM_FORMAT, usage: TextureUsage { bits: TEX_RENDER_ATTACHMENT } }
+            put_at(mut c.textures, id.raw.index, SimTexture { desc })
+            c.calls.push(.Acquire(id))
+            .Some(z)
+        }
+    }
+    fn present(id: TextureId) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .Present)?
+            sim_fill_texture(mut c.textures[id.raw.index])
+            c.shown = std.mem.replace(mut c.textures[id.raw.index].data, [])
+            c.calls.push(.Present(id))
+        }
+    }
+    fn discard_frame(id: TextureId) {
+        st.with { mut c =>
+            c.textures[id.raw.index].data = []
+            c.calls.push(.DiscardFrame(id))
+        }
+    }
+
+    // --- GpuTape ---
+
+    fn calls() -> Vec<GpuCall> { st.with { mut c => c.calls.clone() } }
+    fn clear() { st.with { mut c => c.calls.clear() } }
+    fn fail(kind: GpuCallKind, skip: u32, error: GpuError) { st.with { mut c => c.faults.push(SimFault { kind, skip, error }) } }
+    fn finish_at_once(on: bool) { st.with { mut c => c.at_once = on } }
+    fn finish(number: u64) { st.with { mut c => c.done = std.num.max<u64>(c.done, std.num.min<u64>(number, c.submitted)) } }
+    fn lose_device() { st.with { mut c => c.lost = true } }
+    fn move_edges(width: u32, height: u32) {
+        st.with { mut c => c.outdated = !(c.size is .Some(z) && z.width == width && z.height == height) }
+    }
+    fn shown() -> Vec<u8> { st.with { mut c => c.shown.clone() } }
+    fn live() -> GpuLive { st.with { mut c => c.live } }
+}

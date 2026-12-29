@@ -2,7 +2,7 @@
 
 ## Numbers and world
 
-`src/number/` is math, chance, noise, distances and shapes; `src/world/` is entities, particles, paths and events. All of it is pure, and nothing allocates after warm-up.
+`pkg/bgame/src/number/` is math, chance, noise, distances and shapes; `pkg/bgame/src/world/` is entities, particles, paths and events. All of it is pure, and nothing allocates after warm-up.
 
 ### What must not change
 
@@ -38,4 +38,4 @@ A file with a `// Kernel:` header is tuned, and names the plain version and the 
 | a step with 1000 events waiting and none due | 1.0 µs | 0.6 ns |
 
 - **Never store a choice between a new number and the one already there** (`select(on, new, old)` into the same place). LLVM makes a masked store of it, which AMD runs so slowly that eight at once lost to one by one. Add `select(on, change, -0.0)` instead; adding -0 changes no number.
-- Benches are in `bench_tests.blood`, so that they aren't part of what a game sees: `blood bench src/world`.
+- Benches are in `bench_tests.blood`, so that they aren't part of what a game sees: `blood bench pkg/bgame/src/world`.

@@ -1,6 +1,6 @@
 # Network
 
-`src/net/`: how a game's state and inputs become bytes, and how several machines play one game. Pure: bytes go in and come out, and whoever has a socket carries them.
+`pkg/bgame/src/net/`: how a game's state and inputs become bytes, and how several machines play one game. Pure: bytes go in and come out, and whoever has a socket carries them.
 
 | File | What |
 |---|---|
@@ -47,8 +47,8 @@ The carrier has to do: addresses, encryption, a checksum if the line has none, a
 - `session_sim_tests.blood` plays whole stories on a bad line. After a change to the protocol, break it on purpose once and see that this test notices.
 
 ```sh
-blood test src/net/session_tests.blood --fuzz 60s
-blood bench -k bench_page src/net/page_tests.blood
+blood test pkg/bgame/src/net/session_tests.blood --fuzz 60s
+blood bench -k bench_page pkg/bgame/src/net/page_tests.blood
 ```
 
 ## Numbers

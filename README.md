@@ -8,7 +8,7 @@ into a window and into a texture; they are being rewritten as packages with buff
 comes with them. macOS will be a skeleton at first.
 
 ```sh
-blood pkg add github:Battleroid/bgame@<commit>
+blood pkg add github:Battleroid/bgame@<commit> --path pkg/bgame --name bgame
 ```
 
 ## What is in it
@@ -18,11 +18,12 @@ every system.
 
 | Folder | What |
 |---|---|
-| `src/app/` | the contract a backend fulfills, fixed steps of 1/60 s, a frame graph that orders passes and refuses cycles, layout, frame times |
-| `src/number/` | vectors, quaternions, matrices, placement, cameras, distance functions and ray marching, seeded noise, chance that forks by system |
-| `src/world/` | entities with sparse columns, a particle pool, events by tick, A* on a grid |
-| `src/net/` | one player's input in 16 words, bit-packed wire format, state sync that sends only what differs, host and guest in lockstep, replays |
-| `src/assets/` | GLB models with skins and clips, poses, PNG and JPEG with mip chains, WAV, OBJ, a mixer, settings, changed files |
+| `pkg/bgame/src/app/` | fixed steps of 1/60 s, a frame graph that orders passes and refuses cycles, layout, frame times |
+| `pkg/bgame/src/contract/` | graphics, window, input, sound and time as services, each with a simulated layer to test against |
+| `pkg/bgame/src/number/` | vectors, quaternions, matrices, placement, cameras, distance functions and ray marching, seeded noise, chance that forks by system |
+| `pkg/bgame/src/world/` | entities with sparse columns, a particle pool, events by tick, A* on a grid |
+| `pkg/bgame/src/net/` | one player's input in 16 words, bit-packed wire format, state sync that sends only what differs, host and guest in lockstep, replays |
+| `pkg/bgame/src/assets/` | GLB models with skins and clips, poses, PNG and JPEG with mip chains, WAV, OBJ, a mixer, settings, changed files |
 
 `examples/triangle/` is a program with the four backends as they are today.
 

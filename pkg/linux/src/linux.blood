@@ -1,0 +1,2 @@
+/// Layers for `bgame.WindowDriver`, `InputEvents`, `AudioDriver`, `Clock` and `VkPlatform` on Linux.
+namespace bgame_linux

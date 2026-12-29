@@ -1,0 +1,187 @@
+/// `Window.Sim`: a window that nobody sees. A test plays the person at it with `WindowTape`, and the
+/// platform's promises are kept: keys only with the focus, motion only with a captured cursor, no key
+/// down twice.
+namespace bgame
+
+pub bundle Window.Sim = { WindowDriver.Sim, Window.Hosted }
+
+pub service WindowTape {
+    /// The person asks to close it, drags its edge, clicks on another window.
+    fn happen(event: WindowEvent)
+    /// The person does something. What no platform would tell the program is left out: a key without the
+    /// focus, a motion without a capture.
+    fn act(event: InputEvent)
+    /// The next `open` fails.
+    fn fail_open(error: WindowError)
+    /// Whether a window is open.
+    fn is_open() -> bool
+    fn title() -> str
+    /// Surfaces for Vulkan that were made.
+    fn surfaces() -> u32
+}
+
+@derive(Copy)
+priv enum SimHappened { Window(WindowEvent), Input(InputEvent) }
+
+priv struct SimDesk {
+    priv open: Option<WindowId> = .None
+    priv title: str = ""
+    priv fault: Option<WindowError> = .None
+    priv size: (u32, u32)
+    priv focused: bool = true
+    priv captured: bool = false
+    /// Not yet seen by `WindowDriver.poll`, in order.
+    priv queue: Vec<SimHappened> = []
+    /// Seen, and waiting for `InputEvents.next`.
+    priv input: Vec<InputEvent> = []
+    priv held: Vec<InputEvent> = []
+    priv surfaces: u32 = 0
+}
+
+priv fn first<T>(mut line: Vec<T>) -> Option<T> { (try line.remove(0)).ok() }
+
+priv fn desk_new() -> std.sync.Mutex<SimDesk> {
+    std.sync.Mutex.new(SimDesk { size: (0, 0) })
+}
+priv fn desk_close(st: std.sync.Mutex<SimDesk>) { st.with { mut d => assert d.open is .None } }
+
+/// What ends the event that says something is held, or `None` for others.
+priv fn desk_end(e: InputEvent) -> Option<InputEvent> {
+    match e {
+        .KeyDown { key, .. } => .Some(.KeyUp { key })
+        .ButtonDown(button) => .Some(.ButtonUp { button })
+        .PadDown { pad, button } => .Some(.PadUp { pad, button })
+        _ => .None
+    }
+}
+
+priv fn desk_pad(e: InputEvent) -> Option<u32> {
+    match e {
+        .PadDown { pad, .. } | .PadUp { pad, .. } | .PadMoved { pad, .. } => .Some(pad)
+        _ => .None
+    }
+}
+
+/// Whether the platform passes it on.
+priv fn desk_passes(mut d: SimDesk, e: InputEvent) -> bool {
+    match e {
+        .PadConnected(_) => return true
+        .PadGone(pad) => {
+            d.held.retain { h => desk_pad(h) != .Some(pad) }
+            return true
+        }
+        .AllReleased => return false
+        _ => {}
+    }
+    if !d.focused { return false }
+    match e {
+        .Motion { .. } => d.captured
+        .Pointer { .. } => !d.captured
+        .Typed(character) => character >= 32 && character != 127
+        .KeyDown { repeat: true, key } => d.held.contains(.KeyUp { key })
+        .KeyDown { .. } | .ButtonDown(_) | .PadDown { .. } => {
+            let .Some(end) = desk_end(e) else { return false }
+            if d.held.contains(end) { return false }
+            d.held.push(end)
+            true
+        }
+        .KeyUp(_) | .ButtonUp(_) | .PadUp { .. } => {
+            let before = d.held.len()
+            d.held.retain { h => h != e }
+            d.held.len() < before
+        }
+        _ => true
+    }
+}
+
+priv fn desk_poll(mut d: SimDesk) -> Option<WindowEvent> {
+    while first(mut d.queue) is .Some(next) {
+        match next {
+            .Input(e) => if desk_passes(mut d, e) { d.input.push(e) }
+            .Window(e) => {
+                match e {
+                    .FocusGained => {
+                        if d.focused { continue }
+                        d.focused = true
+                    }
+                    .FocusLost => {
+                        if !d.focused { continue }
+                        d.focused = false
+                        d.captured = false
+                        d.held.clear()
+                        d.input.push(.AllReleased)
+                    }
+                    .Resized { width, height } => {
+                        if d.size == (width, height) { continue }
+                        d.size = (width, height)
+                    }
+                    .Scaled(_) | .CloseAsked => {}
+                }
+                return .Some(e)
+            }
+        }
+    }
+    .None
+}
+
+pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform, WindowTape {
+    let st: std.sync.Mutex<SimDesk> = desk_new()
+    defer desk_close(st)
+
+    fn message() -> str { "simulated" }
+    fn open(id: WindowId, desc: WindowDesc) fails { WindowError } {
+        st.with { mut d =>
+            if d.fault is .Some(e) {
+                d.fault = .None
+                fail e
+            }
+            d.open = .Some(id)
+            d.title = desc.title.to_owned()
+            d.focused = false
+            d.captured = false
+            d.size = (0, 0)
+            d.held.clear()
+            d.input.clear()
+            d.queue.clear()
+            d.queue.push(.Window(.Scaled { scale: 1.0 }))
+            let (width, height) = if desc.fullscreen { (1920u32, 1080u32) } else { (desc.width, desc.height) }
+            d.queue.push(.Window(.Resized { width, height }))
+            d.queue.push(.Window(.FocusGained))
+        }
+    }
+    fn close(id: WindowId) { st.with { mut d => assert d.open == .Some(id); d.open = .None } }
+    fn poll(id: WindowId) -> Option<WindowEvent> { st.with { mut d => desk_poll(mut d) } }
+    fn set_title(id: WindowId, title: str) { st.with { mut d => d.title = title.clone() } }
+    fn set_fullscreen(id: WindowId, on: bool) fails { WindowError } {
+        let (width, height) = if on { (1920u32, 1080u32) } else { (1280u32, 720u32) }
+        st.with { mut d => d.queue.push(.Window(.Resized { width, height })) }
+    }
+    fn capture_cursor(id: WindowId, on: bool) fails { WindowError } { st.with { mut d => d.captured = on } }
+
+    // --- InputEvents ---
+    fn next() -> Option<InputEvent> { st.with { mut d => first(mut d.input) } }
+
+    // --- VkPlatform ---
+    fn loader() -> VkLoader fails { VkPlatformError } { VkLoader { raw: 1 } }
+    fn instance_extensions() -> Vec<str> { ["VK_KHR_surface", "VK_EXT_headless_surface"] }
+    fn create_surface(instance: VkInstance, window: WindowId) -> VkSurface fails { VkPlatformError } {
+        st.with { mut d =>
+            if d.open != .Some(window) { fail .SurfaceRefused }
+            d.surfaces += 1
+            VkSurface { raw: d.surfaces.to_u64() }
+        }
+    }
+
+    // --- Win32Platform ---
+    fn native_window(window: WindowId) -> Option<Win32Window> {
+        st.with { mut d => if d.open == .Some(window) { .Some(Win32Window { raw: 1 }) } else { .None } }
+    }
+
+    // --- WindowTape ---
+    fn happen(event: WindowEvent) { st.with { mut d => d.queue.push(.Window(event)) } }
+    fn act(event: InputEvent) { st.with { mut d => d.queue.push(.Input(event)) } }
+    fn fail_open(error: WindowError) { st.with { mut d => d.fault = .Some(error) } }
+    fn is_open() -> bool { st.with { mut d => d.open is .Some(_) } }
+    fn title() -> str { st.with { mut d => d.title.clone() } }
+    fn surfaces() -> u32 { st.with { mut d => d.surfaces } }
+}

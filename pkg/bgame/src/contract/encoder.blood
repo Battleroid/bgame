@@ -1,0 +1,247 @@
+/// Recording: an `Encoder` turns into a `RenderPass` or a `ComputePass` and back. Commands are
+/// methods of the state they belong to, so a draw outside a pass, a copy inside one or a pass that is
+/// never ended doesn't compile.
+///
+/// Nothing here touches the card or needs a service, and everything is named by its id, a small value
+/// that can be copied: so an encoder can go to a worker through a `std.sync.Channel`, be recorded there
+/// and come back to be submitted. No call fails either: the first broken rule is remembered, all that
+/// follows is left out, and `Gpu.submit` raises it with the number of the command.
+///
+/// What can be seen from a call's own arguments is checked here. What needs to know the pipeline, the
+/// group or the texture is checked by `Gpu.submit` (`rules.blood`).
+namespace bgame
+
+pub linear struct Encoder { priv rec: Recording }
+pub linear struct RenderPass { priv rec: Recording }
+pub linear struct ComputePass { priv rec: Recording }
+
+priv struct Recording {
+    priv scope: u64
+    priv list: CommandList
+    priv error: Option<GpuError> = .None
+    /// Of the pass that is open.
+    priv width: u32 = 0
+    priv height: u32 = 0
+}
+
+priv fn Recording.blame(mut r: Recording, rule: Rule) {
+    if r.error is .None { r.error = .Some(.Misuse { rule, command: r.list.commands.len().to_u32() }) }
+}
+
+/// Whether to go on: remembers `rule` unless `ok`.
+priv fn Recording.expect(mut r: Recording, ok: bool, rule: Rule) -> bool {
+    if !ok { r.blame(rule) }
+    r.error is .None
+}
+
+@inline
+priv fn Recording.owns(mut r: Recording, id: ObjectId) -> bool { r.expect(id.scope == r.scope, .ForeignHandle) }
+
+@inline
+priv fn Recording.add(mut r: Recording, c: GpuCommand) { if r.error is .None { r.list.commands.push(c) } }
+
+/// The first broken rule that was found so far. `Gpu.submit` may find one before it.
+@inline
+pub fn Encoder.error(e: Encoder) -> Option<GpuError> { e.rec.error }
+
+// --- Between passes --------------------------------------------------------------------------
+
+/// Copies `from` over `to`, which has the same size and isn't in the same buffer.
+pub fn Encoder.copy_buffer(mut e: Encoder, from: BufferSlice, to: BufferSlice) {
+    if !e.rec.owns(from.buffer.raw) || !e.rec.owns(to.buffer.raw) { return }
+    if !e.rec.expect(from.desc.usage.has(BUF_COPY_SRC) && to.desc.usage.has(BUF_COPY_DST), .MissingUsage) { return }
+    if !e.rec.expect(from.size == to.size, .OutOfBounds) { return }
+    if !e.rec.expect(from.size % 4 == 0 && takes(to.desc, to.offset, to.size), .Unaligned) { return }
+    if !e.rec.expect(from.buffer != to.buffer, .ReadWriteConflict) { return }
+    e.rec.add(.CopyBuffer { from, to })
+}
+
+/// Fills it with zeros. Needs `BUF_COPY_DST`, and isn't for `BUF_MAP_READ`.
+pub fn Encoder.clear_buffer(mut e: Encoder, slice: BufferSlice) {
+    if !e.rec.owns(slice.buffer.raw) || !e.rec.expect(slice.desc.usage.has(BUF_COPY_DST), .MissingUsage) { return }
+    if !e.rec.expect(!slice.desc.usage.has(BUF_MAP_READ), .ConflictingUsage) { return }
+    if e.rec.expect(takes(slice.desc, slice.offset, slice.size), .Unaligned) { e.rec.add(.ClearBuffer { slice }) }
+}
+
+/// Copies `width` by `height` pixels between textures of one format.
+pub fn Encoder.copy_texture(mut e: Encoder, from: TextureId, from_at: TextureOrigin, to: TextureId, to_at: TextureOrigin, width: u32, height: u32) {
+    if !e.rec.owns(from.raw) || !e.rec.owns(to.raw) { return }
+    if !e.rec.expect(from != to || from_at.mip != to_at.mip || from_at.layer != to_at.layer, .ReadWriteConflict) { return }
+    e.rec.add(.CopyTexture { from, from_at, to, to_at, width, height })
+}
+
+/// What the offset of `Encoder.copy_texture_to_buffer` is a multiple of.
+pub const TEXTURE_COPY_ALIGN: u64 = 512
+
+/// Copies `layout.width()` by `layout.height()` pixels to where the program can read them: `to` is from a
+/// buffer with `BUF_MAP_READ`, has at least `layout.total_bytes()` and begins at a multiple of
+/// `TEXTURE_COPY_ALIGN`. The rows are a multiple of 256 bytes apart: `format.copy_rows(width, height)`.
+pub fn Encoder.copy_texture_to_buffer(mut e: Encoder, from: TextureId, at: TextureOrigin, to: BufferSlice, layout: gpu.RowLayout) {
+    if !e.rec.owns(from.raw) || !e.rec.owns(to.buffer.raw) { return }
+    if !e.rec.expect(to.desc.usage.has(BUF_MAP_READ | BUF_COPY_DST), .MissingUsage) { return }
+    if !e.rec.expect(to.offset % TEXTURE_COPY_ALIGN == 0 && layout.row_align() % gpu.WEBGPU_ROW_ALIGN == 0, .Unaligned) { return }
+    if !e.rec.expect(layout.total_bytes() <= to.size, .OutOfBounds) { return }
+    e.rec.add(.CopyTextureToBuffer { from, at, to: BufferSlice { size: layout.total_bytes(), ..to }, layout })
+}
+
+// --- Render passes ---------------------------------------------------------------------------
+
+/// Everything drawn until `end` goes into the targets of `desc`, which all have one size.
+pub fn Encoder.begin_render(move e: Encoder, desc: RenderPassDesc) -> RenderPass {
+    let Encoder { rec } = move e
+    open_render(mut rec, desc)
+    RenderPass { rec }
+}
+
+priv fn open_render(mut r: Recording, desc: RenderPassDesc) {
+    r.width = 0
+    r.height = 0
+    if !r.expect(desc.colors.len() <= MAX_COLOR_TARGETS.to_u64(), .TooMany) { return }
+    if !r.expect(desc.colors.len() > 0 || desc.depth is .Some(_), .Empty) { return }
+    for i in 0..desc.colors.len() {
+        let v = desc.colors[i].view
+        if !r.expect(!v.of.format.is_depth(), .WrongFormat) || !target_ok(mut r, v) { return }
+        for k in 0..i { if !r.expect(!views_overlap(desc.colors[k].view, v), .ReadWriteConflict) { return } }
+    }
+    if desc.depth is .Some(z) {
+        if !r.expect(z.view.of.format.is_depth(), .WrongFormat) || !target_ok(mut r, z.view) { return }
+        if z.read_only && !r.expect(z.load is .Load && z.store is .Store, .ConflictingUsage) { return }
+    }
+    let info = RenderPassInfo {
+        at: r.list.colors.len().to_u32()
+        count: desc.colors.len().to_u32()
+        depth: desc.depth
+        timestamps: desc.timestamps
+        width: r.width
+        height: r.height
+    }
+    for c in desc.colors { r.list.colors.push(c) }
+    r.add(.BeginRender { pass: r.list.passes.len().to_u32() })
+    r.list.passes.push(info)
+}
+
+priv fn target_ok(mut r: Recording, v: TextureView) -> bool {
+    if !r.owns(v.texture.raw) { return false }
+    if !r.expect(v.of.usage.has(TEX_RENDER_ATTACHMENT), .MissingUsage) { return false }
+    if !r.expect(v.part.mips == 1 && v.part.layers == 1, .TooMany) { return false }
+    if r.width == 0 {
+        r.width = v.width()
+        r.height = v.height()
+    }
+    r.expect(v.width() == r.width && v.height() == r.height, .AttachmentMismatch)
+}
+
+/// Ends the pass and gives the encoder back.
+pub fn RenderPass.end(move p: RenderPass) -> Encoder {
+    let RenderPass { rec } = move p
+    rec.add(.EndRender)
+    Encoder { rec }
+}
+
+/// It draws to targets of the formats that this pass has.
+pub fn RenderPass.set_pipeline(mut p: RenderPass, pipeline: RenderPipelineId) {
+    if p.rec.owns(pipeline.raw) { p.rec.add(.SetRenderPipeline { pipeline }) }
+}
+
+/// `@group(index)` of every draw from here on. `offsets` has one for each binding with a dynamic
+/// offset, from the lowest number up: multiples of `BINDING_ALIGN`, on top of where the binding
+/// begins.
+pub fn RenderPass.set_bind_group(mut p: RenderPass, index: u32, group: BindGroupId, offsets: [u32]) {
+    set_group(mut p.rec, index, group, offsets)
+}
+
+priv fn set_group(mut r: Recording, index: u32, group: BindGroupId, offsets: [u32]) {
+    if !r.owns(group.raw) || !r.expect(index < MAX_BIND_GROUPS, .TooMany) { return }
+    let at = r.list.offsets.len().to_u32()
+    for o in offsets {
+        if !r.expect(o.to_u64() % BINDING_ALIGN == 0, .Unaligned) { return }
+        r.list.offsets.push(o)
+    }
+    r.add(.SetBindGroup { index, group, at, count: offsets.len().to_u32() })
+}
+
+pub fn RenderPass.set_vertex_buffer(mut p: RenderPass, slot: u32, slice: BufferSlice) {
+    if !p.rec.owns(slice.buffer.raw) || !p.rec.expect(slot < MAX_VERTEX_BUFFERS, .TooMany) { return }
+    if p.rec.expect(slice.desc.usage.has(BUF_VERTEX), .MissingUsage) { p.rec.add(.SetVertexBuffer { slot, slice }) }
+}
+
+pub fn RenderPass.set_index_buffer(mut p: RenderPass, slice: BufferSlice, format: IndexFormat) {
+    if !p.rec.owns(slice.buffer.raw) { return }
+    if p.rec.expect(slice.desc.usage.has(BUF_INDEX), .MissingUsage) { p.rec.add(.SetIndexBuffer { slice, format }) }
+}
+
+/// Where -1 to 1 lands, in pixels from the top left. It lies within the targets.
+pub fn RenderPass.set_viewport(mut p: RenderPass, x: f32, y: f32, width: f32, height: f32) {
+    let (w, h) = (p.rec.width.to_f32(), p.rec.height.to_f32())
+    if !p.rec.expect(x >= 0.0 && y >= 0.0 && width > 0.0 && height > 0.0 && x + width <= w && y + height <= h, .OutOfBounds) { return }
+    p.rec.add(.SetViewport { x, y, width, height })
+}
+
+/// Nothing is drawn outside of `area`, which lies within the targets.
+pub fn RenderPass.set_scissor(mut p: RenderPass, area: gpu.DeviceBox) {
+    if !p.rec.expect(area.x1() <= p.rec.width && area.y1() <= p.rec.height, .OutOfBounds) { return }
+    p.rec.add(.SetScissor { x: area.x0(), y: area.y0(), width: area.width(), height: area.height() })
+}
+
+/// It needs a pipeline, its groups and its vertex buffers. Counts may be 0.
+pub fn RenderPass.draw(mut p: RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+    p.rec.add(.Draw { vertices, instances, first_vertex, first_instance })
+}
+
+/// Needs an index buffer as well, and a pipeline that draws no strips: what cuts a strip differs from API
+/// to API.
+///
+/// Whether the numbers in the index buffer are in the vertex buffers only `Gpu.Sim` checks: what a shader
+/// gets for one that isn't differs from card to card.
+pub fn RenderPass.draw_indexed(mut p: RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) {
+    p.rec.add(.DrawIndexed { indices, instances, first_index, base_vertex, first_instance })
+}
+
+/// Room for the arguments, and allowed to hold them.
+priv fn indirect_ok(mut r: Recording, slice: BufferSlice, size: u64) -> bool {
+    r.owns(slice.buffer.raw) && r.expect(slice.desc.usage.has(BUF_INDIRECT), .MissingUsage) && r.expect(slice.size >= size, .OutOfBounds)
+}
+
+/// A draw whose numbers a shader wrote, or the program: `DRAW_INDIRECT_SIZE`.
+pub fn RenderPass.draw_indirect(mut p: RenderPass, slice: BufferSlice) {
+    if indirect_ok(mut p.rec, slice, DRAW_INDIRECT_SIZE) { p.rec.add(.DrawIndirect { slice }) }
+}
+
+/// `DRAW_INDEXED_INDIRECT_SIZE`. The index buffer is set from its start: say where to begin in the arguments.
+pub fn RenderPass.draw_indexed_indirect(mut p: RenderPass, slice: BufferSlice) {
+    if indirect_ok(mut p.rec, slice, DRAW_INDEXED_INDIRECT_SIZE) { p.rec.add(.DrawIndexedIndirect { slice }) }
+}
+
+// --- Compute passes --------------------------------------------------------------------------
+
+pub fn Encoder.begin_compute(move e: Encoder, desc: ComputePassDesc) -> ComputePass {
+    let Encoder { rec } = move e
+    rec.add(.BeginCompute { timestamps: desc.timestamps })
+    ComputePass { rec }
+}
+
+/// Ends the pass and gives the encoder back.
+pub fn ComputePass.end(move p: ComputePass) -> Encoder {
+    let ComputePass { rec } = move p
+    rec.add(.EndCompute)
+    Encoder { rec }
+}
+
+pub fn ComputePass.set_pipeline(mut p: ComputePass, pipeline: ComputePipelineId) {
+    if p.rec.owns(pipeline.raw) { p.rec.add(.SetComputePipeline { pipeline }) }
+}
+
+/// As `RenderPass.set_bind_group`, for every dispatch from here on.
+pub fn ComputePass.set_bind_group(mut p: ComputePass, index: u32, group: BindGroupId, offsets: [u32]) {
+    set_group(mut p.rec, index, group, offsets)
+}
+
+/// Runs `x * y * z` workgroups, which may be none. Each dispatch sees what those before it wrote.
+pub fn ComputePass.dispatch(mut p: ComputePass, x: u32, y: u32, z: u32) {
+    if p.rec.expect(x <= MAX_WORKGROUPS && y <= MAX_WORKGROUPS && z <= MAX_WORKGROUPS, .TooMany) { p.rec.add(.Dispatch { x, y, z }) }
+}
+
+/// `DISPATCH_INDIRECT_SIZE`
+pub fn ComputePass.dispatch_indirect(mut p: ComputePass, slice: BufferSlice) {
+    if indirect_ok(mut p.rec, slice, DISPATCH_INDIRECT_SIZE) { p.rec.add(.DispatchIndirect { slice }) }
+}

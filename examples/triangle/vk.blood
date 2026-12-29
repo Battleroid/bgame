@@ -1161,7 +1161,7 @@ pub fn vk_init() -> VkState needs { std.Unsafe, Win32, Vk, VkShim } {
         }
 }
 
-pub fn vk_clear(mut s: VkState, color: bgame.ClearColor) needs { std.Unsafe, Win32, Vk, VkShim } {
+pub fn vk_clear(mut s: VkState, color: ClearColor) needs { std.Unsafe, Win32, Vk, VkShim } {
         let fb: u64 = 0
         let ext_w: u32 = s.extent_w
         let ext_h: u32 = s.extent_h
@@ -1363,12 +1363,12 @@ pub fn vk_unbind(mut s: VkState) needs { std.Unsafe, Win32, Vk, VkShim } {
     s.current_target = 0
 }
 
-pub layer Gpu.Vulkan(move raw: u64): bgame.Gpu needs { std.Unsafe, Win32, Vk, VkShim } {
-        fn clear(color: bgame.ClearColor) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_clear(mut s, color) } }
+pub layer Gpu.Vulkan(move raw: u64): Gpu needs { std.Unsafe, Win32, Vk, VkShim } {
+        fn clear(color: ClearColor) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_clear(mut s, color) } }
         fn present() { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_present(mut s) } }
 }
 
-pub layer Targets.Vulkan(move raw: u64): bgame.Targets needs { std.Unsafe, Win32, Vk, VkShim } {
+pub layer Targets.Vulkan(move raw: u64): Targets needs { std.Unsafe, Win32, Vk, VkShim } {
         fn create(w: u32, h: u32) -> u64 { std.hot.with_box_mut<VkState, u64>(raw) { s => vk_create_target(mut s, w, h) } }
         fn destroy(handle: u64) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_destroy_target(mut s, handle) } }
         fn bind(handle: u64) { std.hot.with_box_mut<VkState, ()>(raw) { s => vk_bind_target(mut s, handle) } }
@@ -1383,9 +1383,9 @@ pub fn vk_triangle() -> u8 needs { std.Unsafe, Win32, Vk, VkShim } {
         loop (frame: u64 = 0) {
             if frame >= 120 { break }
             vk_bind_target(mut s, t)
-            vk_clear(mut s, bgame.ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
+            vk_clear(mut s, ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
             vk_unbind(mut s)
-            vk_clear(mut s, bgame.ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+            vk_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
             vk_present(mut s)
             continue(frame + 1)
         }

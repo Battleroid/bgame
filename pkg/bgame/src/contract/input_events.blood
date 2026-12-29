@@ -1,0 +1,71 @@
+/// Keyboard, mouse and gamepads, as they come from the system. `Controls` (`controls.blood`) turns
+/// them into the `Input` record of a step.
+namespace bgame
+
+/// A key by its place on the keyboard, named as a US keyboard has it there: `W` is above `S` on every
+/// layout. `Typed` says what a key writes.
+@derive(Copy, Eq, Show)
+pub enum Key {
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z
+    Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12
+    Up, Down, Left, Right
+    Space, Enter, Escape, Tab, Backspace, Insert, Delete, Home, End, PageUp, PageDown
+    ShiftLeft, ShiftRight, ControlLeft, ControlRight, AltLeft, AltRight, SuperLeft, SuperRight
+    CapsLock, NumLock, ScrollLock, PrintScreen, Pause, Menu
+    Minus, Equal, BracketLeft, BracketRight, Backslash, Semicolon, Quote, Backquote, Comma, Period, Slash
+    /// Left of `Z` on keyboards that aren't American.
+    IntlBackslash
+    Pad0, Pad1, Pad2, Pad3, Pad4, Pad5, Pad6, Pad7, Pad8, Pad9
+    PadAdd, PadSubtract, PadMultiply, PadDivide, PadDecimal, PadEnter
+}
+
+@derive(Copy, Eq, Show)
+pub enum MouseButton { Left, Right, Middle, Back, Forward }
+
+/// By place, not by what is printed there: `South` is A on an Xbox pad and a cross on a PlayStation one.
+@derive(Copy, Eq, Show)
+pub enum PadButton { South, East, West, North, ShoulderLeft, ShoulderRight, Select, Start, StickLeft, StickRight, Up, Down, Left, Right }
+
+/// Sticks from -1 to 1, right and up positive. Triggers from 0 to 1.
+@derive(Copy, Eq, Show)
+pub enum PadAxis { LeftX, LeftY, RightX, RightY, TriggerLeft, TriggerRight }
+
+pub const MAX_PADS: u32 = 4
+
+@derive(Copy, Eq, Show)
+pub enum InputEvent {
+    /// `repeat`: it's still held, and the system says so again.
+    KeyDown { key: Key, repeat: bool = false }
+    KeyUp { key: Key }
+    /// A character that was written, as Unicode numbers it. Never a control character.
+    Typed { character: u32 }
+    /// How far the mouse itself went, in its own steps, right and down positive: not sped up by the
+    /// system, and only while the cursor is captured.
+    Motion { x: f32, y: f32 }
+    /// Where the cursor is, in pixels of the window from its top left. Only while it isn't captured.
+    Pointer { x: f32, y: f32 }
+    ButtonDown { button: MouseButton }
+    ButtonUp { button: MouseButton }
+    /// Notches, away from the hand and to the right positive. Fine wheels give parts of one.
+    Wheel { x: f32, y: f32 }
+    /// `pad` is 0 to `MAX_PADS - 1`.
+    PadConnected { pad: u32 }
+    /// All that was held on it is let go.
+    PadGone { pad: u32 }
+    PadDown { pad: u32, button: PadButton }
+    PadUp { pad: u32, button: PadButton }
+    PadMoved { pad: u32, axis: PadAxis, value: f32 }
+    /// The window lost the focus. No `KeyUp`, `ButtonUp` or `PadUp` comes for what was held, and pads
+    /// are silent until it is back.
+    AllReleased
+}
+
+/// The click that gives the window the focus isn't among them: it only means the window.
+///
+/// Events come in the order they happened in. Every `Down` without `repeat` has its `Up` later, or an
+/// `AllReleased` or `PadGone`; none comes twice.
+pub service InputEvents {
+    /// The next one, or `None`. First ask `Window.poll` until it has none: that brings them in.
+    fn next() -> Option<InputEvent>
+}

@@ -1,6 +1,6 @@
 # Assets
 
-Bytes in, data out: nothing in `src/assets/` opens a file, starts a task or touches the GPU. The game reads the file, hands in the bytes with limits, and gets the data or a typed failure that says what is wrong and where.
+Bytes in, data out: nothing in `pkg/bgame/src/assets/` opens a file, starts a task or touches the GPU. The game reads the file, hands in the bytes with limits, and gets the data or a typed failure that says what is wrong and where.
 
 | File | What |
 |---|---|
@@ -71,6 +71,6 @@ With `vertices: 2000` and the like, no mangled file took more than 38 KB. Names 
 
 ## Tests
 
-- `node src/assets/fixtures/make.mjs` writes `fixtures_tests.blood`: three small GLBs of our own, and the poses, matrices and smaller pictures they must give, worked out independently in double precision. `--glb FOLDER` also writes the files.
+- `node pkg/bgame/src/assets/fixtures/make.mjs` writes `fixtures_tests.blood`: three small GLBs of our own, and the poses, matrices and smaller pictures they must give, worked out independently in double precision. `--glb FOLDER` also writes the files.
 - Every reader has a test that mangles a good file. To look longer: `blood test -k mangled --fuzz 60s`, and `-k "any text"`.
 - `blood bench -k assets` measures.
