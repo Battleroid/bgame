@@ -14,6 +14,17 @@ pub enum PictureKind {
     Normal
 }
 
+/// How smaller sizes are made.
+@derive(Copy, Eq, Show)
+pub enum PictureFilter {
+    /// The best for what the numbers stand for, as `PictureKind` says. Each size comes from the one before in full precision.
+    ByKind
+    /// The mean of the pixels and nothing more, as a renderer gets it that makes its own on the card: 2 x 2 pixels become
+    /// one. See-through pixels count as much as others, and directions get shorter. `Color` is still mixed in linear light.
+    /// Each size comes from the rounded bytes of the one before, and a number in the middle goes to the even byte.
+    Plain
+}
+
 /// How the rows lie in memory.
 @derive(Copy, Eq, Show)
 pub enum RowPacking {
@@ -28,6 +39,10 @@ pub struct PictureOptions {
     pub kind: PictureKind
     /// Every size down to 1 x 1, not only the full one
     pub mips: bool = true
+    /// How many sizes to make, counting the full one. `.None`: all there are. It has to be between 1 and
+    /// `level_count`, and with `mips: false` that is 1.
+    pub levels: Option<u32> = .None
+    pub filter: PictureFilter = .ByKind
     pub packing: RowPacking = .ForCopy
     pub max_pixels: u64 = 67_108_864
 }
@@ -41,6 +56,18 @@ pub enum PictureError {
     /// More pixels than the caller or the `image` package allows. The package stops at 256 MiB of unpacked rows, which
     /// an RGBA PNG of 8192 x 8192 just misses.
     TooBig { width: u32, height: u32 }
+    /// `PictureOptions.levels` asks for none, or for more sizes than a picture of this size has
+    LevelCount { asked: u32, has: u32 }
+}
+
+/// How many sizes a picture has with these options, before `levels` leaves some out.
+pub fn PictureOptions.level_count(o: PictureOptions, width: u32, height: u32) -> u32 { if o.mips { max_mips(width, height) } else { 1 } }
+
+priv fn levels_fit(o: PictureOptions, width: u32, height: u32) -> bool {
+    match o.levels {
+        .Some(n) => n >= 1 && n <= o.level_count(width, height)
+        .None => true
+    }
 }
 
 /// One size of a picture. Row `y` begins at `offset + y * bytes_per_row` and has `width * 4` bytes.
@@ -66,12 +93,13 @@ pub fn Picture.decode(packed: [u8], options: PictureOptions) -> Picture fails { 
         image.Error.Unsupported => fail .Unsupported
         image.Error.PixelLimit { w, h } => fail .TooBig { width: w, height: h }
     }
+    if options.levels is .Some(asked) && !levels_fit(options, full.w, full.h) { fail .LevelCount { asked, has: options.level_count(full.w, full.h) } }
     Picture.from_rgba(full.pixels, full.w, full.h, options)
 }
 
 /// From pixels a game made itself: red, green, blue, alpha, top row first, no gaps.
 pub fn Picture.from_rgba(pixels: [u8], width: u32, height: u32, options: PictureOptions) -> Picture
-    requires width > 0 && height > 0 && pixels.len() == width.to_u64() * height.to_u64() * 4
+    requires width > 0 && height > 0 && pixels.len() == width.to_u64() * height.to_u64() * 4 && levels_fit(options, width, height)
 {
     let (levels, size) = plan_levels(width, height, options)
     let out = Picture { kind: options.kind, levels, bytes: Vec.zeroed_u8(size) }
@@ -79,7 +107,12 @@ pub fn Picture.from_rgba(pixels: [u8], width: u32, height: u32, options: Picture
     for y in 0..height.to_u64() {
         out.bytes.copy_from_slice(y * out.levels[0].bytes_per_row.to_u64(), pixels, y * row, row)
     }
-    if out.levels.len() > 1 { shrink_all(pixels, mut out) }
+    if out.levels.len() > 1 {
+        match options.filter {
+            .ByKind => shrink_all(pixels, mut out)
+            .Plain => shrink_plain(mut out)
+        }
+    }
     out
 }
 
@@ -89,11 +122,10 @@ priv fn plan_levels(width: u32, height: u32, options: PictureOptions) -> (Vec<Pi
     let levels: Vec<PictureLevel> = []
     let (w, h) = (width, height)
     let at: u64 = 0
-    loop {
+    for _ in 0..options.levels ?? options.level_count(width, height) {
         let per_row = round_up(w.to_u64() * 4, row_to)
         levels.push(PictureLevel { width: w, height: h, offset: at, bytes_per_row: per_row.to_u32() })
         at = round_up(at + per_row * h.to_u64(), level_to)
-        if !options.mips || (w == 1 && h == 1) { break }
         w = std.num.max(w / 2, 1)
         h = std.num.max(h / 2, 1)
     }
@@ -131,15 +163,16 @@ priv fn byte_of_light(t: LightTable, light: f32) -> u8 {
 }
 
 /// Which pixels of a longer row make pixel `i` of one half as long: up to three, and how much of each. An odd row of
-/// 2n + 1 has no even halves, so each new pixel takes 2 + 1/n old ones and shares those at its edges.
+/// 2n + 1 has no even halves, so each new pixel takes 2 + 1/n old ones and shares those at its edges. `share` is
+/// `parts / whole`.
 @derive(Copy)
-priv struct Taps { from: u64, count: u64, share: [f32; 3] }
+priv struct Taps { from: u64, count: u64, share: [f32; 3], parts: [u64; 3], whole: u64 }
 
 priv fn taps(i: u64, long: u64, short: u64) -> Taps {
-    if long == 1 { return Taps { from: 0, count: 1, share: [1.0, 0.0, 0.0] } }
-    if long % 2 == 0 { return Taps { from: i * 2, count: 2, share: [0.5, 0.5, 0.0] } }
+    if long == 1 { return Taps { from: 0, count: 1, share: [1.0, 0.0, 0.0], parts: [1, 0, 0], whole: 1 } }
+    if long % 2 == 0 { return Taps { from: i * 2, count: 2, share: [0.5, 0.5, 0.0], parts: [1, 1, 0], whole: 2 } }
     let whole = long.to_f32()
-    Taps { from: i * 2, count: 3, share: [(short - i).to_f32() / whole, short.to_f32() / whole, (i + 1).to_f32() / whole] }
+    Taps { from: i * 2, count: 3, share: [(short - i).to_f32() / whole, short.to_f32() / whole, (i + 1).to_f32() / whole], parts: [short - i, short, i + 1], whole: long }
 }
 
 /// Fills every level but the first. Each comes from the one before in full precision, not from its rounded bytes.
@@ -215,4 +248,48 @@ priv fn PixelSum.mean(s: PixelSum, kind: PictureKind) -> [f32; 4] {
             [n.x, n.y, n.z, a]
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Plain means
+// ---------------------------------------------------------------------------
+
+/// Up to here sRGB is a straight line, so the mean of the bytes is the mean of the light.
+priv const LAST_STRAIGHT: u8 = 10
+
+/// Fills every level but the first with `PictureFilter.Plain`. In whole numbers wherever a middle can come up, so that it
+/// is one.
+priv fn shrink_plain(mut p: Picture) {
+    let table = light_table()
+    let color = p.kind is .Color
+    for k in 1..p.levels.len() {
+        let (big, small) = (p.levels[k - 1], p.levels[k])
+        for y in 0..small.height.to_u64() {
+            let ty = taps(y, big.height.to_u64(), small.height.to_u64())
+            for x in 0..small.width.to_u64() {
+                let tx = taps(x, big.width.to_u64(), small.width.to_u64())
+                let to = small.offset + y * small.bytes_per_row.to_u64() + x * 4
+                for n in 0..4 {
+                    let (sum, light): (u64, f32) = (0, 0.0)
+                    let straight = true
+                    for j in 0..ty.count {
+                        for i in 0..tx.count {
+                            let b = p.bytes[big.offset + (ty.from + j) * big.bytes_per_row.to_u64() + (tx.from + i) * 4 + n]
+                            sum += b.to_u64() * ty.parts[j] * tx.parts[i]
+                            light += table.to_light[b] * ty.share[j] * tx.share[i]
+                            straight = straight && b <= LAST_STRAIGHT
+                        }
+                    }
+                    p.bytes[to + n] = if color && n < 3 && !straight { byte_of_light(table, light) } else { nearest_even(sum, ty.whole * tx.whole) }
+                }
+            }
+        }
+    }
+}
+
+/// `sum / whole`, and the even one of two that are as near.
+@inline
+priv fn nearest_even(sum: u64, whole: u64) -> u8 {
+    let (down, rest) = (sum / whole, sum % whole)
+    (if rest * 2 > whole || (rest * 2 == whole && down % 2 == 1) { down + 1 } else { down }).to_u8()
 }
