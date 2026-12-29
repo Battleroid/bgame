@@ -70,6 +70,33 @@ A thread that has no turn is late with everything, so `poll` can still end late 
 
 D3D11 and D3D12 switch off DXGI's own Alt+Enter.
 
+## Hidden
+
+`Window.hide` is for the end of a program: the driver of a card may take seconds to let go of it while every core is busy, and the window has to outlive the backend. `WindowDesc.hidden` and `Window.show` are for its start.
+
+- `hide` and `show` only write down what is wanted and set an event. A thread of Windows' own that waits for it (`RegisterWaitForSingleObject`) posts `TURN` to the window, whose thread then does what was wanted last. It has to be a message, for while somebody drags the window its thread takes nothing else.
+- A game that starts hidden calls `show` when it has a picture and goes on drawing: D3D11, D3D12 and Vulkan show at once what was drawn while the window was hidden, OpenGL only the next picture, and is black until then. Tried on one card.
+
+A window of 640 by 360 with D3D11 on the real screen, in milliseconds after `hide`: 10 times alone, and 94 times beside 48 programs that count, on 32 threads of processor. Alone it was watched from another program, and busy the window's own thread noted when `ShowWindow` was done.
+
+| | `hide` came back | off the screen: middle, worst | the window closed: middle, worst |
+|---|---|---|---|
+| alone | 0.003 to 0.013 | 0.8, 1.8 | 20, 53 |
+| busy | 0.004 to 0.017 | 1.9, 5.0 | about 1000, 11 423 |
+
+Once, while the driver took 10 seconds, a program that watched from outside saw the window go only at the end of that. In the 94 rounds, two of which took 11 seconds, the window itself was done within 5 ms, so it may have been the watcher that waited. Nobody has shown which.
+
+Other ways to tell the window's thread, on a hidden desktop, in milliseconds:
+
+| | came back: middle, worst | busy, off the screen: middle, worst |
+|---|---|---|
+| **an event that a thread waits for** | **0.004, 0.006** | **0.07, 2.8** |
+| `PostMessage` from the game's thread | 0.01, 0.05 | 0.05, 1.6 |
+| the same while others make windows without end | 0.22, 0.62 | 1.1, 2.0 |
+| `QueueUserWorkItem` | 0.005, 0.01 | 14, 27 |
+
+`PostMessage` waits for what other programs hold, up to 18 ms in an earlier run. With windows being made without end the first row is 0.004 and 0.006, and then 1.3 and 21.
+
 ## What Windows does and nobody expects
 
 - **Print Screen** only says when it goes up. **Pause** and Num Lock share a number; only one is marked as extended.

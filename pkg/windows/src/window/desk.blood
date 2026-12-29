@@ -17,6 +17,13 @@ priv const LOOK: u32 = 0x8005
 /// Comes back with the same number, behind all that came before. `l`: 1 if the window covers its screen, 0 if not, -1
 /// if it's minimized.
 priv const MARK: u32 = 0x8006
+/// Makes it as `Win.turn` said last, if it isn't yet.
+priv const TURN: u32 = 0x8007
+/// For `Win.turn`: hidden, in front, shown without taking the focus from anybody, or maximized.
+priv const GONE: u32 = 0
+priv const FRONT: u32 = 1
+priv const QUIET: u32 = 2
+priv const LARGE: u32 = 3
 priv const NO_FOCUS_THERE: u32 = 0xFFFF_FFFF
 
 priv const OVERLAPPED: u32 = 0x00CF_0000
@@ -49,6 +56,7 @@ priv linear struct Live {
     /// Without WS_VISIBLE.
     priv style: u32
     priv size: (u32, u32)
+    priv showing: Showing
     /// Not in tests.
     priv pads: Option<Pads>
 }
@@ -61,6 +69,12 @@ priv enum Whole { No, Ours(Placement), Theirs }
 @derive(Copy)
 priv struct Kept {
     priv whole: Whole = .No
+    /// The program hid it.
+    priv hidden: bool = false
+    /// Maximized, once it's shown again.
+    priv large: bool = false
+    /// `Win.turn` was called. Until then nobody said how it should be.
+    priv turned: bool = false
     /// The last `MARK`.
     priv marks: u32 = 0
 }
@@ -200,7 +214,8 @@ priv fn placement_of(w: Native, mut f: Fault) -> Placement needs { Win } fails {
     let p = Placement {}
     must(mut f, .AskPlace, Win.placement(w, mut p))?
     // SW_SHOWNORMAL would take the focus, and so would SW_SHOWNOACTIVATE. SW_SHOWNA doesn't.
-    if p.show == 1 { p.show = 8 }
+    // And a minimized one, which is hidden, comes back as it was before.
+    if p.show == 1 || p.show == 2 { p.show = 8 }
     p
 }
 
@@ -244,7 +259,7 @@ priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, 
     errdefer Win.finish(w)
     let size = (desc.width, desc.height)
     put_in_middle(w, style, size, mut f)?
-    k = Kept {}
+    k = Kept { hidden: desc.hidden }
     if desc.fullscreen {
         k.whole = .Ours(placement_of(w, mut f)?)
         cover(w, mut f)?
@@ -256,9 +271,9 @@ priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, 
     while Win.take(w, mut batch) > 0 {}
     look(w, mut r, mut f)
     r.full = desc.fullscreen
-    must(mut f, .Show, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | SHOW | if showing == .Behind { NO_FOCUS | NO_ORDER } else { 0 }))?
+    if !desc.hidden { must(mut f, .Show, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | SHOW | if showing == .Behind { NO_FOCUS | NO_ORDER } else { 0 }))? }
     let pads = pads_for(showing, mut f)?
-    Live { id, w, style, size, pads }
+    Live { id, w, style, size, showing, pads }
 }
 
 priv fn capture(v: Live, mut r: Reader, mut f: Fault) needs { Win } fails { bgame.WindowError } {
@@ -315,24 +330,35 @@ priv fn next_mark(mut k: Kept, mut r: Reader) {
     r.mark = k.marks
 }
 
+/// SW_HIDE for a window that nobody should see. 3 is SW_SHOWMAXIMIZED, which waits.
+priv fn still_hidden(mut k: Kept, p: Placement) -> Placement {
+    if !k.hidden { return p }
+    k.large = p.show == 3
+    Placement { show: 0, ..p }
+}
+
 priv fn whole_screen(v: Live, mut k: Kept, mut r: Reader, on: bool, mut f: Fault) needs { Win } fails { bgame.WindowError } {
     // What somebody else did until now counts.
     take_in(v, mut k, mut r, mut f)
-    if Win.minimized(v.w) { Win.restore(v.w) }
+    // It may still be on its way.
+    if k.turned { let _ = Win.send(v.w, TURN, 0, 0) }
+    if Win.minimized(v.w) && !k.hidden { Win.restore(v.w) }
     match k.whole {
         .No => if on {
             let before = placement_of(v.w, mut f)?
+            if k.large { before.show = 3 }
             cover(v.w, mut f)?
             k.whole = .Ours(before)
+            k.large = false
         }
         .Ours(before) => if !on {
-            uncover(v.w, v.style, before, mut f)?
+            uncover(v.w, v.style, still_hidden(mut k, before), mut f)?
             k.whole = .No
         }
         .Theirs => if !on {
             // Nobody knows where it was, so it goes to where it began.
             let now = placement_of(v.w, mut f)?
-            uncover(v.w, v.style, Placement { show: if now.show == 3 { 4 } else { now.show }, ..now }, mut f)?
+            uncover(v.w, v.style, still_hidden(mut k, Placement { show: if now.show == 3 { 4 } else { now.show }, ..now }), mut f)?
             put_in_middle(v.w, v.style, v.size, mut f)?
             k.whole = .No
         }
@@ -404,6 +430,22 @@ priv fn desk_capture(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } fa
             fail .Refused
         }
         if on { capture(v, mut d.r, mut d.fault)? } else { uncapture(v, mut d.r) }
+    }
+}
+
+/// Waits for nobody: the window's thread does it, the end of the capture, too.
+priv fn desk_hide(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } {
+    if d.live is .Some(v) && v.id == id {
+        d.kept.hidden = on
+        if d.r.captured {
+            d.r.captured = false
+            d.r.pointer = .None
+        }
+        let shown = if on { GONE } else if d.kept.large { LARGE } else if v.showing == .Behind { QUIET } else { FRONT }
+        // It doesn't fail for a window that is open.
+        assert Win.turn(v.w, shown, d.r.number)
+        d.kept.turned = true
+        if !on { d.kept.large = false }
     }
 }
 

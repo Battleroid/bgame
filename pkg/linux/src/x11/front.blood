@@ -70,6 +70,12 @@ priv struct Front {
     /// What the game was told last.
     priv told: (u32, u32)
     priv unmapped: bool = false
+    /// The game wants it off the screen.
+    priv away: bool = false
+    /// It is, or not yet back. Until then nothing says that it is minimized or fills the screen no more.
+    priv apart: bool = false
+    /// So many words of the server about being unmapped are still to come: a `MAP_NOTIFY` before them is older.
+    priv unmaps: u32 = 0
     priv hidden: bool = false
     /// Whether it fills the screen, as the game knows it.
     priv full: bool = false
@@ -179,7 +185,7 @@ priv fn front_let_go(mut f: Front) {
 
 /// Says the size, if the game doesn't know it. Of several in a row only the last counts.
 priv fn front_tell_size(mut f: Front) {
-    let now = if f.unmapped || f.hidden { (0u32, 0u32) } else { f.size }
+    let now = if (f.unmapped && !f.apart) || f.hidden { (0u32, 0u32) } else { f.size }
     if now == f.told { return }
     f.told = now
     let e = bgame.WindowEvent.Resized { width: now.0, height: now.1 }
@@ -248,6 +254,18 @@ priv fn front_end(mut f: Front, mut out: Outbox) {
     f.events.items.push(.CloseAsked)
 }
 
+/// The window is on the screen again after the game had hidden it.
+priv fn front_back(mut f: Front, mut out: Outbox) {
+    if !f.apart { return }
+    f.apart = false
+    f.unmaps = 0
+    if !f.managed { return }
+    // The window manager may have forgotten what the property said, when it heard of the end of the window before after
+    // that was written. So it's told once more, and asked.
+    if f.full { put_message(mut out, f.screen.root, SUBSTRUCTURE_BOTH, f.window, f.atoms.state, [1, f.atoms.fullscreen, 0, 1, 0]) }
+    put_ask_property(mut out, f.window, f.atoms.state, ATOM, 64, .Some(.State))
+}
+
 /// One event of the server, whole. Gives back a key that may write something.
 priv fn front_take(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> requires b.len() >= 32 {
     match b[0] % 128 {
@@ -256,13 +274,15 @@ priv fn front_take(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> requ
         DESTROY_NOTIFY => if u32_at(b, 8) == f.window { front_end(mut f, mut out) }
         UNMAP_NOTIFY => if u32_at(b, 8) == f.window {
             f.unmapped = true
+            if f.unmaps > 0 { f.unmaps -= 1 }
             front_tell_size(mut f)
         }
         MAP_NOTIFY => if u32_at(b, 8) == f.window {
             f.unmapped = false
+            if !f.away && f.unmaps == 0 { front_back(mut f, mut out) }
             front_tell_size(mut f)
             // Without a window manager nobody else does it.
-            if !f.managed { put_focus(mut out, f.window) }
+            if !f.managed && !f.away { put_focus(mut out, f.window) }
         }
         CONFIGURE_NOTIFY => if u32_at(b, 8) == f.window {
             f.size = (u16_at(b, 20), u16_at(b, 22))
@@ -309,6 +329,8 @@ priv fn front_answer(mut f: Front, ask: Ask, b: [u8]) {
         }
         .Pointer => mouse_learn_all(mut f.mouse, b)
         .State => {
+            // The window manager takes all of it away from a window that is hidden.
+            if f.apart { return }
             f.hidden = property_has(b, f.atoms.hidden)
             front_tell_size(mut f)
             front_filled(mut f, property_has(b, f.atoms.fullscreen))

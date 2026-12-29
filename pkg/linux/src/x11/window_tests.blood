@@ -294,6 +294,97 @@ test "a window with one size has that one again after fullscreen" {
 }
 
 @target(os: "linux") @tag("desktop")
+test "hidden from the start, shown, and hidden with the mouse held" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        let w = bgame.Window.open(bgame.WindowDesc { hidden: true, ..small("a") })?
+        defer bgame.Window.close(move w)
+        let _ = settle(w)
+        assert !bgame.Window.state(w).focused && bgame.Window.state(w).width == 640
+        assert hand_window(mut h) == 0
+        bgame.Window.show(w)
+        assert heard(w, .FocusGained)
+        let window = hand_window(mut h)
+        assert window != 0
+        hand_move(mut h, 30, 40, true)
+        let _ = settle(w)
+        bgame.Window.capture_cursor(w, true)?
+        bgame.Window.hide(w)
+        assert hand_shown(mut h, window, false) && hand_finds(mut h, (30, 40))
+        // The size stays, and there is no word of being minimized.
+        while bgame.Window.poll(w) is .Some(e) { assert e == .FocusLost }
+        let _ = settle(w)
+        assert !bgame.Window.state(w).focused && !bgame.Window.state(w).captured && bgame.Window.state(w).width == 640
+        bgame.Window.set_fullscreen(w, true)?
+        assert heard(w, .Resized { width: h.link.screen.width, height: h.link.screen.height })
+        assert hand_shown(mut h, window, false)
+        bgame.Window.show(w)
+        assert hand_shown(mut h, window, true) && heard(w, .FocusGained)
+        // At once after each other, and none of it is news.
+        let _ = settle(w)
+        for _ in 0..5 {
+            bgame.Window.hide(w)
+            bgame.Window.show(w)
+        }
+        assert hand_shown(mut h, window, true)
+        for _ in 0..20 {
+            while bgame.Window.poll(w) is .Some(e) { assert e is .FocusLost | .FocusGained }
+            let _ = Kernel.sleep_until(Kernel.now() + 2_000_000)
+        }
+        assert bgame.Window.state(w).focused
+        assert bgame.Window.message() == ""
+    }
+}
+
+@target(os: "linux") @tag("desktop")
+test "a window manager hears that a window is hidden, and what it is when it comes back" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        let _ = hand_manages(mut h, true)
+        let w = bgame.Window.open(small("a"))?
+        defer bgame.Window.close(move w)
+        let window = hand_window(mut h)
+        let (state, full) = (hand_atom(mut h, "_NET_WM_STATE"), hand_atom(mut h, "_NET_WM_STATE_FULLSCREEN"))
+        bgame.Window.set_fullscreen(w, true)?
+        put_property(mut h.out, window, state, ATOM, [full])
+        put_events(mut h.out, h.link.screen.root, 0x8_0000)
+        hand_do(mut h)
+        let _ = settle(w)
+        bgame.Window.hide(w)
+        assert hand_shown(mut h, window, false)
+        // As told to the root, for a window that the window manager itself had taken off the screen.
+        let told = false
+        while link_event(mut h.link) is .Some(_) {
+            let e = h.link.event[0..32]
+            if e[0] == UNMAP_NOTIFY | 0x80 && u32_at(e, 4) == h.link.screen.root && u32_at(e, 8) == window { told = true }
+        }
+        assert told
+        // It forgets the window, and that is no news of fullscreen.
+        put_property(mut h.out, window, state, ATOM, [])
+        hand_do(mut h)
+        let _ = settle(w)
+        assert bgame.Window.state(w).fullscreen && bgame.Window.state(w).width > 0
+        bgame.Window.show(w)
+        assert hand_shown(mut h, window, true)
+        let want = Vec.zeroed_u8(4)
+        std.bytes.store_u32_le_slice(mut want, 0, full)
+        assert hand_sees(mut h, window, state, want)
+        let _ = settle(w)
+        assert bgame.Window.state(w).fullscreen
+        // One that forgets it only now is asked again, and if it stays that way the game hears it.
+        while link_event(mut h.link) is .Some(_) {}
+        bgame.Window.hide(w)
+        assert hand_shown(mut h, window, false)
+        bgame.Window.show(w)
+        put_property(mut h.out, window, state, ATOM, [])
+        hand_do(mut h)
+        assert heard(w, .Filled { on: false }) || heard(w, .Filled { on: false })
+    }
+}
+
+@target(os: "linux") @tag("desktop")
 test "a captured mouse moves without end, and the cursor comes back to its place" {
     provide { System, Desktop, bgame.Window.Hosted } {
         let h = hand_open()?

@@ -2,13 +2,14 @@
 ///
 ///     window.exe                    until it's closed
 ///     window.exe --seconds 5        that long, and then says how the frames went
+///     window.exe --hidden           a second before it's shown
 ///     window.exe --capture          asks for the cursor as soon as it has the focus
 ///
-/// C holds the cursor, Escape gives it back, F11 goes over the whole screen, T changes the title.
+/// C holds the cursor, Escape gives it back, F11 goes over the whole screen, T changes the title, H hides it for a second.
 namespace window
 
 @derive(Copy)
-struct Wish { seconds: Option<u64> = .None, capture: bool = false }
+struct Wish { seconds: Option<u64> = .None, capture: bool = false, hidden: bool = false }
 
 fn wish(args: [str]) -> Option<Wish> {
     let w = Wish {}
@@ -16,6 +17,8 @@ fn wish(args: [str]) -> Option<Wish> {
     while i < args.len() {
         if args[i] == "--capture" {
             w.capture = true
+        } else if args[i] == "--hidden" {
+            w.hidden = true
         } else if args[i] == "--seconds" && i + 1 < args.len() {
             i += 1
             let parsed: Option<u64> = try std.num.parse_u64(args[i])
@@ -51,6 +54,7 @@ fn act(w: bgame.OpenWindow, e: bgame.InputEvent) needs { bgame.Window, std.sys.S
     match key {
         .C => hold(w, true)?
         .Escape => hold(w, false)?
+        .H => bgame.Window.hide(w)
         .T => bgame.Window.set_title(w, "bgame: Größe, 日本語, 😀")
         .F11 => match try bgame.Window.set_fullscreen(w, !bgame.Window.state(w).fullscreen) {
             .Ok(_) => {}
@@ -64,6 +68,7 @@ fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.I
     let s = Slowest {}
     let begin = bgame.Clock.now().ns
     let next = begin
+    let hidden_at = begin
     loop {
         let at = bgame.Clock.now().ns
         if wish.seconds is .Some(n) && at - begin > n * 1_000_000_000 { break }
@@ -83,6 +88,7 @@ fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.I
             line("$e")?
             act(w, e)?
         }
+        if !bgame.Window.state(w).hidden { hidden_at = at } else if at - hidden_at > 1_000_000_000 { bgame.Window.show(w) }
         if closing { break }
         // Text on a slow terminal may take longer than a frame. The next one then begins at once.
         next = std.num.max<u64>(next + STEP, bgame.Clock.now().ns)
@@ -96,7 +102,7 @@ fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.I
 }
 
 fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } fails { std.sys.IoError } {
-    match try bgame.Window.open(bgame.WindowDesc { title: "bgame: a window" }) {
+    match try bgame.Window.open(bgame.WindowDesc { title: "bgame: a window", hidden: wish.hidden }) {
         .Err(e) => {
             line("no window: $e, ${bgame.Window.message()}")?
             1
@@ -113,7 +119,7 @@ fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.InputEvents, bgame.Clock, 
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(wish) = wish(std.os.args()) else {
-        std.sys.Stdio.write_out("window.exe [--seconds N] [--capture]\n")?
+        std.sys.Stdio.write_out("window.exe [--seconds N] [--hidden] [--capture]\n")?
         return 64
     }
     provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {

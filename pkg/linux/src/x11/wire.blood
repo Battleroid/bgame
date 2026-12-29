@@ -108,6 +108,14 @@ priv fn put_create_window(mut o: Outbox, window: u32, parent: u32, width: u32, h
 }
 priv fn put_events(mut o: Outbox, window: u32, events: u32) { put(mut o, 2, 0, [window, 0x800, events]) }
 priv fn put_map(mut o: Outbox, window: u32) { put(mut o, 8, 0, [window]) }
+/// Takes it off the screen, and out of the hands of the window manager, which has to hear it even when it hid the window
+/// itself.
+priv fn put_withdraw(mut o: Outbox, root: u32, window: u32) {
+    put(mut o, 10, 0, [window])
+    out_begin(mut o, 25, 0)
+    out_u32s(mut o, [root, SUBSTRUCTURE_BOTH, UNMAP_NOTIFY.to_u32(), root, window, 0, 0, 0, 0, 0])
+    out_end(mut o, .None)
+}
 /// Its place and size at once.
 priv fn put_place(mut o: Outbox, window: u32, x: i32, y: i32, width: u32, height: u32) {
     put(mut o, 12, 0, [window, 0xf, signed(x), signed(y), width, height])

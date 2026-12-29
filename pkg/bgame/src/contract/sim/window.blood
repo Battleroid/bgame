@@ -15,6 +15,8 @@ pub service WindowTape {
     fn fail_open(error: WindowError)
     /// Whether a window is open.
     fn is_open() -> bool
+    /// Whether it is off the screen, by `WindowDesc.hidden` or `Window.hide`.
+    fn is_hidden() -> bool
     fn title() -> str
     /// Surfaces for Vulkan that were made.
     fn surfaces() -> u32
@@ -29,6 +31,7 @@ priv struct SimDesk {
     priv fault: Option<WindowError> = .None
     priv size: (u32, u32)
     priv full: bool = false
+    priv hidden: bool = false
     priv focused: bool = true
     priv captured: bool = false
     /// Not yet seen by `WindowDriver.poll`, in order.
@@ -102,7 +105,7 @@ priv fn desk_poll(mut d: SimDesk) -> Option<WindowEvent> {
             .Window(e) => {
                 match e {
                     .FocusGained => {
-                        if d.focused { continue }
+                        if d.focused || d.hidden { continue }
                         d.focused = true
                     }
                     .FocusLost => {
@@ -145,6 +148,7 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
             d.focused = false
             d.captured = false
             d.full = desc.fullscreen
+            d.hidden = desc.hidden
             d.size = (0, 0)
             d.held.clear()
             d.input.clear()
@@ -168,6 +172,13 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
         }
     }
     fn capture_cursor(id: WindowId, on: bool) fails { WindowError } { st.with { mut d => d.captured = on } }
+    fn set_hidden(id: WindowId, on: bool) {
+        st.with { mut d =>
+            d.hidden = on
+            d.captured = false
+            d.queue.push(.Window(if on { .FocusLost } else { .FocusGained }))
+        }
+    }
 
     // --- InputEvents ---
     fn next() -> Option<InputEvent> { st.with { mut d => first(mut d.input) } }
@@ -193,6 +204,7 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
     fn act(event: InputEvent) { st.with { mut d => d.queue.push(.Input(event)) } }
     fn fail_open(error: WindowError) { st.with { mut d => d.fault = .Some(error) } }
     fn is_open() -> bool { st.with { mut d => d.open is .Some(_) } }
+    fn is_hidden() -> bool { st.with { mut d => d.hidden } }
     fn title() -> str { st.with { mut d => d.title.clone() } }
     fn surfaces() -> u32 { st.with { mut d => d.surfaces } }
 }

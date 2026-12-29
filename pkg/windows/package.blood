@@ -31,6 +31,7 @@ Package {
             "bgame_win_set_title",
             "bgame_win_send",
             "bgame_win_post",
+            "bgame_win_turn",
             "bgame_win_cursor",
             "bgame_win_clip",
             "bgame_win_metric",
