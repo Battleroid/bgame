@@ -18,8 +18,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
                 defer bgame.Window.close(move w)
                 let at = said("the window", from)
                 match api {
-                    "vulkan" => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
-                    "d3d12" => provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
+                    "vulkan" => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
+                    "d3d12" => provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
                     "d3d11" => provide { bgame_windows.d3d11.D3d11 } { provide { bgame_windows.d3d11.Driver(.Some(w), bgame_windows.d3d11.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
                     "opengl" => provide { bgame_windows.gl.Gl } { provide { bgame_windows.gl.Driver(.Some(w), bgame_windows.gl.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
                     _ => {
