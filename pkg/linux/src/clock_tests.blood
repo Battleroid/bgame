@@ -1,0 +1,52 @@
+namespace bgame_linux
+
+@target(os: "linux")
+test "the clock is the one of std, and goes forward" {
+    provide { Kernel, Time, std.sys.Clock.Live } {
+        let before = std.sys.Clock.now()
+        let now = bgame.Clock.now()
+        let after = std.sys.Clock.now()
+        assert before <= now.ns && now.ns <= after
+    }
+}
+
+@target(os: "linux")
+test "a wait never ends too soon, and a time that has passed is no wait" {
+    provide { Kernel, Time } {
+        for ms in [0u64, 1, 4] {
+            let at = std.time.Instant { ns: bgame.Clock.now().ns + ms * 1_000_000 }
+            bgame.Clock.wait_until(at)
+            assert bgame.Clock.now() >= at
+        }
+        // The best of many, for a busy computer may stop the program between two lines.
+        let best: u64 = 1_000_000_000
+        for _ in 0..50 {
+            let start = bgame.Clock.now().ns
+            bgame.Clock.wait_until(std.time.Instant { ns: 5 })
+            best = std.num.min<u64>(best, bgame.Clock.now().ns - start)
+        }
+        assert best < 100_000
+    }
+}
+
+/// How late each of 200 waits of 2.5 ms was: the middle one, the 99th of 100, and the last.
+priv fn lateness(early: u64, exact: bool) -> (u64, u64, u64) needs { Kernel } {
+    let late: Vec<u64> = []
+    for _ in 0..200 {
+        let at = Kernel.now() + 2_500_000
+        if exact { wait_exactly(at, early) } else { let _ = Kernel.sleep_until(at) }
+        late.push(Kernel.now() - at)
+    }
+    late.sort()
+    (late[100], late[198], late[199])
+}
+
+/// Numbers for the guide: `blood test --tag measure --show-output`.
+@target(os: "linux") @tag("measure")
+test "how late each way to wait is" {
+    provide { Kernel } {
+        dbg(("the kernel alone", lateness(0, false)))
+        for early in [0u64, 50_000, 100_000, 200_000, 500_000] { dbg((early, lateness(early, true))) }
+    }
+    assert true
+}

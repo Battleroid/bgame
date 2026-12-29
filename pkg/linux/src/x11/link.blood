@@ -1,0 +1,135 @@
+/// The connection to the X server: it sends what `wire.blood` wrote and reads what comes back.
+namespace bgame_linux
+
+/// Which files are opened. A test names some that aren't there.
+@derive(Copy)
+priv struct Places {
+    priv xcb: std.ffi.CStr
+    priv xkb: std.ffi.CStr
+    priv xkb_x11: std.ffi.CStr
+    /// `None`: what `DISPLAY` says.
+    priv display: Option<std.ffi.CStr>
+    priv pads: std.ffi.CStr
+}
+priv fn places() -> Places {
+    Places { xcb: c"libxcb.so.1", xkb: c"libxkbcommon.so.0", xkb_x11: c"libxkbcommon-x11.so.0", display: .None, pads: c"/dev/input" }
+}
+
+/// Why something didn't work: the contract's error, and the words for a log.
+priv struct Trouble { priv error: bgame.WindowError, priv words: str }
+
+@derive(Copy)
+priv struct Asked { priv number: u32, priv ask: Ask }
+
+priv linear struct Link {
+    priv lib: Xcb
+    priv server: Server
+    priv screen: Screen
+    /// The event that is being looked at, and the answer. Both keep their room.
+    priv event: Vec<u8>
+    priv answer: Vec<u8>
+    priv answer_len: u64
+    /// Nobody waits for these: they are taken when they are there.
+    priv asked: Vec<Asked>
+}
+
+priv fn link_open(at: Places) -> Link needs { X11, Kernel } fails { Trouble } {
+    let .Some(lib) = X11.load(at.xcb) else { fail Trouble { error: .Unsupported, words: library_words() } }
+    let number: i32 = 0
+    let link = Link {
+        lib, server: X11.connect(lib, at.display, mut number)
+        screen: Screen { root: 0, width: 0, height: 0 }
+        event: Vec.zeroed_u8(1024), answer: Vec.zeroed_u8(4096), answer_len: 0, asked: Vec.with_capacity(8)
+    }
+    errdefer link_close(move link)
+    if X11.broken(lib, link.server) != 0 {
+        let name = words_of(if at.display is .Some(_) { at.display } else { Kernel.variable(c"DISPLAY") })
+        fail Trouble { error: .NoDisplay, words: if name.is_empty() { "DISPLAY isn't set" } else { "no X server answers at \"$name\"" } }
+    }
+    let setup = X11.setup(lib, link.server)
+    let head: [u8; 8] = [0; 8]
+    X11.copy(setup, 0, mut head)
+    let all = Vec.zeroed_u8(8 + u16_at(head, 6).to_u64() * 4)
+    X11.copy(setup, 0, mut all)
+    let .Some(screen) = screen_in(all, std.num.max<i32>(number, 0).to_u64()) else {
+        fail Trouble { error: .NoDisplay, words: "the X server has no such screen" }
+    }
+    link.screen = screen
+    link
+}
+
+priv fn link_close(move link: Link) needs { X11 } {
+    let Link { lib, server, .. } = move link
+    X11.disconnect(lib, server)
+}
+
+priv fn link_id(link: Link) -> u32 needs { X11 } { X11.new_id(link.lib, link.server) }
+priv fn link_broken(link: Link) -> bool needs { X11 } { X11.broken(link.lib, link.server) != 0 }
+
+/// Sends what is in `out` and empties it.
+priv fn link_send(mut link: Link, mut out: Outbox) needs { X11 } {
+    for i in 0..out.requests.len() {
+        let r = out.requests[i]
+        let number = X11.send(link.lib, link.server, mut out.bytes.items.slice_mut(r.from, r.to), r.ask is .Some(_))
+        if r.ask is .Some(ask) { link.asked.push(Asked { number, ask }) }
+    }
+    out_clear(mut out)
+}
+priv fn link_flush(link: Link) needs { X11 } { let _ = X11.flush(link.lib, link.server) }
+
+/// Sends what is in `out`, and waits for the answer to the last of it: `link_said` has it. False if the server said no.
+priv fn link_wait(mut link: Link, mut out: Outbox) -> bool needs { X11 } {
+    let number: u32 = 0
+    let last = out.requests.len()
+    for i in 0..last {
+        let r = out.requests[i]
+        number = X11.send(link.lib, link.server, mut out.bytes.items.slice_mut(r.from, r.to), i + 1 == last)
+    }
+    out_clear(mut out)
+    let .Some(m) = X11.answer(link.lib, link.server, number) else { return false }
+    link_read(mut link, m)
+    link.answer[0] == 1
+}
+priv fn link_said(link: Link) -> [u8] { link.answer[0..link.answer_len] }
+
+priv fn room_for(mut v: Vec<u8>, len: u64) { if len > v.len() { v.resize_u8(len, 0) } }
+
+/// Takes over an answer.
+priv fn link_read(mut link: Link, m: Message) needs { X11 } {
+    let head: [u8; 32] = [0; 32]
+    X11.copy(m, 0, mut head)
+    link.answer_len = whole_len(head)
+    room_for(mut link.answer, link.answer_len)
+    X11.copy(m, 0, mut link.answer.items.slice_mut(0, link.answer_len))
+    X11.free(m)
+}
+
+/// Takes over the next event, if there is one: its length, and after which request it came. libxcb puts that number
+/// behind the first 32 bytes, in the middle of longer ones.
+priv fn link_event(mut link: Link) -> Option<(u64, u32)> needs { X11 } {
+    let .Some(m) = X11.event(link.lib, link.server) else { return .None }
+    let head: [u8; 32] = [0; 32]
+    X11.copy(m, 0, mut head)
+    // An answer's mark in the first byte would be an event nobody knows.
+    let len = if head[0] == 1 { 32u64 } else { whole_len(head) }
+    room_for(mut link.event, len)
+    X11.copy(m, 0, mut link.event.items.slice_mut(0, 32))
+    let number: [u8; 4] = [0; 4]
+    X11.copy(m, 32, mut number)
+    if len > 32 { X11.copy(m, 36, mut link.event.items.slice_mut(32, len)) }
+    X11.free(m)
+    .Some((len, u32_at(number, 0)))
+}
+
+/// The oldest answer nobody waits for, if it is there. With `upto` only one that came before an event after that request,
+/// which has arrived then: so answers and events are looked at in the order in which the server made them.
+priv fn link_answered(mut link: Link, upto: Option<u32>) -> Option<Ask> needs { X11 } {
+    if link.asked.is_empty() { return .None }
+    let first = link.asked[0]
+    if upto is .Some(number) && !not_before(number, first.number) { return .None }
+    let .Some(m) = X11.answer_now(link.lib, link.server, first.number) else { return .None }
+    link_read(mut link, m)
+    for i in 1..link.asked.len() { link.asked[i - 1] = link.asked[i] }
+    link.asked.truncate(link.asked.len() - 1)
+    .Some(first.ask)
+}

@@ -1,0 +1,271 @@
+/// Sound on the card of `proof/speaker.c`, which `proof/prove.sh` puts in the place of the default device.
+namespace bgame_linux
+
+priv fn nap(ms: u64) needs { Kernel } { let _ = Kernel.sleep_until(Kernel.now() + ms * 1_000_000) }
+
+/// Waits for up to 5 seconds, for a busy computer may give the thread its turn late.
+priv fn comes_to(s: bgame.AudioStream, want: bgame.AudioState) -> bool needs { bgame.Audio, Kernel } {
+    for _ in 0..500 {
+        if bgame.Audio.state(s) == want { return true }
+        nap(10)
+    }
+    false
+}
+/// Whether the thread takes nothing more from the ring some time after a pause.
+priv fn comes_to_rest(feed: bgame.AudioFeed) -> bool needs { Kernel } {
+    for _ in 0..100 {
+        let before = feed.played()
+        nap(50)
+        if feed.played() == before { return true }
+    }
+    false
+}
+
+/// A name in the card's folder.
+priv fn card(name: str) -> str needs { std.sys.Env } fails { std.NotFound } { "${std.os.env("BGAME_SPEAKER")?}/$name" }
+priv fn heard_new() needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError } { std.sys.Fs.write(card("heard")?, [])? }
+/// What was heard, as samples.
+priv fn heard_all() -> Vec<f32> needs { std.sys.Env, std.sys.Fs } fails { std.NotFound, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(card("heard")?)?
+    [std.f32.from_bits(u32_at(bytes, i * 4)) for i in 0..bytes.len() / 4]
+}
+
+/// 1, 2, 3 and so on by a thousandth of a thousandth, so that each sample is another.
+priv fn feed_count(mut f: bgame.AudioFeed, from: u64, count: u64) -> u64 {
+    let some: Vec<f32> = [(from + i + 1).to_f32() / 1_048_576.0 for i in 0..count]
+    f.write(some) * 2
+}
+/// Whether the samples count on from 1 without a gap, apart from silence.
+priv fn counts_to(heard: [f32]) -> u64 {
+    let last: f32 = 0.0
+    for s in heard {
+        if s == 0.0 { continue }
+        if s != last + 1.0 / 1_048_576.0 { return 0 }
+        last = s
+    }
+    (last * 1_048_576.0).to_u64()
+}
+
+@target(os: "linux") @tag("sound")
+test "each sample is heard once and in order, over pauses and until the end" {
+    provide { System, std.sys.Threads.Live, Sound, bgame.Audio.Hosted, std.sys.SystemEnv, std.sys.SystemFs } {
+        heard_new()?
+        let (s, feed) = bgame.Audio.open(bgame.AudioDesc {})?
+        defer bgame.Audio.close(move s)
+        defer feed.close()
+        let sent = feed_count(mut feed, 0, 4096)
+        assert bgame.Audio.state(s) == .Paused
+        nap(30)
+        assert feed.played() == 0
+        for round in 0..4u32 {
+            bgame.Audio.start(s)?
+            assert bgame.Audio.state(s) == .Playing
+            for _ in 0..12 {
+                nap(5)
+                sent += feed_count(mut feed, sent, 1024)
+            }
+            bgame.Audio.pause(s)?
+            // A pause shorter than what the device still has, and one that is longer.
+            nap(if round % 2 == 0 { 15 } else { 80 })
+            if round >= 2 { assert comes_to_rest(feed) }
+        }
+        bgame.Audio.start(s)?
+        for _ in 0..100 {
+            if counts_to(heard_all()?) == sent { break }
+            nap(50)
+        }
+        assert counts_to(heard_all()?) == sent
+        assert sent > 10_000
+        assert bgame.Audio.message() == ""
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "a card that is unplugged is lost, and found again when it is back" {
+    provide { System, std.sys.Threads.Live, Sound, bgame.Audio.Hosted, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (s, feed) = bgame.Audio.open(bgame.AudioDesc {})?
+        defer bgame.Audio.close(move s)
+        defer feed.close()
+        bgame.Audio.start(s)?
+        assert comes_to(s, .Playing)
+        std.sys.Fs.write(card("gone")?, [])?
+        assert comes_to(s, .Lost)
+        assert bgame.Audio.message() == "No such device"
+        // The ring is kept meanwhile.
+        let _ = feed_count(mut feed, 0, 512)
+        let before = feed.played()
+        nap(50)
+        assert feed.played() == before
+        std.sys.Fs.remove(card("gone")?)?
+        assert comes_to(s, .Playing)
+        for _ in 0..100 { if feed.played() < before + 256 { nap(10) } }
+        assert feed.played() == before + 256
+        // It is found in a pause, too, and stays silent then.
+        std.sys.Fs.write(card("gone")?, [])?
+        assert comes_to(s, .Lost)
+        bgame.Audio.pause(s)?
+        std.sys.Fs.remove(card("gone")?)?
+        assert comes_to(s, .Paused)
+        let _ = feed_count(mut feed, 512, 512)
+        nap(100)
+        assert feed.played() == before + 256
+    }
+}
+
+/// Opens and closes: why it didn't open, and the words for that.
+priv fn opens(desc: bgame.AudioDesc) -> (Option<bgame.AudioError>, str) needs { bgame.Audio } {
+    match move try bgame.Audio.open(desc) {
+        .Ok((s, feed)) => {
+            feed.close()
+            bgame.Audio.close(move s)
+            (.None, "")
+        }
+        .Err(e) => (.Some(e), bgame.Audio.message())
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "without a card it doesn't open, and a second try after it is there does" {
+    provide { System, std.sys.Threads.Live, Sound, bgame.Audio.Hosted, std.sys.SystemEnv, std.sys.SystemFs } {
+        std.sys.Fs.write(card("gone")?, [])?
+        assert opens(bgame.AudioDesc {}) == (.Some(.NoDevice), "No such device")
+        std.sys.Fs.remove(card("gone")?)?
+        assert opens(bgame.AudioDesc { rate: 44_100, channels: 1, room: 256 }) == (.None, "")
+        assert opens(bgame.AudioDesc { rate: 8000, channels: 8 }) == (.None, "")
+    }
+}
+
+/// A driver that only hands over the tap, which nobody but `bgame.Audio` makes.
+priv layer Catch(to: std.sync.Channel<bgame.AudioTap>): bgame.AudioDriver {
+    fn message() -> str { "" }
+    fn open(id: bgame.AudioId, desc: bgame.AudioDesc, move tap: bgame.AudioTap) fails { bgame.AudioError } {
+        match move to.send(move tap) { .Ok(_) => {}, .Err(.Closed(t) | .Full(t)) => t.close() }
+    }
+    fn close(id: bgame.AudioId) {}
+    fn start(id: bgame.AudioId) fails { bgame.AudioError } {}
+    fn pause(id: bgame.AudioId) fails { bgame.AudioError } {}
+    fn state(id: bgame.AudioId) -> bgame.AudioState { .Paused }
+}
+
+/// A voice without a thread, for the test to be the thread.
+priv fn voice_here(at: Speakers, desc: bgame.AudioDesc, move tap: bgame.AudioTap) -> Voice needs { Alsa, Kernel } fails { Silence } {
+    let name = std.bytes.of_str(words_of(.Some(at.device)))
+    name.push(0)
+    match move try speakers_open(at, name, desc) {
+        .Ok(d) => voice_new(move d, name, desc, move tap, desired_new(), Kernel.bell())
+        .Err(e) => {
+            tap.close()
+            fail move e
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn play_steps(mut v: Voice, count: u64) needs { Alsa, Kernel } { for _ in 0..count { voice_step(mut v) } }
+
+@target(os: "linux") @tag("sound")
+test "a block allocates nothing, and after the device ran dry it goes on" {
+    let taps = std.sync.Channel.new<bgame.AudioTap>(1)
+    defer std.sync.Channel.close_drain(move taps) { move t => t.close() }
+    provide { System, Catch(taps), bgame.Audio.Hosted } {
+        let desc = bgame.AudioDesc {}
+        let (s, feed) = bgame.Audio.open(desc)?
+        defer bgame.Audio.close(move s)
+        defer feed.close()
+        let v = voice_here(speakers(), desc, taps.recv()?)?
+        defer voice_close(move v)
+        voice_start(mut v)
+        play_steps(mut v, 100)
+        // The device sets the pace, whatever the kernel's clock says: nothing adds up.
+        assert v.frames <= v.device[0].buffer + v.device[0].period
+        let before = v.shared.with { s => s.dry.load(.Relaxed) }
+        nap(120)
+        play_steps(mut v, 50)
+        assert v.shared.with { s => s.dry.load(.Relaxed) } > before
+        assert !v.device.is_empty()
+    }
+}
+
+/// Lets a voice play a sine of 1 kHz on `device` for so long.
+priv fn plays_sine(device: std.ffi.CStr, ms: u64) -> (u64, u64) needs { Alsa, Kernel } fails { Silence, bgame.AudioError, std.sync.ChannelClosed } {
+    let taps = std.sync.Channel.new<bgame.AudioTap>(1)
+    defer std.sync.Channel.close_drain(move taps) { move t => t.close() }
+    provide { Catch(taps), bgame.Audio.Hosted } {
+        let desc = bgame.AudioDesc {}
+        let (s, feed) = bgame.Audio.open(desc)?
+        defer bgame.Audio.close(move s)
+        defer feed.close()
+        let v = voice_here(Speakers { device, ..speakers() }, desc, taps.recv()?)?
+        defer voice_close(move v)
+        voice_start(mut v)
+        let start = Kernel.now()
+        let at: u64 = 0
+        while Kernel.now() - start < ms * 1_000_000 {
+            let block: Vec<f32> = [std.f32.sin(((at + i / 2) % 48).to_f32() * 0.13089969) * 0.5 for i in 0..2048u64]
+            at += feed.write(block)
+            voice_step(mut v)
+        }
+        (feed.played(), feed.starved())
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "a card with another rate and format plays the same tone" {
+    provide { System, std.sys.SystemEnv, std.sys.SystemFs } {
+        heard_new()?
+        let (_, starved) = plays_sine(c"cd", 400)?
+        assert starved == 0
+        // 16 bits, left and right, 44,100 times a second: how often the left side goes from below 0 to above.
+        let b = std.sys.Fs.read(card("heard")?)?
+        let (frames, rises, peak) = (b.len() / 4, 0u64, 0i32)
+        for i in 1..frames {
+            let (before, now) = (i16_at(b, i * 4 - 4), i16_at(b, i * 4))
+            if before < 0 && now >= 0 { rises += 1 }
+            peak = std.num.max<i32>(peak, now)
+        }
+        assert frames > 14_000
+        let hertz = rises * 44_100 / frames
+        assert hertz > 960 && hertz < 1040
+        assert peak > 15_000 && peak < 17_000
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "a device that takes everything at once gets it as fast as it would be heard" {
+    provide { System } {
+        // 300 ms are 14,400 frames. The device's own room and a tenth of a second may go ahead.
+        let (played, _) = plays_sine(c"nothing", 300)?
+        assert played > 10_000 && played < 14_400 + 8_000
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "no libasound, and a device nobody has" {
+    provide { System } {
+        for (at, want) in [
+            (Speakers { alsa: c"libbgame-has-none.so.2", ..speakers() }, "libbgame-has-none.so.2: cannot open shared object file")
+            (Speakers { alsa: c"libc.so.6", ..speakers() }, "undefined symbol: snd_pcm_open")
+            (Speakers { device: c"bgame-has-none", ..speakers() }, "No such file or directory")
+        ] {
+            let name = std.bytes.of_str(words_of(.Some(at.device)))
+            name.push(0)
+            match move try speakers_open(at, name, bgame.AudioDesc {}) {
+                .Ok(d) => {
+                    device_close(move d)
+                    assert false
+                }
+                .Err(e) => assert e.error == .NoDevice && e.words.contains(want)
+            }
+        }
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "nothing stays open after streams that came and went" {
+    provide { System, std.sys.Threads.Live, Sound, bgame.Audio.Hosted, std.sys.SystemEnv, std.sys.SystemFs } {
+        assert opens(bgame.AudioDesc {}).0 == .None
+        let before = open_files()
+        for _ in 0..20 { assert opens(bgame.AudioDesc {}).0 == .None }
+        assert open_files() == before
+    }
+}

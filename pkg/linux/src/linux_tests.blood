@@ -1,0 +1,16 @@
+/// What needs neither a screen nor a card.
+namespace bgame_linux
+
+@target(os: "linux")
+test "without Vulkan there is no loader, and the reason in words" {
+    provide { System } {
+        let st = room_new()
+        defer room_close(move st)
+        let missing = st.with { mut r => (try room_loader(mut r, c"libbgame-has-none.so.1"), room_words(r)) }
+        assert missing.0 == .Err(.NoLoader)
+        assert missing.1.starts_with("libbgame-has-none.so.1: cannot open shared object file")
+        // A library that is another one.
+        let other = st.with { mut r => (try room_loader(mut r, c"libc.so.6"), room_words(r)) }
+        assert other.0 == .Err(.NoLoader) && other.1.contains("undefined symbol: vkGetInstanceProcAddr")
+    }
+}

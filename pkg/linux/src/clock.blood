@@ -1,0 +1,24 @@
+/// The kernel's clock that never goes back, and a wait as exact as Linux has one.
+namespace bgame_linux
+
+/// How long before the time the sleep ends. The rest is spent asking for the time, at 60 frames a second 3% of a core.
+/// With less, the one wait in a hundred is ten times as late: `docs/guide/linux.md` has the numbers.
+const EARLY_NS: u64 = 500_000
+
+/// The time, for any thread.
+pub layer Time: bgame.Clock needs { Kernel } {
+    fn now() -> std.time.Instant { std.time.Instant { ns: Kernel.now() } }
+    fn wait_until(at: std.time.Instant) { wait_exactly(at.ns, EARLY_NS) }
+}
+
+priv fn wait_exactly(at: u64, early: u64) needs { Kernel } {
+    if at > Kernel.now() + early {
+        // Usually the kernel may be 50 microseconds late, to wake several threads at once.
+        let slack = Kernel.slack()
+        let _ = Kernel.set_slack(1)
+        // A signal can end it too soon.
+        while Kernel.sleep_until(at - early) == 4 {}
+        if slack > 0 { let _ = Kernel.set_slack(slack.to_u64()) }
+    }
+    while Kernel.now() < at {}
+}

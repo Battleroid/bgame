@@ -1,0 +1,340 @@
+/// Events as bytes, without a server: what one can't make happen on a virtual screen, and what no server should send.
+namespace bgame_linux
+
+const XI_CODE: u8 = 131
+
+priv fn front_here() -> Front {
+    let atoms = Atoms { protocols: 101, delete: 102, ping: 103, state: 104, hidden: 105, stamp: 106 }
+    Front { window: 7, screen: Screen { root: 1, width: 1000, height: 500 }, xi: XI_CODE, managed: true, atoms, size: (640, 480), told: (640, 480), scale: 1.0, table: key_table() }
+}
+
+priv fn numbers(mut b: Vec<u8>, at: u64, values: [u32]) { for i in 0..values.len() { std.bytes.store_u32_le_slice(mut b, at + i * 4, values[i]) } }
+/// An event of 32 bytes: its number, its detail, and what comes from byte 4 on.
+priv fn plain(code: u8, detail: u8, values: [u32]) -> Vec<u8> {
+    let b = Vec.zeroed_u8(32)
+    b[0] = code
+    b[1] = detail
+    numbers(mut b, 4, values)
+    b
+}
+/// An event of XInput 2 at the window, with values behind it: number and value of each.
+priv fn xi_event(kind: u32, time: u32, detail: u32, flags: u32, values: [(u32, f64)]) -> Vec<u8> {
+    let b = Vec.zeroed_u8(80 + 4 + 4)
+    b[0] = GENERIC_EVENT
+    b[1] = XI_CODE
+    numbers(mut b, 8, [kind | 2 << 16, time, detail, 1, 7])
+    // One word for the buttons, one for the values.
+    numbers(mut b, 48, [0x1_0001, 2, flags])
+    let mask: u32 = 0
+    for (n, v) in values {
+        mask |= 1u32 << n
+        push_long_fixed(mut b, v)
+    }
+    numbers(mut b, 84, [mask])
+    b
+}
+priv fn push_long_fixed(mut b: Vec<u8>, v: f64) {
+    let whole = std.f64.floor(v)
+    b.push_u32_le(signed(whole.to_i32()))
+    b.push_u32_le(((v - whole) * 4_294_967_296.0).to_u32())
+}
+priv fn takes(mut f: Front, b: [u8]) -> Outbox {
+    let out = Outbox {}
+    let _ = front_take(mut f, b, mut out)
+    out
+}
+priv fn said(mut f: Front) -> Vec<bgame.InputEvent> {
+    let all: Vec<bgame.InputEvent> = []
+    while line_next(mut f.input) is .Some(e) { all.push(e) }
+    all
+}
+/// With the focus since the server's time 1000.
+priv fn focused() -> Front {
+    let f = front_here()
+    let _ = takes(mut f, plain(FOCUS_IN, 3, [7, 0]))
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 1000]))
+    let _ = line_next(mut f.events)
+    f
+}
+
+test "the click that gives the focus isn't one" {
+    let f = front_here()
+    // The window manager gives the focus and passes the click on, in either order.
+    let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, 990, 1, 0, []))
+    let out = takes(mut f, plain(FOCUS_IN, 3, [7, 0]))
+    assert out.requests.len() == 1
+    let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, 990, 1, 0, []))
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 1000]))
+    let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, 999, 3, 0, []))
+    let _ = takes(mut f, xi_event(XI_BUTTON_RELEASE, 1005, 1, 0, []))
+    let _ = takes(mut f, xi_event(XI_BUTTON_RELEASE, 1005, 3, 0, []))
+    assert said(mut f) == []
+    let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, 1010, 1, 0, []))
+    let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, 1011, 1, 0, []))
+    let _ = takes(mut f, xi_event(XI_BUTTON_RELEASE, 1012, 1, 0, []))
+    assert said(mut f) == [bgame.InputEvent.ButtonDown { button: .Left }, .ButtonUp { button: .Left }]
+}
+
+test "the server's time starts again at 0" {
+    assert not_before(5, 0xffff_fff0)
+    assert !not_before(0xffff_fff0, 5)
+    assert not_before(7, 7)
+}
+
+test "a list of windows over it takes the keys but not the focus" {
+    let f = focused()
+    let _ = takes(mut f, xi_event(XI_KEY_PRESS, 1001, 64, 0, []))
+    let _ = takes(mut f, xi_event(XI_KEY_PRESS, 1002, 25, 0, []))
+    let _ = takes(mut f, plain(FOCUS_OUT, 3, [7, 1]))
+    assert front_focused(f)
+    let out = takes(mut f, plain(FOCUS_IN, 3, [7, 2]))
+    assert out.requests[0].ask == .Some(.Keys)
+    // Alt was let go meanwhile, W is still down.
+    let keys = Vec.zeroed_u8(40)
+    keys[0] = 1
+    keys[8 + 3] = 2
+    front_answer(mut f, .Keys, keys)
+    assert said(mut f) == [bgame.InputEvent.KeyDown { key: .AltLeft }, .KeyDown { key: .W }, .KeyUp { key: .AltLeft }]
+}
+
+/// A mouse with a place for each axis and two fine wheels, as `DeviceChanged` has it.
+priv fn fine_mouse(absolute: bool) -> Vec<u8> {
+    let b = plain(GENERIC_EVENT, XI_CODE, [0, XI_DEVICE_CHANGED | 2 << 16, 0, 6])
+    for n in 0..4u32 {
+        let at = b.len()
+        for _ in 0..44 { b.push(0) }
+        numbers(mut b, at, [2 | 11 << 16, n << 16, 0, 0, 0, 1999, 0, if n == 3 { 300 } else { 0 }])
+        b[at + 40] = if absolute && n < 2 { 1 } else { 0 }
+    }
+    for n in 2..4u32 {
+        let at = b.len()
+        for _ in 0..24 { b.push(0) }
+        numbers(mut b, at, [3 | 6 << 16, n << 16, if n == 2 { 2 } else { 1 }, 0, 120])
+    }
+    b
+}
+
+test "a fine wheel gives parts of a notch, away from the hand positive" {
+    let f = focused()
+    let _ = takes(mut f, fine_mouse(false))
+    assert f.mouse.wheels.len() == 2
+    let _ = takes(mut f, xi_event(XI_MOTION, 1001, 0, 0, [(3, 330.0)]))
+    let _ = takes(mut f, xi_event(XI_MOTION, 1002, 0, 0, [(2, 60.0), (3, 210.0)]))
+    // The same as a button, for programs that don't know better.
+    let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, 1002, 4, XI_REPEAT_OR_EMULATED, []))
+    let all = said(mut f)
+    assert all[1..all.len()] == [bgame.InputEvent.Wheel { x: 0.0, y: -0.25 }, .Wheel { x: 0.5, y: 0.0 }, .Wheel { x: 0.0, y: 1.0 }]
+}
+
+test "where the wheel stands is asked for when the pointer comes back" {
+    let f = focused()
+    let _ = takes(mut f, fine_mouse(false))
+    let out = takes(mut f, xi_event(XI_ENTER, 1001, 0, 0, []))
+    assert out.requests[0].ask == .Some(.Pointer)
+    let answer = Vec.zeroed_u8(32)
+    answer[0] = 1
+    numbers(mut answer, 8, [2])
+    // A keyboard first, with a name of 5 letters and no classes.
+    for v in [3u32 | 2 << 16, 2, 5 | 1 << 16, 0, 0, 2 | 1 << 16, 3 | 6 << 16, 0 | 1 << 16] { answer.push_u32_le(v) }
+    let changed = fine_mouse(false)
+    numbers(mut changed, 32 + 3 * 44 + 28, [900])
+    answer.push_bytes(changed[32..changed.len()])
+    front_answer(mut f, .Pointer, answer)
+    let _ = takes(mut f, xi_event(XI_MOTION, 1002, 0, 0, [(3, 1020.0)]))
+    let all = said(mut f)
+    assert all[all.len() - 1] == .Wheel { x: 0.0, y: -1.0 }
+    // It turned elsewhere, and moves here before the answer is there.
+    let _ = takes(mut f, xi_event(XI_ENTER, 1003, 0, 0, []))
+    let _ = takes(mut f, xi_event(XI_MOTION, 1004, 0, 0, [(3, 4620.0)]))
+    let _ = takes(mut f, xi_event(XI_MOTION, 1005, 0, 0, [(3, 4740.0)]))
+    let after = said(mut f)
+    after.retain { e => e is .Wheel { .. } }
+    assert after == [bgame.InputEvent.Wheel { x: 0.0, y: -1.0 }]
+}
+
+priv fn raw_event(time: u32, x: f64, y: f64) -> Vec<u8> {
+    let b = plain(GENERIC_EVENT, XI_CODE, [0, XI_RAW_MOTION | 2 << 16, time, 0, 1 << 16, 0])
+    // A mask of one word, then the values made faster, then the raw ones.
+    b.push_u32_le(3)
+    for v in [x * 3.0, y * 3.0, x, y] { push_long_fixed(mut b, v) }
+    b
+}
+
+test "steps of the mouse add up, and the server's twins count once" {
+    let f = focused()
+    let _ = takes(mut f, raw_event(1001, 5.0, 5.0))
+    assert said(mut f) == []
+    // Steps that come after the pointer was let go once, each once, say nothing about the server.
+    front_hold_pointer(mut f, (0, 0))
+    front_free_pointer(mut f, mut Outbox {})
+    for time in [1001u32, 1002, 1003] { let _ = takes(mut f, raw_event(time, 1.0, 1.0)) }
+    front_hold_pointer(mut f, (0, 0))
+    for (time, x) in [(1002u32, 1.5f64), (1002, 1.5), (1002, 1.5), (1002, 1.5), (1003, -4.0), (1003, -4.0)] { let _ = takes(mut f, raw_event(time, x, 2.0)) }
+    assert said(mut f) == [bgame.InputEvent.Motion { x: -1.0, y: 6.0 }]
+    // Another server tells each once.
+    f.twins = Twins {}
+    for time in [1002u32, 1003, 1003, 1003] { let _ = takes(mut f, raw_event(time, 1.0, 0.0)) }
+    assert said(mut f) == [bgame.InputEvent.Motion { x: 4.0, y: 0.0 }]
+}
+
+test "a mouse that says where it is moves by the difference" {
+    let f = focused()
+    let _ = takes(mut f, fine_mouse(true))
+    f.captured = .Some((0, 0))
+    f.twins.never = true
+    let _ = takes(mut f, raw_event(1001, 1000.0, 1000.0))
+    assert said(mut f) == []
+    let _ = takes(mut f, raw_event(1002, 1020.0, 960.0))
+    // 2000 places are 1000 points across and 500 down.
+    assert said(mut f) == [bgame.InputEvent.Motion { x: 10.0, y: -10.0 }]
+}
+
+test "a window manager's ping is answered, and hidden is minimized" {
+    let f = focused()
+    let e = plain(CLIENT_MESSAGE, 32, [7, 101, 103, 55, 7])
+    let out = takes(mut f, e)
+    assert out.bytes.len() == 44 && u32_at(out.bytes, 4) == 1 && u32_at(out.bytes, 16) == 1 && u32_at(out.bytes, 28) == 55
+    let asks = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 104, 1001]))
+    assert asks.requests[0].ask == .Some(.Hidden)
+    let answer = Vec.zeroed_u8(40)
+    answer[0] = 1
+    answer[1] = 32
+    numbers(mut answer, 16, [2])
+    numbers(mut answer, 32, [99, 105])
+    front_answer(mut f, .Hidden, answer)
+    assert line_next(mut f.events) == .Some(.Resized { width: 0, height: 0 })
+    front_answer(mut f, .Hidden, plain(1, 0, []))
+    assert line_next(mut f.events) == .Some(.Resized { width: 640, height: 480 })
+}
+
+test "of several sizes only the last is told" {
+    let f = focused()
+    for w in 1..20u32 { let _ = takes(mut f, plain(CONFIGURE_NOTIFY, 0, [7, 7, 0, 0, (600 + w) | 400 << 16])) }
+    assert line_next(mut f.events) == .Some(.Resized { width: 619, height: 400 })
+    assert line_next(mut f.events) == .None
+}
+
+test "a game that takes no input is told that everything is let go, once in a while" {
+    let f = focused()
+    let _ = takes(mut f, xi_event(XI_KEY_PRESS, 1001, 25, 0, []))
+    for _ in 0..PATIENCE {
+        let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, 1002, 1, 0, []))
+        let _ = takes(mut f, xi_event(XI_BUTTON_RELEASE, 1002, 1, 0, []))
+    }
+    let _ = takes(mut f, xi_event(XI_KEY_RELEASE, 1003, 25, 0, []))
+    let all = said(mut f)
+    assert all.len() <= PATIENCE + 1
+    assert all[0] == .AllReleased
+    assert !all.contains(.KeyUp { key: .W })
+    let down: Vec<bgame.InputEvent> = []
+    for e in all { check_pairs(mut down, e) }
+    assert down.is_empty()
+}
+
+/// Fills the line with what nothing is held for, but for `left` places.
+priv fn fills(mut f: Front, left: u64) {
+    while f.input.items.len() - f.input.at < PATIENCE - left { front_say(mut f, .Typed { character: 'a' }) }
+}
+
+test "what no longer fits in the line is no half of a pair" {
+    let f = focused()
+    front_say(mut f, .PadConnected { pad: 1 })
+    fills(mut f, 0)
+    let _ = takes(mut f, xi_event(XI_KEY_PRESS, 1001, 25, 0, []))
+    let _ = takes(mut f, xi_event(XI_KEY_RELEASE, 1002, 25, 0, []))
+    assert said(mut f) == [bgame.InputEvent.PadConnected { pad: 1 }, .AllReleased]
+    fills(mut f, 0)
+    let _ = takes(mut f, plain(FOCUS_OUT, 3, [7, 0]))
+    assert said(mut f) == [bgame.InputEvent.AllReleased]
+}
+
+test "clicks still count after weeks with the focus" {
+    let f = focused()
+    for time in [1010u32, 0x8000_1000, 5] {
+        let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, time, 1, 0, []))
+        let _ = takes(mut f, xi_event(XI_BUTTON_RELEASE, time, 1, 0, []))
+        assert said(mut f) == [bgame.InputEvent.ButtonDown { button: .Left }, .ButtonUp { button: .Left }]
+    }
+}
+
+test "every key has one place" {
+    let t = key_table()
+    let seen: Vec<bgame.Key> = []
+    for k in t { if k is .Some(key) {
+        assert !seen.contains(key)
+        seen.push(key)
+    } }
+    assert seen.len() == 105
+    assert t[25] == .Some(.W) && t[9] == .Some(.Escape)
+}
+
+test "the scale in a desktop's settings" {
+    for (text, want) in [("Xft.dpi:\t144\n", 1.5f32), ("a: 1\nXft.dpi: 96", 1.0), ("Xft.dpi: x\n", 1.0), ("Xft.dpi: 0\n", 1.0), ("", 1.0), ("XXft.dpi: 192", 1.0), ("Xft.dpi: nan", 1.0)] {
+        assert scale_in(std.bytes.of_str(text)) == want
+    }
+}
+
+test "UTF-8 of an accent" {
+    let f = focused()
+    text_say(mut f, std.bytes.of_str("aé窓\u{1F3AE}\n"))
+    assert said(mut f) == [bgame.InputEvent.Typed { character: 'a' }, .Typed { character: 0xe9 }, .Typed { character: 0x7a93 }, .Typed { character: 0x1f3ae }]
+}
+
+// --- Whatever a server sends ------------------------------------------------------------------
+
+/// Bytes that are mostly plausible.
+priv fn wild(mut t: std.Tape) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let len = 32 + t.pick(40) * 4
+    for i in 0..len { b.push(if t.pick(3) == 0 { t.pick(256).to_u8() } else { t.pick(5).to_u8() }) }
+    b
+}
+
+test "no event or answer brings it down, and what goes down comes up" (seed: u64, mut t: std.Tape) {
+    let f = focused()
+    f.captured = .Some((0, 0))
+    let out = Outbox {}
+    let down: Vec<bgame.InputEvent> = []
+    for _ in 0..30 {
+        let b = wild(mut t)
+        match t.pick(4) {
+            0 => front_answer(mut f, [Ask.Keys, .Pointer, .Hidden, .Settings][t.pick(4)], b)
+            1 => {
+                b[0] = [FOCUS_IN, FOCUS_OUT, UNMAP_NOTIFY, MAP_NOTIFY, CONFIGURE_NOTIFY, PROPERTY_NOTIFY, CLIENT_MESSAGE][t.pick(7)]
+                let _ = front_take(mut f, b, mut out)
+            }
+            2 => {
+                b[0] = GENERIC_EVENT
+                b[1] = XI_CODE
+                let _ = front_take(mut f, b, mut out)
+            }
+            _ => { let _ = takes(mut f, xi_event(2 + t.pick(5).to_u32(), 1000 + t.pick(9).to_u32(), t.pick(40).to_u32(), t.pick(2).to_u32() << 16, [])) }
+        }
+        for e in said(mut f) { check_pairs(mut down, e) }
+        let _ = screen_in(b, t.pick(3))
+    }
+}
+
+/// Each goes down once before it comes up.
+priv fn check_pairs(mut down: Vec<bgame.InputEvent>, e: bgame.InputEvent) {
+    match e {
+        .KeyDown { key, repeat } => {
+            assert down.contains(.KeyUp { key }) == repeat
+            if !repeat { down.push(.KeyUp { key }) }
+        }
+        .ButtonDown(button) => {
+            assert !down.contains(.ButtonUp { button })
+            down.push(.ButtonUp { button })
+        }
+        .PadDown { pad, button } => {
+            assert !down.contains(.PadUp { pad, button })
+            down.push(.PadUp { pad, button })
+        }
+        .KeyUp(_) | .ButtonUp(_) | .PadUp { .. } => {
+            assert down.contains(e)
+            down.retain { d => d != e }
+        }
+        .AllReleased => down.clear()
+        _ => {}
+    }
+}
