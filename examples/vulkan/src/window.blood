@@ -1,0 +1,152 @@
+/// Frames, sizes and pictures given back: on a headless surface, and in a window on the screen.
+namespace bgame_vulkan_tests
+
+/// Draws and shows one picture. Gives whether there was one.
+priv fn show(z: Easel, mut frames: bgame.Frames, n: u32) -> bool needs { bgame.Gpu } fails { bgame.GpuError } {
+    let _ = frames.begin()?
+    let .Some(f) = bgame.Gpu.acquire()? else { return false }
+    // Whatever fails with a picture open, it goes back.
+    let sent = try draw_on(z, f, n)
+    match sent {
+        .Ok(fence) => {
+            frames.end(fence)
+            bgame.Gpu.present(move f)?
+            true
+        }
+        .Err(e) => {
+            bgame.Gpu.discard_frame(move f)
+            fail e
+        }
+    }
+}
+priv fn draw_on(z: Easel, f: bgame.SurfaceFrame, n: u32) -> bgame.Fence needs { bgame.Gpu } fails { bgame.GpuError } {
+    write_place(z, n)?
+    bgame.Gpu.submit(record(z, bgame.Gpu.begin_encoder(), f.view(), n))?
+}
+@budget(max_heap_allocs: 0)
+priv fn lean_show(z: Easel, mut frames: bgame.Frames, n: u32) -> bool needs { bgame.Gpu } fails { bgame.GpuError } { show(z, mut frames, n)? }
+
+/// Two ways to show pictures, and those that nobody shows.
+priv fn headless(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
+    let z = easel(bgame.Gpu.surface_format() ?? .Bgra8Unorm)?
+    defer put_away(move z)
+    let frames = bgame.Frames.new(2)
+    for present in [bgame.PresentMode.Vsync, .Immediate] {
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: 240, height: 120, present })?
+        r.same("pictures shown with $present", many(z, mut frames)?, 60)
+    }
+    let shown: u32 = 0
+    for n in 0u32..20 { shown += given_back(z, mut frames, n, 240, 120)? }
+    r.same("pictures shown between those given back", shown, 20)
+}
+
+/// 60 pictures, the last 40 of them without an allocation. Gives how many were shown.
+priv fn many(z: Easel, mut frames: bgame.Frames) -> u32 needs { bgame.Gpu } fails { bgame.GpuError } {
+    let shown: u32 = 0
+    for n in 0u32..60 { if (if n < 20 { show(z, mut frames, n)? } else { lean_show(z, mut frames, n)? }) { shown += 1 } }
+    shown
+}
+
+/// One that is given back drawn or untouched, at times a new configuration on top of it, and then one that is shown.
+priv fn given_back(z: Easel, mut frames: bgame.Frames, n: u32, width: u32, height: u32) -> u32 needs { bgame.Gpu } fails { bgame.GpuError } {
+    let .Some(f) = bgame.Gpu.acquire()? else { return 0 }
+    let sent = if n % 2 == 0 { try draw_on(z, f, n) } else { Result<bgame.Fence, bgame.GpuError>.Err(.NoSurface) }
+    bgame.Gpu.discard_frame(move f)
+    if n % 2 == 0 { let _ = sent? }
+    if n % 5 == 4 { bgame.Gpu.configure_surface(bgame.SurfaceDesc { width, height, present: .Immediate })? }
+    if show(z, mut frames, n)? { 1 } else { 0 }
+}
+
+// --- On the screen ----------------------------------------------------------------------------
+
+/// Takes what the window has to say.
+priv fn listen(w: bgame.OpenWindow) needs { bgame.Window } { while bgame.Window.poll(w) is .Some(_) {} }
+
+priv fn with_window(mut r: Report, w: bgame.OpenWindow, native: bgame.Win32Window) needs { bgame.Gpu, bgame.Window, Hand, std.sys.Stdio } fails { bgame.GpuError } {
+    let .Some(format) = bgame.Gpu.surface_format() else { fail .NoSurface }
+    let z = easel(format)?
+    defer put_away(move z)
+    let frames = bgame.Frames.new(2)
+    Hand.put_on_top(native)
+    listen(w)
+    let size = bgame.Window.state(w)
+    for present in [bgame.PresentMode.Vsync, .Immediate] {
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: size.width, height: size.height, present })?
+        r.same("pictures shown with $present", many(z, mut frames)?, 60)
+        colors(mut r, w, native, size.width, size.height)
+    }
+    sizes(mut r, z, mut frames, w, native)?
+    let shown: u32 = 0
+    for n in 0u32..20 {
+        listen(w)
+        shown += given_back(z, mut frames, n, 260, 240)?
+    }
+    r.same("pictures shown between those given back", shown, 20)
+    colors(mut r, w, native, 260, 240)
+    minimized(mut r, z, mut frames, w, native)?
+}
+
+/// What is on the screen: green in the upper left quarter, red elsewhere.
+priv fn colors(mut r: Report, w: bgame.OpenWindow, native: bgame.Win32Window, width: u32, height: u32) needs { bgame.Window, Hand, std.sys.Stdio } {
+    Hand.sleep(120)
+    listen(w)
+    let (x, y) = (width.to_i32(), height.to_i32())
+    r.same("on the screen, upper left", Hand.pixel(native, x / 4, y / 4), 0x00FF00)
+    r.same("on the screen, upper right", Hand.pixel(native, x * 3 / 4, y / 4), 0xFF0000)
+    r.same("on the screen, lower left", Hand.pixel(native, x / 4, y * 3 / 4), 0xFF0000)
+}
+
+/// The window gets other sizes. Until the surface is told, `acquire` may give `None` or a picture that is stretched, and
+/// must not fail.
+priv fn sizes(mut r: Report, z: Easel, mut frames: bgame.Frames, w: bgame.OpenWindow, native: bgame.Win32Window) needs { bgame.Gpu, bgame.Window, Hand, std.sys.Stdio } fails { bgame.GpuError } {
+    for (width, height) in [(300u32, 150u32), (430, 97), (260, 240)] {
+        Hand.resize(native, width.to_i32(), height.to_i32())
+        listen(w)
+        for n in 0u32..3 { let _ = show(z, mut frames, n)? }
+        let size = bgame.Window.state(w)
+        r.same("the window's size", (size.width, size.height), (width, height))
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width, height })?
+        let shown: u32 = 0
+        for n in 0u32..5 { if show(z, mut frames, n)? { shown += 1 } }
+        r.same("pictures shown at $width by $height", shown, 5)
+        let .Some(f) = bgame.Gpu.acquire()? else { fail .NoSurface }
+        r.same("the picture's size", (f.view().width(), f.view().height()), (width, height))
+        bgame.Gpu.discard_frame(move f)
+        colors(mut r, w, native, width, height)
+    }
+}
+
+priv fn minimized(mut r: Report, z: Easel, mut frames: bgame.Frames, w: bgame.OpenWindow, native: bgame.Win32Window) needs { bgame.Gpu, bgame.Window, Hand, std.sys.Stdio } fails { bgame.GpuError } {
+    Hand.minimize(native, 1)
+    Hand.sleep(300)
+    listen(w)
+    // Nobody has told the surface yet. Some drivers notice, others show it to nobody, and none fails.
+    for n in 0u32..3 { let _ = show(z, mut frames, n)? }
+    let shown: u32 = 0
+    for (on, want) in [(true, 0u32), (false, 5)] {
+        if !on {
+            Hand.minimize(native, 0)
+            Hand.sleep(300)
+            listen(w)
+        }
+        let size = bgame.Window.state(w)
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: size.width, height: size.height })?
+        for n in 0u32..5 { if show(z, mut frames, n)? { shown += 1 } }
+        r.same(if on { "pictures shown while minimized" } else { "pictures shown once it is back" }, shown, want)
+    }
+    colors(mut r, w, native, 260, 240)
+
+    // Down and up again without a word: the size is the old one, so the backend finds its way back by itself.
+    Hand.minimize(native, 1)
+    Hand.sleep(300)
+    for n in 0u32..3 { let _ = show(z, mut frames, n)? }
+    Hand.minimize(native, 0)
+    Hand.sleep(300)
+    shown = 0
+    for n in 0u32..5 {
+        listen(w)
+        if show(z, mut frames, n)? { shown += 1 }
+    }
+    r.same("pictures shown once it is back, without a new configuration", shown, 5)
+    colors(mut r, w, native, 260, 240)
+}

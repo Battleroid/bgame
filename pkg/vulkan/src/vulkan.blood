@@ -1,2 +1,0 @@
-/// A layer for `bgame.GpuDriver` over Vulkan. It asks `bgame.VkPlatform` for the loader and the surface.
-namespace bgame_vulkan

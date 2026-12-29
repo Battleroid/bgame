@@ -1,0 +1,413 @@
+/// Vulkan as Blood sees it: the handles, the structs that go over as they are, and one function for each call. `vk.c` has
+/// the other side. Nothing here decides anything.
+namespace bgame_vulkan
+
+// --- Handles: pointers of the driver, which nobody can forge ----------------------------------
+
+@repr(transparent)
+@derive(Copy)
+pub struct Table { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct LogHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct MessengerHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct AdapterHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct DeviceHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct QueueHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct SemaphoreHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct MemoryHandle { priv raw: u64 }
+/// Where the driver mapped a piece of memory.
+@repr(transparent)
+@derive(Copy)
+pub struct MappedHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct BufferHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct ImageHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct ViewHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct SamplerHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct ShaderHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct SetLayoutHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct SetPoolHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct SetHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct PipelineLayoutHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct CacheHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct PipelineHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct QueriesHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct CommandPoolHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct CommandsHandle { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct SwapchainHandle { priv raw: u64 }
+
+// --- Structs that `vk.c` fills or takes apart -------------------------------------------------
+
+@repr(C)
+@derive(Copy)
+pub struct AdapterInfo {
+    pub api: u32 = 0
+    pub kind: u32 = 0
+    pub image_size: u32 = 0
+    pub frame_width: u32 = 0
+    pub frame_height: u32 = 0
+    pub view_width: u32 = 0
+    pub view_height: u32 = 0
+    pub image_layers: u32 = 0
+    pub uniform_range: u32 = 0
+    pub storage_range: u32 = 0
+    pub stage_storages: u32 = 0
+    pub dynamic_uniforms: u32 = 0
+    pub colors: u32 = 0
+    pub outputs: u32 = 0
+    pub outputs_combined: u32 = 0
+    pub anisotropy: f32 = 0.0
+    pub period: f32 = 0.0
+    pub allocation: u64 = 0
+    pub buffer_size: u64 = 0
+    pub name: [u8; 256] = [0; 256]
+}
+
+@repr(C)
+@derive(Copy)
+pub struct AdapterFeatures {
+    pub robust: u32 = 0
+    pub blend: u32 = 0
+    pub anisotropy: u32 = 0
+    pub index_u32: u32 = 0
+    pub timeline: u32 = 0
+    pub int8: u32 = 0
+    pub rendering: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Needs { pub size: u64 = 0, pub align: u64 = 0, pub types: u32 = 0 }
+
+/// Mips and layers of an image.
+@repr(C)
+@derive(Copy)
+pub struct Part { pub aspect: u32, pub mip: u32 = 0, pub mips: u32 = 1, pub layer: u32 = 0, pub layers: u32 = 1 }
+
+/// A pixel of an image.
+@repr(C)
+@derive(Copy)
+pub struct Spot { pub aspect: u32, pub mip: u32, pub layer: u32, pub x: u32, pub y: u32 }
+
+@repr(C)
+@derive(Copy)
+pub struct SamplerInfo {
+    pub mag: u32
+    pub min: u32
+    pub mip: u32
+    pub address_u: u32
+    pub address_v: u32
+    pub compares: u32
+    pub compare: u32
+    pub lod_min: f32
+    pub lod_max: f32
+    pub anisotropy: f32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct DrawState {
+    pub topology: u32
+    pub cull: u32
+    pub front: u32
+    pub depth_format: u32 = 0
+    pub depth_test: u32 = 0
+    pub depth_write: u32 = 0
+    pub depth_compare: u32 = 0
+    pub depth_bias: u32 = 0
+    pub bias: f32 = 0.0
+    pub bias_slope: f32 = 0.0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SurfaceCaps {
+    pub min_images: u32 = 0
+    pub max_images: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub min_width: u32 = 0
+    pub min_height: u32 = 0
+    pub max_width: u32 = 0
+    pub max_height: u32 = 0
+    pub transform: u32 = 0
+    pub alphas: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct SwapchainInfo { pub images: u32, pub format: u32, pub width: u32, pub height: u32, pub transform: u32, pub alpha: u32, pub mode: u32 }
+
+// --- Structs that are Vulkan's own ------------------------------------------------------------
+
+/// `VkExtensionProperties`
+@repr(C)
+@derive(Copy)
+pub struct Extension { pub name: [u8; 256] = [0; 256], pub version: u32 = 0 }
+/// `VkLayerProperties`
+@repr(C)
+@derive(Copy)
+pub struct InstanceLayer { pub name: [u8; 256] = [0; 256], pub spec: u32 = 0, pub version: u32 = 0, pub about: [u8; 256] = [0; 256] }
+/// `VkMemoryType`
+@repr(C)
+@derive(Copy)
+pub struct MemoryType { pub flags: u32 = 0, pub heap: u32 = 0 }
+/// `VkMemoryHeap`
+@repr(C)
+@derive(Copy)
+pub struct MemoryHeap { pub size: u64 = 0, pub flags: u32 = 0 }
+/// `VkPhysicalDeviceMemoryProperties`
+@repr(C)
+@derive(Copy)
+pub struct AdapterMemory { pub type_count: u32 = 0, pub types: [MemoryType; 32] = [MemoryType {}; 32], pub heap_count: u32 = 0, pub heaps: [MemoryHeap; 16] = [MemoryHeap {}; 16] }
+/// `VkQueueFamilyProperties`
+@repr(C)
+@derive(Copy)
+pub struct QueueFamily { pub flags: u32 = 0, pub queues: u32 = 0, pub time_bits: u32 = 0, pub width: u32 = 0, pub height: u32 = 0, pub depth: u32 = 0 }
+/// `VkDescriptorSetLayoutBinding`
+@repr(C)
+@derive(Copy)
+pub struct SetBinding { pub binding: u32, pub kind: u32, pub count: u32 = 1, pub stages: u32, priv samplers: u64 = 0 }
+/// `VkDescriptorPoolSize`
+@repr(C)
+@derive(Copy)
+pub struct PoolSize { pub kind: u32, pub count: u32 }
+/// `VkVertexInputBindingDescription`
+@repr(C)
+@derive(Copy)
+pub struct VertexBinding { pub slot: u32, pub stride: u32, pub rate: u32 }
+/// `VkVertexInputAttributeDescription`
+@repr(C)
+@derive(Copy)
+pub struct VertexInput { pub location: u32, pub slot: u32, pub format: u32, pub offset: u32 }
+/// `VkPipelineColorBlendAttachmentState`
+@repr(C)
+@derive(Copy)
+pub struct BlendState {
+    pub on: u32 = 0
+    pub color_src: u32 = 0
+    pub color_dst: u32 = 0
+    pub color_op: u32 = 0
+    pub alpha_src: u32 = 0
+    pub alpha_dst: u32 = 0
+    pub alpha_op: u32 = 0
+    pub write: u32
+}
+/// `VkImageMemoryBarrier`. The image comes from a handle, `next` is always NULL.
+@repr(C)
+@derive(Copy)
+pub struct ImageBarrier {
+    priv kind: u32 = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER
+    priv next: u64 = 0
+    pub from_access: u32
+    pub to_access: u32
+    pub from_layout: u32
+    pub to_layout: u32
+    priv from_family: u32 = VK_QUEUE_FAMILY_IGNORED
+    priv to_family: u32 = VK_QUEUE_FAMILY_IGNORED
+    pub image: ImageHandle
+    pub aspect: u32
+    pub mip: u32
+    pub mips: u32
+    pub layer: u32
+    pub layers: u32
+}
+/// `VkRenderingAttachmentInfo`
+@repr(C)
+@derive(Copy)
+pub struct Target {
+    priv kind: u32 = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO
+    priv next: u64 = 0
+    pub view: ViewHandle
+    pub layout: u32
+    priv resolve_mode: u32 = 0
+    priv resolve_view: u64 = 0
+    priv resolve_layout: u32 = 0
+    pub load: u32
+    pub store: u32
+    pub clear: [u32; 4]
+}
+/// `VkSurfaceFormatKHR`
+@repr(C)
+@derive(Copy)
+pub struct SurfaceFormat { pub format: u32 = 0, pub space: u32 = 0 }
+
+// --- Calls ------------------------------------------------------------------------------------
+
+/// What `main` provides around `Driver`: `provide { bgame_vulkan.Vk } { .. }`. Only this package has a use for it.
+///
+/// `result` is Vulkan's `VkResult`. A handle is `None` when the call failed.
+pub extern service Vk {
+    fn table_new(loader: bgame.VkLoader) -> Option<Table> = "bgame_vk_table_new"
+    fn table_free(t: Table) = "bgame_vk_table_free"
+    fn load_global(t: Table) -> u32 = "bgame_vk_load_global"
+    fn load_instance(t: Table, instance: bgame.VkInstance) -> u32 = "bgame_vk_load_instance"
+    fn load_surface(t: Table, instance: bgame.VkInstance) -> u32 = "bgame_vk_load_surface"
+    fn load_debug(t: Table, instance: bgame.VkInstance) -> u32 = "bgame_vk_load_debug"
+    fn load_device(t: Table, d: DeviceHandle, begin_rendering: std.ffi.CStr, end_rendering: std.ffi.CStr) -> u32 = "bgame_vk_load_device"
+    fn load_swapchain(t: Table, d: DeviceHandle) -> u32 = "bgame_vk_load_swapchain"
+
+    fn log_new() -> Option<LogHandle> = "bgame_vk_log_new"
+    fn log_free(log: LogHandle) = "bgame_vk_log_free"
+    fn log_count(log: LogHandle) -> u32 = "bgame_vk_log_count"
+    fn log_read(log: LogHandle, mut out: [u8]) = "bgame_vk_log_read"
+    fn create_messenger(t: Table, instance: bgame.VkInstance, log: LogHandle, mut result: i32) -> Option<MessengerHandle> = "bgame_vk_create_messenger"
+    fn destroy_messenger(t: Table, instance: bgame.VkInstance, m: MessengerHandle) = "bgame_vk_destroy_messenger"
+
+    fn instance_version(t: Table, mut version: u32) -> i32 = "bgame_vk_instance_version"
+    fn instance_extensions(t: Table, mut count: u32, mut out: [Extension]) -> i32 = "bgame_vk_instance_extensions"
+    fn layer_extensions(t: Table, name: std.ffi.CStr, mut count: u32, mut out: [Extension]) -> i32 = "bgame_vk_layer_extensions"
+    fn instance_layers(t: Table, mut count: u32, mut out: [InstanceLayer]) -> i32 = "bgame_vk_instance_layers"
+    fn create_instance(t: Table, api: u32, layers: [u8], extensions: [u8], log: Option<LogHandle>, mut result: i32) -> Option<bgame.VkInstance> = "bgame_vk_create_instance"
+    fn destroy_instance(t: Table, instance: bgame.VkInstance) = "bgame_vk_destroy_instance"
+    fn destroy_surface(t: Table, instance: bgame.VkInstance, surface: bgame.VkSurface) = "bgame_vk_destroy_surface"
+
+    /// Blood takes a handle only as a result, so these come one by one. `None` after the last.
+    fn adapter(t: Table, instance: bgame.VkInstance, at: u32, mut result: i32) -> Option<AdapterHandle> = "bgame_vk_adapter"
+    fn adapter_info(t: Table, a: AdapterHandle, sizes: u32, mut out: AdapterInfo) = "bgame_vk_adapter_info"
+    fn adapter_features(t: Table, a: AdapterHandle, rendering: u32, mut out: AdapterFeatures) = "bgame_vk_adapter_features"
+    fn adapter_extensions(t: Table, a: AdapterHandle, mut count: u32, mut out: [Extension]) -> i32 = "bgame_vk_adapter_extensions"
+    fn adapter_memory(t: Table, a: AdapterHandle, mut out: AdapterMemory) = "bgame_vk_adapter_memory"
+    fn adapter_families(t: Table, a: AdapterHandle, mut count: u32, mut out: [QueueFamily]) = "bgame_vk_adapter_families"
+    fn format_features(t: Table, a: AdapterHandle, format: u32) -> u32 = "bgame_vk_format_features"
+    fn create_device(t: Table, a: AdapterHandle, family: u32, extensions: [u8], int8: u32, mut result: i32) -> Option<DeviceHandle> = "bgame_vk_create_device"
+    fn destroy_device(t: Table, d: DeviceHandle) = "bgame_vk_destroy_device"
+    fn wait_idle(t: Table, d: DeviceHandle) -> i32 = "bgame_vk_wait_idle"
+    fn queue(t: Table, d: DeviceHandle, family: u32) -> QueueHandle = "bgame_vk_queue"
+
+    fn create_semaphore(t: Table, d: DeviceHandle, kind: u32, mut result: i32) -> Option<SemaphoreHandle> = "bgame_vk_create_semaphore"
+    fn destroy_semaphore(t: Table, d: DeviceHandle, s: SemaphoreHandle) = "bgame_vk_destroy_semaphore"
+    fn semaphore_value(t: Table, d: DeviceHandle, s: SemaphoreHandle, mut value: u64) -> i32 = "bgame_vk_semaphore_value"
+    fn wait_semaphore(t: Table, d: DeviceHandle, s: SemaphoreHandle, value: u64, nanoseconds: u64) -> i32 = "bgame_vk_wait_semaphore"
+    fn queue_submit(t: Table, q: QueueHandle, commands: Option<CommandsHandle>, wait: Option<SemaphoreHandle>, wait_stages: u32, signal: Option<SemaphoreHandle>, value: u64) -> i32 = "bgame_vk_queue_submit"
+
+    fn allocate(t: Table, d: DeviceHandle, size: u64, kind: u32, mut result: i32) -> Option<MemoryHandle> = "bgame_vk_allocate"
+    fn free(t: Table, d: DeviceHandle, m: MemoryHandle) = "bgame_vk_free"
+    fn map(t: Table, d: DeviceHandle, m: MemoryHandle, mut result: i32) -> Option<MappedHandle> = "bgame_vk_map"
+    fn put(at: MappedHandle, offset: u64, bytes: [u8]) = "bgame_vk_put"
+    fn take(at: MappedHandle, offset: u64, mut out: [u8]) = "bgame_vk_take"
+    fn zero(at: MappedHandle, offset: u64, size: u64) = "bgame_vk_zero"
+
+    fn create_buffer(t: Table, d: DeviceHandle, size: u64, usage: u32, mut result: i32) -> Option<BufferHandle> = "bgame_vk_create_buffer"
+    fn destroy_buffer(t: Table, d: DeviceHandle, b: BufferHandle) = "bgame_vk_destroy_buffer"
+    fn buffer_needs(t: Table, d: DeviceHandle, b: BufferHandle, mut out: Needs) = "bgame_vk_buffer_needs"
+    fn bind_buffer(t: Table, d: DeviceHandle, b: BufferHandle, m: MemoryHandle, offset: u64) -> i32 = "bgame_vk_bind_buffer"
+    fn create_image(t: Table, d: DeviceHandle, format: u32, width: u32, height: u32, mips: u32, layers: u32, usage: u32, mut result: i32) -> Option<ImageHandle> = "bgame_vk_create_image"
+    fn destroy_image(t: Table, d: DeviceHandle, i: ImageHandle) = "bgame_vk_destroy_image"
+    fn image_needs(t: Table, d: DeviceHandle, i: ImageHandle, mut out: Needs) = "bgame_vk_image_needs"
+    fn bind_image(t: Table, d: DeviceHandle, i: ImageHandle, m: MemoryHandle, offset: u64) -> i32 = "bgame_vk_bind_image"
+    fn create_view(t: Table, d: DeviceHandle, i: ImageHandle, kind: u32, format: u32, part: Part, mut result: i32) -> Option<ViewHandle> = "bgame_vk_create_view"
+    fn destroy_view(t: Table, d: DeviceHandle, v: ViewHandle) = "bgame_vk_destroy_view"
+    fn create_sampler(t: Table, d: DeviceHandle, s: SamplerInfo, mut result: i32) -> Option<SamplerHandle> = "bgame_vk_create_sampler"
+    fn destroy_sampler(t: Table, d: DeviceHandle, s: SamplerHandle) = "bgame_vk_destroy_sampler"
+
+    fn create_shader(t: Table, d: DeviceHandle, words: [u32], mut result: i32) -> Option<ShaderHandle> = "bgame_vk_create_shader"
+    fn destroy_shader(t: Table, d: DeviceHandle, s: ShaderHandle) = "bgame_vk_destroy_shader"
+    fn create_set_layout(t: Table, d: DeviceHandle, bindings: [SetBinding], mut result: i32) -> Option<SetLayoutHandle> = "bgame_vk_create_set_layout"
+    fn destroy_set_layout(t: Table, d: DeviceHandle, l: SetLayoutHandle) = "bgame_vk_destroy_set_layout"
+    fn create_set_pool(t: Table, d: DeviceHandle, sets: u32, sizes: [PoolSize], mut result: i32) -> Option<SetPoolHandle> = "bgame_vk_create_set_pool"
+    fn destroy_set_pool(t: Table, d: DeviceHandle, p: SetPoolHandle) = "bgame_vk_destroy_set_pool"
+    fn allocate_set(t: Table, d: DeviceHandle, p: SetPoolHandle, l: SetLayoutHandle, mut result: i32) -> Option<SetHandle> = "bgame_vk_allocate_set"
+    fn free_set(t: Table, d: DeviceHandle, p: SetPoolHandle, s: SetHandle) -> i32 = "bgame_vk_free_set"
+    fn set_buffer(t: Table, d: DeviceHandle, s: SetHandle, binding: u32, kind: u32, b: BufferHandle, offset: u64, size: u64) = "bgame_vk_set_buffer"
+    fn set_image(t: Table, d: DeviceHandle, s: SetHandle, binding: u32, kind: u32, v: Option<ViewHandle>, layout: u32, sampler: Option<SamplerHandle>) = "bgame_vk_set_image"
+
+    fn create_pipeline_layout(t: Table, d: DeviceHandle, sets: [SetLayoutHandle], mut result: i32) -> Option<PipelineLayoutHandle> = "bgame_vk_create_pipeline_layout"
+    fn destroy_pipeline_layout(t: Table, d: DeviceHandle, l: PipelineLayoutHandle) = "bgame_vk_destroy_pipeline_layout"
+    fn create_cache(t: Table, d: DeviceHandle, mut result: i32) -> Option<CacheHandle> = "bgame_vk_create_cache"
+    fn destroy_cache(t: Table, d: DeviceHandle, c: CacheHandle) = "bgame_vk_destroy_cache"
+    /// The names end with a zero.
+    fn create_render_pipeline(t: Table, d: DeviceHandle, c: CacheHandle, l: PipelineLayoutHandle, vertex: ShaderHandle, @ptr vertex_name: [u8], fragment: Option<ShaderHandle>, @ptr fragment_name: [u8], s: DrawState, buffers: [VertexBinding], inputs: [VertexInput], formats: [u32], blends: [BlendState], mut result: i32) -> Option<PipelineHandle> = "bgame_vk_create_render_pipeline"
+    fn create_compute_pipeline(t: Table, d: DeviceHandle, c: CacheHandle, l: PipelineLayoutHandle, s: ShaderHandle, @ptr name: [u8], mut result: i32) -> Option<PipelineHandle> = "bgame_vk_create_compute_pipeline"
+    fn destroy_pipeline(t: Table, d: DeviceHandle, p: PipelineHandle) = "bgame_vk_destroy_pipeline"
+
+    fn create_queries(t: Table, d: DeviceHandle, count: u32, mut result: i32) -> Option<QueriesHandle> = "bgame_vk_create_queries"
+    fn destroy_queries(t: Table, d: DeviceHandle, q: QueriesHandle) = "bgame_vk_destroy_queries"
+    fn read_query(t: Table, d: DeviceHandle, q: QueriesHandle, at: u32, mut ticks: u64) -> i32 = "bgame_vk_read_query"
+
+    fn create_command_pool(t: Table, d: DeviceHandle, family: u32, mut result: i32) -> Option<CommandPoolHandle> = "bgame_vk_create_command_pool"
+    fn destroy_command_pool(t: Table, d: DeviceHandle, p: CommandPoolHandle) = "bgame_vk_destroy_command_pool"
+    fn reset_command_pool(t: Table, d: DeviceHandle, p: CommandPoolHandle) -> i32 = "bgame_vk_reset_command_pool"
+    fn allocate_commands(t: Table, d: DeviceHandle, p: CommandPoolHandle, mut result: i32) -> Option<CommandsHandle> = "bgame_vk_allocate_commands"
+    fn begin(t: Table, c: CommandsHandle) -> i32 = "bgame_vk_begin"
+    fn end(t: Table, c: CommandsHandle) -> i32 = "bgame_vk_end"
+    fn cmd_barrier(t: Table, c: CommandsHandle, from_stages: u32, to_stages: u32, from_access: u32, to_access: u32, images: [ImageBarrier]) = "bgame_vk_cmd_barrier"
+    /// `depth` has one or none.
+    fn cmd_begin_rendering(t: Table, c: CommandsHandle, width: u32, height: u32, colors: [Target], depth: [Target]) = "bgame_vk_cmd_begin_rendering"
+    fn cmd_end_rendering(t: Table, c: CommandsHandle) = "bgame_vk_cmd_end_rendering"
+    fn cmd_pipeline(t: Table, c: CommandsHandle, point: u32, p: PipelineHandle) = "bgame_vk_cmd_pipeline"
+    fn cmd_set(t: Table, c: CommandsHandle, point: u32, l: PipelineLayoutHandle, index: u32, s: SetHandle, offsets: [u32]) = "bgame_vk_cmd_set"
+    fn cmd_vertex_buffer(t: Table, c: CommandsHandle, slot: u32, b: BufferHandle, offset: u64) = "bgame_vk_cmd_vertex_buffer"
+    fn cmd_index_buffer(t: Table, c: CommandsHandle, b: BufferHandle, offset: u64, kind: u32) = "bgame_vk_cmd_index_buffer"
+    fn cmd_viewport(t: Table, c: CommandsHandle, x: f32, y: f32, width: f32, height: f32) = "bgame_vk_cmd_viewport"
+    fn cmd_scissor(t: Table, c: CommandsHandle, x: u32, y: u32, width: u32, height: u32) = "bgame_vk_cmd_scissor"
+    fn cmd_draw(t: Table, c: CommandsHandle, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) = "bgame_vk_cmd_draw"
+    fn cmd_draw_indexed(t: Table, c: CommandsHandle, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) = "bgame_vk_cmd_draw_indexed"
+    fn cmd_draw_indirect(t: Table, c: CommandsHandle, b: BufferHandle, offset: u64) = "bgame_vk_cmd_draw_indirect"
+    fn cmd_draw_indexed_indirect(t: Table, c: CommandsHandle, b: BufferHandle, offset: u64) = "bgame_vk_cmd_draw_indexed_indirect"
+    fn cmd_dispatch(t: Table, c: CommandsHandle, x: u32, y: u32, z: u32) = "bgame_vk_cmd_dispatch"
+    fn cmd_dispatch_indirect(t: Table, c: CommandsHandle, b: BufferHandle, offset: u64) = "bgame_vk_cmd_dispatch_indirect"
+    fn cmd_fill(t: Table, c: CommandsHandle, b: BufferHandle, offset: u64, size: u64) = "bgame_vk_cmd_fill"
+    fn cmd_copy_buffer(t: Table, c: CommandsHandle, src: BufferHandle, src_offset: u64, dst: BufferHandle, dst_offset: u64, size: u64) = "bgame_vk_cmd_copy_buffer"
+    fn cmd_copy_image(t: Table, c: CommandsHandle, src: ImageHandle, src_at: Spot, dst: ImageHandle, dst_at: Spot, width: u32, height: u32) = "bgame_vk_cmd_copy_image"
+    /// `row`: pixels from one row to the next in the buffer.
+    fn cmd_buffer_to_image(t: Table, c: CommandsHandle, src: BufferHandle, offset: u64, row: u32, dst: ImageHandle, at: Spot, width: u32, height: u32) = "bgame_vk_cmd_buffer_to_image"
+    fn cmd_image_to_buffer(t: Table, c: CommandsHandle, src: ImageHandle, at: Spot, dst: BufferHandle, offset: u64, row: u32, width: u32, height: u32) = "bgame_vk_cmd_image_to_buffer"
+    fn cmd_clear_color(t: Table, c: CommandsHandle, i: ImageHandle, p: Part) = "bgame_vk_cmd_clear_color"
+    fn cmd_clear_depth(t: Table, c: CommandsHandle, i: ImageHandle, p: Part) = "bgame_vk_cmd_clear_depth"
+    fn cmd_reset_query(t: Table, c: CommandsHandle, q: QueriesHandle, at: u32) = "bgame_vk_cmd_reset_query"
+    fn cmd_timestamp(t: Table, c: CommandsHandle, stage: u32, q: QueriesHandle, at: u32) = "bgame_vk_cmd_timestamp"
+
+    fn surface_support(t: Table, a: AdapterHandle, family: u32, s: bgame.VkSurface, mut yes: u32) -> i32 = "bgame_vk_surface_support"
+    fn surface_caps(t: Table, a: AdapterHandle, s: bgame.VkSurface, mut out: SurfaceCaps) -> i32 = "bgame_vk_surface_caps"
+    fn surface_formats(t: Table, a: AdapterHandle, s: bgame.VkSurface, mut count: u32, mut out: [SurfaceFormat]) -> i32 = "bgame_vk_surface_formats"
+    fn present_modes(t: Table, a: AdapterHandle, s: bgame.VkSurface, mut count: u32, mut out: [u32]) -> i32 = "bgame_vk_present_modes"
+    fn create_swapchain(t: Table, d: DeviceHandle, s: bgame.VkSurface, info: SwapchainInfo, old: Option<SwapchainHandle>, mut result: i32) -> Option<SwapchainHandle> = "bgame_vk_create_swapchain"
+    fn destroy_swapchain(t: Table, d: DeviceHandle, s: SwapchainHandle) = "bgame_vk_destroy_swapchain"
+    /// One by one, too.
+    fn swapchain_image(t: Table, d: DeviceHandle, s: SwapchainHandle, at: u32, mut result: i32) -> Option<ImageHandle> = "bgame_vk_swapchain_image"
+    fn acquire(t: Table, d: DeviceHandle, s: SwapchainHandle, nanoseconds: u64, ready: SemaphoreHandle, mut image: u32) -> i32 = "bgame_vk_acquire"
+    fn present(t: Table, q: QueueHandle, s: SwapchainHandle, image: u32, wait: SemaphoreHandle) -> i32 = "bgame_vk_present"
+}

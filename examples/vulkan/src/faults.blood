@@ -1,0 +1,90 @@
+/// Every call to Vulkan that can fail does so once, and each time all that was made is destroyed again.
+namespace bgame_vulkan_tests
+
+/// What a call can fail with: the word for it on the command line, Vulkan's number and name.
+priv const FAULTS: [(str, i32, str); 4] = [("memory", -2, "VK_ERROR_OUT_OF_DEVICE_MEMORY"), ("lost", -4, "VK_ERROR_DEVICE_LOST"), ("surface", -1_000_000_000, "VK_ERROR_SURFACE_LOST_KHR"), ("date", -1_000_001_004, "VK_ERROR_OUT_OF_DATE_KHR")]
+
+priv fn all_faults(mut r: Report, word: str, options: bgame_vulkan.Options) needs { bgame.Window, bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    let w = open_window()?
+    defer bgame.Window.close(move w)
+    for (kind, error, name) in FAULTS {
+        if kind != word { continue }
+        let (at, passed) = (0u32, 0u32)
+        loop {
+            at += 1
+            Sys.fail_at(at, error)
+            let how = try one_life(w, options)
+            let call: [u8; 48] = [0; 48]
+            Sys.fault_name(mut call)
+            r.same("things left after call $at, ${text_of(call)}, gave $name", Sys.live(), 0)
+            if Sys.failed() == 0 {
+                r.same("a life in which nothing failed with $name", how, .Ok(12))
+                break
+            }
+            if how is .Ok(_) { passed += 1 }
+            // Out of memory is said as that, and only once the card has begun with a list is it lost.
+            if how is .Err(e) { r.same("call $at, ${text_of(call)}, $name, is said as something else: $e", e is .OutOfMemory || e is .DeviceLost || e is .NoDevice || e is .Unsupported || e is .NoSurface, true) }
+        }
+        std.sys.Stdio.eprintln("$name: ${at - 1} calls failed one by one, $passed times the program went on all the same")
+    }
+    Sys.fail_at(0, 0)
+}
+priv fn text_of(word: [u8]) -> str {
+    let n: u64 = 0
+    while n < word.len() && word[n] != 0 { n += 1 }
+    std.text.from_utf8(word[0..n].to_vec()) ?? "?"
+}
+
+/// Opens the driver, does a little of everything, closes it. Gives how many pictures were shown.
+priv fn one_life(w: bgame.OpenWindow, options: bgame_vulkan.Options) -> u32 needs { bgame.VkPlatform, bgame_vulkan.Vk } fails { bgame.GpuError } {
+    provide { bgame_vulkan.Driver(.Some(w), options), bgame.Gpu.Hosted } { a_little_of_everything()? }
+}
+
+priv fn a_little_of_everything() -> u32 needs { bgame.Gpu } fails { bgame.GpuError } {
+    let .Some(format) = bgame.Gpu.surface_format() else { fail .NoSurface }
+    let z = easel(format)?
+    defer put_away(move z)
+    let s = count_shader()?
+    defer bgame.Gpu.destroy_shader(move s)
+    let stage = bgame.ShaderStages.from_bits(bgame.STAGE_COMPUTE)
+    let l = bgame.Gpu.create_bind_group_layout([bgame.LayoutEntry { binding: 0, stages: stage, kind: .Storage }, bgame.LayoutEntry { binding: 1, stages: stage, kind: .ReadStorage }])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let c = bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s.id(), entry: "double_main", groups: [l.id()] })?
+    defer bgame.Gpu.destroy_compute_pipeline(move c)
+    let data = buffer(1024, STORE | bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move data)
+    let more = buffer(1024, STORE | bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move more)
+    let back = buffer(1024, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, data.whole().bound()), bgame.bind(1, more.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let sampler = bgame.Gpu.create_sampler(bgame.SamplerDesc {})?
+    defer bgame.Gpu.destroy_sampler(move sampler)
+    let t = bgame.Gpu.create_texture(bgame.TextureDesc { width: 16, height: 16, mips: 2, layers: 2, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_DST | bgame.TEX_SAMPLED) })?
+    defer bgame.Gpu.destroy_texture(move t)
+    let clocks = bgame.Gpu.create_timestamps(2)?
+    defer bgame.Gpu.destroy_timestamps(move clocks)
+
+    bgame.Gpu.write_buffer(more, 0, Vec.filled(1024, 1u8))?
+    let rows = bgame.TextureFormat.Rgba8Unorm.tight_rows(8, 8)?
+    bgame.Gpu.write_texture(t, bgame.TextureOrigin { mip: 1, layer: 1 }, rows, Vec.filled(256, 3u8))?
+    let p = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    p.set_pipeline(c.id())
+    p.set_bind_group(0, g.id(), [])
+    p.dispatch(4, 1, 1)
+    let e = p.end()
+    e.copy_buffer(data.whole(), back.whole())
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)?
+    let bytes: [u8; 1024] = [0; 1024]
+    bgame.Gpu.read_buffer(back, 0, mut bytes)?
+    if number(bytes, 255) != 0x0101_0101 { fail .Unsupported }
+
+    let frames = bgame.Frames.new(2)
+    let shown: u32 = 0
+    for size in 0u32..2 {
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: 1280, height: 720 })?
+        for n in 0u32..6 { if show(z, mut frames, n)? { shown += 1 } }
+    }
+    shown
+}

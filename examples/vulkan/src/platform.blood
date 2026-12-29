@@ -1,0 +1,36 @@
+/// The smallest platform there can be: a loader, and a surface without a window.
+namespace bgame_vulkan_tests
+
+pub extern service Sys {
+    fn loader() -> Option<bgame.VkLoader> = "bgame_vkt_loader"
+    fn fail_at(at: u32, error: i32) = "bgame_vkt_fail"
+    fn failed() -> u32 = "bgame_vkt_failed"
+    fn live() -> i32 = "bgame_vkt_live"
+    fn fault_name(mut out: [u8]) = "bgame_vkt_fault_name"
+    fn headless(i: bgame.VkInstance) -> Option<bgame.VkSurface> = "bgame_vkt_headless"
+}
+
+/// What somebody does to a window on Windows.
+pub extern service Hand {
+    fn put_on_top(w: bgame.Win32Window) = "bgame_vkt_put_on_top"
+    fn resize(w: bgame.Win32Window, width: i32, height: i32) = "bgame_vkt_resize"
+    fn minimize(w: bgame.Win32Window, on: u32) = "bgame_vkt_minimize"
+    fn pixel(w: bgame.Win32Window, x: i32, y: i32) -> u32 = "bgame_vkt_pixel"
+    fn sleep(ms: u32) = "bgame_vkt_sleep"
+}
+
+/// The surface is Vulkan's own headless one, which software drivers have.
+pub layer Platform: bgame.VkPlatform needs { Sys } {
+    fn loader() -> bgame.VkLoader fails { bgame.VkPlatformError } {
+        let .Some(l) = Sys.loader() else { fail .NoLoader }
+        l
+    }
+    fn instance_extensions() -> Vec<str> { ["VK_KHR_surface", "VK_EXT_headless_surface"] }
+    fn create_surface(instance: bgame.VkInstance, window: bgame.WindowId) -> bgame.VkSurface fails { bgame.VkPlatformError } {
+        let .Some(s) = Sys.headless(instance) else { fail .SurfaceRefused }
+        s
+    }
+}
+
+priv fn unhex(text: str) -> Vec<u8> { [digit(text.byte(i * 2)) * 16 + digit(text.byte(i * 2 + 1)) for i in 0..text.len() / 2] }
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }

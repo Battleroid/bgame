@@ -1,0 +1,21 @@
+/// Tries what the conformance program can't see of `bgame_vulkan`: a swapchain, work in flight, allocations, options.
+Package {
+    name: "bgame_vulkan_tests"
+    entry: "bgame_vulkan_tests.main"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }
+        // For `screen.main` alone.
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
+        Dep { name: "gpu", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["bgame_vkt_*"]
+        common: Link { c_flags: ["-std=c11"], c_sources: ["src/platform.c", "src/faults.c"] }
+        windows: Link { libs: ["user32", "gdi32"] }
+        linux: Link { libs: ["dl"] }
+    }
+}

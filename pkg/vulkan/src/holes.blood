@@ -1,0 +1,60 @@
+/// The free parts of a block of memory, in order, no two touching.
+namespace bgame_vulkan
+
+@derive(Copy, Eq, Show)
+priv struct Hole { priv at: u64, priv size: u64 }
+
+/// Takes `size` bytes from the smallest hole that has them at a multiple of `align`. Gives where.
+priv fn take_hole(mut holes: Vec<Hole>, size: u64, align: u64) -> Option<u64> requires size > 0 && align > 0 {
+    let best: Option<u64> = .None
+    for i in 0..holes.len() {
+        let h = holes[i]
+        let gap = round_up(h.at, align) - h.at
+        if h.size < gap || h.size - gap < size { continue }
+        if best is .Some(b) && holes[b].size <= h.size { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    let h = holes[i]
+    let at = round_up(h.at, align)
+    let (before, behind) = (at - h.at, h.at + h.size - (at + size))
+    if before > 0 {
+        holes[i].size = before
+        if behind > 0 { insert_hole(mut holes, i + 1, Hole { at: at + size, size: behind }) }
+    } else if behind > 0 {
+        holes[i] = Hole { at: at + size, size: behind }
+    } else {
+        let _ = holes.try_remove(i)
+    }
+    .Some(at)
+}
+
+/// Gives back what `take_hole` gave.
+priv fn return_hole(mut holes: Vec<Hole>, at: u64, size: u64) {
+    let i: u64 = 0
+    while i < holes.len() && holes[i].at < at { i += 1 }
+    let left = i > 0 && holes[i - 1].at + holes[i - 1].size == at
+    let right = i < holes.len() && at + size == holes[i].at
+    if left && right {
+        holes[i - 1].size += size + holes[i].size
+        let _ = holes.try_remove(i)
+    } else if left {
+        holes[i - 1].size += size
+    } else if right {
+        holes[i] = Hole { at, size: size + holes[i].size }
+    } else {
+        insert_hole(mut holes, i, Hole { at, size })
+    }
+}
+
+priv fn insert_hole(mut holes: Vec<Hole>, at: u64, h: Hole) {
+    holes.push(h)
+    let i = holes.len() - 1
+    while i > at {
+        holes.swap(i, i - 1)
+        i -= 1
+    }
+}
+
+@inline
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
