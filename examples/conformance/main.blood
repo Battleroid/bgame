@@ -1,0 +1,131 @@
+/// Every backend against the same cases: docs/guide/conformance.md.
+///
+///     conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]
+///     conformance list
+namespace conformance
+
+/// Those that this program was built with.
+@derive(Copy, Eq)
+priv enum Backend { Sim }
+
+/// What it is called on the command line.
+priv const BACKENDS: [(str, Backend, bgame.GpuApi); 1] = [
+    ("sim", .Sim, .Simulated)
+]
+
+priv const USAGE: str = "conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
+
+priv struct Order {
+    priv backend: Backend = .Sim
+    priv api: bgame.GpuApi = .Simulated
+    /// For the backend's layer: the adapter that needs no card: WARP, or Mesa.
+    priv software: bool = false
+    priv listing: bool = false
+    priv picked: Vec<str> = []
+    priv shaders: str = "build/shaders/conformance"
+    priv save: Option<str> = .None
+}
+
+priv struct Unclear { priv words: str }
+
+priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
+    let o = Order {}
+    if args.is_empty() { fail Unclear { words: "Which backend?" } }
+    if args[0] == "list" {
+        o.listing = true
+        return o
+    }
+    let found = false
+    for (name, backend, api) in BACKENDS {
+        if name == args[0] {
+            o.backend = backend
+            o.api = api
+            found = true
+        }
+    }
+    if !found { fail Unclear { words: "This program has no backend called ${args[0]}." } }
+    loop (i: u64 = 1) {
+        if i >= args.len() { break }
+        let a = args[i].clone()
+        if a == "--shaders" || a == "--save" {
+            if i + 1 >= args.len() { fail Unclear { words: "$a wants a folder." } }
+            if a == "--save" { o.save = .Some(args[i + 1].clone()) } else { o.shaders = args[i + 1].clone() }
+            continue(i + 2)
+        }
+        if a.starts_with("-") { fail Unclear { words: "What is $a?" } }
+        if a == "software" { o.software = true } else { o.picked.push(a) }
+        continue(i + 1)
+    }
+    o
+}
+
+/// 0: all is well. 1: a case failed, or the backend didn't open. 64: nobody knows what was meant.
+///
+/// A new backend is a name in `BACKENDS` and one line here, for only `main` itself may provide what calls C:
+///
+///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let o = try { order_of(std.os.args())? } catch { Unclear { words } => {
+        std.sys.Stdio.eprintln("$words\n$USAGE")
+        return 64
+    } }
+    try {
+        let r = ready(o)?
+        match o.backend {
+            .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
+        }
+        result(r)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        }
+        ShaderError.Unreadable { path } => {
+            std.sys.Stdio.eprintln("$path is missing. Build the shaders: node tools/shaders/build.mjs --out ${o.shaders} examples/conformance/shaders/shaders.json")
+            1
+        }
+        ShaderError.Unknown { what } => {
+            std.sys.Stdio.eprintln("The shaders have something this program doesn't know: $what")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("The backend didn't open: $e")
+            1
+        }
+    }
+}
+
+/// With the shaders that the backend takes.
+priv fn ready(o: Order) -> Run needs { std.sys.Fs } fails { ShaderError } {
+    let code = code_for(o.api)
+    let modules = if o.listing { [] } else { load_all(o.shaders, code)? }
+    Run {
+        api: o.api
+        trial: Trial { modules, code, draws: !(o.api is .Simulated), faults: [], compared: 0 }
+        picked: o.picked.clone()
+        listing: o.listing
+        save: o.save.clone()
+        known: []
+        ran: 0
+        failed: 0
+        lost: false
+        opened: std.perf.now_ns()
+        began: 0
+    }
+}
+
+/// The last line, and what the program ends with.
+priv fn result(r: Run) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if r.listing {
+        for name in r.known { std.sys.Stdio.write_out("$name\n")? }
+        return 0
+    }
+    if r.lost { std.sys.Stdio.write_out("The card is gone, so the cases after that one did not run.\n")? }
+    if r.ran == 0 {
+        std.sys.Stdio.eprintln("No case is called that. `conformance list` has their names.")
+        return 64
+    }
+    let time = (std.perf.now_ns() - r.opened) / 1_000_000
+    std.sys.Stdio.write_out("${r.ran} cases, ${r.failed} failed, $time ms\n")?
+    if r.failed > 0 || r.lost { 1 } else { 0 }
+}

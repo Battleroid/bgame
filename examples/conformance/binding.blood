@@ -1,0 +1,250 @@
+/// Bind groups: four at once, dynamic offsets, every stage, and as many bindings as the contract promises.
+namespace conformance
+
+priv fn binding_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants(mut r, "bind.offsets") { took(mut r, try bind_offsets(mut r.trial))? }
+    if wants(mut r, "bind.groups") { took(mut r, try bind_groups(mut r.trial))? }
+    if wants(mut r, "bind.vertex") { took(mut r, try bind_vertex(mut r.trial))? }
+    if wants(mut r, "bind.most_fragment") { took(mut r, try bind_most_fragment(mut r.trial))? }
+    if wants(mut r, "bind.most_compute") { took(mut r, try bind_most_compute(mut r.trial))? }
+}
+
+/// Color `n` of a buffer with one in every 256 bytes. All are different, and `f32` holds them exactly.
+priv fn shade(n: u32) -> [f64; 4] { [n.to_f64() / 16.0, 1.0 - n.to_f64() / 32.0, 0.5, 1.0] }
+priv fn shades(count: u32) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for n in 0..count {
+        for c in shade(n) { v.push(c.to_f32()) }
+        while v.len() < (n.to_u64() + 1) * 64 { v.push(-1.0) }
+    }
+    v
+}
+
+priv const BOTH: u32 = bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT
+
+/// The first group again and again with other offsets, on top of where its slice begins. The vertex shader reads it, too.
+priv fn bind_offsets(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Groups)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, BOTH, .Uniform(true))])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = covering(s, "only_first", [l.id()], .Rgba32Float)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let colors = filled_f32(shades(6), bgame.BUF_UNIFORM)?
+    defer bgame.Gpu.destroy_buffer(move colors)
+    let part = colors.slice(256, 16)?
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, part.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let offsets: [u32; 4] = [512, 0, 1024, 256]
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    for i in 0..4u32 {
+        pass.set_scissor(cut(area(0, i * 4, 16, i * 4 + 4)))
+        pass.set_bind_group(0, g.id(), [offsets[i]])
+        pass.draw(3, 1, 0, 0)
+    }
+    run(pass.end())?
+    picture(mut t, "four offsets", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, y => .Some(shade(1 + offsets[y / 4] / 256)) }?
+}
+
+/// Four groups, set before there is a pipeline and kept when a pipeline with one group is followed by one with four. The second
+/// has two dynamic bindings: offsets go by the binding's number, whatever order the entries came in. The viewport and the
+/// scissor are kept as well.
+priv fn bind_groups(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Groups)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l_first = bgame.Gpu.create_bind_group_layout([entry(0, BOTH, .Uniform(false))])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_first)
+    let l_second = bgame.Gpu.create_bind_group_layout([entry(7, bgame.STAGE_FRAGMENT, .Uniform(true)), entry(3, bgame.STAGE_FRAGMENT, .Uniform(true))])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_second)
+    let l_third = bgame.Gpu.create_bind_group_layout([entry(1, bgame.STAGE_FRAGMENT, .ReadStorage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_third)
+    let l_fourth = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_FRAGMENT, .Uniform(false))])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_fourth)
+    let one_group = covering(s, "only_first", [l_first.id()], .Rgba32Float)?
+    defer bgame.Gpu.destroy_render_pipeline(move one_group)
+    let four_groups = covering(s, "all_of_them", [l_first.id(), l_second.id(), l_third.id(), l_fourth.id()], .Rgba32Float)?
+    defer bgame.Gpu.destroy_render_pipeline(move four_groups)
+
+    let colors = filled_f32(shades(8), bgame.BUF_UNIFORM)?
+    defer bgame.Gpu.destroy_buffer(move colors)
+    let lists = filled_f32(shades(4), bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move lists)
+    // As small as a uniform buffer can be for this.
+    let small = filled_f32([0.75, 0.25, 0.125, 1.0], bgame.BUF_UNIFORM)?
+    defer bgame.Gpu.destroy_buffer(move small)
+    let (at_one, at_zero, at_two, in_lists) = (colors.slice(256, 256)?, colors.slice(0, 16)?, colors.slice(512, 16)?, lists.slice(256, 272)?)
+    let first = bgame.Gpu.create_bind_group(l_first, [bgame.bind(0, at_one.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move first)
+    let second = bgame.Gpu.create_bind_group(l_second, [bgame.bind(7, at_two.bound()), bgame.bind(3, at_zero.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move second)
+    let third = bgame.Gpu.create_bind_group(l_third, [bgame.bind(1, in_lists.bound())])?
+    defer bgame.Gpu.destroy_bind_group(move third)
+    let fourth = bgame.Gpu.create_bind_group(l_fourth, [bgame.bind(0, small.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move fourth)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_viewport(0.0, 0.0, 16.0, 8.0)
+    pass.set_bind_group(3, fourth.id(), [])
+    pass.set_bind_group(1, second.id(), [1024, 768])
+    pass.set_bind_group(2, third.id(), [])
+    pass.set_bind_group(0, first.id(), [])
+    pass.set_pipeline(one_group.id())
+    pass.draw(3, 1, 0, 0)
+    pass.set_scissor(cut(area(0, 4, 16, 16)))
+    pass.set_pipeline(four_groups.id())
+    pass.draw(3, 1, 0, 0)
+    // Only the second changes. Binding 3 at 0 + 1536, binding 7 at 512 + 0.
+    pass.set_viewport(0.0, 8.0, 16.0, 4.0)
+    pass.set_bind_group(1, second.id(), [1536, 0])
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, "a row for each pipeline and offset", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        if y >= 12 { return .Some(NOTHING) }
+        if y < 4 || x < 2 { return .Some(shade(1)) }
+        // What `third` has behind its first color is the filling between colors.
+        .Some(match x {
+            2 => shade(if y < 8 { 4 } else { 6 })
+            3 => shade(if y < 8 { 5 } else { 2 })
+            4 => shade(1)
+            5 => [-1.0, -1.0, -1.0, -1.0]
+            _ => [0.75, 0.25, 0.125, 1.0]
+        })
+    }?
+}
+
+/// A vertex shader reads a storage buffer, a uniform buffer and a texture.
+priv fn bind_vertex(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .VertexReads)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = bgame.Gpu.create_bind_group_layout([
+        entry(0, bgame.STAGE_VERTEX, .ReadStorage)
+        entry(1, bgame.STAGE_VERTEX, .Uniform(false))
+        entry(2, bgame.STAGE_VERTEX, .Texture { sample: .UnfilterableFloat })
+    ])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "column", fragment: .Some("tell"), groups: [l.id()], targets: [bgame.ColorTarget { format: .Rgba32Float }] })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let numbers = filled_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0], bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move numbers)
+    let plus = filled_f32([0.5, 0.25, 0.0, -1.0], bgame.BUF_UNIFORM)?
+    defer bgame.Gpu.destroy_buffer(move plus)
+    let from = texture(4, 1, .Rgba32Float, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST)?
+    defer bgame.Gpu.destroy_texture(move from)
+    upload(from, 0, 0) { x, _ => [100.0 * x.to_f64(), 0.0, 1000.0, 0.0] }?
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, numbers.whole().bound()), bgame.bind(1, plus.whole().bound()), bgame.bind(2, from.view().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, g.id(), [])
+    pass.draw(6, 4, 0, 0)
+    run(pass.end())?
+    picture(mut t, "four columns", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ =>
+        let n = (x / 4).to_f64()
+        .Some([4.0 * n + 1.5 + 100.0 * n, 4.0 * n + 2.25, 4.0 * n + 1003.0, 4.0 * n + 3.0])
+    }?
+}
+
+/// 12 uniform buffers, 16 textures and 16 samplers in one fragment shader. A sampler of an odd number repeats the picture, one
+/// of an even number holds its edge.
+priv fn bind_most_fragment(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .MostFragment)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l_uniforms = bgame.Gpu.create_bind_group_layout([entry(i, bgame.STAGE_FRAGMENT, .Uniform(false)) for i in 0..bgame.MAX_STAGE_UNIFORMS])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_uniforms)
+    let l_textures = bgame.Gpu.create_bind_group_layout([entry(i, bgame.STAGE_FRAGMENT, .Texture {}) for i in 0..bgame.MAX_STAGE_TEXTURES])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_textures)
+    let l_samplers = bgame.Gpu.create_bind_group_layout([entry(i, bgame.STAGE_FRAGMENT, .Sampler(.Filtering)) for i in 0..bgame.MAX_STAGE_SAMPLERS])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_samplers)
+    let p = covering(s, "show", [l_uniforms.id(), l_textures.id(), l_samplers.id()], .Rgba32Float)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let colors = filled_f32(shades(12), bgame.BUF_UNIFORM)?
+    defer bgame.Gpu.destroy_buffer(move colors)
+    // Layer `n` has two texels: n, 0 and n, 1.
+    let from = bgame.Gpu.create_texture(bgame.TextureDesc { width: 2, height: 1, layers: 16, format: .Rgba16Float, usage: usage_of(bgame.TEX_SAMPLED | bgame.TEX_COPY_DST) })?
+    defer bgame.Gpu.destroy_texture(move from)
+    for layer in 0..16u32 { upload(from, 0, layer) { x, _ => [layer.to_f64(), x.to_f64(), 0.0, 1.0] }? }
+    let holds_edge = bgame.Gpu.create_sampler(bgame.SamplerDesc {})?
+    defer bgame.Gpu.destroy_sampler(move holds_edge)
+    let repeats = bgame.Gpu.create_sampler(bgame.SamplerDesc { address_u: .Repeat })?
+    defer bgame.Gpu.destroy_sampler(move repeats)
+    let uniforms: Vec<bgame.BindGroupEntry> = []
+    for i in 0..bgame.MAX_STAGE_UNIFORMS { uniforms.push(bgame.bind(i, colors.slice(256 * i.to_u64(), 16)?.bound())) }
+    let textures: Vec<bgame.BindGroupEntry> = []
+    for i in 0..bgame.MAX_STAGE_TEXTURES { textures.push(bgame.bind(i, from.mip_view(0, i)?.bound())) }
+    let samplers = [bgame.bind(i, if i % 2 == 0 { holds_edge.bound() } else { repeats.bound() }) for i in 0..bgame.MAX_STAGE_SAMPLERS]
+    let a = bgame.Gpu.create_bind_group(l_uniforms, uniforms)?
+    defer bgame.Gpu.destroy_bind_group(move a)
+    let b = bgame.Gpu.create_bind_group(l_textures, textures)?
+    defer bgame.Gpu.destroy_bind_group(move b)
+    let c = bgame.Gpu.create_bind_group(l_samplers, samplers)?
+    defer bgame.Gpu.destroy_bind_group(move c)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, a.id(), [])
+    pass.set_bind_group(1, b.id(), [])
+    pass.set_bind_group(2, c.id(), [])
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, "uniforms, then textures", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if y == 0 && x < 12 { shade(x) } else if y == 1 { [x.to_f64(), if x % 2 == 0 { 1.0 } else { 0.0 }, 0.0, 1.0] } else { NOTHING })
+    }?
+}
+
+/// 8 storage buffers and 4 storage textures in one compute shader, 8 of the 12 written.
+priv fn bind_most_compute(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .MostCompute)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l_buffers = bgame.Gpu.create_bind_group_layout([entry(i, bgame.STAGE_COMPUTE, if i < 4 { .ReadStorage } else { .Storage }) for i in 0..bgame.MAX_STAGE_STORAGE_BUFFERS])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_buffers)
+    let l_textures = bgame.Gpu.create_bind_group_layout([entry(i, bgame.STAGE_COMPUTE, .StorageTexture { format: .R32Uint }) for i in 0..bgame.MAX_STAGE_STORAGE_TEXTURES])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l_textures)
+    let p = bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s.id(), entry: "all_at_once", groups: [l_buffers.id(), l_textures.id()] })?
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    // Four lists to read in one buffer, and one buffer for each list to write.
+    let from = filled(counted(0, 256), bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move from)
+    let first = buffer(16, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)?
+    defer bgame.Gpu.destroy_buffer(move first)
+    let second = buffer(16, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)?
+    defer bgame.Gpu.destroy_buffer(move second)
+    let third = buffer(16, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)?
+    defer bgame.Gpu.destroy_buffer(move third)
+    let fourth = buffer(16, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)?
+    defer bgame.Gpu.destroy_buffer(move fourth)
+    let to = bgame.Gpu.create_texture(bgame.TextureDesc { width: 4, height: 1, layers: 4, format: .R32Uint, usage: usage_of(bgame.TEX_STORAGE | bgame.TEX_COPY_SRC) })?
+    defer bgame.Gpu.destroy_texture(move to)
+    let buffers: Vec<bgame.BindGroupEntry> = []
+    let textures: Vec<bgame.BindGroupEntry> = []
+    for i in 0..4u32 {
+        buffers.push(bgame.bind(i, from.slice(256 * i.to_u64(), 16)?.bound()))
+        textures.push(bgame.bind(i, to.mip_view(0, i)?.bound()))
+    }
+    for (i, slice) in [(4u32, first.whole()), (5, second.whole()), (6, third.whole()), (7, fourth.whole())] { buffers.push(bgame.bind(i, slice.bound())) }
+    let a = bgame.Gpu.create_bind_group(l_buffers, buffers)?
+    defer bgame.Gpu.destroy_bind_group(move a)
+    let b = bgame.Gpu.create_bind_group(l_textures, textures)?
+    defer bgame.Gpu.destroy_bind_group(move b)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, a.id(), [])
+    c.set_bind_group(1, b.id(), [])
+    c.dispatch(1, 1, 1)
+    run(c.end())?
+    // List `n` begins with 64 n.
+    words(mut t, "the first list", first, .Drawing) { i => .Some(i.to_u32() + 1) }?
+    words(mut t, "the second list", second, .Drawing) { i => .Some(i.to_u32() + 66) }?
+    words(mut t, "the third list", third, .Drawing) { i => .Some(i.to_u32() + 131) }?
+    words(mut t, "the fourth list", fourth, .Drawing) { i => .Some(i.to_u32() + 196) }?
+    for layer in 0..4u32 {
+        picture(mut t, "texture $layer", to, bgame.TextureOrigin { layer }, EXACT, .Drawing) { x, _ => .Some([((64 * layer + x) * (layer + 2)).to_f64(), 0.0, 0.0, 0.0]) }?
+    }
+}

@@ -1,0 +1,582 @@
+/// Where triangles land and which of them do: coordinates, winding, viewport, scissor, and where vertices come from.
+namespace conformance
+
+priv fn drawing_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants(mut r, "draw.up") { took(mut r, try draw_up(mut r.trial))? }
+    if wants(mut r, "draw.place") { took(mut r, try draw_place(mut r.trial))? }
+    if wants(mut r, "draw.perspective") { took(mut r, try draw_perspective(mut r.trial))? }
+    if wants(mut r, "draw.once") { took(mut r, try draw_once(mut r.trial))? }
+    if wants(mut r, "draw.cull") { took(mut r, try draw_cull(mut r.trial))? }
+    if wants(mut r, "draw.strip") { took(mut r, try draw_strip(mut r.trial))? }
+    if wants(mut r, "draw.lines") { took(mut r, try draw_lines(mut r.trial))? }
+    if wants(mut r, "draw.viewport") { took(mut r, try draw_viewport(mut r.trial))? }
+    if wants(mut r, "draw.scissor") { took(mut r, try draw_scissor(mut r.trial))? }
+    if wants(mut r, "draw.count") { took(mut r, try draw_count(mut r.trial))? }
+    if wants(mut r, "draw.none") { took(mut r, try draw_none(mut r.trial))? }
+    if wants(mut r, "draw.instances") { took(mut r, try draw_instances(mut r.trial))? }
+    if wants(mut r, "draw.slots") { took(mut r, try draw_slots(mut r.trial))? }
+    if wants(mut r, "draw.vertex_formats") { took(mut r, try draw_vertex_formats(mut r.trial))? }
+    if wants(mut r, "draw.indexed") { took(mut r, try draw_indexed(mut r.trial))? }
+    if wants(mut r, "draw.indirect") { took(mut r, try draw_indirect(mut r.trial))? }
+    if wants(mut r, "draw.from_compute") { took(mut r, try draw_from_compute(mut r.trial))? }
+}
+
+/// Four rectangles of other sizes: +X is right, +Y is up, and row 0 is on top.
+priv fn draw_up(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let v: Vec<f32> = []
+    rect(mut v, area(0, 0, 5, 3), 0.0, ink(RED))
+    rect(mut v, area(5, 0, 16, 3), 0.0, ink(GREEN))
+    rect(mut v, area(0, 3, 5, 16), 0.0, ink(BLUE))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(18, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, "the picture", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if x < 5 { if y < 3 { RED } else { BLUE } } else if y < 3 { GREEN } else { DARK })
+    }?
+}
+
+/// What a fragment shader hears of its pixel: the middle, the depth, and one over the w of clip space.
+priv fn draw_place(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects { fragment: "show_place", target: bgame.ColorTarget { format: .Rgba32Float } })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let v: Vec<f32> = []
+    rect(mut v, area(0, 0, 8, 16), 0.25, ink(RED))
+    let right: Vec<f32> = []
+    rect(mut right, area(8, 0, 16, 16), 0.75, ink(RED))
+    // The same place, with everything in clip space times 2.
+    for i in 0..right.len() { v.push(if i % 8 < 4 { right[i] * 2.0 } else { right[i] }) }
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(12, 1, 0, 0)
+    run(pass.end())?
+    let within = Tolerance { by: 0.00001, why: "depth and w are mixed from three corners in 32 bits" }
+    picture(mut t, "position", to, bgame.TextureOrigin {}, within, .Drawing) { x, y =>
+        let left = x < 8
+        .Some([x.to_f64() + 0.5, y.to_f64() + 0.5, if left { 0.25 } else { 0.75 }, if left { 1.0 } else { 0.5 }])
+    }?
+}
+
+/// One triangle over everything, its corners 1, 2 and 4 away. Each corner has a channel of its own, so a pixel shows how much
+/// of each corner is in it.
+priv fn draw_perspective(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects { target: bgame.ColorTarget { format: .Rgba32Float } })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let corners = filled_f32([
+        -1.0, -1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0
+        6.0, -2.0, 0.0, 2.0, 0.0, 1.0, 0.0, 1.0
+        -4.0, 12.0, 0.0, 4.0, 0.0, 0.0, 1.0, 1.0
+    ], bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    let within = Tolerance { by: 0.001, why: "each card mixes and divides with its own number of bits, 16 at least" }
+    picture(mut t, "weights of the corners", to, bgame.TextureOrigin {}, within, .Drawing) { x, y =>
+        // On the screen the triangle's legs are 32 pixels long, from the lower left.
+        let b = (x.to_f64() + 0.5) / 32.0
+        let c = (15.5 - y.to_f64()) / 32.0
+        let (wa, wb, wc) = (1.0 - b - c, b / 2.0, c / 4.0)
+        let sum = wa + wb + wc
+        .Some([wa / sum, wb / sum, wc / sum, 1.0])
+    }?
+}
+
+/// Eight triangles around the middle of a pixel, so that their edges run through the middles of many: each is drawn by one of
+/// them, not by none and not by two.
+priv fn draw_once(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects { target: bgame.ColorTarget { format: .Rgba16Float, blend: .Some(bgame.BLEND_ADD) } })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba16Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let rim: [(u32, u32); 8] = [(0, 0), (0, 8), (0, 16), (8, 16), (16, 16), (16, 8), (16, 0), (8, 0)]
+    let v: Vec<f32> = []
+    for i in 0..8u64 {
+        let (a, b) = (rim[i], rim[(i + 1) % 8])
+        corner(mut v, 7.5 / 8.0 - 1.0, 1.0 - 6.5 / 8.0, 0.0, ink(WHITE))
+        corner(mut v, clip_x(a.0), clip_y(a.1), 0.0, ink(WHITE))
+        corner(mut v, clip_x(b.0), clip_y(b.1), 0.0, ink(WHITE))
+    }
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(24, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, "how often each pixel is drawn", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ => .Some(WHITE) }?
+}
+
+/// A rectangle that goes around counterclockwise on the left, one that goes clockwise on the right. Green is what the shader
+/// is told to be the front.
+priv fn draw_cull(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let v: Vec<f32> = []
+    rect(mut v, area(0, 0, 8, 16), 0.0, ink(WHITE))
+    rect_back(mut v, area(8, 0, 16, 16), 0.0, ink(WHITE))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let fronts: [bgame.FrontFace; 2] = [.Ccw, .Cw]
+    let culls: [bgame.CullMode; 3] = [.None, .Front, .Back]
+    for front in fronts { for cull in culls {
+        let p = rects(s, Rects { fragment: "show_side", cull, front })?
+        defer bgame.Gpu.destroy_render_pipeline(move p)
+        let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(BLUE))
+        pass.set_pipeline(p.id())
+        pass.set_vertex_buffer(0, corners.whole())
+        pass.draw(12, 1, 0, 0)
+        run(pass.end())?
+        picture(mut t, "$cull with $front in front", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ =>
+            let is_front = (x < 8) == (front is .Ccw)
+            let gone = if is_front { cull is .Front } else { cull is .Back }
+            .Some(if gone { BLUE } else if is_front { GREEN } else { RED })
+        }?
+    } }
+}
+
+/// Every second triangle of a strip has its corners the other way around, and still counts as going the same way.
+priv fn draw_strip(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let v: Vec<f32> = []
+    for row in 0..3u32 { for x in [0u32, 8] { corner(mut v, clip_x(x), clip_y(16 - row * 8), 0.0, ink(RED)) } }
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let fronts: [bgame.FrontFace; 2] = [.Ccw, .Cw]
+    for front in fronts {
+        let p = rects(s, Rects { topology: .TriangleStrip, cull: .Back, front })?
+        defer bgame.Gpu.destroy_render_pipeline(move p)
+        let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+        pass.set_pipeline(p.id())
+        pass.set_vertex_buffer(0, corners.whole())
+        pass.draw(6, 1, 0, 0)
+        run(pass.end())?
+        picture(mut t, "$front in front", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some(if x < 8 && front is .Ccw { RED } else { DARK }) }?
+    }
+}
+
+/// Lines through the middles of pixels. Which pixel is the first and which the last differs, so those aren't looked at.
+priv fn draw_lines(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects { topology: .LineList })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let v: Vec<f32> = []
+    // From the middle of 2, 5 to the middle of 12, 5, and from 14, 13 up to 14, 3.
+    corner(mut v, 2.5 / 8.0 - 1.0, 1.0 - 5.5 / 8.0, 0.0, ink(RED))
+    corner(mut v, 12.5 / 8.0 - 1.0, 1.0 - 5.5 / 8.0, 0.0, ink(RED))
+    corner(mut v, 14.5 / 8.0 - 1.0, 1.0 - 13.5 / 8.0, 0.0, ink(GREEN))
+    corner(mut v, 14.5 / 8.0 - 1.0, 1.0 - 3.5 / 8.0, 0.0, ink(GREEN))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(4, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, "two lines", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        if (y == 5 && (x == 2 || x == 12)) || (x == 14 && (y == 3 || y == 13)) { return .None }
+        .Some(if y == 5 && x > 2 && x < 12 { RED } else if x == 14 && y > 3 && y < 13 { GREEN } else { DARK })
+    }?
+}
+
+/// Clip space lands in the viewport. It stays for other draws of the pass, and the next pass begins with all of the target.
+priv fn draw_viewport(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, ink(RED))
+    // The upper left quarter of the viewport.
+    rect(mut v, area(0, 0, 8, 8), 0.0, ink(GREEN))
+    rect(mut v, area(13, 14, 16, 16), 0.0, ink(BLUE))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_viewport(4.0, 2.0, 8.0, 6.0)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(6, 1, 0, 0)
+    pass.draw(6, 1, 6, 0)
+    pass.set_viewport(0.0, 10.0, 5.0, 6.0)
+    pass.draw(6, 1, 0, 0)
+    let pass = further(pass.end(), to.view())
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(6, 1, 12, 0)
+    run(pass.end())?
+    picture(mut t, "three viewports", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if inside(area(13, 14, 16, 16), x, y) { BLUE }
+            else if inside(area(4, 2, 8, 5), x, y) { GREEN }
+            else if inside(area(4, 2, 12, 8), x, y) || inside(area(0, 10, 5, 16), x, y) { RED }
+            else { DARK })
+    }?
+}
+
+/// Pixels of a target from its top left.
+priv fn cut(a: Area) -> gpu.DeviceBox {
+    let .Some(b) = gpu.DeviceBox.new(a.left, a.top, a.right, a.bottom) else { return cut(EVERYWHERE) }
+    b
+}
+
+/// Nothing is drawn outside, also with another pipeline, and the next pass begins without one. Clears don't mind it.
+priv fn draw_scissor(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let q = rects(s, Rects { target: bgame.ColorTarget { format: .Rgba8Unorm, write: bgame.WRITE_GREEN } })?
+    defer bgame.Gpu.destroy_render_pipeline(move q)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, ink(RED))
+    rect(mut v, EVERYWHERE, 0.0, ink(GREEN))
+    rect(mut v, area(14, 0, 16, 2), 0.0, ink(BLUE))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(WHITE))
+    // The next pass clears all of the target all the same.
+    pass.set_scissor(cut(area(0, 0, 2, 2)))
+    let pass = onto(pass.end(), to.view(), BLACK)
+    pass.set_scissor(cut(area(3, 1, 9, 12)))
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(6, 1, 0, 0)
+    pass.set_pipeline(q.id())
+    pass.draw(6, 1, 6, 0)
+    pass.set_scissor(cut(area(0, 14, 16, 15)))
+    pass.set_pipeline(p.id())
+    pass.draw(6, 1, 0, 0)
+    let pass = further(pass.end(), to.view())
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(6, 1, 12, 0)
+    run(pass.end())?
+    picture(mut t, "three scissors", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if inside(area(14, 0, 16, 2), x, y) { BLUE }
+            else if inside(area(3, 1, 9, 12), x, y) { [1.0, 1.0, 0.0, 1.0] }
+            else if y == 14 { RED }
+            else { DARK })
+    }?
+}
+
+/// A pipeline of `count.wgsl`.
+priv fn counting(s: bgame.Shader, vertex: str, buffers: [bgame.VertexLayout], format: bgame.TextureFormat) -> bgame.RenderPipeline needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex, fragment: .Some("tell"), buffers, targets: [bgame.ColorTarget { format }] })?
+}
+
+/// `vertex_index` begins at the first vertex and `instance_index` at the first instance, in the same pass for each draw anew.
+priv fn draw_count(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Count)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = counting(s, "count", [], .Rgba32Uint)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba32Uint)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.draw(12, 3, 18, 5)
+    pass.draw(6, 1, 0, 0)
+    pass.draw(6, 2, 0, 14)
+    pass.draw(6, 1, 90, 0)
+    run(pass.end())?
+    let (a, b, c) = (area(3, 5, 5, 8), area(0, 14, 1, 16), area(15, 0, 16, 1))
+    picture(mut t, "vertex by 6, and instance", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if inside(a, x, y) || inside(b, x, y) || inside(c, x, y) || (x == 0 && y == 0) { [x.to_f64(), y.to_f64(), 7.0, 1.0] } else { NOTHING })
+    }?
+}
+
+/// Counts may be 0, and then nothing is drawn.
+priv fn draw_none(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Count)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = counting(s, "count", [], .Rgba32Uint)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba32Uint)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let zeros = filled_u32([0, 1, 0, 0, 6, 0, 0, 0], bgame.BUF_INDIRECT | bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move zeros)
+    let (no_vertices, no_instances) = (zeros.slice(0, 16)?, zeros.slice(16, 16)?)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to([5.0, 5.0, 5.0, 5.0]))
+    pass.set_pipeline(p.id())
+    pass.set_index_buffer(zeros.whole(), .U32)
+    pass.draw(0, 1, 0, 0)
+    pass.draw(6, 0, 0, 0)
+    pass.draw_indexed(0, 1, 0, 0, 0)
+    pass.draw_indirect(no_vertices)
+    pass.draw_indirect(no_instances)
+    run(pass.end())?
+    picture(mut t, "nothing", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ => .Some([5.0, 5.0, 5.0, 5.0]) }?
+}
+
+/// A buffer that moves on per instance begins at the first instance, from where its slice begins.
+priv fn draw_instances(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Count)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let to = target(.Rgba32Uint)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let p = counting(s, "cells", [bgame.VertexLayout { stride: 20, step: .Instance, attributes: [bgame.VertexAttribute { location: 0, format: .Uint32x4, offset: 4 }] }], .Rgba32Uint)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    // Cell `n` is at column n, row 15 - n, and shows 1000 + n and 9.
+    let cells: Vec<u32> = []
+    for n in 0..8u32 { for w in [0xFFFF_FFFFu32, n, 15 - n, 1000 + n, 9] { cells.push(w) } }
+    let all = filled_u32(cells, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move all)
+    let from_one = all.slice(20, 140)?
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, from_one)
+    pass.draw(6, 3, 0, 2)
+    pass.draw(6, 1, 0, 6)
+    run(pass.end())?
+    picture(mut t, "cells 3, 4, 5 and 7", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if x + y == 15 && ((x >= 3 && x < 6) || x == 7) { [1000.0 + x.to_f64(), x.to_f64() - 1.0, 9.0, 1.0] } else { NOTHING })
+    }?
+}
+
+/// Two buffers in slots that are the other way around than the shader's locations, one per vertex and one per instance.
+priv fn draw_slots(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: s.id()
+        vertex: "place"
+        fragment: .Some("paint")
+        buffers: [
+            bgame.VertexLayout { stride: 16, step: .Instance, attributes: [bgame.VertexAttribute { location: 1, format: .Float32x4, offset: 0 }] }
+            bgame.VertexLayout { stride: 8, attributes: [bgame.VertexAttribute { location: 0, format: .Float32x2, offset: 0 }] }
+        ]
+        targets: [bgame.ColorTarget { format: .Rgba8Unorm }]
+    })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let places: Vec<f32> = []
+    let shape: Vec<f32> = []
+    rect(mut shape, area(0, 0, 8, 16), 0.0, ink(RED))
+    rect(mut shape, area(8, 0, 16, 16), 0.0, ink(RED))
+    for i in 0..12u64 { for k in 0..2u64 { places.push(shape[i * 8 + k]) } }
+    let corners = filled_f32(places, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let colors = filled_f32([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0], bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move colors)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_vertex_buffer(1, corners.whole())
+    pass.set_vertex_buffer(0, colors.whole())
+    pass.set_pipeline(p.id())
+    pass.draw(6, 1, 0, 0)
+    pass.draw(6, 1, 6, 1)
+    run(pass.end())?
+    picture(mut t, "left and right", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some(if x < 8 { RED } else { GREEN }) }?
+}
+
+/// Every vertex format, all in one vertex. What a format doesn't have is 0, and 1 for the last.
+priv fn draw_vertex_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Attributes)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let formats: [bgame.VertexFormat; 13] = [.Float32, .Float32x2, .Float32x3, .Float32x4, .Float16x2, .Float16x4, .Uint32, .Uint32x4, .Uint16x4, .Uint8x4, .Unorm16x2, .Unorm8x4, .Snorm8x4]
+    let attributes: Vec<bgame.VertexAttribute> = []
+    let stride: u32 = 0
+    for i in 0..formats.len() {
+        attributes.push(bgame.VertexAttribute { location: i.to_u32(), format: formats[i], offset: stride })
+        stride += formats[i].byte_size()
+    }
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: s.id()
+        vertex: "column"
+        fragment: .Some("tell")
+        buffers: [bgame.VertexLayout { stride, attributes }]
+        targets: [bgame.ColorTarget { format: .Rgba32Float }, bgame.ColorTarget { format: .Rgba32Uint }]
+    })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let one: Vec<u8> = []
+    for v in [1.5f32, -2.25, 3.0, 4.5, -5.0, 6.0, 7.0, 8.0, -9.0, 1e6] { push_u32(mut one, std.f32.to_bits(v)) }
+    for v in [0.5f64, -1024.0, 0.25, 3.0, -0.125, 65504.0] { push_u16(mut one, half_of(v)) }
+    for v in [4_000_000_000u32, 1, 2, 3, 4_294_967_295] { push_u32(mut one, v) }
+    for v in [65535u32, 1, 256, 40000] { push_u16(mut one, v) }
+    for v in [255u8, 1, 128, 7] { one.push(v) }
+    for v in [65535u32, 13107] { push_u16(mut one, v) }
+    for v in [0u8, 255, 51, 102] { one.push(v) }
+    // -127, 127, -128 and 0. Both of the lowest are -1.
+    for v in [129u8, 127, 128, 0] { one.push(v) }
+    let all: Vec<u8> = []
+    for _ in 0..3 { for b in one { all.push(b) } }
+    let vertices = filled(all, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move vertices)
+    let usage = bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC
+    let numbers = texture(16, 1, .Rgba32Float, usage)?
+    defer bgame.Gpu.destroy_texture(move numbers)
+    let wholes = texture(16, 1, .Rgba32Uint, usage)?
+    defer bgame.Gpu.destroy_texture(move wholes)
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: numbers.view() }, bgame.ColorAttachment { view: wholes.view() }] })
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, vertices.whole())
+    pass.draw(3, 13, 0, 0)
+    run(pass.end())?
+    let within = Tolerance { by: 0.000001, why: "cards divide by 255, 65535 and 127 in floats" }
+    let floats: [[f64; 4]; 13] = [
+        [1.5, 0.0, 0.0, 1.0], [-2.25, 3.0, 0.0, 1.0], [4.5, -5.0, 6.0, 1.0], [7.0, 8.0, -9.0, 1e6]
+        [0.5, -1024.0, 0.0, 1.0], [0.25, 3.0, -0.125, 65504.0]
+        NOTHING, NOTHING, NOTHING, NOTHING
+        [1.0, 0.2, 0.0, 1.0], [0.0, 1.0, 0.2, 0.4], [-1.0, 1.0, -1.0, 0.0]
+    ]
+    let whole: [[f64; 4]; 4] = [[4_000_000_000.0, 0.0, 0.0, 1.0], [1.0, 2.0, 3.0, 4_294_967_295.0], [65535.0, 1.0, 256.0, 40000.0], [255.0, 1.0, 128.0, 7.0]]
+    picture(mut t, "floats", numbers, bgame.TextureOrigin {}, within, .Drawing) { x, _ => .Some(if x < 13 { floats[x] } else { NOTHING }) }?
+    picture(mut t, "whole numbers", wholes, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some(if x >= 6 && x < 10 { whole[x - 6] } else { NOTHING }) }?
+}
+
+/// First index, base vertex in both directions, both index formats, and slices that begin later.
+priv fn draw_indexed(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let places = [area(0, 0, 4, 4), area(6, 2, 9, 9), area(11, 5, 15, 16), area(1, 10, 5, 14)]
+    let inks = [RED, GREEN, BLUE, WHITE]
+    // One corner in front that nobody may see, then four for each rectangle.
+    let v: Vec<f32> = []
+    corner(mut v, 0.0, 0.0, 0.0, ink(WHITE))
+    for i in 0..4u64 {
+        let (a, c) = (places[i], ink(inks[i]))
+        corner(mut v, clip_x(a.left), clip_y(a.bottom), 0.0, c)
+        corner(mut v, clip_x(a.right), clip_y(a.bottom), 0.0, c)
+        corner(mut v, clip_x(a.right), clip_y(a.top), 0.0, c)
+        corner(mut v, clip_x(a.left), clip_y(a.top), 0.0, c)
+    }
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let order: [u32; 12] = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
+    let long = filled_u32(order, bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move long)
+    let bytes: Vec<u8> = []
+    for i in order { push_u16(mut bytes, i) }
+    let short = filled(bytes, bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move short)
+    let (behind_first, late_short, late_long) = (corners.slice(32, 512)?, short.slice(8, 16)?, long.slice(24, 24)?)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, behind_first)
+    // The second six of 16 bits: 2 are left out by the slice of 4, and 2 more.
+    pass.set_index_buffer(late_short, .U16)
+    pass.draw_indexed(6, 1, 2, 0, 0)
+    pass.set_index_buffer(long.whole(), .U32)
+    pass.draw_indexed(6, 1, 6, 4, 0)
+    pass.draw_indexed(6, 1, 6, -4, 0)
+    pass.set_index_buffer(late_long, .U32)
+    pass.draw_indexed(6, 1, 0, 8, 0)
+    run(pass.end())?
+    picture(mut t, "four rectangles", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(color_in(places, inks, x, y)) }?
+}
+
+/// The color of the last area that a pixel is in.
+priv fn color_in(places: [Area], inks: [[f64; 4]], x: u32, y: u32) -> [f64; 4] {
+    let c = DARK
+    for i in 0..places.len() { if inside(places[i], x, y) { c = inks[i] } }
+    c
+}
+
+/// Arguments that the program wrote, at an offset.
+priv fn draw_indirect(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let places = [area(0, 0, 4, 4), area(6, 2, 9, 9)]
+    let inks = [RED, GREEN]
+    let v: Vec<f32> = []
+    for i in 0..2u64 { rect(mut v, places[i], 0.0, ink(inks[i])) }
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let order = filled_u32([0, 0, 0, 6, 7, 8, 9, 10, 11], bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move order)
+    // 3 words that nobody asked for, a draw, and an indexed one.
+    let words = filled_u32([99, 99, 99, 6, 1, 0, 0, 6, 1, 3, 0, 0], bgame.BUF_INDIRECT)?
+    defer bgame.Gpu.destroy_buffer(move words)
+    let (plain, indexed) = (words.slice(12, 16)?, words.slice(28, 20)?)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw_indirect(plain)
+    pass.set_index_buffer(order.whole(), .U32)
+    pass.draw_indexed_indirect(indexed)
+    run(pass.end())?
+    picture(mut t, "two rectangles", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(color_in(places, inks, x, y)) }?
+}
+
+/// Vertices, indices and arguments that a dispatch of the same list wrote. One buffer is storage, index and indirect.
+priv fn draw_from_compute(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let a = shader(t, .Arguments)?
+    defer bgame.Gpu.destroy_shader(move a)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage), entry(1, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let write_words = bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: a.id(), entry: "write_words", groups: [l.id()] })?
+    defer bgame.Gpu.destroy_compute_pipeline(move write_words)
+    let write_corners = bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: a.id(), entry: "write_corners", groups: [l.id()] })?
+    defer bgame.Gpu.destroy_compute_pipeline(move write_corners)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let words = buffer(256, bgame.BUF_STORAGE | bgame.BUF_INDIRECT | bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move words)
+    let corners = buffer(384, bgame.BUF_STORAGE | bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, words.whole().bound()), bgame.bind(1, corners.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let (plain, indexed) = (words.slice(0, 16)?, words.slice(16, 20)?)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_bind_group(0, g.id(), [])
+    c.set_pipeline(write_words.id())
+    c.dispatch(1, 1, 1)
+    c.set_pipeline(write_corners.id())
+    c.dispatch(1, 1, 1)
+    let pass = onto(c.end(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw_indirect(plain)
+    pass.set_index_buffer(words.whole(), .U32)
+    pass.draw_indexed_indirect(indexed)
+    run(pass.end())?
+    picture(mut t, "left and right", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some(if x < 8 { RED } else { GREEN }) }?
+}
