@@ -189,7 +189,7 @@ priv struct Adapter {
     /// It draws, computes, and shows pictures in the window if there is one.
     priv family: Option<u32> = .None
     priv time_bits: u32 = 0
-    /// Dynamic rendering comes from the extension: a driver of 1.2.
+    /// Dynamic rendering and `robustImageAccess` come from extensions: a driver of 1.2.
     priv by_extension: bool = false
     priv swapchain: bool = false
 }
@@ -218,7 +218,8 @@ priv fn card_of(i: Instance, a: AdapterHandle) -> Adapter needs { Vk } {
     c.swapchain = extensions.any { e => is_name(e.name, "VK_KHR_swapchain") }
     c.by_extension = c.info.api < API_1_3
     let rendering = !c.by_extension || extensions.any({ e => is_name(e.name, "VK_KHR_dynamic_rendering") })
-    Vk.adapter_features(i.table, a, if rendering { 1 } else { 0 }, mut c.features)
+    let images = !c.by_extension || extensions.any({ e => is_name(e.name, "VK_EXT_image_robustness") })
+    Vk.adapter_features(i.table, a, if rendering { 1 } else { 0 }, if images { 1 } else { 0 }, mut c.features)
 
     Vk.adapter_families(i.table, a, mut count, mut no_families)
     let families = Vec.filled(count.to_u64(), QueueFamily {})
@@ -247,6 +248,8 @@ priv fn lacks(i: Instance, c: Adapter) -> Option<str> needs { Vk } {
     if f.rendering == 0 { return .Some("dynamic rendering: Vulkan 1.3 or VK_KHR_dynamic_rendering") }
     if f.timeline == 0 { return .Some("timeline semaphores") }
     if f.robust == 0 { return .Some("robustBufferAccess") }
+    // The shaders leave it to the card to look where a load lies: docs/guide/shaders.md.
+    if f.image_robust == 0 { return .Some("robustImageAccess: Vulkan 1.3 or VK_EXT_image_robustness") }
     if f.blend == 0 { return .Some("independentBlend") }
     if f.index_u32 == 0 { return .Some("fullDrawIndexUint32") }
     if f.anisotropy == 0 || c.info.anisotropy < 16.0 { return .Some("16 samples of anisotropy") }
@@ -288,7 +291,10 @@ priv fn choose(i: Instance, renderer: Renderer) -> Adapter needs { Vk } fails { 
 priv fn open_device(i: Instance, c: Adapter, family: u32) -> Device needs { Vk } fails { bgame.GpuError } {
     let extensions: Vec<u8> = []
     if i.surface is .Some(_) { push_name(mut extensions, "VK_KHR_swapchain") }
-    if c.by_extension { push_name(mut extensions, "VK_KHR_dynamic_rendering") }
+    if c.by_extension {
+        push_name(mut extensions, "VK_KHR_dynamic_rendering")
+        push_name(mut extensions, "VK_EXT_image_robustness")
+    }
     let r: i32 = 0
     let .Some(handle) = Vk.create_device(i.table, c.handle, family, extensions, c.features.int8, mut r) else { fail open_error(r) }
     let d = Device { table: i.table, handle }

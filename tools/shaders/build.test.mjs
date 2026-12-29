@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { agree } from './agree.mjs';
 import { OddStep, exactGlsl, exactSpirv } from './exact.mjs';
+import { OddLoad, checkedMips } from './loads.mjs';
 import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { globalsOf } from './module.mjs';
 import { SHARED, sharedGlsl } from './own.mjs';
@@ -388,6 +389,74 @@ test('one shader of a list can keep its counters', () => {
   assert.equal(all(works(listed(LOOPS, { keepLoopCounters: true }))), 10);
   assert.equal(all(works(listed(LOOPS, { keepLoopCounters: false }))), 1);
   fails(listed(LOOPS, { keepLoopCounters: 'yes' }), /"keepLoopCounters" of s\.wgsl must be true or false/);
+});
+
+/** A load from every kind of texture: the first six from a mip that has to be looked for, the others from the first or from textures with only one. */
+const LOADS = `struct Place { at: vec3i, layer: i32, mip: i32, far: vec2u }
+@group(0) @binding(0) var<uniform> p: Place;
+@group(0) @binding(1) var flat_: texture_2d<f32>;
+@group(0) @binding(2) var list: texture_2d_array<u32>;
+@group(0) @binding(3) var deep: texture_depth_2d_array;
+@group(0) @binding(4) var solid: texture_3d<f32>;
+@group(0) @binding(5) var line: texture_1d<f32>;
+@group(0) @binding(6) var many: texture_multisampled_2d<f32>;
+@group(0) @binding(7) var kept: texture_storage_2d<r32uint, read>;
+@group(0) @binding(8) var<storage, read_write> o: array<vec4f>;
+fn through(t: texture_2d<f32>, mip: u32) -> vec4f { return textureLoad(t, p.far, mip); }
+@compute @workgroup_size(1) fn go() {
+  o[0] = textureLoad(flat_, p.at.xy, p.mip);
+  o[1] = vec4f(textureLoad(list, p.at.xy, p.layer, p.mip));
+  o[2] = vec4f(textureLoad(deep, p.far, u32(p.layer), p.mip));
+  o[3] = textureLoad(solid, p.at, p.mip);
+  o[4] = textureLoad(line, p.at.x, 3);
+  o[5] = through(flat_, u32(p.mip));
+  o[6] = textureLoad(flat_, p.at.xy, 0) + textureLoad(solid, p.at, 0u) + textureLoad(many, p.at.xy, p.mip);
+  o[7] = vec4f(textureLoad(list, p.far, p.layer, 0) + textureLoad(kept, p.at.xy)) + textureLoad(deep, p.far, 1, 0);
+}
+`;
+const FETCH = 95, QUERIES = { size: 103, sizeOfMip: 104, levels: 106 }, SWITCH = 250;
+
+test('the card looks where a load lies, and only a mip that may be missing is looked for', () => {
+  const spv = (r) => counted(readFileSync(join(r.out, 's.go.spv'))), out = works(one(LOADS, '--no-spirv-opt')), a = spv(out), b = spv(works(one(LOADS, '--no-spirv-opt', '--keep-load-checks')));
+  assert.deepEqual([a[FETCH], a[QUERIES.levels], a[QUERIES.size], a[QUERIES.sizeOfMip], a[SWITCH]], [11, 6, undefined, undefined, undefined]);
+  assert.ok(b[QUERIES.sizeOfMip] > 0 && b[SWITCH] > 0);
+  // Optimized the check is still there.
+  const c = spv(works(one(LOADS)));
+  assert.ok(c[QUERIES.levels] > 0 && !c[QUERIES.sizeOfMip] && !c[SWITCH]);
+  // OpenGL promises it, too, but not for textures with several samples.
+  assert.match(out.text('s.go.glsl'), /textureSize/);
+  assert.doesNotMatch(works(one(LOADS.replace(' + textureLoad(many, p.at.xy, p.mip)', ''))).text('s.go.glsl'), /textureQueryLevels|textureSize/);
+});
+
+test('one shader of a list can keep its checks of loads', () => {
+  const size = (r) => counted(readFileSync(join(r.out, 's.go.spv')))[QUERIES.sizeOfMip] ?? 0, kept = works(listed(LOADS, { keepLoadChecks: true }));
+  assert.ok(size(kept) > 0);
+  assert.match(kept.text('s.go.glsl'), /textureSize/);
+  assert.equal(size(works(listed(LOADS, { keepLoadChecks: false }))), 0);
+  fails(listed(LOADS, { keepLoadChecks: 1 }), /"keepLoadChecks" of s\.wgsl must be true or false/);
+});
+
+test('a load that naga writes in another way is refused', () => {
+  const own = mkdtempSync(join(folder, 'load-'));
+  writeFileSync(join(own, 's.wgsl'), LOADS);
+  execFileSync('naga', ['s.wgsl', 's.spv', '--image-load-bounds-check-policy', 'Unchecked', '--spirv-version', '1.3'], { cwd: own });
+  const bytes = readFileSync(join(own, 's.spv'));
+  for (let i = 20; i < bytes.length; i += 4 * bytes.readUInt16LE(i + 2)) if (bytes.readUInt16LE(i) === FETCH) { bytes.writeUInt32LE(10, i + 20); break; }
+  assert.throws(() => checkedMips(bytes), OddLoad);
+});
+
+test('merge-return for one compute shader of a list', () => {
+  assert.ok(!passesFor('compute').includes('--merge-return'));
+  const all = passesFor('compute', true);
+  assert.equal(all.indexOf('--merge-return'), all.indexOf('--eliminate-dead-branches') + 1);
+  assert.deepEqual(all, passesFor('fragment'));
+  const read = (r) => readFileSync(join(r.out, 's.go.spv')), code = `@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+fn left(n: u32) -> u32 { for (var i = 0u; i < n; i++) { if (o[i] == 7u) { return i; } if (o[i] > n) { return n + 2u; } } return n; }
+@compute @workgroup_size(1) fn go(@builtin(global_invocation_id) id: vec3u) { o[id.x] = left(id.x); }
+`;
+  assert.ok(!read(works(listed(code, { mergeReturn: true }))).equals(read(works(listed(code, {})))));
+  fails(listed(MESH, { mergeReturn: true }), /"mergeReturn" of s is for compute shaders, and here is none/);
+  fails(listed(code, { mergeReturn: 'yes' }), /"mergeReturn" of s\.wgsl must be true or false/);
 });
 
 test('a loop that naga writes in another way is refused', () => {

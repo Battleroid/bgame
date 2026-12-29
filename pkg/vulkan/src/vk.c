@@ -182,16 +182,17 @@ void bgame_vk_adapter_info(const Table* t, VkPhysicalDevice adapter, uint32_t si
     memcpy(out->name, p.properties.deviceName, sizeof out->name);
 }
 
-typedef struct { uint32_t robust, blend, anisotropy, index_u32, timeline, int8, rendering; } AdapterFeatures;
+typedef struct { uint32_t robust, blend, anisotropy, index_u32, timeline, int8, rendering, image_robust; } AdapterFeatures;
 
-// `rendering`: the driver knows of dynamic rendering, so it can be asked about it.
-void bgame_vk_adapter_features(const Table* t, VkPhysicalDevice adapter, uint32_t rendering, AdapterFeatures* out) {
-    VkPhysicalDeviceDynamicRenderingFeatures dynamic = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES };
-    VkPhysicalDeviceVulkan12Features v12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = rendering ? &dynamic : NULL };
+// `rendering`, `images`: the driver knows of dynamic rendering, and of `robustImageAccess`, so it can be asked about them.
+void bgame_vk_adapter_features(const Table* t, VkPhysicalDevice adapter, uint32_t rendering, uint32_t images, AdapterFeatures* out) {
+    VkPhysicalDeviceImageRobustnessFeatures robust = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES };
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .pNext = images ? &robust : NULL };
+    VkPhysicalDeviceVulkan12Features v12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = rendering ? (void*)&dynamic : images ? &robust : NULL };
     VkPhysicalDeviceFeatures2 f = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12 };
     t->GetPhysicalDeviceFeatures2(adapter, &f);
     *out = (AdapterFeatures){ f.features.robustBufferAccess, f.features.independentBlend, f.features.samplerAnisotropy,
-        f.features.fullDrawIndexUint32, v12.timelineSemaphore, v12.shaderInt8, dynamic.dynamicRendering };
+        f.features.fullDrawIndexUint32, v12.timelineSemaphore, v12.shaderInt8, dynamic.dynamicRendering, robust.robustImageAccess };
 }
 int32_t bgame_vk_adapter_extensions(const Table* t, VkPhysicalDevice adapter, uint32_t* count, VkExtensionProperties* out, size_t n) {
     *count = (uint32_t)n;
@@ -213,7 +214,8 @@ VkDevice bgame_vk_create_device(const Table* t, VkPhysicalDevice adapter, uint32
     int32_t* result) {
     const char* names[MAX_NAMES];
     float priority = 1.0f;
-    VkPhysicalDeviceDynamicRenderingFeatures dynamic = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .dynamicRendering = VK_TRUE };
+    VkPhysicalDeviceImageRobustnessFeatures robust = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES, .robustImageAccess = VK_TRUE };
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .pNext = &robust, .dynamicRendering = VK_TRUE };
     VkPhysicalDeviceVulkan12Features v12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &dynamic,
         .timelineSemaphore = VK_TRUE, .shaderInt8 = int8 };
     VkPhysicalDeviceFeatures features = { .robustBufferAccess = VK_TRUE, .independentBlend = VK_TRUE, .samplerAnisotropy = VK_TRUE,
