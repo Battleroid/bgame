@@ -159,9 +159,10 @@ priv struct Walk {
     priv reshaped: bool = false
 }
 
-/// What shaders and copies have written that nobody has waited for yet.
+/// What nobody has waited for yet. `used`: a shader or draw may still be reading something, to begin with one of an earlier
+/// submission. Before a dispatch writes, those have to be done as well.
 @derive(Copy)
-priv struct Pending { priv shader_writes: bool = false, priv readback: bool = false }
+priv struct Pending { priv shader_writes: bool = false, priv used: bool = true, priv readback: bool = false }
 
 priv fn play(mut c: Card, list: bgame.CommandList) needs { Gl } {
     forget_names(mut c.set)
@@ -182,8 +183,17 @@ priv fn put_program_down(mut s: Set, t: Table) needs { Gl } {
 
 /// Before anything that may read or write what a dispatch wrote.
 priv fn wait_for_writes(mut p: Pending, t: Table) needs { Gl } {
-    if p.shader_writes { Gl.memory_barrier(t, AFTER_WRITES) }
+    if !p.shader_writes { return }
+    Gl.memory_barrier(t, AFTER_WRITES)
     p.shader_writes = false
+    p.used = false
+}
+
+/// Right before a dispatch.
+priv fn wait_to_run(mut p: Pending, writes: bool, t: Table) needs { Gl } {
+    if p.shader_writes || writes && p.used { Gl.memory_barrier(t, AFTER_WRITES) }
+    p.shader_writes = writes
+    p.used = true
 }
 
 priv fn step(mut c: Card, mut w: Walk, mut p: Pending, list: bgame.CommandList, command: bgame.GpuCommand) needs { Gl } {
@@ -191,6 +201,7 @@ priv fn step(mut c: Card, mut w: Walk, mut p: Pending, list: bgame.CommandList, 
     match command {
         .BeginRender { pass } => {
             wait_for_writes(mut p, t)
+            p.used = true
             w = Walk { pass: .Some(pass), times: list.pass(pass).timestamps }
             begin_render(mut c, mut w, list, pass)
         }
@@ -247,13 +258,11 @@ priv fn step(mut c: Card, mut w: Walk, mut p: Pending, list: bgame.CommandList, 
             Gl.draw_indexed_indirect(t, w.mode, index_kind(w.index_format), slice.offset())
         }
         .Dispatch { x, y, z } => {
-            wait_for_writes(mut p, t)
-            p.shader_writes = ready_to_run(mut c, mut w, list)
+            wait_to_run(mut p, ready_to_run(mut c, mut w, list), t)
             Gl.dispatch(t, x, y, z)
         }
         .DispatchIndirect { slice } => {
-            wait_for_writes(mut p, t)
-            p.shader_writes = ready_to_run(mut c, mut w, list)
+            wait_to_run(mut p, ready_to_run(mut c, mut w, list), t)
             Gl.bind_buffer(t, GL_DISPATCH_INDIRECT_BUFFER, buffer_name(c, slice.buffer()))
             Gl.dispatch_indirect(t, slice.offset())
         }
@@ -345,6 +354,8 @@ priv fn end_render(mut c: Card, w: Walk, list: bgame.CommandList) needs { Gl } {
         count += 1
     }
     if count > 0 { Gl.invalidate(c.t, w.frame, points[0..count]) }
+    // What was drawn is there for a compute pass only once it is no longer what is drawn to.
+    Gl.bind_framebuffer(c.t, 0)
     if w.times is .Some(x) { note_time(mut c, x.set, x.end) }
 }
 

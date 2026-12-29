@@ -28,7 +28,8 @@ pub struct DebugMessage {
 pub service DebugLog {
     /// The oldest that nobody has taken. Always `None` without `Options.debug`.
     fn next_message() -> Option<DebugMessage>
-    /// How many were lost, for there were more than are kept.
+    /// How many were lost, for more were waiting here than are kept. The driver keeps only some itself between two calls and
+    /// doesn't tell what it left out.
     fn lost_messages() -> u64
 }
 

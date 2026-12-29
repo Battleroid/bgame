@@ -222,3 +222,63 @@ test "times go forward, and one that was never noted is 0" {
         }
     }
 }
+
+@target(os: "windows") @tag("gpu")
+test "a compute pass reads what a pass has just drawn, and a draw what it made of that" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let more = """
+                #version 460 core
+                layout(local_size_x = 8, local_size_y = 8) in;
+                layout(binding = 0) uniform sampler2D from;
+                layout(binding = 0, rgba32f) writeonly uniform image2D to;
+                void main() { ivec2 at = ivec2(gl_GlobalInvocationID.xy); imageStore(to, at, texelFetch(from, at, 0) * 2.0); }
+                """
+            let next = """
+                #version 460 core
+                layout(binding = 0) uniform sampler2D from;
+                layout(location = 0) out vec4 color;
+                void main() { color = texelFetch(from, ivec2(gl_FragCoord.xy), 0) + 1.0; }
+                """
+            let kind: bgame.BindingKind = .Texture { sample: .UnfilterableFloat }
+            let s = computing(more, [slot(0, 0, kind, 0), slot(0, 1, .StorageTexture { format: .Rgba32Float }, 0)], [pair((0, 0), .None, 0)])
+            defer bgame.Gpu.destroy_shader(move s)
+            let f = drawing(EVERYWHERE, next, [slot(0, 0, kind, 0)], [pair((0, 0), .None, 0)], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move f)
+            let sl = layout([entry(0, COMPUTING, kind), entry(1, COMPUTING, .StorageTexture { format: .Rgba32Float })])
+            defer bgame.Gpu.destroy_bind_group_layout(move sl)
+            let fl = layout([entry(0, DRAWING, kind)])
+            defer bgame.Gpu.destroy_bind_group_layout(move fl)
+            let run = runs(s, [sl.id()])
+            defer bgame.Gpu.destroy_compute_pipeline(move run)
+            let draw = plain(f, bgame.RenderPipelineDesc { shader: f.id(), vertex: "", groups: [fl.id()], targets: [bgame.ColorTarget { format: .Rgba32Float }] })
+            defer bgame.Gpu.destroy_render_pipeline(move draw)
+            let drawn = picture(64, 64, .Rgba32Float)
+            defer bgame.Gpu.destroy_texture(move drawn)
+            let made = texture(bgame.TextureDesc { width: 64, height: 64, format: .Rgba32Float, usage: bgame.TextureUsage.from_bits(bgame.TEX_STORAGE | bgame.TEX_SAMPLED) })
+            defer bgame.Gpu.destroy_texture(move made)
+            let sg = must(try bgame.Gpu.create_bind_group(sl, [bgame.bind(0, drawn.view().bound()), bgame.bind(1, made.view().bound())]))
+            defer bgame.Gpu.destroy_bind_group(move sg)
+            let fg = must(try bgame.Gpu.create_bind_group(fl, [bgame.bind(0, made.view().bound())]))
+            defer bgame.Gpu.destroy_bind_group(move fg)
+            // x becomes 2 x + 1, four times in each of two lists: 255 from 0.
+            for _ in 0..2u32 {
+                let e = bgame.Gpu.begin_encoder()
+                for _ in 0..4u32 {
+                    let p = e.begin_compute(bgame.ComputePassDesc {})
+                    p.set_pipeline(run.id())
+                    p.set_bind_group(0, sg.id(), [])
+                    p.dispatch(8, 8, 1)
+                    let p = p.end().begin_render(bgame.RenderPassDesc { colors: [onto(drawn, .Load)] })
+                    p.set_pipeline(draw.id())
+                    p.set_bind_group(0, fg.id(), [])
+                    p.draw(3, 1, 0, 0)
+                    e = p.end()
+                }
+                let _ = must(try bgame.Gpu.submit(move e))
+            }
+            for x in as_f32(pixels(drawn)) { assert x == 255.0 }
+            expect_silence()
+        }
+    }
+}

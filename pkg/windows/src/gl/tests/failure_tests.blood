@@ -39,16 +39,16 @@ test "code that the driver turns down is told by name, in its words, before anyt
             defer bgame.Gpu.destroy_shader(move white)
             let good = plain(white, bgame.RenderPipelineDesc { shader: white.id(), vertex: "", targets: RGBA8 })
             defer bgame.Gpu.destroy_render_pipeline(move good)
-            if (move try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: bad.id(), vertex: "stand", fragment: .Some("paint"), targets: RGBA8 })) is .Ok(p) {
-                let e = bgame.Gpu.begin_encoder()
-                let a = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
-                a.set_pipeline(good.id())
-                a.draw(3, 1, 0, 0)
-                a.set_pipeline(p.id())
-                a.draw(3, 1, 0, 0)
-                assert (try bgame.Gpu.submit(a.end())) == .Err(.ShaderRefused(1))
-                bgame.Gpu.destroy_render_pipeline(move p)
-            }
+            // It is made, and only `submit` finds out.
+            let p = plain(bad, bgame.RenderPipelineDesc { shader: bad.id(), vertex: "", targets: RGBA8 })
+            let e = bgame.Gpu.begin_encoder()
+            let a = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+            a.set_pipeline(good.id())
+            a.draw(3, 1, 0, 0)
+            a.set_pipeline(p.id())
+            a.draw(3, 1, 0, 0)
+            assert (try bgame.Gpu.submit(a.end())) == .Err(.ShaderRefused(1))
+            bgame.Gpu.destroy_render_pipeline(move p)
             for b in pixels(t) { assert b == 0 }
 
             // More than OpenGL can count: nothing is done either, and what comes after is.
@@ -65,6 +65,7 @@ test "code that the driver turns down is told by name, in its words, before anyt
             done(a.end())
             for b in pixels(t) { assert b == 255 }
             assert bgame.Gpu.in_flight() == 0
+            expect_silence()
         }
     }
 }

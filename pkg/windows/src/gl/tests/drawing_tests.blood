@@ -102,7 +102,7 @@ test "indices, first vertices and instances, and buffers that stay when the pipe
             defer bgame.Gpu.destroy_render_pipeline(move near)
             let far = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", targets: RGBA8, buffers: [bgame.VertexLayout { stride: 8, attributes: [one] }, bgame.VertexLayout { stride: 8, step: .Instance, attributes: [two] }] })
             defer bgame.Gpu.destroy_render_pipeline(move far)
-            let corners = buffer_u32([9, 9, 0, 1, 2, 9, 2, 9], bgame.BUF_VERTEX)
+            let corners = buffer_u32([9, 9, 0, 1, 2, 9, 2, 9, 0, 9, 1, 9, 2, 9, 0, 1, 2], bgame.BUF_VERTEX)
             defer bgame.Gpu.destroy_buffer(move corners)
             let colors = buffer_u32([0xFF000001, 0xFF000002, 0xFF000003, 0xFF000004, 0xFF000005, 0xFF000006, 0xFF000007, 0xFF000008, 0xFF000009, 0xFF00000A, 0xFF00000B, 0xFF00000C, 0xFF00000D, 0xFF00000E, 0xFF00000F, 0xFF000010], bgame.BUF_VERTEX)
             defer bgame.Gpu.destroy_buffer(move colors)
@@ -126,16 +126,16 @@ test "indices, first vertices and instances, and buffers that stay when the pipe
             // Pixel 4.
             p.set_index_buffer(long.whole(), .U32)
             p.draw_indexed(3, 1, 1, 2, 4)
-            // Pixel 5 with strides of 8: corners 2, 4 and 6 are 0, 2 and 2, so nothing. From 4 bytes on they are 9, 1, 9.
+            // Pixel 5 with strides of 8: 0, 1 and 2 from the slice's start, and color 10. With 4 it would be 0, 9, 1: nothing.
             p.set_pipeline(far.id())
-            p.set_vertex_buffer(0, must(try corners.slice(0, 32)))
-            p.draw_indexed(3, 1, 1, 1, 5)
-            // Pixel 6: the buffer stays set, and its stride changes back.
+            p.set_vertex_buffer(0, must(try corners.slice(32, 36)))
+            p.draw_indexed(3, 1, 1, 0, 5)
+            // Pixel 6: the buffer stays set, and its stride changes back. The slice ends with 0, 1, 2.
             p.set_pipeline(near.id())
-            p.draw(3, 1, 2, 6)
+            p.draw(3, 1, 6, 6)
             done(p.end())
             let got = as_u32(pixels(t))
-            assert got == [0xFF000000, 0xFF000002, 0xFF000003, 0xFF000004, 0xFF000005, 0xFF000000, 0xFF000007, 0xFF000000]
+            assert got == [0xFF000000, 0xFF000002, 0xFF000003, 0xFF000004, 0xFF000005, 0xFF00000B, 0xFF000007, 0xFF000000]
             expect_silence()
         }
     }

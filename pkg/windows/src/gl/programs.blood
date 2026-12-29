@@ -240,6 +240,14 @@ priv fn program_ready(mut p: HeldProgram, t: Table, parallel: bool, wait: bool, 
     true
 }
 
+/// A lost card answers nothing, which looks like a program that isn't done or was turned down.
+priv fn ready_or_lost(mut c: Card, went: Result<bool, bgame.GpuError>) -> bool needs { Gl } fails { bgame.GpuError } {
+    if went is .Ok(true) { return true }
+    check_reset(mut c)
+    if c.lost { fail .DeviceLost }
+    went?
+}
+
 // --- Pipelines -------------------------------------------------------------------------------
 
 priv linear struct HeldRender { priv program: HeldProgram, priv look: Look, priv shape: Shape, priv mode: u32 }
@@ -272,7 +280,8 @@ priv fn destroy_render(mut c: Card, id: bgame.RenderPipelineId) needs { Gl } {
 
 priv fn render_ready(mut c: Card, id: bgame.RenderPipelineId, wait: bool) -> bool needs { Gl } fails { bgame.GpuError } {
     let at = slab_at(c.renders, id.index())
-    program_ready(mut c.renders.items[at].program, c.t, c.can.parallel, wait, mut c.words)?
+    let went = try program_ready(mut c.renders.items[at].program, c.t, c.can.parallel, wait, mut c.words)
+    ready_or_lost(mut c, went)?
 }
 
 priv fn create_compute(mut c: Card, id: bgame.ComputePipelineId, d: bgame.ComputePipelineDesc) needs { Gl } fails { bgame.GpuError } {
@@ -289,5 +298,6 @@ priv fn destroy_compute(mut c: Card, id: bgame.ComputePipelineId) needs { Gl } {
 
 priv fn compute_ready(mut c: Card, id: bgame.ComputePipelineId, wait: bool) -> bool needs { Gl } fails { bgame.GpuError } {
     let at = slab_at(c.computes, id.index())
-    program_ready(mut c.computes.items[at].program, c.t, c.can.parallel, wait, mut c.words)?
+    let went = try program_ready(mut c.computes.items[at].program, c.t, c.can.parallel, wait, mut c.words)
+    ready_or_lost(mut c, went)?
 }

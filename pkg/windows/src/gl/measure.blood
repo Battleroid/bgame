@@ -17,6 +17,7 @@ priv fn measure_bias(t: Table) -> f32 needs { Gl } fails { Refusal } {
     defer free_framebuffer(t, move frame)
     Gl.attach(t, frame.name, GL_DEPTH_ATTACHMENT, depth.name, 0)
     Gl.draw_buffers(t, frame.name, [])
+    Gl.read_buffer(t, frame.name, GL_NONE)
     // Clears keep to it, too.
     Gl.scissor(t, 0, 0, 1, 1)
     Gl.clear_f32(t, frame.name, GL_DEPTH, 0, [1.0, 0.0, 0.0, 0.0])

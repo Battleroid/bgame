@@ -27,8 +27,11 @@ priv fn window_size(c: Card) -> (i32, i32) needs { Gl } {
 priv fn configure(mut c: Card, d: bgame.SurfaceDesc) needs { Gl } fails { bgame.GpuError } {
     enter(mut c)?
     drop_surface(mut c)
+    if !Gl.swap_interval(c.t, if d.present is .Vsync { 1 } else { 0 }) {
+        c.words = "the driver doesn't take ${d.present}, error ${Gl.last_error()}"
+        fail .Unsupported
+    }
     let made = make_texture(mut c, bgame.TextureDesc { width: d.width, height: d.height, format: SURFACE_FORMAT, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT) }, "configure_surface")?
-    let _ = Gl.swap_interval(c.t, if d.present is .Vsync { 1 } else { 0 })
     match move std.mem.replace(mut c.surface, .Idle(move made)) {
         .Idle(x) => free_held_texture(c.t, move x)
         .None | .Out(_) => {}
