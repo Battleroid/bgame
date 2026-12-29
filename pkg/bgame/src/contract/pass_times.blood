@@ -1,0 +1,211 @@
+/// How long the card takes for each part of a picture. Nothing here waits for it: what it measured is
+/// read some pictures later.
+namespace bgame
+
+/// Sets of timestamps: one is written while the card is still busy with the others.
+priv const TIME_SETS: u64 = 4
+
+/// `S` names the parts, usually an enum of the game. Several passes may belong to one.
+///
+///     let times = PassTimes<Stage>.new(32)?
+///     defer times.free()
+///     ...
+///     times.begin()?
+///     let p = e.begin_render(RenderPassDesc { colors, timestamps: times.stamp(.Shadows) })
+///     ...
+///     times.end(Gpu.submit(move e)?)
+///     times.of(.Shadows)
+///
+/// All its timed passes go into one submission, for the card writes to a set only once at a time. That is
+/// handed in, or thrown away, before the next `begin`.
+///
+/// When the card is too far behind, a picture isn't measured, and `stamp` gives `None` for it.
+pub linear struct PassTimes<S: Copy + Eq + Storable> {
+    /// Empty when nothing is to be measured.
+    priv sets: Vec<TimeSet<S>>
+    /// Passes in one picture at most.
+    priv most: u32
+    /// The set of the picture that is being made.
+    priv open: Option<u64> = .None
+    /// What the passes of the last measured picture took.
+    priv last: Vec<PassTime<S>>
+    priv all: f64 = 0.0
+    priv left_out: u32 = 0
+    priv measured: u64 = 0
+    /// Room to read a set into.
+    priv read: Vec<u64>
+}
+
+@derive(Copy)
+priv struct PassTime<S: Copy + Eq + Storable> { priv part: S, priv took: f64 }
+
+priv linear struct TimeSet<S: Copy + Eq + Storable> {
+    priv set: TimestampSet
+    /// Whose passes got a place in it, in their order.
+    priv parts: Vec<S>
+    priv left_out: u32 = 0
+    /// Where each place's pass began when the set was read last. The same again: that pass never ran.
+    priv before: Vec<u64>
+    priv sent: Option<Fence> = .None
+    /// Places were given away and nobody has said what became of them.
+    priv loose: bool = false
+}
+
+/// `most`: passes in one picture. Measures nothing on a card without timestamps, as `off` does.
+pub fn PassTimes.new<S: Copy + Eq + Storable>(most: u32) -> PassTimes<S> needs { Gpu } fails { GpuError }
+    requires most >= 1 && most <= 2048 {
+    let t = PassTimes.off<S>()
+    if !Gpu.limits().timestamps { return t }
+    errdefer t.free()
+    let n = most.to_u64()
+    t.most = most
+    t.last = Vec.with_capacity(n)
+    t.read = Vec.filled(n * 2, 0u64)
+    for _ in 0..TIME_SETS {
+        t.sets.push_linear(TimeSet { set: Gpu.create_timestamps(most * 2)?, parts: Vec.with_capacity(n), before: Vec.filled(n, 0u64) })
+    }
+    t
+}
+
+/// Measures nothing, and every call may still be made.
+pub fn PassTimes.off<S: Copy + Eq + Storable>() -> PassTimes<S> {
+    PassTimes { sets: Vec.new_linear<TimeSet<S>>(), most: 0, last: [], read: [] }
+}
+
+pub fn PassTimes.free<S: Copy + Eq + Storable>(move t: PassTimes<S>) needs { Gpu } {
+    let PassTimes { sets, .. } = move t
+    (move sets).drain_with { move s =>
+        let TimeSet { set, .. } = move s
+        Gpu.destroy_timestamps(move set)
+    }
+}
+
+/// Whether anything is measured at all.
+pub fn PassTimes.is_on<S: Copy + Eq + Storable>(t: PassTimes<S>) -> bool { t.most > 0 }
+
+/// First of all in a picture: takes in one that the card has measured, the oldest, and finds room for the
+/// one that comes. So whoever reads the times once in every picture sees each that was measured. A picture
+/// that was begun and never ended isn't.
+pub fn PassTimes.begin<S: Copy + Eq + Storable>(mut t: PassTimes<S>) needs { Gpu } fails { GpuError } {
+    t.take_oldest()?
+    t.open = .None
+    for i in 0..t.sets.len_linear() {
+        if t.sets.view_linear()[i].sent is .Some(_) { continue }
+        if t.sets.view_linear()[i].loose && !t.settle_loose(i)? { continue }
+        t.sets[i].loose = false
+        t.sets[i].parts.clear()
+        t.sets[i].left_out = 0
+        t.open = .Some(i)
+        return
+    }
+}
+
+/// A place in the picture for the next pass, whose time counts for `part`.
+pub fn PassTimes.stamp<S: Copy + Eq + Storable>(mut t: PassTimes<S>, part: S) -> Option<TimestampWrites> {
+    let .Some(i) = t.open else { return .None }
+    let n = t.sets.view_linear()[i].parts.len().to_u32()
+    if n == t.most {
+        t.sets[i].left_out += 1
+        return .None
+    }
+    t.sets[i].parts.push(part.clone())
+    t.sets[i].loose = true
+    .Some(TimestampWrites { set: t.sets.view_linear()[i].set.id(), begin: n * 2, end: n * 2 + 1 })
+}
+
+/// The picture is on its way. `sent` is the submission with its passes.
+pub fn PassTimes.end<S: Copy + Eq + Storable>(mut t: PassTimes<S>, sent: Fence) {
+    let .Some(i) = t.open else { return }
+    t.open = .None
+    if !t.sets.view_linear()[i].loose { return }
+    t.sets[i].loose = false
+    t.sets[i].sent = .Some(sent)
+}
+
+/// Takes in all that the card has measured by now, and keeps the newest. For whoever wants to know at once,
+/// for example after `Gpu.wait_fence`.
+pub fn PassTimes.look<S: Copy + Eq + Storable>(mut t: PassTimes<S>) needs { Gpu } fails { GpuError } {
+    while t.take_oldest()? {}
+}
+/// False when the card isn't done with any.
+priv fn PassTimes.take_oldest<S: Copy + Eq + Storable>(mut t: PassTimes<S>) -> bool needs { Gpu } fails { GpuError } {
+    let .Some((i, fence)) = t.oldest() else { return false }
+    if !Gpu.poll_fence(fence) { return false }
+    t.take(i)?
+    true
+}
+
+/// Milliseconds that the passes of `part` took together in the last picture that was measured. 0 when there
+/// were none.
+pub fn PassTimes.of<S: Copy + Eq + Storable>(t: PassTimes<S>, part: S) -> f64 {
+    let sum = 0.0f64
+    for p in t.last { if p.part == part { sum += p.took } }
+    sum
+}
+/// From the beginning of its first pass to the end of its last, with whatever lay between.
+pub fn PassTimes.all<S: Copy + Eq + Storable>(t: PassTimes<S>) -> f64 { t.all }
+/// How many of its passes found no place, because there were more than `new` was told.
+pub fn PassTimes.left_out<S: Copy + Eq + Storable>(t: PassTimes<S>) -> u32 { t.left_out }
+/// How many pictures were measured. It counts on when there are new times.
+pub fn PassTimes.measured<S: Copy + Eq + Storable>(t: PassTimes<S>) -> u64 { t.measured }
+
+/// Of the pictures on their way.
+priv fn PassTimes.oldest<S: Copy + Eq + Storable>(t: PassTimes<S>) -> Option<(u64, Fence)> {
+    let found: Option<(u64, Fence)> = .None
+    for i in 0..t.sets.len_linear() {
+        let .Some(fence) = t.sets.view_linear()[i].sent else { continue }
+        if found is .Some(f) && f.1.number() <= fence.number() { continue }
+        found = .Some((i, fence))
+    }
+    found
+}
+
+/// For a set that nobody ended: notes what the card may have written to it, so that nobody takes it for new.
+/// False while it may still write.
+priv fn PassTimes.settle_loose<S: Copy + Eq + Storable>(mut t: PassTimes<S>, i: u64) -> bool needs { Gpu } fails { GpuError } {
+    match try Gpu.read_timestamps(t.sets.view_linear()[i].set, 0, mut t.read) {
+        .Ok(_) => {}
+        .Err(.Busy) => return false
+        .Err(e) => fail e
+    }
+    for k in 0..t.most.to_u64() { if t.read[k * 2] != 0 { t.sets[i].before[k] = t.read[k * 2] } }
+    true
+}
+
+priv fn PassTimes.take<S: Copy + Eq + Storable>(mut t: PassTimes<S>, i: u64) needs { Gpu } fails { GpuError } {
+    let n = t.sets.view_linear()[i].parts.len()
+    // Something may have been submitted with this set after `sent`.
+    match try Gpu.read_timestamps(t.sets.view_linear()[i].set, 0, mut t.read[..n * 2]) {
+        .Ok(_) => {}
+        .Err(.Busy) => {
+            t.sets[i].sent = .None
+            t.sets[i].loose = true
+            return
+        }
+        .Err(e) => fail e
+    }
+    t.sets[i].sent = .None
+    // 0: never written, or the card's clock was changed on the way.
+    let ran = false
+    for k in 0..n { if t.has_run(i, k) { ran = true } }
+    if !ran { return }
+    t.last.clear()
+    let (first, last) = (std.u64.MAX, 0u64)
+    for k in 0..n {
+        let (from, to) = (t.read[k * 2], t.read[k * 2 + 1])
+        if !t.has_run(i, k) { continue }
+        t.last.push(PassTime { part: t.sets.view_linear()[i].parts[k], took: ms(to.saturating_sub(from)) })
+        first = std.num.min<u64>(first, from)
+        last = std.num.max<u64>(last, to)
+        t.sets[i].before[k] = from
+    }
+    t.all = ms(last.saturating_sub(first))
+    t.left_out = t.sets.view_linear()[i].left_out
+    t.measured += 1
+}
+priv fn PassTimes.has_run<S: Copy + Eq + Storable>(t: PassTimes<S>, i: u64, place: u64) -> bool {
+    let from = t.read[place * 2]
+    from != 0 && t.read[place * 2 + 1] != 0 && from != t.sets.view_linear()[i].before[place]
+}
+
+priv fn ms(nanoseconds: u64) -> f64 { nanoseconds.to_f64() / 1_000_000.0 }

@@ -29,11 +29,12 @@ pub struct BufferSlice {
 pub fn Buffer.whole(b: Buffer) -> BufferSlice { BufferSlice { buffer: b.id, offset: 0, size: b.desc.size, desc: b.desc } }
 
 /// `offset` is a multiple of 4, and of `BINDING_ALIGN` for a bind group.
-pub fn Buffer.slice(b: Buffer, offset: u64, size: u64) -> BufferSlice fails { GpuError } {
+pub fn Buffer.slice(b: Buffer, offset: u64, size: u64) -> BufferSlice fails { GpuError } { part_of_buffer(b.id, b.desc, offset, size)? }
+priv fn part_of_buffer(buffer: BufferId, desc: BufferDesc, offset: u64, size: u64) -> BufferSlice fails { GpuError } {
     if size == 0 { fail misuse(.Empty) }
     if offset % 4 != 0 { fail misuse(.Unaligned) }
-    if !fits(offset, size, b.desc.size) { fail misuse(.OutOfBounds) }
-    BufferSlice { buffer: b.id, offset, size, desc: b.desc }
+    if !fits(offset, size, desc.size) { fail misuse(.OutOfBounds) }
+    BufferSlice { buffer, offset, size, desc }
 }
 
 @inline
@@ -76,21 +77,23 @@ priv fn whole_view(texture: TextureId, of: TextureDesc) -> TextureView {
 }
 
 /// A part of it. `D2` shows one layer.
-pub fn Texture.view_with(t: Texture, desc: ViewDesc) -> TextureView fails { GpuError } {
-    if desc.base_mip >= t.desc.mips || desc.base_layer >= t.desc.layers { fail misuse(.OutOfBounds) }
-    let mips = if desc.mips == REST { t.desc.mips - desc.base_mip } else { desc.mips }
-    let layers = if desc.layers == REST { if desc.dimension is .D2 { 1 } else { t.desc.layers - desc.base_layer } } else { desc.layers }
+pub fn Texture.view_with(t: Texture, desc: ViewDesc) -> TextureView fails { GpuError } { part_of_texture(t.id, t.desc, desc)? }
+priv fn part_of_texture(texture: TextureId, of: TextureDesc, desc: ViewDesc) -> TextureView fails { GpuError } {
+    if desc.base_mip >= of.mips || desc.base_layer >= of.layers { fail misuse(.OutOfBounds) }
+    let mips = if desc.mips == REST { of.mips - desc.base_mip } else { desc.mips }
+    let layers = if desc.layers == REST { if desc.dimension is .D2 { 1 } else { of.layers - desc.base_layer } } else { desc.layers }
     if mips == 0 || layers == 0 { fail misuse(.Empty) }
-    if mips > t.desc.mips - desc.base_mip || layers > t.desc.layers - desc.base_layer { fail misuse(.OutOfBounds) }
+    if mips > of.mips - desc.base_mip || layers > of.layers - desc.base_layer { fail misuse(.OutOfBounds) }
     if desc.dimension is .D2 && layers != 1 { fail misuse(.TooMany) }
-    TextureView { texture: t.id, of: t.desc, part: ViewDesc { mips, layers, ..desc } }
+    TextureView { texture, of, part: ViewDesc { mips, layers, ..desc } }
 }
 
 /// One mip of one layer, to draw to or to make the next smaller one from.
 @inline
 pub fn Texture.mip_view(t: Texture, mip: u32, layer: u32) -> TextureView fails { GpuError } {
-    t.view_with(ViewDesc { base_mip: mip, mips: 1, base_layer: layer, layers: 1 })?
+    t.view_with(one_mip(mip, layer))?
 }
+priv fn one_mip(mip: u32, layer: u32) -> ViewDesc { ViewDesc { base_mip: mip, mips: 1, base_layer: layer, layers: 1 } }
 
 @inline
 pub fn TextureView.texture(v: TextureView) -> TextureId { v.texture }
