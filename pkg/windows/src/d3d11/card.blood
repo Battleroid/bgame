@@ -80,26 +80,27 @@ priv linear struct Card {
 
 // --- What it said ----------------------------------------------------------------------------
 
-/// Takes in what the debug layer has said since the last time. Whether there was anything from a warning up.
+/// Takes in what the debug layer has said since the last time. Whether there was anything from a warning up, or about an
+/// empty slot. D3D calls that information, since it reads as 0; here it can only be a mistake of this driver.
+/// One thing is no mistake: to write to one layer of an array, that is seen as an array of one, though the shader says
+/// `RWTexture2D`. There is no other view of it.
 priv fn hear(mut c: Card) -> bool needs { D3d11 } {
     let .Some(queue) = c.info else { return false }
     let q = queue.it
     let bad = false
     for i in 0..D3d11.messages(q) {
-        let severity: u32 = 0
+        let (severity, id) = (0u32, 0u32)
         let text: [u8; 1024] = [0; 1024]
         let length: u64 = 0
         // Corruption, error, warning, info.
-        let hr = D3d11.message(q, i, mut severity, mut text, mut length)
-        if !is_bad(hr) && (severity > 2 || length == 0) { continue }
+        let hr = D3d11.message(q, i, mut severity, mut id, mut text, mut length)
+        if !is_bad(hr) && (length == 0 || severity > 2 && !NOT_SET.any { n => n == id }) { continue }
+        // It ends with a zero.
+        let said = if is_bad(hr) { "a message that can't be read: ${hex(hr)}" } else { std.text.from_utf8_lossy(text[0..length - 1]) }
+        if id == WRITE_DIMENSION && said.contains("(TEXTURE2D)") && said.contains("(TEXTURE2DARRAY)") { continue }
         if !bad { c.words = "" }
         bad = true
-        if is_bad(hr) {
-            c.words.push("a message that can't be read: ${hex(hr)}\n")
-            continue
-        }
-        // It ends with a zero.
-        c.words.push(std.text.from_utf8_lossy(text[0..length - 1]))
+        c.words.push(said)
         c.words.push("\n")
     }
     D3d11.clear_messages(q)
@@ -167,8 +168,10 @@ priv fn open_info(d: Com<Device>) -> Own<InfoQueue> needs { D3d11 } fails { bgam
     let got = D3d11.as_info_queue(any(d), mut hr)
     let q = own(got, hr, .Unsupported)?
     errdefer drop_own(move q)
-    // One layer of an array is seen as an array of one, though the shader says `Texture2D`: there is no other view of it.
-    hr = D3d11.deny(q.it, OTHER_DIMENSION)
+    hr = D3d11.hear_all(q.it)
+    if is_bad(hr) { fail error_of(hr, .Unsupported) }
+    // It drops what is over 1024, and each thing made is one. All go with the next `submit`.
+    hr = D3d11.keep_messages(q.it, 0xFFFF_FFFF_FFFF_FFFF)
     if is_bad(hr) { fail error_of(hr, .Unsupported) }
     q
 }
