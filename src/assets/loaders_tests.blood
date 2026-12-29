@@ -50,6 +50,12 @@ test "pictures out of a GLB, with every smaller size" {
 test "the byte of a light is the nearest one" {
     let t = light_table()
     for i in 0u32..256 { assert byte_of_light(t, t.to_light[i]) == i.to_u8() }
+    // Just before and just after the middle between two bytes.
+    for i in 0u32..255 {
+        let near = byte_of_light(t, light_of((i.to_f32() + 0.49) / 255.0))
+        let far = byte_of_light(t, light_of((i.to_f32() + 0.51) / 255.0))
+        assert near == i.to_u8() && far == (i + 1).to_u8()
+    }
     assert byte_of_light(t, -1.0) == 0 && byte_of_light(t, 9.0) == 255
 }
 
@@ -61,6 +67,44 @@ test "a picture that can't be read says why" {
     let file = fixture(FIGURE)
     let m = Model.from_glb(file, ModelLimits {})?
     assert (try Picture.decode(m.pictures[0].packed(file), PictureOptions { max_pixels: 14, ..options })) is .Err(.TooBig { width: 5, height: 3 })
+}
+
+/// A PNG with its packed rows cut into chunks of one byte.
+priv fn cut_up(png: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(png[..8])
+    let at: u64 = 8
+    while at < png.len() {
+        let len = std.bytes.load_u32_be(png, at).to_u64()
+        let end = at + 12 + len
+        if png[at + 4..at + 8].eq(b"IDAT") {
+            for i in 0..len {
+                let body: Vec<u8> = b"IDAT"
+                body.push(png[at + 8 + i])
+                out.push_u32_be(1)
+                out.push_bytes(body)
+                out.push_u32_be(std.hash.crc32(body))
+            }
+        } else {
+            out.push_bytes(png[at..end])
+        }
+        at = end
+    }
+    out
+}
+
+test "a PNG in thousands of small chunks" {
+    // Noise doesn't pack, so this has over 6000 bytes to cut up: more chunks than `image` allows by itself.
+    let x: u32 = 7
+    let noise: Vec<u8> = []
+    for _ in 0..40 * 40 * 4 {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+        noise.push((x >> 24).to_u8())
+    }
+    let packed = cut_up(image.png_encode(image.Image { w: 40, h: 40, pixels: noise.clone() })?)
+    assert packed.len() > 13 * 5000
+    let p = Picture.decode(packed, PictureOptions { kind: .Data, mips: false, packing: .Tight })?
+    assert p.bytes == noise
 }
 
 test "a mangled picture is a picture or a typed failure" (seed: u64, mut t: std.Tape) {
@@ -280,9 +324,14 @@ test "an OBJ that is wrong says in which line" {
     assert (try Mesh.from_obj("${three}f 1 2 4\n", ObjLimits {})) is .Err(.MissingVertex { line: 4 })
     assert (try Mesh.from_obj("${three}f 0 1 2\n", ObjLimits {})) is .Err(.MissingVertex { line: 4 })
     assert (try Mesh.from_obj("${three}f -4 1 2\n", ObjLimits {})) is .Err(.MissingVertex { line: 4 })
-    assert (try Mesh.from_obj("${three}f 1/ 2 3\n", ObjLimits {})) is .Err(.BadCorner { line: 4 })
+    assert (try Mesh.from_obj("${three}f /1 2 3\n", ObjLimits {})) is .Err(.BadCorner { line: 4 })
     assert (try Mesh.from_obj("${three}vt 0 0\nvn 0 1 0\nf 1/1/1/1 2 3\n", ObjLimits {})) is .Err(.BadCorner { line: 6 })
     assert (try Mesh.from_obj("${three}f 1 2 3\nf 1 2 3\n", ObjLimits { corners: 3 })) is .Err(.TooBig { line: 5, limit: 3 })
+}
+
+test "an OBJ as sloppy tools write it" {
+    let m = Mesh.from_obj("\u{feff}v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.5\nf 1// 2// 3//\nf 1/ 2/ 3/\n", ObjLimits {})?
+    assert m.indices == [0, 1, 2, 0, 1, 2]
 }
 
 test "any text is a mesh or a typed failure" (seed: u64, mut t: std.Tape) {
@@ -307,6 +356,9 @@ test "settings by name and type" {
     let c = Config.parse("width = 1280\r\nspeed=4.5\nfull = yes\ntitle = a = b\n# note\n\nwidth = 800\nempty =\n")?
     assert c.get_u32("width")? == .Some(800) && c.get_f32("speed")? == .Some(4.5) && c.get_bool("full")? == .Some(true)
     assert (c.get_str("title") ?? "") == "a = b" && (c.get_str("empty") ?? "x") == "" && c.get_str("wid").is_none()
+    c.only(["width", "speed", "full", "title", "empty"])?
+    assert (try c.only(["width", "speed", "full", "title"])) == .Err(.UnknownKey { line: 8, key: "empty" })
+    assert Config.parse("\u{feff}speed = 9")?.get_f32("speed")? == .Some(9.0)
     assert c.get_u32("height")?.is_none() && (c.get_f32("height")? ?? 2.0) == 2.0
 }
 

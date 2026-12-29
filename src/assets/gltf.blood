@@ -209,6 +209,8 @@ priv struct NumberList {
     normalized: bool
     width: u64
     count: u64
+    /// How many of them are read: all, unless the user needs only the first
+    wanted: u64
     sparse: Option<SparseList> = .None
 }
 
@@ -270,7 +272,7 @@ priv fn gltf_numbers(f: GltfFile, index: u32, shape: GltfShape, spot: ModelSpot)
             values: elements(values, s.values.byte_offset, size, size, changed, here)?
         })
     }
-    NumberList { spot: here, data, stride, component, normalized: a.normalized, width: shape.width(), count, sparse }
+    NumberList { spot: here, data, stride, component, normalized: a.normalized, width: shape.width(), count, wanted: count, sparse }
 }
 
 priv fn shape_name(s: GltfShape) -> str {
@@ -308,22 +310,23 @@ priv fn number_at(d: [u8], at: u64, c: Component, normalized: bool) -> f32 {
     }
 }
 
-/// Appends all elements to `out`. All numbers are finite, or it fails.
+/// Appends the wanted elements to `out`. All numbers are finite, or it fails.
 priv fn push_floats(l: NumberList, mut out: Vec<f32>) fails { ModelError } {
     let start = out.len()
-    let total = l.count * l.width
+    let total = l.wanted * l.width
     out.reserve(total)
     let size = l.component.byte_size()
     if l.data.is_empty() {
         for _ in 0..total { out.push(0.0) }
     } else {
-        for i in 0..l.count {
+        for i in 0..l.wanted {
             for k in 0..l.width { out.push(number_at(l.data, i * l.stride + k * size, l.component, l.normalized)) }
         }
     }
     if l.sparse is .Some(s) {
         for i in 0..s.count {
             let place = sparse_place(l, s, i)?
+            if place >= l.wanted { break }
             for k in 0..l.width {
                 out[start + place * l.width + k] = number_at(s.values, (i * l.width + k) * size, l.component, l.normalized)
             }

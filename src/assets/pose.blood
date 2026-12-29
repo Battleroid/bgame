@@ -30,24 +30,22 @@ pub struct Clip {
     pub extras: Extras
     priv times: Vec<f32>
     priv values: Vec<f32>
-    priv nodes: u32
+    priv skeleton: SkeletonId
 }
 
 /// Where each node of a model is in its parent.
-pub struct Pose { priv nodes: Vec<NodePlace> }
+pub struct Pose { priv nodes: Vec<NodePlace>, priv skeleton: SkeletonId }
 
 /// A model at rest.
-pub fn Pose.new(m: Model) -> Pose { Pose { nodes: [n.rest for n in m.nodes] } }
-
-pub fn Pose.len(p: Pose) -> u64 { p.nodes.len() }
+pub fn Pose.new(m: Model) -> Pose { Pose { nodes: [n.rest for n in m.nodes], skeleton: m.skeleton } }
 
 /// Back to rest. A clip only moves the nodes it has keys for, so do this first when clips change.
-pub fn Pose.set_rest(mut p: Pose, m: Model) requires p.len() == m.nodes.len() {
+pub fn Pose.set_rest(mut p: Pose, m: Model) requires p.skeleton == m.skeleton {
     for i in 0..m.nodes.len() { p.nodes[i] = m.nodes[i].rest }
 }
 
 /// Becomes the same as `from`.
-pub fn Pose.set(mut p: Pose, from: Pose) requires p.len() == from.len() {
+pub fn Pose.set(mut p: Pose, from: Pose) requires p.skeleton == from.skeleton {
     for i in 0..from.nodes.len() { p.nodes[i] = from.nodes[i] }
 }
 
@@ -62,13 +60,13 @@ priv fn between(a: NodePlace, b: NodePlace, t: f32) -> NodePlace {
 }
 
 /// Goes `amount` of the way to `other`: 0 changes nothing, 1 becomes `other`.
-pub fn Pose.blend(mut p: Pose, other: Pose, amount: f32) requires p.len() == other.len() {
+pub fn Pose.blend(mut p: Pose, other: Pose, amount: f32) requires p.skeleton == other.skeleton {
     let t = saturate(amount)
     for i in 0..other.nodes.len() { p.nodes[i] = between(p.nodes[i], other.nodes[i], t) }
 }
 
 /// How much each node takes part in a blend, for example only the upper body.
-pub struct PoseMask { priv amount: Vec<f32> }
+pub struct PoseMask { priv amount: Vec<f32>, priv skeleton: SkeletonId }
 
 /// `top` and everything below it takes part, the rest doesn't.
 pub fn PoseMask.below(m: Model, top: NodeId) -> PoseMask {
@@ -78,12 +76,12 @@ pub fn PoseMask.below(m: Model, top: NodeId) -> PoseMask {
         let inside = i == top.i || (m.nodes[i].parent is .Some(p) && amount[p.i] == 1.0)
         if inside { amount[i] = 1.0 }
     }
-    PoseMask { amount }
+    PoseMask { amount, skeleton: m.skeleton }
 }
 
 /// `blend`, times how much each node takes part.
 pub fn Pose.blend_masked(mut p: Pose, other: Pose, amount: f32, mask: PoseMask)
-    requires p.len() == other.len() && p.len() == mask.amount.len()
+    requires p.skeleton == other.skeleton && p.skeleton == mask.skeleton
 {
     for i in 0..other.nodes.len() {
         let t = saturate(amount * mask.amount[i])
@@ -114,7 +112,7 @@ priv fn find_span(times: [f32], t: f32) -> KeySpan {
 }
 
 /// Moves the nodes the clip has keys for to where they are at `seconds`. The others stay.
-pub fn Clip.sample(c: Clip, seconds: f32, mut pose: Pose) requires pose.len() == c.nodes {
+pub fn Clip.sample(c: Clip, seconds: f32, mut pose: Pose) requires pose.skeleton == c.skeleton {
     let last = c.first_channel_span(seconds)
     for ch in c.channels {
         last = c.span_for(ch, last, seconds)
@@ -129,7 +127,7 @@ pub fn Clip.sample(c: Clip, seconds: f32, mut pose: Pose) requires pose.len() ==
 
 /// `sample` on a model the clip wasn't made for, by way of `map`. Nodes the other model doesn't have are left out.
 pub fn Clip.sample_mapped(c: Clip, map: ClipMap, seconds: f32, mut pose: Pose)
-    requires map.to.len() == c.nodes && pose.len() == map.nodes
+    requires c.skeleton == map.from && pose.skeleton == map.onto
 {
     let last = c.first_channel_span(seconds)
     for ch in c.channels {
@@ -239,22 +237,24 @@ priv fn slerp(a: Quat, b: Quat, t: f32) -> Quat {
 @derive(Copy)
 priv struct MappedNode { node: NodeId, stretch: f32, shift: Vec3 }
 
-/// Which node of one model is which of another: those with the same name. Make it once for each pair of models.
+/// Which node of one model is which of another: those with the same name, if each has it
+/// only once. Make it once for each pair of models.
 ///
 /// Turns and scales are taken as they are, so both skeletons need the same axes at rest. Movements are stretched by how
 /// long the bone is in each model, so a tall figure's walk fits a small one.
 pub struct ClipMap {
     priv to: Vec<Option<MappedNode>>
-    priv nodes: u32
+    priv from: SkeletonId
+    priv onto: SkeletonId
 }
 
 pub fn ClipMap.new(from: Model, to: Model) -> ClipMap {
-    ClipMap { to: [map_node(n, to) for n in from.nodes], nodes: to.nodes.len().to_u32() }
+    ClipMap { to: [map_node(n, from, to) for n in from.nodes], from: from.skeleton, onto: to.skeleton }
 }
 
-priv fn map_node(n: ModelNode, to: Model) -> Option<MappedNode> {
-    if n.name.is_empty() { return .None }
-    let id = to.find_node(n.name)?
+priv fn map_node(n: ModelNode, from: Model, to: Model) -> Option<MappedNode> {
+    if n.name.is_empty() || find_only_node(from, n.name).is_none() { return .None }
+    let id = find_only_node(to, n.name)?
     let (a, b) = (n.rest.at, to.node(id).rest.at)
     let long = a.length()
     let stretch = if long > 0.000001 { b.length() / long } else { 1.0 }
@@ -263,7 +263,7 @@ priv fn map_node(n: ModelNode, to: Model) -> Option<MappedNode> {
 }
 
 /// Whether every node the clip moves has its twin.
-pub fn ClipMap.covers(map: ClipMap, c: Clip) -> bool requires map.to.len() == c.nodes {
+pub fn ClipMap.covers(map: ClipMap, c: Clip) -> bool requires c.skeleton == map.from {
     c.channels.all { ch => map.to[ch.node.i].is_some() }
 }
 
@@ -272,17 +272,17 @@ pub fn ClipMap.covers(map: ClipMap, c: Clip) -> bool requires map.to.len() == c.
 // ---------------------------------------------------------------------------
 
 /// Where each node of a posed model is in the model.
-pub struct WorldPose { priv nodes: Vec<Mat4> }
+pub struct WorldPose { priv nodes: Vec<Mat4>, priv skeleton: SkeletonId }
 
 pub fn WorldPose.new(m: Model) -> WorldPose {
-    let w = WorldPose { nodes: Vec.filled(m.nodes.len(), Mat4.identity()) }
+    let w = WorldPose { nodes: Vec.filled(m.nodes.len(), Mat4.identity()), skeleton: m.skeleton }
     w.follow(m, Pose.new(m))
     w
 }
 
 /// Works out all places anew. Call it after the last change to the pose.
 pub fn WorldPose.follow(mut w: WorldPose, m: Model, pose: Pose)
-    requires pose.len() == m.nodes.len() && w.nodes.len() == m.nodes.len()
+    requires pose.skeleton == m.skeleton && w.skeleton == m.skeleton
 {
     for i in 0..m.nodes.len() {
         let local = pose.nodes[i].matrix()

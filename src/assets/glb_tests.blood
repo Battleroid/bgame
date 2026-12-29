@@ -81,6 +81,7 @@ test "materials, their pictures and what the author wrote beside them" {
     assert m.picture(paint.picture).packed(file).eq(m.picture(rough.picture).packed(file))
     assert m.pictures[3].name == "Unused"
     assert cloth.extras.get_f32("wear")? == .Some(0.5) && cloth.extras.get_str("sound")? == .Some("cloth \"soft\"")
+    assert (try Extras { text: "{\"a\":1e300}" }.get_f32("a")).is_err()
     assert cloth.extras.get_f32("other")?.is_none() && m.extras.json() == "{\"author\":\"nobody\"}"
     let .Some(grip) = m.find_node("Grip") else { fail ModelError.NotGlb }
     assert m.node(grip).extras.get_bool("both")? == .Some(true)
@@ -270,6 +271,84 @@ test "what is wrong is said, and where" {
     assert fault_of("\"nodes\":7", any) is .Some(.Json { field: .Some(_), .. })
 }
 
+/// A GLB of its own numbers: `floats` are the only buffer view.
+priv fn glb_with(json: str, floats: [f32]) -> Vec<u8> {
+    let bin: Vec<u8> = []
+    for x in floats { bin.push_u32_le(x.to_bits()) }
+    glb_of("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${bin.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":${bin.len()}}],$json}", bin)
+}
+
+test "lists of a mesh have to fit together" {
+    let any = ModelLimits {}
+    let primitive = ModelSpot { part: .Primitive }
+    let three = "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}"
+    let two = "{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}"
+    let normals = "\"accessors\":[$three,$two],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1}}]}]"
+    assert fault_of(normals, any) == .Some(.Invalid { spot: primitive, expected: "as many of each attribute as positions" })
+    // All vertices hang on joint 0, and the third one on joint 1, which this skin doesn't have.
+    let joints = "{\"componentType\":5121,\"count\":3,\"type\":\"VEC4\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":1}}}"
+    let weights = "{\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}"
+    let before = "\"accessors\":[$three,$joints,$weights],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],\"nodes\":[{\"mesh\":0,\"skin\":0},{}],\"skins\":[{\"joints\":["
+    for (list, good) in [("0", false), ("0,1", true)] {
+        let bin = Vec.zeroed_u8(40)
+        bin[36] = 1
+        let views = "\"bufferViews\":[{\"buffer\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":4}]"
+        let r = try Model.from_glb(glb_of("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":40}],$views,$before$list]}]}", bin), any)
+        match r {
+            .Ok(m) => {
+                assert good && m.meshes[0].parts[0].mesh.joints[0] == 1
+                // Nobody gave these vertices a weight: they hang on their first joint.
+                assert m.meshes[0].parts[0].mesh.weights.view_of()[..4] == [1.0f32, 0.0, 0.0, 0.0][..]
+            }
+            .Err(e) => assert !good && e == .Invalid { spot: ModelSpot { part: .Node }, expected: "a mesh whose joints are all in its skin" }
+        }
+    }
+}
+
+test "what tools get a little wrong is still read" {
+    let any = ModelLimits {}
+    let good = "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}"
+    assert fault_of(mesh_json(good, ",\"targets\":[]"), any).is_none() && fault_of(mesh_json(good, ",\"targets\":null"), any).is_none()
+    // A last row that is off by rounding, in a node and in a skin.
+    let near: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0000001]
+    let two = near[..].to_vec()
+    for _ in 0..16 { two.push(0.0) }
+    let m = Model.from_glb(glb_with("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"MAT4\"}],\"nodes\":[{\"matrix\":[1,0,0,0,0,1,0,0,0,0,1,0,5,0,0,1.0000001]}],\"skins\":[{\"joints\":[0],\"inverseBindMatrices\":0}]", two), any)?
+    // More matrices than joints: the second one, all zeros, isn't looked at.
+    assert m.skins[0].inverse_binds.len() == 1
+    assert m.nodes[0].rest.at.x == 5.0 && m.skins[0].inverse_binds[0].m[15] == 1.0 && m.skins[0].inverse_binds[0].m[12] == 5.0
+    // Hidden by a scale of 0, along one axis, two and all three.
+    for (matrix, scale) in [("0,0,0,0,0,2,0,0,0,0,3,0,0,0,0,1", vec3(0.0, 2.0, 3.0)), ("0,0,0,0,0,2,0,0,0,0,0,0,0,0,0,1", vec3(0.0, 2.0, 0.0)), ("0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1", vec3(0.0, 0.0, 0.0))] {
+        let hidden = Model.from_glb(glb_with("\"nodes\":[{\"matrix\":[$matrix]}]", near), any)?
+        assert hidden.nodes[0].rest.scale == scale
+        let r = hidden.nodes[0].rest.matrix().m
+        assert std.f32.abs(r[0] - scale.x) + std.f32.abs(r[5] - scale.y) + std.f32.abs(r[10] - scale.z) < 0.00001
+    }
+}
+
+test "a small file can't have more parts than the limits allow" {
+    let any = ModelLimits {}
+    let empty = ""
+    for i in 0..500 { empty.push(if i == 0 { "{}" } else { ",{}" }) }
+    assert fault_of("\"materials\":[$empty]", ModelLimits { json_objects: 400, ..any }) == .Some(.TooMuch { of: .Json, limit: 400 })
+    assert fault_of("\"materials\":[$empty]", any).is_none()
+    assert fault_of("\"nodes\":[{}],\"skins\":[{\"joints\":[0]},{\"joints\":[0]}]", ModelLimits { skins: 1, ..any }) == .Some(.TooMuch { of: .Skin, limit: 1 })
+    assert fault_of("\"materials\":[{\"emissiveFactor\":[1e38,0,0],\"extensions\":{\"KHR_materials_emissive_strength\":{\"emissiveStrength\":1e38}}}]", any) is .Some(.Invalid { .. })
+}
+
+test "a name that is there twice is not guessed at" {
+    let json = "\"nodes\":[{\"name\":\"Bone\"},{\"name\":\"Bone\"},{\"name\":\"Hip\"}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\"},{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}],\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}}],\"samplers\":[{\"input\":0,\"output\":1}]},{\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"translation\"}}],\"samplers\":[{\"input\":0,\"output\":1}]}]"
+    let m = Model.from_glb(glb_with(json, [0.0, 7.0, 0.0]), ModelLimits {})?
+    let map = ClipMap.new(m, m)
+    assert !map.covers(m.clips[0]) && map.covers(m.clips[1])
+    let pose = Pose.new(m)
+    m.clips[0].sample_mapped(map, 0.0, mut pose)
+    assert pose.local(NodeId { i: 0 }) == m.nodes[0].rest
+    m.clips[0].sample(0.0, mut pose)
+    assert pose.local(NodeId { i: 1 }).at.y == 7.0
+    assert m.skeleton() == Model.from_glb(glb_with(json, [1.0, 7.0, 0.0]), ModelLimits {})?.skeleton() && m.skeleton() != load_fixture(COUSIN)?.skeleton()
+}
+
 test "a damaged container is refused" {
     let file = fixture(COUSIN)
     assert (try Model.from_glb([], ModelLimits {})) is .Err(.NotGlb)
@@ -288,6 +367,8 @@ test "a damaged container is refused" {
 // Files that nobody meant. `blood test -k mangled --fuzz 60s` looks for more.
 // ---------------------------------------------------------------------------
 
+priv fn listed(xs: [f32], vertices: u64, width: u64) -> bool { xs.is_empty() || xs.len() == vertices * width }
+
 /// Everything the rest of bgame relies on without looking again.
 priv fn check_model(m: Model, limits: ModelLimits) needs { std.test.Asserts } {
     assert m.nodes.len() <= limits.nodes
@@ -301,10 +382,23 @@ priv fn check_model(m: Model, limits: ModelLimits) needs { std.test.Asserts } {
             vertices += n
             assert part.mesh.indices.all({ i => i < n }) && part.mesh.indices.len() % 3 == 0
             assert part.mesh.positions.all({ x => std.f32.is_finite(x) })
-            assert part.mesh.joints.is_empty() || part.mesh.joints.len() == n * 4
+            assert listed(part.mesh.normals, n, 3) && listed(part.mesh.tangents, n, 4) && listed(part.mesh.colors, n, 4)
+            assert listed(part.mesh.uvs, n, 2) && listed(part.mesh.uvs2, n, 2) && listed(part.mesh.weights, n, 4)
+            assert part.mesh.joints.len() == part.mesh.weights.len()
+            for v in 0..part.mesh.weights.len() / 4 {
+                let w = part.mesh.weights.view_of()[v * 4..v * 4 + 4]
+                assert std.f32.abs(w[0] + w[1] + w[2] + w[3] - 1.0) < 0.0001
+            }
+            let bytes = part.mesh.vertex_bytes([.Position, .Normal, .Tangent, .Uv, .Uv2, .Color, .Joints, .Weights])
+            assert bytes.len() == n * 80
         }
     }
     assert vertices <= limits.vertices
+    for n in m.nodes {
+        if n.skin is .Some(s) && n.mesh is .Some(k) {
+            for part in m.mesh(k).parts { assert part.mesh.joints.all({ j => j < m.skin(s).joints.len() }) }
+        }
+    }
     let pose = Pose.new(m)
     let w = WorldPose.new(m)
     for c in m.clips {

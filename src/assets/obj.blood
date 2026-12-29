@@ -8,7 +8,7 @@ pub enum ObjError {
     BadNumber { line: u32 }
     /// A face with fewer than three corners
     ShortFace { line: u32 }
-    /// A corner that isn't `v`, `v/vt`, `v//vn` or `v/vt/vn`
+    /// A corner that isn't `v`, `v/vt`, `v//vn` or `v/vt/vn`. Slashes with nothing behind them do no harm.
     BadCorner { line: u32 }
     /// A corner that names a position, UV or normal the file hasn't given yet
     MissingVertex { line: u32 }
@@ -36,9 +36,9 @@ priv struct ObjLists {
 /// Reads `v`, `vt`, `vn` and `f`, with indices from the front or, when negative, from the end. A face of more than three
 /// corners is cut into a fan. Corners that name the same three things become one vertex, in the order they first appear.
 /// UVs are turned to count from the top. Materials, groups and smoothing are skipped. UVs or normals that only some
-/// corners have are left out as a whole.
+/// corners have are left out as a whole. A line that goes on in the next one with a backslash is refused.
 pub fn Mesh.from_obj(text: str, limits: ObjLimits) -> Mesh fails { ObjError } {
-    let src: [u8] = text
+    let src: [u8] = without_mark(text)
     let lists = ObjLists {}
     let at: u64 = 0
     let line: u32 = 0
@@ -52,7 +52,9 @@ pub fn Mesh.from_obj(text: str, limits: ObjLimits) -> Mesh fails { ObjError } {
             for _ in 0..3 { lists.v.push(words.number(line)?) }
         } else if key.eq(b"vt") {
             let u = words.number(line)?
-            let v = words.number(line)?
+            // The second number may be left out, and is then 0.
+            let rest = words
+            let v = if rest.next().is_some() { words.number(line)? } else { 0.0 }
             lists.vt.push(u)
             lists.vt.push(1.0 - v)
         } else if key.eq(b"vn") {
@@ -112,15 +114,12 @@ priv fn read_corner(word: [u8], line: u32, lists: ObjLists) -> ObjCorner fails {
     let at: u64 = 0
     for part in 0..3 {
         let end = word.find_byte(at, word.len(), '/')
-        // `1/2/3` ends after its third part, and `1//3` leaves the second one out.
         if end < word.len() && part == 2 { fail .BadCorner { line } }
-        if end == at && part != 1 { fail .BadCorner { line } }
+        if end == at && part == 0 { fail .BadCorner { line } }
         if end > at {
             let have = match part { 0 => lists.v.len() / 3, 1 => lists.vt.len() / 2, _ => lists.vn.len() / 3 }
             let i = read_place(word[at..end], have, line)?
             match part { 0 => c.v = i, 1 => c.vt = i, _ => c.vn = i }
-        } else if end == word.len() {
-            fail .BadCorner { line }
         }
         if end == word.len() { break }
         at = end + 1

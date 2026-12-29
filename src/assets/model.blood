@@ -58,12 +58,16 @@ pub enum ModelError {
 /// 256, because a vertex has one byte for each joint it hangs on.
 pub type JointLimit = u16 where self <= 256
 
-/// How much a file may ask for. Memory is taken only after these are checked, so a small file can't ask for a lot.
+/// How much a file may ask for. A small file can ask for as much as these allow: glTF lets one say "four million zeros"
+/// in a few bytes. So lower them for files from strangers. What they add up to is in `docs/guide/assets.md`.
 @derive(Copy, Eq, Show)
 pub struct ModelLimits {
     pub file_bytes: u64 = 268_435_456
-    pub json_bytes: u64 = 16_777_216
+    pub json_bytes: u64 = 8_388_608
+    /// Everything in braces: nodes, materials, accessors, keys, and so on. A busy figure with 55 clips has about 12,000.
+    pub json_objects: u32 = 100_000
     pub nodes: u32 = 4096
+    pub skins: u32 = 256
     /// Of one skin
     pub joints: JointLimit = 64
     /// Of all meshes together
@@ -89,6 +93,24 @@ pub struct Model {
     pub extras: Extras
     /// Places in `nodes`, by name
     priv by_name: Vec<u32>
+    priv skeleton: SkeletonId
+}
+
+/// What a pose, a clip and a model have to agree on: the nodes, their names and their parents. Models with the same ones
+/// can share poses and clips. Anything else is caught where they meet.
+@derive(Copy, Eq)
+pub struct SkeletonId { priv nodes: u64 = 0, priv hash: u64 = 0 }
+
+pub fn Model.skeleton(m: Model) -> SkeletonId { m.skeleton }
+
+priv fn skeleton_of(nodes: [ModelNode]) -> SkeletonId {
+    let bytes: Vec<u8> = []
+    for n in nodes {
+        bytes.push_str(n.name)
+        bytes.push(0)
+        bytes.push_u32_le(if n.parent is .Some(p) { p.i } else { std.u32.MAX })
+    }
+    SkeletonId { nodes: nodes.len(), hash: std.hash.xxh64(bytes, 0) }
 }
 
 pub struct ModelNode {
@@ -172,7 +194,7 @@ pub struct ModelPicture {
     priv file_len: u64
 }
 
-/// The packed bytes, in the file the model was read from.
+/// The packed bytes. `file` has to be the one the model was read from; one of another length traps.
 pub fn ModelPicture.packed(p: ModelPicture, file: [u8]) -> [u8] requires file.len() == p.file_len {
     file[p.from..p.to]
 }
@@ -220,6 +242,13 @@ pub fn Model.find_node(m: Model, name: str) -> Option<NodeId> {
     if at < m.by_name.len() && m.nodes[m.by_name[at]].name == name { .Some(NodeId { i: m.by_name[at] }) } else { .None }
 }
 
+/// `find_node`, but `.None` if several have the name.
+priv fn find_only_node(m: Model, name: str) -> Option<NodeId> {
+    let id = m.find_node(name)?
+    let at = m.by_name.view_of().partition_point { i => m.nodes[i].name <= name }
+    if at >= 2 && m.nodes[m.by_name[at - 2]].name == name { .None } else { .Some(id) }
+}
+
 pub fn Model.find_clip(m: Model, name: str) -> Option<ClipId> {
     let i = m.clips.find_index({ c => c.name == name })?
     .Some(ClipId { i: i.to_u32() })
@@ -247,7 +276,9 @@ pub fn Extras.json(e: Extras) -> view str { e.text }
 pub fn Extras.get_f32(e: Extras, key: str) -> Option<f32> fails { std.json.Bad } {
     if e.is_empty() { return .None }
     let .Some(x) = std.json.Cursor.new(e.text).opt_f64(key)? else { return .None }
-    .Some(x.to_f32())
+    let small = x.to_f32()
+    if !std.f32.is_finite(small) { fail std.json.Bad { at: 0, field: .Some(key.clone()), expected: "a number that fits in 32 bits", found: .Number } }
+    .Some(small)
 }
 
 pub fn Extras.get_bool(e: Extras, key: str) -> Option<bool> fails { std.json.Bad } {

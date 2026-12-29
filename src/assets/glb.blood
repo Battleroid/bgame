@@ -18,16 +18,20 @@ pub fn Model.from_glb(file: [u8], limits: ModelLimits) -> Model fails { ModelErr
     let materials = [read_material(f, i, mut pictures)? for i in 0..f.doc.materials.len()]
     let meshes = [read_mesh(f, i, limits, mut left)? for i in 0..f.doc.meshes.len()]
     let tree = read_tree(f, limits)?
+    if f.doc.skins.len() > limits.skins { fail .TooMuch { of: .Skin, limit: limits.skins.to_u64() } }
     let skins = [read_skin(f, i, tree, limits)? for i in 0..f.doc.skins.len()]
-    let nodes = [read_node(f, tree, i, meshes, skins)? for i in 0..tree.order.len()]
+    let hangs = [joints_needed(x) for x in meshes]
+    let nodes = [read_node(f, tree, i, hangs, skins)? for i in 0..tree.order.len()]
     let clips = read_clips(f, tree, limits, mut left)?
     // Pictures no material uses are still there for the game.
     for i in 0..f.doc.images.len() {
         if pictures.slots.view_of()[i * 3..i * 3 + 3].all({ s => s.is_none() }) { let _ = pictures.use_image(f, i.to_u32(), .Color)? }
     }
+    let skeleton = skeleton_of(nodes)
+    for c in mut clips { c.skeleton = skeleton }
     let by_name: Vec<u32> = Vec.from_fn(nodes.len(), { i => i.to_u32() })
     by_name.sort_by { a, b => nodes[a].name.cmp(nodes[b].name) }
-    Model { nodes, meshes, materials, pictures: file_pictures(move pictures, file.len()), skins, clips, extras: extras_of(f.doc.extras), by_name }
+    Model { nodes, meshes, materials, pictures: file_pictures(move pictures, file.len()), skins, clips, extras: extras_of(f.doc.extras), by_name, skeleton }
 }
 
 priv fn file_pictures(move p: PictureUses, file_len: u64) -> Vec<ModelPicture> {
@@ -77,6 +81,12 @@ priv fn open_glb(file: [u8], limits: ModelLimits) -> GltfFile from { file } fail
         }
         at = next
     }
+    // Decoding makes a struct of each object, many times as large as `{}`. A brace inside a text counts too, and does no harm.
+    let objects: u64 = 0
+    for b in json {
+        if b == '{' { objects += 1 }
+    }
+    if objects > limits.json_objects { fail .TooMuch { of: .Json, limit: limits.json_objects.to_u64() } }
     let doc: GltfDoc = std.json.decode_bytes(json) catch {
         std.json.Bad { at, field, expected, .. } => fail .Json { at: at + 20, field: field.clone(), expected: expected.clone() }
     }
@@ -183,12 +193,14 @@ priv fn read_material(f: GltfFile, i: u64, mut pictures: PictureUses) -> Materia
     let normal_scale = if m.normal_texture is .Some(t) { t.scale } else { 1.0 }
     let occlusion_strength = if m.occlusion_texture is .Some(t) { t.strength } else { 1.0 }
     let _ = read_floats([pbr.metallic_factor, pbr.roughness_factor, strength, normal_scale, occlusion_strength, m.alpha_cutoff], 6, "finite factors", spot)?
+    let glow = [e[0] * strength, e[1] * strength, e[2] * strength]
+    let _ = read_floats(glow, 3, "finite factors", spot)?
     Material {
         name: m.name.clone()
         color: [c[0], c[1], c[2], c[3]]
         metalness: pbr.metallic_factor
         roughness: pbr.roughness_factor
-        glow: [e[0] * strength, e[1] * strength, e[2] * strength]
+        glow
         normal_scale
         occlusion_strength
         color_map: read_map(f, pbr.base_color_texture, .Color, spot, mut pictures)?
@@ -224,7 +236,7 @@ priv fn read_mesh(f: GltfFile, i: u64, limits: ModelLimits, mut left: Allowance)
 priv fn read_part(f: GltfFile, of: u64, k: u64, limits: ModelLimits, mut left: Allowance) -> MeshPart fails { ModelError } {
     let p = f.doc.meshes[of].primitives[k]
     let spot = ModelSpot { part: .Primitive, index: of.to_u32(), item: k.to_u32() }
-    if !p.targets.is_empty() { fail .Unsupported { spot, feature: "morph targets" } }
+    if !(p.targets is "" | "null" | "[]") { fail .Unsupported { spot, feature: "morph targets" } }
     let a = p.attributes
     let .Some(position) = a.position else { fail .Invalid { spot, expected: "a POSITION" } }
     if a.more_joints.is_some() { fail .Unsupported { spot, feature: "more than four joints for each vertex" } }
@@ -235,6 +247,8 @@ priv fn read_part(f: GltfFile, of: u64, k: u64, limits: ModelLimits, mut left: A
     push_floats(places, mut mesh.positions)?
     push_attribute(f, a.normal, .Vec3, count, spot, mut mesh.normals)?
     push_attribute(f, a.tangent, .Vec4, count, spot, mut mesh.tangents)?
+    even_lengths(mut mesh.normals, 3)
+    even_lengths(mut mesh.tangents, 4)
     push_attribute(f, a.uvs, .Vec2, count, spot, mut mesh.uvs)?
     push_attribute(f, a.uvs2, .Vec2, count, spot, mut mesh.uvs2)?
     if a.color is .Some(c) { read_colors(f, c, count, spot, mut mesh.colors)? }
@@ -287,7 +301,20 @@ priv fn read_colors(f: GltfFile, index: u32, count: u64, spot: ModelSpot, mut ou
     }
 }
 
+/// Gives the first three of every `width` numbers length 1. Stored as small whole numbers, they miss it by a little.
+/// One without a direction points up.
+priv fn even_lengths(mut xs: Vec<f32>, width: u64) {
+    for i in 0..xs.len() / width {
+        let at = i * width
+        let v = vec3(xs[at], xs[at + 1], xs[at + 2]).unit()
+        xs[at] = v.x
+        xs[at + 1] = v.y
+        xs[at + 2] = v.z
+    }
+}
+
 /// Makes the four weights of each vertex add up to 1. Rounded to bytes, they often miss it by a little.
+/// A vertex nobody gave a weight hangs on its first joint.
 priv fn even_weights(mut w: Vec<f32>, spot: ModelSpot) fails { ModelError } {
     for v in 0..w.len() / 4 {
         let sum: f32 = 0.0
@@ -295,8 +322,12 @@ priv fn even_weights(mut w: Vec<f32>, spot: ModelSpot) fails { ModelError } {
             if w[v * 4 + k] < 0.0 { fail .Invalid { spot, expected: "weights of 0 or more" } }
             sum += w[v * 4 + k]
         }
-        if sum < 0.000001 || !std.f32.is_finite(sum) { fail .Invalid { spot, expected: "weights that add up to 1" } }
-        for k in 0..4 { w[v * 4 + k] /= sum }
+        if !std.f32.is_finite(sum) { fail .Invalid { spot, expected: "weights that add up to 1" } }
+        if sum < 0.000001 {
+            for k in 0..4 { w[v * 4 + k] = if k == 0 { 1.0 } else { 0.0 } }
+        } else {
+            for k in 0..4 { w[v * 4 + k] /= sum }
+        }
     }
 }
 
@@ -387,20 +418,29 @@ priv fn read_scene(f: GltfFile, order: [u32], parent: [Option<u32>]) -> Vec<bool
     shown
 }
 
-priv fn read_node(f: GltfFile, tree: NodeTree, i: u64, meshes: [ModelMesh], skins: [Skin]) -> ModelNode fails { ModelError } {
+/// How many joints a skin needs for a mesh: 0 when a part of it doesn't hang on any. Found once for each mesh, because
+/// thousands of nodes may share one.
+priv fn joints_needed(m: ModelMesh) -> u32 {
+    let most: u32 = 0
+    for part in m.parts {
+        if part.mesh.joints.is_empty() { return 0 }
+        for j in part.mesh.joints { most = std.num.max(most, j.to_u32() + 1) }
+    }
+    most
+}
+
+priv fn read_node(f: GltfFile, tree: NodeTree, i: u64, hangs: [u32], skins: [Skin]) -> ModelNode fails { ModelError } {
     let index = tree.order[i]
     let n = f.doc.nodes[index]
     let spot = ModelSpot { part: .Node, index }
     if n.mesh is .Some(m) {
-        if m.to_u64() >= meshes.len() { fail .Missing { spot, part: .Mesh, index: m } }
+        if m.to_u64() >= hangs.len() { fail .Missing { spot, part: .Mesh, index: m } }
     }
     if n.skin is .Some(s) {
         if s.to_u64() >= skins.len() { fail .Missing { spot, part: .Skin, index: s } }
         let .Some(m) = n.mesh else { fail .Invalid { spot, expected: "a mesh beside the skin" } }
-        for part in meshes[m].parts {
-            if part.mesh.joints.is_empty() { fail .Invalid { spot, expected: "joints and weights in a mesh with a skin" } }
-            if !part.mesh.joints.all({ j => j < skins[s].joints.len() }) { fail .Invalid { spot, expected: "a mesh whose joints are all in its skin" } }
-        }
+        if hangs[m] == 0 { fail .Invalid { spot, expected: "joints and weights in a mesh with a skin" } }
+        if hangs[m] > skins[s].joints.len() { fail .Invalid { spot, expected: "a mesh whose joints are all in its skin" } }
     }
     let parent: Option<NodeId> = .None
     if tree.parent[index] is .Some(p) { parent = .Some(NodeId { i: tree.place[p] }) }
@@ -444,12 +484,12 @@ priv fn read_turn(q: Quat, spot: ModelSpot) -> Quat fails { ModelError } {
 priv fn split_matrix(m: [f32], spot: ModelSpot) -> NodePlace fails { ModelError } {
     let (a, b, c) = (vec3(m[0], m[1], m[2]), vec3(m[4], m[5], m[6]), vec3(m[8], m[9], m[10]))
     let scale = vec3(a.length(), b.length(), c.length())
-    let straight = m[3] == 0.0 && m[7] == 0.0 && m[11] == 0.0 && m[15] == 1.0
-    let solid = scale.x > 0.0 && scale.y > 0.0 && scale.z > 0.0 && std.f32.is_finite(scale.x + scale.y + scale.z)
-    if !straight || !solid { fail .Invalid { spot, expected: "a matrix that moves, turns and scales" } }
-    a = a.scale(1.0 / scale.x)
-    b = b.scale(1.0 / scale.y)
-    c = c.scale(1.0 / scale.z)
+    if !ends_plainly(m) || !std.f32.is_finite(scale.x + scale.y + scale.z) { fail .Invalid { spot, expected: "a matrix that moves, turns and scales" } }
+    let axes: [Vec3; 3] = [a, b, c]
+    fill_axes(mut axes)
+    a = axes[0]
+    b = axes[1]
+    c = axes[2]
     let lean = std.f32.max(std.f32.abs(a.dot(b)), std.f32.max(std.f32.abs(b.dot(c)), std.f32.abs(c.dot(a))))
     if !(lean < 0.001) { fail .Invalid { spot, expected: "a matrix that moves, turns and scales" } }
     if a.cross(b).dot(c) < 0.0 {
@@ -458,6 +498,33 @@ priv fn split_matrix(m: [f32], spot: ModelSpot) -> NodePlace fails { ModelError 
         scale.x = -scale.x
     }
     NodePlace { at: vec3(m[12], m[13], m[14]), turn: turn_from_axes(a, b, c), scale }
+}
+
+/// Whether the last row is 0, 0, 0, 1, but for the rounding of tools that worked it out.
+priv fn ends_plainly(m: [f32]) -> bool {
+    let off = std.f32.abs(m[3]) + std.f32.abs(m[7]) + std.f32.abs(m[11]) + std.f32.abs(m[15] - 1.0)
+    off < 0.0001
+}
+
+/// Makes the axes of a matrix 1 long. One that is 0 long, as in a node hidden by its scale, gets any direction that is
+/// square to the others.
+priv fn fill_axes(mut axes: [Vec3; 3]) {
+    let long: [bool; 3] = [false; 3]
+    for k in 0..3 {
+        let l = axes[k].length()
+        if l > 0.0 {
+            axes[k] = axes[k].scale(1.0 / l)
+            long[k] = true
+        }
+    }
+    let first: u64 = if long[0] { 0 } else if long[1] { 1 } else { 2 }
+    if !long[first] { axes[first] = vec3(0.0, 0.0, 1.0) }
+    let (next, last) = ((first + 1) % 3, (first + 2) % 3)
+    if !long[next] {
+        let beside = if std.f32.abs(axes[first].x) < 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
+        axes[next] = if long[last] { axes[last].cross(axes[first]) } else { axes[first].cross(beside).unit() }
+    }
+    if !long[last] { axes[last] = axes[first].cross(axes[next]) }
 }
 
 /// The rotation that takes x, y and z to these three. Starts from the largest part, so that nothing small divides.
@@ -494,13 +561,14 @@ priv fn read_skin(f: GltfFile, i: u64, tree: NodeTree, limits: ModelLimits) -> S
         let l = gltf_numbers(f, a, .Mat4, spot)?
         // More are allowed, but not read: a file could name a million.
         if l.count < joints.len() { fail .Invalid { spot, expected: "a matrix for each joint" } }
-        l.count = joints.len()
+        l.wanted = joints.len()
         let xs: Vec<f32> = []
         push_floats(l, mut xs)?
         for k in 0..joints.len() {
             for n in 0..16 { inverse_binds[k].m[n] = xs[k * 16 + n] }
             let m = inverse_binds[k].m
-            if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 { fail .Invalid { spot, expected: "matrices whose last row is 0, 0, 0, 1" } }
+            if !ends_plainly(m) { fail .Invalid { spot, expected: "matrices whose last row is 0, 0, 0, 1" } }
+            for n in 0..4 { inverse_binds[k].m[n * 4 + 3] = if n == 3 { 1.0 } else { 0.0 } }
         }
     }
     Skin { name: s.name.clone(), joints, inverse_binds }
@@ -518,7 +586,7 @@ priv fn read_clips(f: GltfFile, tree: NodeTree, limits: ModelLimits, mut left: A
 
 priv fn read_clip(f: GltfFile, index: u32, tree: NodeTree, limits: ModelLimits, mut shared: Vec<TimesAt>, mut left: Allowance) -> Clip fails { ModelError } {
     let a = f.doc.animations[index]
-    let clip = Clip { name: a.name.clone(), duration: 0.0, channels: [], extras: extras_of(a.extras), times: [], values: [], nodes: tree.order.len().to_u32() }
+    let clip = Clip { name: a.name.clone(), duration: 0.0, channels: [], extras: extras_of(a.extras), times: [], values: [], skeleton: SkeletonId {} }
     for k in 0..a.channels.len() {
         let ch = a.channels[k]
         let spot = ModelSpot { part: .Channel, index, item: k.to_u32() }
