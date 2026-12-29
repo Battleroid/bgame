@@ -13,6 +13,7 @@ Blood is stricter with a package that somebody downloads than with the same code
 
 - **It never holds `std.Unsafe`.** No reading or writing through `Ptr` and `MutPtr`, no `@indirect` call, not even with `--allow-ffi`. Only the program itself may.
 - **It may not even mention a capability it wasn't given,** such as `std.sys.Fs` in a `needs`.
+- **Its test dependencies aren't fetched,** so `verify` is only used in files named `*_tests.blood`, which are skipped then. In a `test` inside another file it fails the check.
 - **Its `main` counts as a program's.** Programs live in `examples/`, each a package with an `entry`.
 
 ## Calling a driver without `std.Unsafe`
