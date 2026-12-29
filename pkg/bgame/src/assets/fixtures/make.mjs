@@ -96,6 +96,22 @@ function mips(w, h, rgba, kind) {
   return out;
 }
 
+/** The same with plain means, each size from the bytes of the one before, and a middle to the even byte. */
+function plainMips(w, h, bytes, color) {
+  const even = (x) => { const r = Math.round(x * 1e8) / 1e8, d = Math.floor(r); return r - d === 0.5 ? d + d % 2 : Math.round(r); };
+  const shade = (x) => 255 * (x <= 0.0031308 ? x * 12.92 : 1.055 * x ** (1 / 2.4) - 0.055), out = [];
+  while (w > 1 || h > 1) {
+    const [nw, nh] = [Math.max(1, w >> 1), Math.max(1, h >> 1)], next = [];
+    for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) for (let n = 0; n < 4; n++) {
+      let sum = 0;
+      for (const [j, sy] of cover(y, h, nh)) for (const [i, sx] of cover(x, w, nw)) { const b = bytes[(j * w + i) * 4 + n]; sum += sy * sx * (color && n < 3 ? toLight(b) : b); }
+      next.push(even(color && n < 3 ? shade(sum) : sum));
+    }
+    out.push(...next); bytes = next; w = nw; h = nh;
+  }
+  return out;
+}
+
 // --- Mathematics, in doubles ------------------------------------------------------------------------------------------------
 
 const unit = (q) => { const l = Math.hypot(...q); return q.map((x) => x / l); };
@@ -246,6 +262,10 @@ const normalPicture = [...Array(16).keys()].flatMap((i) => { const n = unit([Mat
   numbers('FIGURE_COLORS', [1, 0, 0.2, 1, 0, 1, 0.4, 1, 1, 1, 1, 1, 0, 0, 0, 1]);
   numbers('FIGURE_WEIGHTS', [[128, 64, 63, 0], [200, 55, 0, 0], [255, 0, 0, 0], [100, 0, 0, 0]].flatMap((w) => w.map((x) => x / dot(w, [1, 1, 1, 1]))));
   bytes('FIGURE_PIXELS', colorPicture); bytes('FIGURE_COLOR_MIPS', mips(5, 3, colorPicture, 'color')); bytes('FIGURE_DATA_MIPS', mips(5, 3, colorPicture, 'data')); bytes('FIGURE_NORMAL_MIPS', mips(4, 4, normalPicture, 'normal'));
+  // 16 x 12 and 7 x 5, bright, dark and very dark, where the middle between two bytes comes up often.
+  const noise = [...Array(16 * 12 * 4).keys()].map((i) => ((Math.imul(i + 1, 0x9E3779B1) >>> 0) * 0x5851F42D % 4294967296 >>> 8) % [256, 40, 11][(i >> 4) % 3]);
+  bytes('NOISE_PIXELS', noise);
+  for (const [name, w, h] of [['EVEN', 16, 12], ['ODD', 7, 5]]) { bytes(`${name}_COLOR_PLAIN`, plainMips(w, h, noise, true)); bytes(`${name}_DATA_PLAIN`, plainMips(w, h, noise, false)); }
 
   // Each moment: where each node is in the model, in the order of the file.
   const moments = [[wave, -1], [wave, 0.1], [wave, 0.3], [wave, 0.5], [wave, 0.7], [wave, 1.1], [wave, 9], [hop, 0.39], [hop, 0.4], [hop, 0.6], [sway, 0.2], [sway, 0.75], [sway, 1.3]];
