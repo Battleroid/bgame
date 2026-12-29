@@ -1,0 +1,71 @@
+/// How long a program with a window waits until the first pictures are on the screen, by what it waits for:
+/// docs/guide/vulkan.md.
+///
+///     start <vulkan | d3d12 | d3d11 | opengl>
+///
+/// Milliseconds for each part, in the order they come. What a system or a driver keeps from the last start is there
+/// from the second run on. A program of its own, for the others need Windows.
+namespace bgame_vulkan_tests.start
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let api = if args.len() == 1 { args[0] } else { "" }
+    try {
+        provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
+            provide { bgame_windows.window.Driver, bgame_windows.window.Time, bgame.Window.Hosted } {
+                let from = bgame.Clock.now().ns
+                let w = bgame.Window.open(bgame.WindowDesc { title: "bgame: start", width: 1280, height: 720, resizable: false }) catch { e => return failed("no window: $e") }
+                defer bgame.Window.close(move w)
+                let at = said("the window", from)
+                match api {
+                    "vulkan" => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
+                    "d3d12" => provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
+                    "d3d11" => provide { bgame_windows.d3d11.D3d11 } { provide { bgame_windows.d3d11.Driver(.Some(w), bgame_windows.d3d11.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
+                    "opengl" => provide { bgame_windows.gl.Gl } { provide { bgame_windows.gl.Driver(.Some(w), bgame_windows.gl.Options {}), bgame.Gpu.Hosted } { pictures(w, at)? } }
+                    _ => {
+                        std.sys.Stdio.eprintln("start <vulkan | d3d12 | d3d11 | opengl>")
+                        return 64
+                    }
+                }
+                0
+            }
+        }
+    } catch { e => failed("$e") }
+}
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+/// Says how long it took since `from`, and gives the time now.
+priv fn said(what: str, from: u64) -> u64 needs { bgame.Clock, std.sys.Stdio } {
+    let us = (bgame.Clock.now().ns - from) / 1000
+    std.sys.Stdio.eprintln("${us.to_f64() / 1000.0}\t$what")
+    bgame.Clock.now().ns
+}
+
+/// The first pictures, each cleared to a color.
+priv fn pictures(w: bgame.OpenWindow, opened: u64) needs { bgame.Gpu, bgame.Window, bgame.Clock, std.sys.Stdio } fails { bgame.GpuError } {
+    let at = said("opening the card", opened)
+    // Its size is among the first events.
+    while bgame.Window.poll(w) is .Some(_) {}
+    let s = bgame.Window.state(w)
+    bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: s.width, height: s.height, present: .Vsync })?
+    at = said("configure_surface", at)
+    for n in 0u32..3 {
+        let .Some(f) = bgame.Gpu.acquire()? else {
+            at = said("acquire: no picture", at)
+            continue
+        }
+        at = said("acquire", at)
+        let drawn = try clear(f.view())
+        if drawn is .Err(_) { bgame.Gpu.discard_frame(move f) } else { bgame.Gpu.present(move f)? }
+        drawn?
+        at = said("drawing and present", at)
+    }
+}
+
+priv fn clear(view: bgame.TextureView) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view, load: .Clear(bgame.ClearColor { g: 0.3 }) }] })
+    let _ = bgame.Gpu.submit(pass.end())?
+}
