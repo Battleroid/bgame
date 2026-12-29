@@ -57,6 +57,8 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     firing), for "do X in N steps" / "expire at tick T" logic.
   - `config.blood` — `key = value` config parser with typed getters (`str`/`f32`/`u32`/`bool`).
   - `profile.blood` — `FrameTimer` (exponential moving average, worst frame, FPS).
+  - `replay.blood` — `Replay` (seed + per-tick `Input`, saved/loaded through `Pen`/`Reader`) for
+    deterministic replays.
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
