@@ -104,9 +104,10 @@ jobs:
         run: build/conformance.exe opengl software --save captures
       - if: ${{ !cancelled() }}
         shell: bash
-        env:
-          VK_DRIVER_FILES: ${{ runner.temp }}\mesa\lvp_icd.x86_64.json
-        run: build/conformance.exe vulkan software --save captures
+        # The runner is an administrator, for whom Vulkan's loader leaves VK_DRIVER_FILES aside, so the driver is registered.
+        run: |
+          MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$RUNNER_TEMP\mesa\lvp_icd.x86_64.json" /t REG_DWORD /d 0 /f
+          build/conformance.exe vulkan software --save captures
       # Shows that a wrong shader is noticed. Half a minute.
       - if: ${{ !cancelled() }}
         shell: bash
