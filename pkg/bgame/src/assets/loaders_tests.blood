@@ -47,6 +47,78 @@ test "pictures out of a GLB, with every smaller size" {
     assert one.levels.len() == 1 && one.bytes.view_of().eq(FIGURE_PIXELS)
 }
 
+/// The bytes of every size after the first.
+priv fn plain_levels(pixels: [u8], width: u32, height: u32, kind: PictureKind) -> Vec<u8> {
+    smaller_levels(Picture.from_rgba(pixels, width, height, PictureOptions { kind, filter: .Plain }))
+}
+
+test "plain means are those of a 2 x 2 box on the card" {
+    let four: [u8; 16] = [255, 255, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 255]
+    assert plain_levels(four, 2, 2, .Color) == [188, 137, 0, 128]
+    assert plain_levels(four, 2, 2, .Normal) == [128, 64, 0, 128]
+    assert plain_levels(four, 2, 2, .Data) == [128, 64, 0, 128]
+    // What it is without asking.
+    let tight = PictureOptions { kind: .Color, packing: .Tight }
+    assert smaller_levels(Picture.from_rgba(four, 2, 2, tight)) == [0, 0, 0, 128]
+    assert smaller_levels(Picture.from_rgba(four, 2, 2, PictureOptions { kind: .Normal, ..tight })) == [128, 70, 13, 128]
+}
+
+test "a middle goes to the even byte, and each size comes from the bytes before" {
+    // 0.5, 1.5, 2.5 and 254.5
+    let two: [u8; 8] = [0, 1, 2, 254, 1, 2, 3, 255]
+    assert plain_levels(two, 2, 1, .Data) == [0, 2, 2, 254]
+    // Dark colors are a straight line, where a middle is one in light, too.
+    let dark: [u8; 8] = [0, 1, 2, 9, 1, 2, 3, 10]
+    assert plain_levels(dark, 2, 1, .Color) == [0, 2, 2, 10]
+    // 0, 1, 1, 1: first 0 and 1, then 0. The mean of all four would be 1.
+    let row: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+    assert plain_levels(row, 4, 1, .Data) == [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0]
+}
+
+test "plain means of noise are what doubles give" {
+    let odd: [u8] = NOISE_PIXELS[..7 * 5 * 4]
+    assert byte_error(plain_levels(NOISE_PIXELS, 16, 12, .Color), EVEN_COLOR_PLAIN) == 0
+    assert byte_error(plain_levels(NOISE_PIXELS, 16, 12, .Data), EVEN_DATA_PLAIN) == 0
+    assert byte_error(plain_levels(NOISE_PIXELS, 16, 12, .Normal), EVEN_DATA_PLAIN) == 0
+    assert byte_error(plain_levels(odd, 7, 5, .Color), ODD_COLOR_PLAIN) == 0
+    assert byte_error(plain_levels(odd, 7, 5, .Data), ODD_DATA_PLAIN) == 0
+    // However the rows lie.
+    let tight = Picture.from_rgba(NOISE_PIXELS, 16, 12, PictureOptions { kind: .Color, packing: .Tight, filter: .Plain })
+    assert byte_error(smaller_levels(tight), EVEN_COLOR_PLAIN) == 0
+}
+
+test "as many sizes as asked for, if the picture has them" {
+    let all = PictureOptions { kind: .Color, packing: .Tight }
+    assert all.level_count(16, 12) == 5 && PictureOptions { mips: false, ..all }.level_count(16, 12) == 1
+    for filter in [PictureFilter.ByKind, .Plain] {
+        let whole = Picture.from_rgba(NOISE_PIXELS, 16, 12, PictureOptions { filter, ..all })
+        assert whole.levels.len() == 5
+        for n in 1u32..=5 {
+            let some = Picture.from_rgba(NOISE_PIXELS, 16, 12, PictureOptions { filter, levels: .Some(n), ..all })
+            assert some.levels[..] == whole.levels[..n.to_u64()] && some.bytes.view_of().eq(whole.bytes[..some.bytes.len()])
+            let end = some.levels[n - 1]
+            assert some.bytes.len() == end.offset + end.width.to_u64() * end.height.to_u64() * 4
+        }
+    }
+    // A file's size is only known once it is read, so there it is a failure.
+    let file = image.png_encode(image.Image { w: 16, h: 12, pixels: NOISE_PIXELS.to_vec() })?
+    assert Picture.decode(file, PictureOptions { levels: .Some(3), ..all })?.levels.len() == 3
+    assert (try Picture.decode(file, PictureOptions { levels: .Some(6), ..all })) is .Err(.LevelCount { asked: 6, has: 5 })
+    assert (try Picture.decode(file, PictureOptions { levels: .Some(0), ..all })) is .Err(.LevelCount { asked: 0, has: 5 })
+    assert (try Picture.decode(file, PictureOptions { levels: .Some(2), mips: false, ..all })) is .Err(.LevelCount { asked: 2, has: 1 })
+}
+
+test "a plain mean lies between the pixels it is made of" (seed: u64, mut t: std.Tape) {
+    let (w, h) = (t.pick(9) + 1, t.pick(9) + 1)
+    let (low, high) = (t.pick(256), t.pick(256))
+    let (from, to) = (std.num.min(low, high), std.num.max(low, high))
+    let pixels: Vec<u8> = Vec.from_fn(w * h * 4, { _ => 0 })
+    for i in 0..pixels.len() { pixels[i] = (from + t.pick(to - from + 1)).to_u8() }
+    for kind in [PictureKind.Color, .Data] {
+        for b in plain_levels(pixels, w.to_u32(), h.to_u32(), kind) { assert b.to_u64() >= from && b.to_u64() <= to }
+    }
+}
+
 test "the byte of a light is the nearest one" {
     let t = light_table()
     for i in 0u32..256 { assert byte_of_light(t, t.to_light[i]) == i.to_u8() }
@@ -116,6 +188,7 @@ test "a mangled picture is a picture or a typed failure" (seed: u64, mut t: std.
     match try Picture.decode(packed, options) {
         .Ok(p) => assert p.levels[0].width.to_u64() * p.levels[0].height.to_u64() <= 4096
         .Err(.TooBig { width, height }) => assert width.to_u64() * height.to_u64() > 4096
+        .Err(.LevelCount { .. }) => assert false
         .Err(.Damaged | .Unsupported) => assert !packed.view_of().eq(m.pictures[0].packed(file))
     }
 }

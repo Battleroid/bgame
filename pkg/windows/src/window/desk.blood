@@ -32,7 +32,7 @@ priv const SHOW: u32 = 0x40
 /// ERROR_CLASS_ALREADY_EXISTS: from the window before.
 priv const CLASS_IS_THERE: u32 = 1410
 
-/// How a new window comes up. A test takes the focus from nobody.
+/// How a new window comes up. One for a test takes the focus from nobody, and leaves the pads of this PC alone.
 @derive(Copy, Eq)
 priv enum Showing { InFront, Behind }
 
@@ -42,6 +42,7 @@ priv linear struct Live {
     priv w: Native
     /// Without WS_VISIBLE.
     priv style: u32
+    priv showing: Showing
 }
 
 /// What has to be put back.
@@ -244,7 +245,7 @@ priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, 
     while Win.take(w, mut batch) > 0 {}
     look(w, mut r, mut f)
     must(mut f, .Show, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | SHOW | if showing == .Behind { NO_FOCUS | NO_ORDER } else { 0 }))?
-    Live { id, w, style }
+    Live { id, w, style, showing }
 }
 
 priv fn capture(v: Live, mut k: Kept, mut r: Reader, mut f: Fault) needs { Win } fails { bgame.WindowError } {
@@ -339,7 +340,7 @@ priv fn take_in(v: Live, k: Kept, mut r: Reader, mut f: Fault, mut probed: u64) 
         if !Win.is_down(0xA1) { key_up(mut r, SHIFT_RIGHT) }
         settle(mut r)
     }
-    read_pads(v.w, mut r, mut f, mut probed)
+    if v.showing == .InFront { read_pads(v.w, mut r, mut f, mut probed) }
     do_chores(v, k, mut r, mut f)
 }
 

@@ -114,12 +114,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             std.sys.Stdio.eprintln("$path: $kind")
             1
         }
-        ShaderError.Unreadable { path } => {
+        Unreadable { path } => {
             std.sys.Stdio.eprintln("$path is missing. Build the shaders: node tools/shaders/build.mjs --out ${o.shaders} examples/conformance/shaders/shaders.json")
             1
         }
-        ShaderError.Unknown { what } => {
-            std.sys.Stdio.eprintln("The shaders have something this program doesn't know: $what")
+        bgame.ShaderFileError { file, entry, binding, fault } => {
+            let at = if binding is .Some(b) { " @group(${b.0}) @binding(${b.1})" } else { "" }
+            let part = if entry.is_empty() { "" } else { " $entry" }
+            std.sys.Stdio.eprintln("$file$part$at: $fault")
             1
         }
         e => {
@@ -135,12 +137,11 @@ priv fn other_opengl(software: bool) -> Option<str> needs { std.sys.Env } {
 }
 
 /// With the shaders that the backend takes.
-priv fn ready(o: Order) -> Run needs { std.sys.Fs } fails { ShaderError } {
-    let code = code_for(o.api)
-    let modules = if o.listing { [] } else { load_all(o.shaders, code)? }
+priv fn ready(o: Order) -> Run needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
+    let modules = if o.listing { [] } else { load_all(o.shaders, o.api)? }
     Run {
         api: o.api
-        trial: Trial { modules, code, draws: !(o.api is .Simulated), faults: [], compared: 0 }
+        trial: Trial { modules, draws: !(o.api is .Simulated), faults: [], compared: 0 }
         picked: o.picked.clone()
         listing: o.listing
         save: o.save.clone()
