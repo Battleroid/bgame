@@ -1,0 +1,218 @@
+/// Opening and closing, times, failures, and that a frame allocates nothing.
+namespace bgame_windows.d3d11
+
+/// The clock runs on from the start of a pass to its end, from pass to pass and from list to list.
+priv fn times() needs { bgame.Gpu } {
+    let set = must(try bgame.Gpu.create_timestamps(6))
+    let t = target(64, 64, .Rgba8Unorm)
+    let before: [u64; 6] = [0; 6]
+    for round in 0..3u32 {
+        // Each list writes to other places of the set in turn.
+        let e = bgame.Gpu.begin_encoder()
+        let first = if round == 1 { 2u32 } else { 0u32 }
+        let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: t.view() }], timestamps: .Some(must(try set.writes(first, first + 1))) })
+        e = p.end()
+        if round == 2 {
+            let p = e.begin_compute(bgame.ComputePassDesc { timestamps: .Some(must(try set.writes(3, 2))) })
+            e = p.end()
+        }
+        finish(move e)
+        let now: [u64; 6] = [0; 6]
+        must(try bgame.Gpu.read_timestamps(set, 0, mut now))
+        // A clock that ran unevenly gives 0, and that isn't wrong.
+        if now[first] > 0 && now[first + 1] > 0 {
+            assert now[first] <= now[first + 1]
+            // Less than a minute after the last list.
+            if before[first] > 0 { assert now[first] > before[first] && now[first] - before[first] < 60_000_000_000 }
+            if round == 1 && now[0] > 0 { assert now[0] == before[0] && now[1] == before[1] && now[2] >= now[1] }
+            if round == 2 && now[2] > 0 { assert now[3] >= now[1] && now[2] >= now[3] }
+        }
+        assert now[4] == 0 && now[5] == 0
+        before = now
+    }
+    bgame.Gpu.destroy_texture(move t)
+    bgame.Gpu.destroy_timestamps(move set)
+}
+
+/// Fences count up, are done in order, and are done in the end.
+priv fn fences() needs { bgame.Gpu } {
+    let last: Option<bgame.Fence> = .None
+    let b = buffer(1024, COPIES)
+    for i in 0..20u64 {
+        let e = bgame.Gpu.begin_encoder()
+        e.clear_buffer(b.whole())
+        let f = must(try bgame.Gpu.submit(move e))
+        assert f.number() == i + 1 || last is .Some(l) && f.number() == l.number() + 1
+        last = .Some(f)
+    }
+    if last is .Some(l) { must(try bgame.Gpu.wait_fence(l)); assert bgame.Gpu.poll_fence(l) }
+    assert bgame.Gpu.in_flight() == 0
+    bgame.Gpu.destroy_buffer(move b)
+}
+
+/// What the driver turns down leaves nothing behind, and everything else goes on.
+priv fn refusals() needs { bgame.Gpu } {
+    let junk: [u8; 64] = [7; 64]
+    let shader = must(try bgame.Gpu.create_shader(bgame.ShaderDesc { entries: [
+        bgame.ShaderEntry { name: "junk", stage: .Compute, dxbc: junk }
+        bgame.ShaderEntry { name: "other", stage: .Compute, spirv: junk }
+        bgame.ShaderEntry { name: "corner", stage: .Vertex, dxbc: junk }
+    ] }))
+    assert refused(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "junk" })) == .ShaderRefused(0)
+    assert bgame.Gpu.message() == "CreateComputeShader: 0x80070057"
+    assert refused(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "other" })) == .MissingBlob(1)
+    let r = try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: shader.id(), vertex: "corner", depth: .Some(bgame.DepthState {}) })
+    match move r {
+        .Ok(p) => { bgame.Gpu.destroy_render_pipeline(move p); never<()>("junk is a shader") }
+        .Err(e) => assert e == .ShaderRefused(2)
+    }
+    bgame.Gpu.destroy_shader(move shader)
+    buffers()
+}
+priv fn refused(move r: Result<bgame.ComputePipeline, bgame.GpuError>) -> bgame.GpuError needs { bgame.Gpu } {
+    match move r {
+        .Ok(p) => {
+            bgame.Gpu.destroy_compute_pipeline(move p)
+            never("the driver took junk")
+        }
+        .Err(e) => e
+    }
+}
+
+priv linear struct Frame {
+    priv quads: Quads
+    priv paint: bgame.RenderPipeline
+    priv tell: bgame.RenderPipeline
+    priv told: bgame.Texture
+    priv work: bgame.Shader
+    priv count: bgame.ComputePipeline
+    priv steps: bgame.BindGroupLayout
+    priv step: bgame.BindGroup
+    priv from: bgame.Buffer
+    priv to: bgame.Buffer
+    priv more: bgame.Buffer
+    priv color: bgame.Texture
+    priv depth: bgame.Texture
+    priv back: bgame.Buffer
+    priv times: bgame.TimestampSet
+}
+
+/// All kinds of things that a frame does. The room for what it writes comes from outside.
+priv fn frame(f: Frame, number: u32, rows: gpu.RowLayout, mut bytes: [u8; 512]) -> bgame.Fence needs { bgame.Gpu } {
+    bgame.put_u32s(mut bytes, 0, [number, 1])
+    must(try bgame.Gpu.write_buffer(f.more, 0, bytes[0..16]))
+    must(try bgame.Gpu.write_buffer(f.from, 0, bytes))
+    let corners = part(f.quads.each, 8, 24)
+    let e = bgame.Gpu.begin_encoder()
+    e.clear_buffer(f.to.whole())
+    let p = e.begin_compute(bgame.ComputePassDesc {})
+    p.set_pipeline(f.count.id())
+    p.set_bind_group(0, f.step.id(), [0])
+    p.dispatch(16, 1, 1)
+    e = p.end()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: f.color.view() }], depth: .Some(bgame.DepthAttachment { view: f.depth.view() }), timestamps: .Some(must(try f.times.writes(0, 1))) })
+    p.set_pipeline(f.paint.id())
+    p.set_vertex_buffer(0, f.quads.corners.whole())
+    p.set_vertex_buffer(1, corners)
+    for i in 0..50u32 {
+        p.set_bind_group(0, f.quads.look.id(), [(i % 2) * 256])
+        p.draw(4, 1, WHOLE, i % 3)
+    }
+    e = p.end()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: f.told.view(), store: .Discard }] })
+    p.set_pipeline(f.tell.id())
+    for i in 0..5u32 { p.draw(3, 1, i * 3, number) }
+    e = p.end()
+    e.copy_texture_to_buffer(f.color.id(), bgame.TextureOrigin {}, f.back.whole(), rows)
+    e.copy_buffer(part(f.to, 0, 256), part(f.back, 2048, 256))
+    let fence = must(try bgame.Gpu.submit(move e))
+    must(try bgame.Gpu.wait_fence(fence))
+    must(try bgame.Gpu.read_buffer(f.back, 2048, mut bytes))
+    assert std.bytes.load_u32_le(bytes, 0) == number * 2
+    fence
+}
+@budget(max_heap_allocs: 0)
+priv fn frames_without_heap(f: Frame, rows: gpu.RowLayout, mut bytes: [u8; 512]) needs { bgame.Gpu } { for i in 20..60u32 { let _ = frame(f, i, rows, mut bytes) } }
+
+priv fn no_heap() needs { bgame.Gpu } {
+    let q = quads()
+    let paint = quad_pipeline(q, How { depth: .Some(bgame.DepthState { compare: .Always }) })
+    let shader = numbers_shader()
+    let tell = tell_pipeline(shader)
+    bgame.Gpu.destroy_shader(move shader)
+    let work = work_shader()
+    let steps = work_layout()
+    let count = compute(work, "count", [steps.id()])
+    let from = buffer(512, STORED)
+    let to = buffer(512, STORED)
+    let more = buffer(512, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    let step = step(steps, more, from.whole(), to.whole())
+    let f = Frame {
+        quads: q, paint, tell, work, count, steps, step, from, to, more
+        told: target(8, 8, .Rgba32Uint)
+        color: target(8, 8, .Rgba8Unorm)
+        depth: texture(bgame.TextureDesc { width: 8, height: 8, format: .Depth32Float, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT) })
+        back: buffer(4096, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+        times: must(try bgame.Gpu.create_timestamps(2))
+    }
+    let rows = must(try bgame.TextureFormat.Rgba8Unorm.copy_rows(8, 8))
+    let bytes: [u8; 512] = [0; 512]
+    for i in 0..20u32 { let _ = frame(f, i, rows, mut bytes) }
+    frames_without_heap(f, rows, mut bytes)
+
+    let Frame { quads, paint, tell, told, work, count, steps, step, from, to, more, color, depth, back, times } = move f
+    bgame.Gpu.destroy_bind_group(move step)
+    bgame.Gpu.destroy_buffer(move from)
+    bgame.Gpu.destroy_buffer(move to)
+    bgame.Gpu.destroy_buffer(move more)
+    bgame.Gpu.destroy_buffer(move back)
+    bgame.Gpu.destroy_texture(move color)
+    bgame.Gpu.destroy_texture(move told)
+    bgame.Gpu.destroy_render_pipeline(move tell)
+    bgame.Gpu.destroy_texture(move depth)
+    bgame.Gpu.destroy_timestamps(move times)
+    bgame.Gpu.destroy_render_pipeline(move paint)
+    bgame.Gpu.destroy_compute_pipeline(move count)
+    bgame.Gpu.destroy_bind_group_layout(move steps)
+    bgame.Gpu.destroy_shader(move work)
+    drop_quads(move quads)
+}
+
+priv fn card_all() needs { bgame.Gpu } {
+    let l = bgame.Gpu.limits()
+    assert l.api is .D3d11 && l.max_buffer_size >= 134_217_728 && l.timestamps
+    assert bgame.Gpu.surface_format() is .None
+    fences()
+    times()
+    refusals()
+    no_heap()
+}
+
+@target(os: "windows")
+test "card: times, fences, failures, and frames without the heap, on WARP" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, WARP), bgame.Gpu.Hosted } { card_all() } }
+}
+@tag("gpu") @target(os: "windows")
+test "card: times, fences, failures, and frames without the heap, on the card" {
+    provide { D3d11, NoWindow } { provide { Driver(.None, CARD), bgame.Gpu.Hosted } { card_all() } }
+}
+
+/// The same test with the debug layer, where that is installed: everything it says ends a submission.
+@target(os: "windows")
+test "debug: without the debug layer it says so, and with it nothing is said" {
+    provide { D3d11, NoWindow } {
+        let o = Options { debug: true, ..WARP }
+        try { provide { Driver(.None, o), bgame.Gpu.Hosted } {
+            memory_all()
+            work_all()
+            draw_all()
+            assert bgame.Gpu.message() == ""
+        } } catch { e => assert e == .Unsupported }
+    }
+}
+
+/// D3D and Blood see the same list of blend states.
+@target(os: "windows")
+test "layout: a target's blending is laid out as D3D has it" {
+    provide { D3d11 } { assert D3d11.blend_size() == std.mem.size_of<TargetBlend>() }
+}

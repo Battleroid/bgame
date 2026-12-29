@@ -332,9 +332,12 @@ HRESULT bgame_d3d11_enqueue_event(IDXGIDevice2* d, void* e) { return IDXGIDevice
 
 // --- The window ---
 
+// In the window's own pixels: Windows gives a thread with another awareness of scale other numbers.
 uint32_t bgame_d3d11_window_size(HWND w, uint32_t* width, uint32_t* height) {
     RECT r = { 0 };
+    DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w));
     BOOL ok = GetClientRect(w, &r);
+    SetThreadDpiAwarenessContext(before);
     *width = (uint32_t)r.right;
     *height = (uint32_t)r.bottom;
     return (uint32_t)ok;

@@ -3,13 +3,17 @@ namespace bgame_windows.d3d11
 
 priv const DRAWN: bgame.ShaderStages = bgame.ShaderStages { bits: bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT }
 
+priv fn tell_pipeline(shader: bgame.Shader) -> bgame.RenderPipeline needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: shader.id(), vertex: "whole", fragment: .Some("tell"), targets: [bgame.ColorTarget { format: .Rgba32Uint }]
+    }))
+}
+
 /// The first vertex and instance reach the shader in every kind of draw, which D3D doesn't do by itself. Each draw
 /// has a column of its own.
 priv fn numbers() needs { bgame.Gpu } {
     let shader = numbers_shader()
-    let pipeline = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
-        shader: shader.id(), vertex: "whole", fragment: .Some("tell"), targets: [bgame.ColorTarget { format: .Rgba32Uint }]
-    }))
+    let pipeline = tell_pipeline(shader)
     // Pipelines keep what they need of it.
     bgame.Gpu.destroy_shader(move shader)
     let t = target(6, 2, .Rgba32Uint)

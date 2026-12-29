@@ -28,7 +28,7 @@ priv fn keep_room(st: std.sync.Mutex<Card>, move bytes: Vec<u8>) { st.with { mut
 /// `Gpu.Hosted` has checked every rule before a call gets here.
 pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver needs { D3d11, bgame.Win32Platform } fails { bgame.GpuError } {
     let st: std.sync.Mutex<Card> = open_driver(w, o)?
-    defer close_driver(move st)
+    defer close_driver(move st, o)
 
     fn limits() -> bgame.GpuLimits { st.with { mut c => c.limits } }
     fn message() -> str { st.with { mut c => c.words.clone() } }

@@ -152,6 +152,14 @@ Package {
             "bgame_d3d11_view_words",
             "bgame_d3d11_wait_event",
             "bgame_d3d11_window_size",
+            "GetDC",
+            "GetPixel",
+            "ReleaseDC",
+            "ClientToScreen",
+            "SetWindowPos",
+            "SetThreadDpiAwarenessContext",
+            "ShowWindowAsync",
+            "Sleep",
             "bgame_d3d11_write_flat",
             "bgame_d3d11_write_layers",
             "bgame_d3d11_write_words",
@@ -188,7 +196,9 @@ Package {
                 // d3d12
 
                 // d3d11
-                "d3d11", "user32",
+                "d3d11",
+                "user32",
+                "gdi32",
 
                 // gl
 

@@ -255,8 +255,8 @@ priv fn open_card(o: Options, window: Option<bgame.Win32Window>) -> Card needs {
 /// Waits for the card and frees all there is. Gives how many still hold the device: 0, unless another program has
 /// put itself between.
 priv fn close_card(move c: Card) -> u32 needs { D3d11 } {
-    // A card that is gone has nothing left to wait for, and its events are set.
-    let _ = try land(mut c, c.submitted)
+    // A card that is gone has nothing left to wait for: its events are set.
+    if (try land(mut c, c.submitted)) is .Err(e) { c.words = "at the end: $e" }
     D3d11.clear_state(c.context.it)
     let Card { device, context, dxgi, info, buffers, textures, samplers, groups, renders, computes, stamps, zeros, scratch, first, events, factory, chain, .. } = move c
     groups.drain_with { move g => drop_group(move g) }
@@ -282,7 +282,13 @@ priv fn close_card(move c: Card) -> u32 needs { D3d11 } {
     free(move device)
 }
 
-priv fn close_driver(move st: std.sync.Mutex<Card>) needs { D3d11 } { let _ = close_card(std.sync.Mutex.into_inner(move st)) }
+/// Without a window and on WARP nobody else has a reason to hold the device. So there every object that this driver
+/// forgets to free is found out.
+priv fn close_driver(move st: std.sync.Mutex<Card>, o: Options) needs { D3d11 } {
+    let windowed = st.with { mut c => c.window is .Some(_) }
+    let held = close_card(std.sync.Mutex.into_inner(move st))
+    if o.renderer is .Software && !windowed { assert held == 0 }
+}
 
 // --- How far it is ---------------------------------------------------------------------------
 
