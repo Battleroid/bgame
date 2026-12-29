@@ -678,3 +678,24 @@ test "after the first few, a frame allocates nothing" {
         assert Gpu.in_flight() == 3
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn lean_read(b: Buffer, mut out: [u8]) needs { Gpu, GpuTape } fails { GpuError } {
+    Gpu.read_buffer(b, 4, mut out)?
+    GpuTape.clear()
+}
+
+test "a buffer that was read once is read again without the heap" {
+    provide { Gpu.Sim } {
+        let b = Gpu.create_buffer(BufferDesc { size: 1504, usage: BufferUsage.from_bits(BUF_MAP_READ | BUF_COPY_DST) })?
+        defer Gpu.destroy_buffer(move b)
+        let out: [u8; 1500] = [7; 1500]
+        Gpu.read_buffer(b, 0, mut out)?
+        GpuTape.clear()
+        for _ in 0..10 {
+            out = [7; 1500]
+            lean_read(b, mut out)?
+            assert out == [0; 1500]
+        }
+    }
+}
