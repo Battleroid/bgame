@@ -4,9 +4,7 @@ namespace bgame_vulkan_tests
 /// What a call can fail with: the word for it on the command line, Vulkan's number and name.
 priv const FAULTS: [(str, i32, str); 4] = [("memory", -2, "VK_ERROR_OUT_OF_DEVICE_MEMORY"), ("lost", -4, "VK_ERROR_DEVICE_LOST"), ("surface", -1_000_000_000, "VK_ERROR_SURFACE_LOST_KHR"), ("date", -1_000_001_004, "VK_ERROR_OUT_OF_DATE_KHR")]
 
-priv fn all_faults(mut r: Report, word: str, options: bgame_vulkan.Options) needs { bgame.Window, bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
-    let w = open_window()?
-    defer bgame.Window.close(move w)
+priv fn all_faults(mut r: Report, w: bgame.OpenWindow, word: str, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } {
     for (kind, error, name) in FAULTS {
         if kind != word { continue }
         let (at, passed) = (0u32, 0u32)
@@ -17,6 +15,7 @@ priv fn all_faults(mut r: Report, word: str, options: bgame_vulkan.Options) need
             let call: [u8; 48] = [0; 48]
             Sys.fault_name(mut call)
             r.same("things left after call $at, ${text_of(call)}, gave $name", Sys.live(), 0)
+            r.same("lists begun after call $at, ${text_of(call)}, gave $name", Sys.late(), 0)
             if Sys.failed() == 0 {
                 r.same("a life in which nothing failed with $name", how, .Ok(12))
                 break

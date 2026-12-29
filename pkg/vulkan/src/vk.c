@@ -78,20 +78,20 @@ uint32_t bgame_vk_load_swapchain(Table* t, VkDevice device) { uint32_t missing =
 // --- What the validation layer says ------------------------------------------------------------
 
 // The driver calls back from whatever thread it likes, so each message reserves its own part of `text`.
-typedef struct { _Atomic uint32_t count; _Atomic size_t used; char text[65536]; } Log;
+typedef struct { _Atomic uint32_t errors; _Atomic size_t used; char text[65536]; } Log;
 
 Log* bgame_vk_log_new(void) { return calloc(1, sizeof(Log)); }
 void bgame_vk_log_free(Log* log) { free(log); }
-uint32_t bgame_vk_log_count(const Log* log) { return atomic_load(&log->count); }
+uint32_t bgame_vk_log_errors(const Log* log) { return atomic_load(&log->errors); }
 void bgame_vk_log_read(const Log* log, uint8_t* out, size_t n) { memcpy(out, log->text, n < sizeof log->text ? n : sizeof log->text); }
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL heard(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT types,
     const VkDebugUtilsMessengerCallbackDataEXT* data, void* user) {
-    (void)severity; (void)types;
+    (void)types;
     Log* log = user;
     size_t n = strlen(data->pMessage), at = atomic_fetch_add(&log->used, n + 1);
     if (at < sizeof log->text && n + 1 < sizeof log->text - at) { memcpy(log->text + at, data->pMessage, n); log->text[at + n] = '\n'; }
-    atomic_fetch_add(&log->count, 1);
+    atomic_fetch_add(&log->errors, severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT);
     fprintf(stderr, "vulkan: %s\n", data->pMessage);
     return VK_FALSE;
 }

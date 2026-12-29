@@ -25,7 +25,7 @@ priv struct BufferState {
 priv fn new_buffer(mut s: State, id: u32, desc: bgame.BufferDesc) needs { Vk } fails { Refused } {
     let reads = desc.usage.has(bgame.BUF_MAP_READ)
     let b = make_buffer(s.d, mut s.heap, desc.size, buffer_number(desc.usage), if reads { .Readback } else { .Card })?
-    let state = BufferState { handle: b.handle, size: desc.size, mapped: b.room.mapped, at: b.room.at }
+    let state = BufferState { handle: b.handle, size: desc.size, mapped: b.room.mapped, at: b.room.at, track: Track { wrote: b.room.uses } }
     if state.mapped is .Some(m) {
         Vk.zero(m, state.at, state.size)
     } else {
@@ -34,7 +34,7 @@ priv fn new_buffer(mut s: State, id: u32, desc: bgame.BufferDesc) needs { Vk } f
     }
     reach(mut s.buffers, id, { => .None })
     reach(mut s.buffer_states, id, { => state })
-    free_buffer(s.d, mut s.heap, std.mem.replace(mut s.buffers[id], .Some(move b)))
+    free_buffer(s.d, mut s.heap, std.mem.replace(mut s.buffers[id], .Some(move b)), 0)
     s.buffer_states[id] = state
 }
 
@@ -47,23 +47,25 @@ priv fn make_buffer(d: Device, mut h: Heap, size: u64, usage: u32, keep: Keep) -
     let room = take_room(d, mut h, needs, keep, false)?
     let r = Vk.bind_buffer(d.table, d.handle, handle, room.memory, room.at)
     if r < 0 {
-        give_back(d, mut h, move room)
+        give_back(d, mut h, move room, 0)
         fail refused(.BindBufferMemory, r)
     }
     BufferObject { handle, room: move room }
 }
 
-priv fn free_buffer(d: Device, mut h: Heap, move b: Option<BufferObject>) needs { Vk } {
+/// `uses`: how the card used it last.
+priv fn free_buffer(d: Device, mut h: Heap, move b: Option<BufferObject>, uses: u32) needs { Vk } {
     let .Some(x) = move b else { return }
     let BufferObject { handle, room } = move x
     Vk.destroy_buffer(d.table, d.handle, handle)
-    give_back(d, mut h, move room)
+    give_back(d, mut h, move room, uses)
 }
 
 priv fn drop_buffer(mut s: State, id: u64) needs { Vk } {
     if s.buffer_states[id].waits { s.pending.retain { p => !for_buffer(p, id) } }
     s.buffer_states[id].waits = false
-    free_buffer(s.d, mut s.heap, std.mem.replace(mut s.buffers[id], .None))
+    let t = s.buffer_states[id].track
+    free_buffer(s.d, mut s.heap, std.mem.replace(mut s.buffers[id], .None), t.wrote | t.read)
 }
 
 // --- Textures ---------------------------------------------------------------------------------
@@ -94,16 +96,17 @@ priv fn new_texture(mut s: State, id: u32, desc: bgame.TextureDesc) needs { Vk }
     let needs = Needs {}
     Vk.image_needs(t, h, image, mut needs)
     let room = take_room(s.d, mut s.heap, needs, .Card, true)?
+    let before = room.uses
     let r = Vk.bind_image(t, h, image, room.memory, room.at)
     if r < 0 {
-        give_back(s.d, mut s.heap, move room)
+        give_back(s.d, mut s.heap, move room, 0)
         fail refused(.BindImageMemory, r)
     }
     s.pending.push(.ZeroTexture { texture: id })
     let part = Part { aspect: aspect_of(desc.format), mips: desc.mips, layers: desc.layers }
     reach(mut s.textures, id, { => .None })
-    free_texture(s.d, mut s.heap, std.mem.replace(mut s.textures[id], .Some(TextureObject { image, room: move room })))
-    put_texture_state(mut s, id, TextureState { image, format: desc.format, part, track: image_track(desc.mips, desc.layers), waits: true, runs: Vec.filled(desc.mips.to_u64() * desc.layers.to_u64(), 0u64) })
+    free_texture(s.d, mut s.heap, std.mem.replace(mut s.textures[id], .Some(TextureObject { image, room: move room })), 0)
+    put_texture_state(mut s, id, TextureState { image, format: desc.format, part, track: image_track(desc.mips, desc.layers, before), waits: true, runs: Vec.filled(desc.mips.to_u64() * desc.layers.to_u64(), 0u64) })
 }
 
 priv fn put_texture_state(mut s: State, id: u32, move t: TextureState) needs { Vk } {
@@ -117,13 +120,14 @@ priv fn drop_texture(mut s: State, id: u64) needs { Vk } {
     if s.texture_states[id].waits { s.pending.retain { p => !for_texture(p, id) } }
     s.texture_states[id].waits = false
     drop_views(s.d, mut s.texture_states[id])
-    free_texture(s.d, mut s.heap, std.mem.replace(mut s.textures[id], .None))
+    let uses = uses_of(s.texture_states[id].track)
+    free_texture(s.d, mut s.heap, std.mem.replace(mut s.textures[id], .None), uses)
 }
-priv fn free_texture(d: Device, mut h: Heap, move t: Option<TextureObject>) needs { Vk } {
+priv fn free_texture(d: Device, mut h: Heap, move t: Option<TextureObject>, uses: u32) needs { Vk } {
     let .Some(x) = move t else { return }
     let TextureObject { image, room } = move x
     Vk.destroy_image(d.table, d.handle, image)
-    give_back(d, mut h, move room)
+    give_back(d, mut h, move room, uses)
 }
 priv fn drop_views(d: Device, mut t: TextureState) needs { Vk } { while t.views.try_pop() is .Some(v) { free_view(d, move v) } }
 priv fn free_view(d: Device, move v: CachedView) needs { Vk } {

@@ -46,8 +46,8 @@ pub enum Renderer {
 pub struct Options {
     pub renderer: Renderer = .Card
     /// Has Khronos' validation layer look at every call. It has to be installed: `Driver` fails `Unsupported` without it.
-    /// What it finds goes to the standard error output and to `Gpu.message()`, and the program traps when `Driver` closes
-    /// after it found anything.
+    /// What it says goes to the standard error output and to `Gpu.message()`, and the program traps when `Driver` closes
+    /// after an error. A warning or a note alone does nothing.
     pub debug: bool = false
 }
 

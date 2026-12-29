@@ -1,5 +1,6 @@
 // The least of a system that Vulkan needs without a window, and what a user does to one: resize it, minimize it, look at it.
 #include "faults.h"
+#include <string.h>
 
 #if defined(_WIN32)
   #define WIN32_LEAN_AND_MEAN
@@ -32,7 +33,28 @@ void* bgame_vkt_headless(void* instance) {
     return make && make(instance, &info, NULL, &made) == 0 ? made : NULL;
 }
 
+typedef struct { char name[256]; uint32_t version; } Extension;
+typedef int32_t(CALL* ListExtensions)(const char*, uint32_t*, Extension*);
+// Whether any driver here has that surface.
+uint32_t bgame_vkt_has_headless(void) {
+    Loader load = system_loader();
+    ListExtensions list = load ? (ListExtensions)load(NULL, "vkEnumerateInstanceExtensionProperties") : NULL;
+    static Extension all[256];
+    uint32_t n = 256;
+    if (!list || list(NULL, &n, all) < 0) return 0;
+    for (uint32_t i = 0; i < n; i++) if (strcmp(all[i].name, "VK_EXT_headless_surface") == 0) return 1;
+    return 0;
+}
+
 #if defined(_WIN32)
+typedef struct { uint32_t type; const void* next; uint32_t flags; void* instance; void* window; } Win32Surface;
+typedef int32_t(CALL* CreateWin32)(void*, const Win32Surface*, const void*, void**);
+void* bgame_vkt_surface_of(void* instance, void* w) {
+    CreateWin32 make = (CreateWin32)bgame_vkt_loader()(instance, "vkCreateWin32SurfaceKHR");
+    Win32Surface info = { 1000009000, NULL, 0, GetModuleHandleA(NULL), w };
+    void* made = NULL;
+    return make && make(instance, &info, NULL, &made) == 0 ? made : NULL;
+}
 // Windows leaves a program that was started from another one behind that one, and then its pixels can't be seen.
 void bgame_vkt_put_on_top(void* w) { SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
 void bgame_vkt_resize(void* w, int32_t width, int32_t height) {

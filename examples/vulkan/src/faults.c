@@ -7,17 +7,20 @@ enum { OUT_OF_MEMORY = -2, LOST = -4, SURFACE_LOST = -1000000000, OUT_OF_DATE = 
 enum { MEMORY = 1, DEVICE = 2, SURFACE = 4, DATE = 8 };
 
 static Loader real_loader, real_device;
-static uint32_t calls, wanted, hit;
+static uint32_t calls, wanted, hit, late;
 static int32_t error, live;
 static const char* where = "";
 
-void faults_reset(uint32_t at, int32_t e) { calls = 0; wanted = at; hit = 0; error = e; live = 0; where = ""; }
+void faults_reset(uint32_t at, int32_t e) { calls = 0; wanted = at; hit = 0; late = 0; error = e; live = 0; where = ""; }
 uint32_t bgame_vkt_failed(void) { return hit; }
+// Lists begun for a card that had said it is lost. A submission without one is fine: it frees a semaphore.
+uint32_t bgame_vkt_late(void) { return late; }
 int32_t bgame_vkt_live(void) { return live; }
 void bgame_vkt_fault_name(char* out, size_t n) { size_t k = strlen(where); memcpy(out, where, k < n ? k : n); }
 
 static int fails(const char* name, int can) {
     int bit = error == OUT_OF_MEMORY ? MEMORY : error == LOST ? DEVICE : error == SURFACE_LOST ? SURFACE : DATE;
+    late += hit && error == LOST && strcmp(name, "BeginCommandBuffer") == 0;
     if (!(can & bit) || ++calls != wanted) return 0;
     where = name;
     hit = 1;
@@ -29,7 +32,7 @@ typedef uint64_t U;
 // The calls that make something, and further errors that each can have.
 #define MAKES(X) X(CreateSwapchainKHR, | SURFACE) X(CreateSemaphore, ) X(CreateBuffer, ) X(CreateImage, ) X(CreateImageView, ) X(CreateSampler, ) X(CreateShaderModule, ) \
     X(CreateDescriptorSetLayout, ) X(CreateDescriptorPool, ) X(CreatePipelineLayout, ) X(CreatePipelineCache, ) X(CreateQueryPool, ) \
-    X(CreateCommandPool, ) X(AllocateMemory, ) X(CreateHeadlessSurfaceEXT, ) X(CreateDevice, )
+    X(CreateCommandPool, ) X(AllocateMemory, ) X(CreateHeadlessSurfaceEXT, ) X(CreateWin32SurfaceKHR, ) X(CreateDevice, )
 #define DESTROYS(X) X(DestroySemaphore) X(DestroyBuffer) X(DestroyImage) X(DestroyImageView) X(DestroySampler) X(DestroyShaderModule) \
     X(DestroyDescriptorSetLayout) X(DestroyDescriptorPool) X(DestroyPipelineLayout) X(DestroyPipelineCache) X(DestroyQueryPool) \
     X(DestroyCommandPool) X(FreeMemory) X(DestroySurfaceKHR) X(DestroySwapchainKHR) X(DestroyPipeline)

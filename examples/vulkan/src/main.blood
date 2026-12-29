@@ -3,16 +3,17 @@
 ///
 ///     main [software] [debug] [memory | lost | surface | date]
 ///     main cards
-///     screen.main [software] [debug]
+///     screen.main [software] [debug] [memory | lost | surface | date]
 ///
 /// `software` asks for a driver that needs no card. `debug` switches the validation layer on, and
-/// then the program traps at the end if that said anything. The other words let every call that can fail in that way do so once: out of memory, card lost, surface lost,
-/// swapchain out of date. That is with `software`, for it opens the driver up to 230 times.
+/// then the program traps at the end if that found an error. The other words let every call that can fail in that way do so once: out of memory, card lost, surface lost,
+/// swapchain out of date. That opens the driver up to 230 times.
 ///
-/// `main` draws to Vulkan's headless surface, which NVIDIA's driver doesn't have, and `screen.main` to a window.
+/// `main` draws to Vulkan's headless surface, and `screen.main` to a window. NVIDIA's driver and Mesa on Windows have no
+/// headless surface: there `main` draws offscreen alone, says so, and `screen.main` does the rest.
 namespace bgame_vulkan_tests
 
-priv const USAGE: str = "main [software] [debug] [memory | lost | surface | date]\nmain cards\nscreen.main [software] [debug]"
+priv const USAGE: str = "main [software] [debug] [memory | lost | surface | date]\nmain cards\nscreen.main [software] [debug] [memory | lost | surface | date]"
 
 priv struct Order { priv options: bgame_vulkan.Options = bgame_vulkan.Options {}, priv fault: Option<str> = .None, priv cards: bool = false }
 
@@ -42,11 +43,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
 }
 
 /// What the other program does, once it has provided the window.
-pub fn on_screen(args: Vec<str>) -> u8 needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, std.sys.Stdio } {
+pub fn on_screen(args: Vec<str>) -> u8 needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, Sys, std.sys.Stdio } {
     let .Some(o) = order_of(args) else { return unclear() }
-    if o.cards || o.fault is .Some(_) { return unclear() }
+    if o.cards { return unclear() }
     let r = Report {}
-    verdict(r, try at_a_window(mut r, o.options))
+    verdict(r, try at_a_window(mut r, o))
 }
 
 priv fn everywhere(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
@@ -55,22 +56,32 @@ priv fn everywhere(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatfo
         return
     }
     if o.fault is .Some(word) {
-        all_faults(mut r, word, o.options)?
+        let w = open_window()?
+        defer bgame.Window.close(move w)
+        all_faults(mut r, w, word, o.options)
         return
     }
     provide { bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { without_window(mut r)? }
     // A second time: the first one left nothing behind.
     provide { bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { r.same("no surface without a window", bgame.Gpu.surface_format(), .None) }
+    if Sys.has_headless() == 0 {
+        std.sys.Stdio.eprintln("no driver here has a headless surface, so no picture was shown: screen.main does that")
+        return
+    }
     let w = open_window()?
     defer bgame.Window.close(move w)
     provide { bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } { headless(mut r)? }
 }
 
-priv fn at_a_window(mut r: Report, options: bgame_vulkan.Options) needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, std.sys.Stdio } fails { bgame.GpuError } {
+priv fn at_a_window(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, Sys, std.sys.Stdio } fails { bgame.GpuError } {
     let w = open_window()?
     defer bgame.Window.close(move w)
     let .Some(native) = bgame.Win32Platform.native_window(w.id()) else { fail .NoSurface }
-    provide { bgame_vulkan.Driver(.Some(w), options), bgame.Gpu.Hosted } {
+    if o.fault is .Some(word) {
+        provide { WindowPlatform } { all_faults(mut r, w, word, o.options) }
+        return
+    }
+    provide { bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } {
         without_window(mut r)?
         with_window(mut r, w, native)?
     }
