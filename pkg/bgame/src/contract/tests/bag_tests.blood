@@ -1,0 +1,140 @@
+namespace bgame
+
+/// One of everything, some made in the bag and some by others.
+priv fn packed(mut b: GpuBag) -> (BagBuffer, BagTexture) needs { Gpu } fails { GpuError } {
+    let numbers = b.create_buffer(BufferDesc { size: 1024, usage: usage(BUF_UNIFORM | BUF_COPY_DST | BUF_COPY_SRC) })?
+    let color = b.create_texture(TextureDesc { width: 8, height: 4, mips: 2, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_RENDER_ATTACHMENT | TEX_SAMPLED | TEX_COPY_SRC | TEX_COPY_DST) })?
+    let smooth = b.create_sampler(SamplerDesc {})?
+    let seen = b.create_bind_group_layout([
+        LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .Uniform(true) }
+    ])?
+    let sampled = b.create_bind_group_layout([
+        LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .Texture { sample: .Float } }
+        LayoutEntry { binding: 1, stages: VERTEX_AND_FRAGMENT, kind: .Sampler { kind: .NonFiltering } }
+    ])?
+    let _ = b.create_bind_group(seen, [bind(0, numbers.slice(0, 256)?.bound())])?
+    let _ = b.create_bind_group(sampled, [bind(0, color.view().bound()), bind(1, smooth)])?
+    let code = b.keep_shader(shader())
+    let _ = b.create_render_pipeline(RenderPipelineDesc { shader: code, vertex: "draw", fragment: .Some("paint"), groups: [seen.id()], targets: [ColorTarget { format: .Rgba8Unorm }] })?
+    let stores = b.create_bind_group_layout([
+        LayoutEntry { binding: 1, stages: WORK, kind: .ReadStorage }
+        LayoutEntry { binding: 2, stages: WORK, kind: .Storage }
+    ])?
+    let _ = b.create_compute_pipeline(ComputePipelineDesc { shader: code, entry: "work", groups: [stores.id()] })?
+    let _ = b.keep_texture(texture(4, 4, .Depth32Float, TEX_RENDER_ATTACHMENT))
+    let _ = b.keep_buffer(buffer(16, BUF_VERTEX))
+    (numbers, color)
+}
+
+test "a bag gives back all that is in it, once the card is done" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let b = GpuBag.new()
+        let made = try packed(mut b)
+        if made is .Err(e) { never<()>("$e") }
+        let live = GpuTape.live()
+        assert live.buffers == 2 && live.textures == 2 && live.groups == 2
+        let .Ok((numbers, color)) = made else { b.free(); return }
+        let e = Gpu.begin_encoder()
+        e.clear_buffer(numbers.whole())
+        let e = e.begin_render(RenderPassDesc { colors: [ColorAttachment { view: must(try color.mip_view(1, 0)) }] }).end()
+        let sent = try Gpu.submit(move e)
+        b.free()
+        assert GpuTape.live().buffers > 0 && GpuTape.live().textures > 0
+        Gpu.wait_fence(sent?)?
+        assert GpuTape.live() == GpuLive {}
+    }
+}
+
+test "when something in the middle can't be made, the bag frees what was" {
+    // Each of the calls that make something fails once.
+    for kind in [GpuCallKind.CreateBuffer, .CreateTexture, .CreateSampler, .CreateBindGroupLayout, .CreateBindGroup, .CreateRenderPipeline, .CreateComputePipeline] {
+        provide { Gpu.Sim } {
+            GpuTape.fail(kind, 0, .OutOfMemory)
+            let b = GpuBag.new()
+            let made = try packed(mut b)
+            b.free()
+            assert made is .Err(.OutOfMemory)
+            assert GpuTape.live() == GpuLive {}
+        }
+    }
+}
+
+test "buffers and textures in a bag are written and read" {
+    provide { Gpu.Sim } {
+        let b = GpuBag.new()
+        defer b.free()
+        let from = b.create_buffer(BufferDesc { size: 64, usage: usage(BUF_COPY_SRC | BUF_COPY_DST) })?
+        let back = b.create_buffer(BufferDesc { size: 1024, usage: usage(BUF_MAP_READ | BUF_COPY_DST) })?
+        let small = b.create_texture(TextureDesc { width: 2, height: 1, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_COPY_SRC | TEX_COPY_DST) })?
+        b.write_buffer(from, 8, [1, 2, 3, 4])?
+        b.write_texture(small, TextureOrigin {}, small.desc().format.tight_rows(2, 1)?, [5, 6, 7, 8, 9, 10, 11, 12])?
+        let e = Gpu.begin_encoder()
+        e.copy_buffer(must(try from.slice(8, 4)), must(try back.slice(0, 4)))
+        e.copy_texture_to_buffer(small.id(), TextureOrigin {}, must(try back.slice(512, 256)), must(try small.desc().format.copy_rows(2, 1)))
+        Gpu.wait_fence(Gpu.submit(move e)?)?
+        let out: [u8; 4] = [0; 4]
+        b.read_buffer(back, 0, mut out)?
+        assert out == [1, 2, 3, 4]
+        b.read_buffer(back, 516, mut out)?
+        assert out == [9, 10, 11, 12]
+        assert from.size() == 64 && from.whole().size() == 64 && from.whole().buffer() == from.id()
+        assert rule_of(try from.slice(60, 8)) == .Some(.OutOfBounds)
+        assert rule_of(try small.mip_view(1, 0)) == .Some(.OutOfBounds)
+        assert small.view_with(ViewDesc {})? == small.view()
+    }
+}
+
+test "what lies in another bag is turned down" {
+    provide { Gpu.Sim } {
+        let a = GpuBag.new()
+        defer a.free()
+        let b = GpuBag.new()
+        defer b.free()
+        let desc = BufferDesc { size: 16, usage: usage(BUF_COPY_DST) }
+        let picture = TextureDesc { width: 1, height: 1, format: .Rgba8Unorm, usage: TextureUsage.from_bits(TEX_COPY_DST) }
+        let entries = [LayoutEntry { binding: 0, stages: WORK, kind: .Storage }]
+        let (one, seen, layout) = (a.create_buffer(desc)?, a.create_texture(picture)?, a.create_bind_group_layout(entries)?)
+        // Once with nothing at that place, once with something else there.
+        for i in 0..2 {
+            if i == 1 {
+                let _ = b.create_buffer(desc)?
+                let _ = b.create_texture(picture)?
+                let _ = b.create_bind_group_layout(entries)?
+            }
+            assert rule_of(try b.write_buffer(one, 0, [0, 0, 0, 0])) == .Some(.StaleHandle)
+            assert rule_of(try b.write_texture(seen, TextureOrigin {}, seen.desc().format.tight_rows(1, 1)?, [0, 0, 0, 0])) == .Some(.StaleHandle)
+            assert rule_of(try b.create_bind_group(layout, [])) == .Some(.StaleHandle)
+        }
+    }
+}
+
+test "what outlives its bag is found out" {
+    provide { Gpu.Sim } {
+        let b = GpuBag.new()
+        let made = try b.create_buffer(BufferDesc { size: 16, usage: usage(BUF_COPY_DST) })
+        b.free()
+        let e = Gpu.begin_encoder()
+        e.clear_buffer(must(made).whole())
+        assert broken(move e) == .Some((.StaleHandle, 0))
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lean_write(b: GpuBag, to: BagBuffer, bytes: [u8]) needs { Gpu, GpuTape } fails { GpuError } {
+    b.write_buffer(to, 16, bytes)?
+    let _ = to.slice(16, 32)?
+    GpuTape.clear()
+}
+
+test "a write to a bag's buffer takes nothing from the heap" {
+    provide { Gpu.Sim } {
+        let b = GpuBag.new()
+        defer b.free()
+        let to = b.create_buffer(BufferDesc { size: 64, usage: usage(BUF_UNIFORM | BUF_COPY_DST) })?
+        let bytes: [u8; 32] = [3; 32]
+        b.write_buffer(to, 0, bytes)?
+        GpuTape.clear()
+        for _ in 0..10 { lean_write(b, to, bytes)? }
+    }
+}

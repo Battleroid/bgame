@@ -1,0 +1,157 @@
+/// Things on the card that go all at once.
+namespace bgame
+
+/// Owns whatever is made in it and gives back ids, slices and views, which can be copied. `free` destroys
+/// all of it, so there is one thing to destroy instead of thirty, also when making the next one fails:
+///
+///     let bag = GpuBag.new()
+///     errdefer bag.free()
+///     let light = bag.create_texture(TextureDesc { width, height, format: .Rgba16Float, usage })?
+///     let lit = bag.create_bind_group(layout, [bind(0, light.view().bound())])?
+///     Pictures { bag, light: light.view(), lit }
+///
+/// Nothing can be destroyed alone. What comes and goes with something, such as pictures with the size of
+/// the window, gets a bag of its own: make the new one first, then free the old.
+///
+/// `keep_*` is for what somebody else made. An id that outlives its bag is found out when it is used
+/// (`Rule.StaleHandle`).
+pub linear struct GpuBag {
+    priv buffers: Vec<Buffer>
+    priv textures: Vec<Texture>
+    priv samplers: Vec<Sampler>
+    priv shaders: Vec<Shader>
+    priv layouts: Vec<BindGroupLayout>
+    priv groups: Vec<BindGroup>
+    priv renders: Vec<RenderPipeline>
+    priv computes: Vec<ComputePipeline>
+}
+
+/// A buffer in a bag.
+@derive(Copy, Eq, Show)
+pub struct BagBuffer { priv at: u64, priv all: BufferSlice }
+/// A texture in a bag.
+@derive(Copy, Eq, Show)
+pub struct BagTexture { priv at: u64, priv all: TextureView }
+/// A bind group layout in a bag.
+@derive(Copy, Eq, Show)
+pub struct BagLayout { priv at: u64, priv id: BindGroupLayoutId }
+
+pub fn GpuBag.new() -> GpuBag {
+    GpuBag {
+        buffers: Vec.new_linear<Buffer>(), textures: Vec.new_linear<Texture>(), samplers: Vec.new_linear<Sampler>(), shaders: Vec.new_linear<Shader>()
+        layouts: Vec.new_linear<BindGroupLayout>(), groups: Vec.new_linear<BindGroup>()
+        renders: Vec.new_linear<RenderPipeline>(), computes: Vec.new_linear<ComputePipeline>()
+    }
+}
+
+/// As `Gpu.destroy_*`: the card finishes with all of it first, and nobody waits.
+pub fn GpuBag.free(move b: GpuBag) needs { Gpu } {
+    let GpuBag { buffers, textures, samplers, shaders, layouts, groups, renders, computes } = move b
+    (move computes).drain_with { move x => Gpu.destroy_compute_pipeline(move x) }
+    (move renders).drain_with { move x => Gpu.destroy_render_pipeline(move x) }
+    (move groups).drain_with { move x => Gpu.destroy_bind_group(move x) }
+    (move layouts).drain_with { move x => Gpu.destroy_bind_group_layout(move x) }
+    (move shaders).drain_with { move x => Gpu.destroy_shader(move x) }
+    (move samplers).drain_with { move x => Gpu.destroy_sampler(move x) }
+    (move textures).drain_with { move x => Gpu.destroy_texture(move x) }
+    (move buffers).drain_with { move x => Gpu.destroy_buffer(move x) }
+}
+
+pub fn GpuBag.create_buffer(mut b: GpuBag, desc: BufferDesc) -> BagBuffer needs { Gpu } fails { GpuError } { b.keep_buffer(Gpu.create_buffer(desc)?) }
+pub fn GpuBag.create_texture(mut b: GpuBag, desc: TextureDesc) -> BagTexture needs { Gpu } fails { GpuError } { b.keep_texture(Gpu.create_texture(desc)?) }
+pub fn GpuBag.create_sampler(mut b: GpuBag, desc: SamplerDesc) -> Binding needs { Gpu } fails { GpuError } { b.keep_sampler(Gpu.create_sampler(desc)?) }
+pub fn GpuBag.create_shader(mut b: GpuBag, desc: ShaderDesc) -> ShaderId needs { Gpu } fails { GpuError } { b.keep_shader(Gpu.create_shader(desc)?) }
+pub fn GpuBag.create_bind_group_layout(mut b: GpuBag, entries: [LayoutEntry]) -> BagLayout needs { Gpu } fails { GpuError } { b.keep_bind_group_layout(Gpu.create_bind_group_layout(entries)?) }
+/// With a layout that isn't in this bag: `bag.keep_bind_group(Gpu.create_bind_group(layout, entries)?)`
+pub fn GpuBag.create_bind_group(mut b: GpuBag, layout: BagLayout, entries: [BindGroupEntry]) -> BindGroupId needs { Gpu } fails { GpuError } {
+    if layout.at >= b.layouts.len_linear() || b.layouts.view_linear()[layout.at].id != layout.id { fail misuse(.StaleHandle) }
+    b.keep_bind_group(Gpu.create_bind_group(b.layouts.view_linear()[layout.at], entries)?)
+}
+pub fn GpuBag.create_render_pipeline(mut b: GpuBag, desc: RenderPipelineDesc) -> RenderPipelineId needs { Gpu } fails { GpuError } { b.keep_render_pipeline(Gpu.create_render_pipeline(desc)?) }
+pub fn GpuBag.create_compute_pipeline(mut b: GpuBag, desc: ComputePipelineDesc) -> ComputePipelineId needs { Gpu } fails { GpuError } { b.keep_compute_pipeline(Gpu.create_compute_pipeline(desc)?) }
+
+pub fn GpuBag.keep_buffer(mut b: GpuBag, move x: Buffer) -> BagBuffer {
+    let kept = BagBuffer { at: b.buffers.len_linear(), all: x.whole() }
+    b.buffers.push_linear(move x)
+    kept
+}
+pub fn GpuBag.keep_texture(mut b: GpuBag, move x: Texture) -> BagTexture {
+    let kept = BagTexture { at: b.textures.len_linear(), all: x.view() }
+    b.textures.push_linear(move x)
+    kept
+}
+/// To be bound: nothing else can be done with a sampler.
+pub fn GpuBag.keep_sampler(mut b: GpuBag, move x: Sampler) -> Binding {
+    let bound = x.bound()
+    b.samplers.push_linear(move x)
+    bound
+}
+pub fn GpuBag.keep_shader(mut b: GpuBag, move x: Shader) -> ShaderId {
+    let id = x.id()
+    b.shaders.push_linear(move x)
+    id
+}
+pub fn GpuBag.keep_bind_group_layout(mut b: GpuBag, move x: BindGroupLayout) -> BagLayout {
+    let kept = BagLayout { at: b.layouts.len_linear(), id: x.id() }
+    b.layouts.push_linear(move x)
+    kept
+}
+pub fn GpuBag.keep_bind_group(mut b: GpuBag, move x: BindGroup) -> BindGroupId {
+    let id = x.id()
+    b.groups.push_linear(move x)
+    id
+}
+pub fn GpuBag.keep_render_pipeline(mut b: GpuBag, move x: RenderPipeline) -> RenderPipelineId {
+    let id = x.id()
+    b.renders.push_linear(move x)
+    id
+}
+pub fn GpuBag.keep_compute_pipeline(mut b: GpuBag, move x: ComputePipeline) -> ComputePipelineId {
+    let id = x.id()
+    b.computes.push_linear(move x)
+    id
+}
+
+/// `Gpu.write_buffer`. A buffer of another bag is a `Rule.StaleHandle`.
+pub fn GpuBag.write_buffer(b: GpuBag, to: BagBuffer, offset: u64, bytes: [u8]) needs { Gpu } fails { GpuError } {
+    b.has_buffer(to)?
+    Gpu.write_buffer(b.buffers.view_linear()[to.at], offset, bytes)?
+}
+/// `Gpu.read_buffer`
+pub fn GpuBag.read_buffer(b: GpuBag, from: BagBuffer, offset: u64, mut out: [u8]) needs { Gpu } fails { GpuError } {
+    b.has_buffer(from)?
+    Gpu.read_buffer(b.buffers.view_linear()[from.at], offset, mut out)?
+}
+/// `Gpu.write_texture`
+pub fn GpuBag.write_texture(b: GpuBag, to: BagTexture, at: TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) needs { Gpu } fails { GpuError } {
+    if to.at >= b.textures.len_linear() || b.textures.view_linear()[to.at].id != to.all.texture { fail misuse(.StaleHandle) }
+    Gpu.write_texture(b.textures.view_linear()[to.at], at, layout, bytes)?
+}
+priv fn GpuBag.has_buffer(b: GpuBag, of: BagBuffer) fails { GpuError } {
+    if of.at >= b.buffers.len_linear() || b.buffers.view_linear()[of.at].id != of.all.buffer { fail misuse(.StaleHandle) }
+}
+
+@inline
+pub fn BagBuffer.id(b: BagBuffer) -> BufferId { b.all.buffer }
+@inline
+pub fn BagBuffer.size(b: BagBuffer) -> u64 { b.all.size }
+/// All of it.
+@inline
+pub fn BagBuffer.whole(b: BagBuffer) -> BufferSlice { b.all }
+/// As `Buffer.slice`
+pub fn BagBuffer.slice(b: BagBuffer, offset: u64, size: u64) -> BufferSlice fails { GpuError } { part_of_buffer(b.all.buffer, b.all.desc, offset, size)? }
+
+@inline
+pub fn BagTexture.id(t: BagTexture) -> TextureId { t.all.texture }
+@inline
+pub fn BagTexture.desc(t: BagTexture) -> TextureDesc { t.all.of }
+/// All of it, as `Texture.view`
+@inline
+pub fn BagTexture.view(t: BagTexture) -> TextureView { t.all }
+/// As `Texture.view_with`
+pub fn BagTexture.view_with(t: BagTexture, desc: ViewDesc) -> TextureView fails { GpuError } { part_of_texture(t.all.texture, t.all.of, desc)? }
+/// As `Texture.mip_view`
+pub fn BagTexture.mip_view(t: BagTexture, mip: u32, layer: u32) -> TextureView fails { GpuError } { part_of_texture(t.all.texture, t.all.of, one_mip(mip, layer))? }
+
+@inline
+pub fn BagLayout.id(l: BagLayout) -> BindGroupLayoutId { l.id }

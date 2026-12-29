@@ -4,7 +4,7 @@
 
 | To do this | Read |
 |---|---|
-| use it | `gpu.blood`, `desc.blood`, `encoder.blood`, `frames.blood` |
+| use it | `gpu.blood`, `desc.blood`, `encoder.blood`, `frames.blood`, `bag.blood`, `pass_times.blood` |
 | write a backend | the second half of `gpu.blood`, `commands.blood`, `shader.blood`, and the tables here |
 | change a rule | `encoder.blood` for what a call shows by itself, `rules.blood` for the rest, `error.blood` for its name |
 
@@ -52,6 +52,24 @@ provide { Gpu.Sim } { game_test()? }                          // memory
 **From Blood's `gpu` package:** `RowLayout`, `DeviceBox` and `max_mip_levels` are used as they are, and its `CacheKey` and `LruIndex` suit a backend that wants to keep pipelines or views. Two parts don't fit:
 - `LeaseTracker` is for fences that finish in any order, with a fixed room for leases. Submissions here finish in order, so one number for each object does it.
 - `FrameRing` wants a `gpu.Fence`, which only a `LeaseTracker` makes. `Frames` is the same idea with this `Fence`.
+
+## Three helpers for a renderer
+
+They only call `Gpu`, so no backend knows of them, and nothing in them allocates once a game runs.
+
+| What | For |
+|---|---|
+| `Frames` | what the card may still be busy with, once for each frame in flight |
+| `GpuBag` | things that go all at once: make them in the bag, keep the ids and views, free the bag. A bag for what depends on the window's size, another for what stays |
+| `PassTimes<S>` | milliseconds on the card for each part of a picture, read some pictures later without a wait |
+
+- **`PassTimes` is one for the whole picture.** Where several layers record it, one service of the game owns it and hands out `stamp`.
+- **All timed passes of a picture go into one submission,** and that is handed in before the next `begin`. Otherwise `submit` says `Rule.StillInUse`.
+- **It needs `end`,** with that submission. A picture without it isn't measured, for nobody knows whether the card ever got it.
+- **`begin` takes in one picture, `look` all that are done.** Read once in every picture after `begin` to miss none, or after `look` for the newest.
+- **A pass that got a stamp and never ran isn't counted:** its place still holds the number from the last time, or 0. The conformance case `time.parts` asks this of every backend.
+
+There is no frame graph that runs passes: the order of a renderer's passes is code that reads from top to bottom, and Blood can't store a closure that captures or uses a service, so a graph couldn't hold what its passes do.
 
 ## Rules that come from one API
 
@@ -201,7 +219,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `draw`, `drawIndexed`, `dispatchWorkgroups`, `*Indirect` | `draw`, `draw_indexed`, `dispatch`, `*_indirect` |
 | `clearBuffer`, `copyBufferToBuffer`, `copyTextureToTexture`, `copyTextureToBuffer` | `clear_buffer`, `copy_buffer`, `copy_texture`, `copy_texture_to_buffer` |
 | `mapAsync`, `getMappedRange`, `unmap` | `poll_fence`, then `read_buffer` |
-| `createQuerySet`, `resolveQuerySet`, `timestampWrites` | `create_timestamps`, `timestamps` of a pass, `read_timestamps`. One set for each frame in flight |
+| `createQuerySet`, `resolveQuerySet`, `timestampWrites` | `create_timestamps`, `timestamps` of a pass, `read_timestamps`. One set for each frame in flight, or `PassTimes` |
 | `onSubmittedWorkDone` | `in_flight`, `poll_fence`, or `Frames` |
 | `context.configure`, `getCurrentTexture` | `configure_surface`, `acquire`, `present` |
 | `getPreferredCanvasFormat` | `surface_format` |
