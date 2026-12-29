@@ -19,6 +19,8 @@ priv linear struct Block {
     priv size: u64 = 0
     /// Which of the card's types of memory.
     priv kind: u32 = 0
+    /// Of one type all the same: only what isn't for the card alone is mapped.
+    priv keep: Keep = .Card
     /// For images. They don't share a block with buffers, so `bufferImageGranularity` never matters.
     priv images: bool = false
     /// Made for one thing that is too big to share.
@@ -67,7 +69,7 @@ priv fn take_room(d: Device, mut h: Heap, needs: Needs, keep: Keep, images: bool
     let single = needs.size > shared / 2
     if !single {
         for i in 0..h.blocks.len() {
-            if h.blocks[i].kind == kind && h.blocks[i].images == images && !h.blocks[i].single {
+            if h.blocks[i].kind == kind && h.blocks[i].keep == keep && h.blocks[i].images == images && !h.blocks[i].single {
                 if take_from(mut h.blocks[i], i.to_u32(), needs) is .Some(room) { return room }
             }
         }
@@ -102,6 +104,7 @@ priv fn add_block(d: Device, mut h: Heap, size: u64, kind: u32, images: bool, si
     h.blocks[at].mapped = mapped
     h.blocks[at].size = size
     h.blocks[at].kind = kind
+    h.blocks[at].keep = keep
     h.blocks[at].images = images
     h.blocks[at].single = single
     h.blocks[at].holes.clear()
@@ -113,11 +116,11 @@ priv fn add_block(d: Device, mut h: Heap, size: u64, kind: u32, images: bool, si
 priv fn give_back(d: Device, mut h: Heap, move room: Room) needs { Vk } {
     let Room { block, at, size, .. } = move room
     return_hole(mut h.blocks[block].holes, at, size)
-    let (kind, images, single) = (h.blocks[block].kind, h.blocks[block].images, h.blocks[block].single)
+    let (kind, keep, images, single) = (h.blocks[block].kind, h.blocks[block].keep, h.blocks[block].images, h.blocks[block].single)
     if h.blocks[block].holes.len() != 1 || h.blocks[block].holes[0].size != h.blocks[block].size { return }
     let another = false
     for i in 0..h.blocks.len() {
-        if i != block.to_u64() && h.blocks[i].memory is .Some(_) && h.blocks[i].kind == kind && h.blocks[i].images == images && !h.blocks[i].single { another = true }
+        if i != block.to_u64() && h.blocks[i].memory is .Some(_) && h.blocks[i].kind == kind && h.blocks[i].keep == keep && h.blocks[i].images == images && !h.blocks[i].single { another = true }
     }
     if single || another { free_block(d, mut h.blocks[block]) }
 }

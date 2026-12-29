@@ -7,7 +7,6 @@ pub struct Desk { priv raw: u64 }
 
 pub extern service Sys {
     fn loader() -> Option<bgame.VkLoader> = "bgame_vkt_loader"
-    fn has(name: std.ffi.CStr) -> u32 = "bgame_vkt_has"
     fn headless(i: bgame.VkInstance) -> Option<bgame.VkSurface> = "bgame_vkt_headless"
     fn open(width: i32, height: i32) -> Option<Desk> = "bgame_vkt_open"
     fn close(w: Desk) = "bgame_vkt_close"
@@ -33,27 +32,5 @@ pub layer Platform(desk: Option<Desk>): bgame.VkPlatform needs { Sys } {
     }
 }
 
-/// How the tests open the driver. `BGAME_VULKAN_SOFTWARE` asks for a driver of software, `BGAME_VULKAN_VALIDATION` for
-/// the validation layer, and then all it says is a failure.
-pub fn options() -> bgame_vulkan.Options needs { Sys } {
-    bgame_vulkan.Options {
-        card: if Sys.has(c"BGAME_VULKAN_SOFTWARE") != 0 { .Software } else { .Best }
-        validation: if Sys.has(c"BGAME_VULKAN_VALIDATION") != 0 { .Strict } else { .Off }
-    }
-}
-
 priv fn unhex(text: str) -> Vec<u8> { [digit(text.byte(i * 2)) * 16 + digit(text.byte(i * 2 + 1)) for i in 0..text.len() / 2] }
 priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
-
-/// Says which cards there are and what bgame would miss on them.
-pub fn main() -> u8 needs { std.sys.Stdio } fails { bgame.GpuError } {
-    provide { bgame_vulkan.Vk, Sys } {
-        provide { Platform(.None) } {
-            for c in bgame_vulkan.cards()? {
-                let lacks = c.lacks ?? "nothing"
-                std.sys.Stdio.eprintln("${c.name}: Vulkan ${c.version.0}.${c.version.1}, lacks $lacks")
-            }
-        }
-    }
-    0
-}

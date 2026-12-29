@@ -1,4 +1,4 @@
-// node pkg/vulkan/tests/shaders/build.mjs
+// node examples/vulkan/shaders/build.mjs
 // Makes `src/shaders.blood` from the `.wgsl` beside this script, by way of tools/shaders. Run it after a change to one.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = resolve(HERE, '../../../..');
+const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = resolve(HERE, '../../..');
 const names = ['draw', 'count'];
 const FORMATS = { rgba8unorm: 'Rgba8Unorm' };
 const DIMENSIONS = { '2d': 'D2', '2d-array': 'D2Array' };
@@ -24,7 +24,7 @@ function kind(b) {
 }
 const places = (list) => `[${(list ?? []).map((l) => `bgame.ShaderLocation { location: ${l.location}, uint: ${/u32|vec\du/.test(l.type)} }`).join(', ')}]`;
 
-const out = mkdtempSync(join(tmpdir(), 'vulkan-tests-'));
+const out = mkdtempSync(join(tmpdir(), 'bgame-vulkan-'));
 try {
   execFileSync('node', [join(ROOT, 'tools/shaders/build.mjs'), '--formats', 'spv', '--out', out, ...names.map((n) => join(HERE, `${n}.wgsl`))], { stdio: 'inherit' });
   let text = '/// Made by `shaders/build.mjs`. Change the `.wgsl` files, not this.\nnamespace bgame_vulkan_tests\n';

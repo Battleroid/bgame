@@ -1,0 +1,121 @@
+/// With a window, or Vulkan's headless surface: frames, sizes, pictures given back.
+namespace bgame_vulkan_tests
+
+/// Draws and shows one picture. Gives whether there was one.
+priv fn show(z: Easel, mut frames: bgame.Frames, n: u32) -> bool needs { bgame.Gpu } fails { bgame.GpuError } {
+    let _ = frames.begin()?
+    let .Some(f) = bgame.Gpu.acquire()? else { return false }
+    // Whatever fails with a picture open, it goes back.
+    let sent = try draw_on(z, f, n)
+    match sent {
+        .Ok(fence) => {
+            frames.end(fence)
+            bgame.Gpu.present(move f)?
+            true
+        }
+        .Err(e) => {
+            bgame.Gpu.discard_frame(move f)
+            fail e
+        }
+    }
+}
+priv fn draw_on(z: Easel, f: bgame.SurfaceFrame, n: u32) -> bgame.Fence needs { bgame.Gpu } fails { bgame.GpuError } {
+    write_place(z, n)?
+    bgame.Gpu.submit(record(z, bgame.Gpu.begin_encoder(), f.view(), n))?
+}
+@budget(max_heap_allocs: 0)
+priv fn lean_show(z: Easel, mut frames: bgame.Frames, n: u32) -> bool needs { bgame.Gpu } fails { bgame.GpuError } { show(z, mut frames, n)? }
+
+priv fn pump(desk: Option<Desk>) needs { Sys } { if desk is .Some(d) { Sys.pump(d) } }
+
+priv fn with_window(mut r: Report, desk: Option<Desk>) needs { bgame.Gpu, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    let .Some(format) = bgame.Gpu.surface_format() else { fail .NoSurface }
+    let z = easel(format)?
+    defer put_away(move z)
+    let frames = bgame.Frames.new(2)
+    for (present, name) in [(bgame.PresentMode.Vsync, "in step with the screen"), (.Immediate, "at once")] {
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: 240, height: 120, present })?
+        let shown: u32 = 0
+        for n in 0u32..60 {
+            pump(desk)
+            if (if n < 20 { show(z, mut frames, n)? } else { lean_show(z, mut frames, n)? }) { shown += 1 }
+        }
+        r.same("pictures shown $name", shown, 60)
+        colors(mut r, desk, 240, 120)
+    }
+    sizes(mut r, z, mut frames, desk)?
+    given_back(mut r, z, mut frames, desk)?
+    if desk is .Some(d) { minimized(mut r, z, mut frames, d)? }
+}
+
+/// What is on the screen: green in the upper left quarter, red elsewhere.
+priv fn colors(mut r: Report, desk: Option<Desk>, width: i32, height: i32) needs { Sys, std.sys.Stdio } {
+    let .Some(d) = desk else { return }
+    Sys.sleep(120)
+    Sys.pump(d)
+    r.same("on the screen, upper left", Sys.pixel(d, width / 4, height / 4), 0x00FF00)
+    r.same("on the screen, upper right", Sys.pixel(d, width * 3 / 4, height / 4), 0xFF0000)
+    r.same("on the screen, lower left", Sys.pixel(d, width / 4, height * 3 / 4), 0xFF0000)
+}
+
+/// The window gets other sizes. Until the surface is told, `acquire` may give `None` or a picture that is stretched, and
+/// must not fail.
+priv fn sizes(mut r: Report, z: Easel, mut frames: bgame.Frames, desk: Option<Desk>) needs { bgame.Gpu, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    for (width, height) in [(200u32, 150u32), (330, 97), (160, 240)] {
+        if desk is .Some(d) {
+            Sys.resize(d, width.to_i32(), height.to_i32())
+            Sys.pump(d)
+        }
+        for n in 0u32..3 { let _ = show(z, mut frames, n)? }
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width, height, present: .Vsync })?
+        let shown: u32 = 0
+        for n in 0u32..5 {
+            pump(desk)
+            if show(z, mut frames, n)? { shown += 1 }
+        }
+        r.same("pictures shown at $width by $height", shown, 5)
+        let .Some(f) = bgame.Gpu.acquire()? else { fail .NoSurface }
+        if desk is .Some(_) { r.same("the picture's size", (f.view().width(), f.view().height()), (width, height)) }
+        bgame.Gpu.discard_frame(move f)
+        colors(mut r, desk, width.to_i32(), height.to_i32())
+    }
+}
+
+/// Pictures that nobody shows: untouched, drawn, and one on top of a new configuration.
+priv fn given_back(mut r: Report, z: Easel, mut frames: bgame.Frames, desk: Option<Desk>) needs { bgame.Gpu, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    let shown: u32 = 0
+    for n in 0u32..20 {
+        pump(desk)
+        let .Some(f) = bgame.Gpu.acquire()? else { continue }
+        if n % 2 == 0 {
+            let sent = try draw_on(z, f, n)
+            bgame.Gpu.discard_frame(move f)
+            let _ = move sent?
+        } else { bgame.Gpu.discard_frame(move f) }
+        if n % 5 == 4 { bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: 160, height: 240, present: .Immediate })? }
+        if show(z, mut frames, n)? { shown += 1 }
+    }
+    r.same("pictures shown between those given back", shown, 20)
+    colors(mut r, desk, 160, 240)
+}
+
+priv fn minimized(mut r: Report, z: Easel, mut frames: bgame.Frames, d: Desk) needs { bgame.Gpu, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    Sys.minimize(d, 1)
+    Sys.sleep(300)
+    Sys.pump(d)
+    let shown: u32 = 0
+    for n in 0u32..5 { if show(z, mut frames, n)? { shown += 1 } }
+    // The driver may say it only when the first is shown.
+    r.same("more than one picture shown while minimized", shown > 1, false)
+    shown = 0
+    Sys.minimize(d, 0)
+    Sys.sleep(300)
+    Sys.pump(d)
+    // Nobody configured it again: the size is the old one.
+    for n in 0u32..5 {
+        Sys.pump(d)
+        if show(z, mut frames, n)? { shown += 1 }
+    }
+    r.same("pictures shown once it is back", shown, 5)
+    colors(mut r, .Some(d), 160, 240)
+}

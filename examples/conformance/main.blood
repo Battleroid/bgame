@@ -6,11 +6,12 @@ namespace conformance
 
 /// Those that this program was built with.
 @derive(Copy, Eq)
-priv enum Backend { Sim }
+priv enum Backend { Sim, Vulkan }
 
 /// What it is called on the command line.
-priv const BACKENDS: [(str, Backend, bgame.GpuApi); 1] = [
+priv const BACKENDS: [(str, Backend, bgame.GpuApi); 2] = [
     ("sim", .Sim, .Simulated)
+    ("vulkan", .Vulkan, .Vulkan)
 ]
 
 priv const USAGE: str = "conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
@@ -61,9 +62,7 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
 
 /// 0: all is well. 1: a case failed, or the backend didn't open. 64: nobody knows what was meant.
 ///
-/// A new backend is a name in `BACKENDS` and one line here, for only `main` itself may provide what calls C:
-///
-///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+/// A new backend is a name in `BACKENDS` and an arm here, for only `main` itself may provide what calls C.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let o = try { order_of(std.os.args())? } catch { Unclear { words } => {
         std.sys.Stdio.eprintln("$words\n$USAGE")
@@ -73,6 +72,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let r = ready(o)?
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
+            .Vulkan => {
+                let card: bgame_vulkan.Choice = if o.software { .Software } else { .Best }
+                provide { bgame_windows.window.Win, bgame_vulkan.Vk } { provide { bgame_windows.window.Driver } {
+                    provide { bgame_vulkan.DriverAt(bgame_vulkan.Place { options: bgame_vulkan.Options { card } }), bgame.Gpu.Hosted } { all_cases(mut r)? }
+                } }
+            }
         }
         result(r)?
     } catch {

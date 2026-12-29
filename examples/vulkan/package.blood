@@ -1,10 +1,10 @@
-/// What `bgame_vulkan` is tested with: its own small platform, and pictures that arithmetic knows.
+/// Tries what the conformance program can't see of `bgame_vulkan`: a swapchain, work in flight, allocations, options.
 Package {
     name: "bgame_vulkan_tests"
     entry: "bgame_vulkan_tests.main"
     version: "0.1.0"
     src: "src"
-    caps: [.Stdio]
+    caps: [.Env, .Stdio]
     deps: [
         Dep { name: "bgame", caps: [] }
         Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }

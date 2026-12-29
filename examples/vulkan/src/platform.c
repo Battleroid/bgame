@@ -1,7 +1,5 @@
 // The least of a system that a test needs: Vulkan's loader, and a window or a surface without one.
 #include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
 
 typedef void (*Any)(void);
 #if defined(_WIN32)
@@ -11,29 +9,22 @@ typedef void (*Any)(void);
 #endif
 typedef Any(CALL* Loader)(void* instance, const char* name);
 
-// `BGAME_VULKAN_LOADER` names a driver to load past the system's loader, such as SwiftShader's library.
 #if defined(_WIN32)
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
 Loader bgame_vkt_loader(void) {
-    const char* path = getenv("BGAME_VULKAN_LOADER");
-    HMODULE lib = LoadLibraryA(path ? path : "vulkan-1.dll");
+    HMODULE lib = LoadLibraryA("vulkan-1.dll");
     if (!lib) return NULL;
-    Loader l = (Loader)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
-    return l ? l : (Loader)(void*)GetProcAddress(lib, "vk_icdGetInstanceProcAddr");
+    return (Loader)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
 }
 #else
   #include <dlfcn.h>
 Loader bgame_vkt_loader(void) {
-    const char* path = getenv("BGAME_VULKAN_LOADER");
-    void* lib = dlopen(path ? path : "libvulkan.so.1", RTLD_NOW);
+    void* lib = dlopen("libvulkan.so.1", RTLD_NOW);
     if (!lib) return NULL;
-    Loader l = (Loader)dlsym(lib, "vkGetInstanceProcAddr");
-    return l ? l : (Loader)dlsym(lib, "vk_icdGetInstanceProcAddr");
+    return (Loader)dlsym(lib, "vkGetInstanceProcAddr");
 }
 #endif
-
-uint32_t bgame_vkt_has(const char* name) { return getenv(name) != NULL; }
 
 typedef struct { uint32_t type; const void* next; uint32_t flags; } Headless;
 typedef int32_t(CALL* CreateHeadless)(void*, const Headless*, const void*, void**);
