@@ -1,0 +1,42 @@
+/// The lockstep net session: one end of a deterministic multiplayer game. Both ends share a seed
+/// and feed identical inputs, so they evolve in lockstep; the host is authoritative, and a guest
+/// that runs ahead predicts (via `Page.predict`) and is corrected by the host's `Page` deltas. The
+/// game-specific host/guest/seats machinery (roundup2's crew swap, connection state) builds on
+/// this plus `Page`/`Pen`/`Reader`/`Replay`.
+namespace bgame
+
+/// Which side of a session is authoritative.
+@derive(Copy, Eq)
+pub enum Role { Host, Guest }
+
+pub struct Session {
+    pub role: Role
+    pub tick: u64
+    pub rng: Rng
+}
+
+pub fn Session.new(role: Role, seed: u64) -> Session {
+    Session { role: role, tick: 0, rng: Rng.new(seed) }
+}
+
+pub fn Session.is_host(s: Session) -> bool { s.role == Role.Host }
+
+/// Advance one tick and draw the session's chance, returning the draw. Host and guest draw
+/// identically, so their systems stay in lockstep without sending every value.
+pub fn Session.step(mut s: Session) -> u64 {
+    s.tick += 1
+    s.rng.next()
+}
+
+test "host and guest with one seed stay in lockstep" {
+    let host = Session.new(Role.Host, 42)
+    let guest = Session.new(Role.Guest, 42)
+    assert host.is_host() && !guest.is_host()
+    loop (i: u64 = 0) {
+        if i >= 1000 { break }
+        assert host.step() == guest.step()
+        continue(i + 1)
+    }
+    assert host.rng.state == guest.rng.state
+    assert host.tick == guest.tick
+}

@@ -137,6 +137,14 @@ priv fn Page.expected(p: Page, base: Row, i: u64, age: i64) -> i64 {
     }
 }
 
+/// Predict the whole row `age` steps ahead of `base`: what the host is expected to be, so a guest
+/// can run its simulation ahead of the host between deltas, and only the differences travel.
+pub fn Page.predict(p: Page, base: Row, age: u32) -> Row {
+    let to = Row {}
+    for i in 0u64..p.n { to.v[i] = p.expected(base, i, age.to_i64()) }
+    to
+}
+
 /// Writes the row against `base`, which is `age` steps older. With an age of 0 it is told whole.
 pub fn Page.tell(p: Page, base: Row, age: u32, mut o: Pen) {
     let old = age.to_i64()
