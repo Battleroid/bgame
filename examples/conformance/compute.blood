@@ -230,7 +230,7 @@ priv fn compute_lengths(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError
     defer bgame.Gpu.destroy_compute_pipeline(move lengths)
     let data = buffer(1024, STORED)?
     defer bgame.Gpu.destroy_buffer(move data)
-    let from = buffer(1024, STORED)?
+    let from = filled(counted(1000, 256), STORED)?
     defer bgame.Gpu.destroy_buffer(move from)
     let (a, b) = (data.slice(256, 64)?, from.slice(512, 100)?)
     let g = bgame.Gpu.create_bind_group(l, [bgame.bind(1, a.bound()), bgame.bind(2, b.bound())])?
@@ -240,7 +240,7 @@ priv fn compute_lengths(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError
     c.set_bind_group(0, g.id(), [])
     c.dispatch(1, 1, 1)
     run(c.end())?
-    words(mut t, "16 and 25", data, .Drawing) { i => .Some(if i == 64 { 16 } else if i == 65 { 25 } else { 0 }) }?
+    words(mut t, "16, 25, and what the second begins with", data, .Drawing) { i => .Some(if i == 64 { 16 } else if i == 65 { 25 } else if i == 66 { 1128 } else { 0 }) }?
 }
 
 /// Behind the end of what is bound a shader finds 0 or something else of the same buffer, never what belongs to another, and

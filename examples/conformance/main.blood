@@ -63,6 +63,8 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
 ///
 /// A new backend is a name in `BACKENDS` and one line here, for only `main` itself may provide what calls C:
 ///
+/// What only one system has stands behind `if std.os.target() is .Windows { .. }`, so that the others link.
+///
 ///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let o = try { order_of(std.os.args())? } catch { Unclear { words } => {

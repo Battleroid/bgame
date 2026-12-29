@@ -11,10 +11,11 @@ struct Step { times: u32, plus: u32 }
     data[id.x] = from_[id.x] * step.times + step.plus;
 }
 
-// How long the shader thinks its lists are.
+// How long the shader thinks its lists are, and a word of the second one. NVIDIA's OpenGL says 0 for a list that is only measured.
 @compute @workgroup_size(1) fn lengths() {
     data[0] = arrayLength(&data);
     data[1] = arrayLength(&from_);
+    data[2] = from_[0];
 }
 
 // Reads `from_` where the uniform says, and behind its end. Writes what it got.
