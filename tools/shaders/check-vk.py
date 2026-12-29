@@ -107,11 +107,12 @@ for name, (shader, e) in sorted(entries.items()):
 FORMATS = {'f32': 100, 'u32': 98, 'i32': 99, 'vec2<f32>': 103, 'vec3<f32>': 106, 'vec4<f32>': 109, 'vec2<u32>': 101, 'vec3<u32>': 104, 'vec4<u32>': 107}
 for a, b in pairs:
     (shader, v), (_, f) = entries[a], entries[b]
+    outputs = [o for o in f['outputs'] if not o.get('blendSource')]  # two sources for blending are one target
     Seen, Ref = struct('Seen', flags=U, format=I, samples=U, load=I, store=I, sload=I, sstore=I, first=I, last=I), struct('Ref', at=U, layout=I)
-    n = max(1, len(f['outputs']))
-    seen, refs = (Seen * n)(*[Seen(0, FORMATS[o['type']], 1, 2, 1, 2, 1, 0, 2) for o in f['outputs']]), (Ref * n)(*[Ref(i, 2) for i in range(n)])
-    sub = struct('Sub', flags=U, point=I, inputs=U, input=P, colors=U, color=P, resolve=P, depth=P, keeps=U, keep=P)(0, 0, 0, None, len(f['outputs']), pointer(refs), None, None, 0, None)
-    into = create('vkCreateRenderPass', f'{a}+{b} pass', chain(38, flags=U, many=U, all=P, subs=U, sub=P, waits=U, wait=P)(0, len(f['outputs']), pointer(seen), 1, pointer(sub), 0, None))
+    n = max(1, len(outputs))
+    seen, refs = (Seen * n)(*[Seen(0, FORMATS[o['type']], 1, 2, 1, 2, 1, 0, 2) for o in outputs]), (Ref * n)(*[Ref(i, 2) for i in range(n)])
+    sub = struct('Sub', flags=U, point=I, inputs=U, input=P, colors=U, color=P, resolve=P, depth=P, keeps=U, keep=P)(0, 0, 0, None, len(outputs), pointer(refs), None, None, 0, None)
+    into = create('vkCreateRenderPass', f'{a}+{b} pass', chain(38, flags=U, many=U, all=P, subs=U, sub=P, waits=U, wait=P)(0, len(outputs), pointer(seen), 1, pointer(sub), 0, None))
     At, Buffer = struct('At', location=U, binding=U, format=I, offset=U), struct('Buffer', binding=U, stride=U, rate=I)
     at, buffers = (At * max(1, len(v['inputs'])))(*[At(i['location'], 0, FORMATS[i['type']], 16 * k) for k, i in enumerate(v['inputs'])]), (Buffer * 1)(Buffer(0, 16 * max(1, len(v['inputs'])), 0))
     has = len(v['inputs']) > 0
@@ -119,7 +120,7 @@ for a, b in pairs:
     blends = (Blend * n)(*[Blend(0, (I * 6)(1, 0, 0, 1, 0, 0), 15) for _ in range(n)])
     View, Cut = c.c_float * 6, I * 4
     parts = [chain(19, flags=U, buffers=U, buffer=P, many=U, at=P)(0, int(has), pointer(buffers), len(v['inputs']), pointer(at)), chain(20, flags=U, topology=I, restart=U)(0, 3, 0), chain(22, flags=U, views=U, view=P, cuts=U, cut=P)(0, 1, pointer(View(0, 64, 64, -64, 0, 1)), 1, pointer(Cut(0, 0, 64, 64))),
-             chain(23, flags=U, clamp=U, off=U, fill=I, cull=U, front=I, bias=U, constant=c.c_float, most=c.c_float, slope=c.c_float, line=c.c_float)(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), chain(24, flags=U, samples=U, shade=U, least=c.c_float, mask=P, alpha=U, one=U)(0, 1, 0, 0, None, 0, 0), chain(26, flags=U, logic=U, op=I, many=U, all=P, constants=c.c_float * 4)(0, 0, 0, len(f['outputs']), pointer(blends), (c.c_float * 4)())]
+             chain(23, flags=U, clamp=U, off=U, fill=I, cull=U, front=I, bias=U, constant=c.c_float, most=c.c_float, slope=c.c_float, line=c.c_float)(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), chain(24, flags=U, samples=U, shade=U, least=c.c_float, mask=P, alpha=U, one=U)(0, 1, 0, 0, None, 0, 0), chain(26, flags=U, logic=U, op=I, many=U, all=P, constants=c.c_float * 4)(0, 0, 0, len(outputs), pointer(blends), (c.c_float * 4)())]
     stages = (StageOf * 2)(stage(v), stage(f))
     info, made = chain(28, flags=U, stages=U, stage=P, vertex=P, assembly=P, tess=P, view=P, raster=P, multi=P, depth=P, blend=P, dynamic=P, layout=L, into=L, sub=U, base=L, index=I)(0, 2, pointer(stages), pointer(parts[0]), pointer(parts[1]), None, pointer(parts[2]), pointer(parts[3]), pointer(parts[4]), None, pointer(parts[5]), None, layouts[shader], into, 0, 0, -1), L()
     tell(f'{a}+{b}', vk('vkCreateGraphicsPipelines', device, L(0), U(1), pointer(info), None, c.byref(made)))

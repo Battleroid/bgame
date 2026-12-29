@@ -1,13 +1,14 @@
 // node --test tools/shaders/build.test.mjs
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, copyFileSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { agree } from './agree.mjs';
 
-const tool = fileURLToPath(new URL('./build.mjs', import.meta.url)), folder = mkdtempSync(join(tmpdir(), 'bgame-shader-test-')), formats = process.platform === 'win32' ? 'spv,dxil,dxbc,glsl' : 'spv,glsl';
+const here = fileURLToPath(new URL('.', import.meta.url)), tool = process.env.BGAME_SHADER_TOOL ?? join(here, 'build.mjs'), windows = process.platform === 'win32', folder = mkdtempSync(join(tmpdir(), 'bgame-shader-test-')), formats = windows ? 'spv,dxil,dxbc,glsl' : 'spv,glsl';
 after(() => rmSync(folder, { recursive: true, force: true }));
 let count = 0;
 /** Builds these files, and gives what came out. */
@@ -17,7 +18,20 @@ function build(files, first, ...more) {
   const r = spawnSync(process.execPath, [tool, '--out', out, '--formats', formats, '--keep', '--no-cache', ...more, join(own, first)], { encoding: 'utf8' });
   return { ...r, own, out, map: (name) => JSON.parse(readFileSync(join(out, `${name}.json`), 'utf8')), text: (name) => readFileSync(join(out, name), 'utf8') };
 }
-const works = (r) => { assert.equal(r.status, 0, r.stderr); return r; };
+const works = (r) => {
+  assert.equal(r.status, 0, r.stderr);
+  const { compared, wrong } = agree(r.out);
+  assert.ok(compared > 0);
+  assert.deepEqual(wrong, []);
+  built.push(r.out);
+  return r;
+};
+const fails = (r, why) => { assert.equal(r.status, 1, 'it ended without an error'); assert.match(r.stderr, why); };
+/** Everything that was built, for the last test. */
+const built = [];
+/** One shader in one file. */
+const one = (code, ...more) => build({ 's.wgsl': code }, 's.wgsl', ...more);
+const listed = (code, shader, ...more) => build({ 's.wgsl': code, 'shaders.json': { shaders: [{ file: 's.wgsl', ...shader }] } }, 'shaders.json', ...more);
 
 const MESH = `struct View { matrix: mat4x4f, eye: vec3f, time: f32 }
 @group(0) @binding(0) var<uniform> view: View;
@@ -55,7 +69,7 @@ test('a drawing shader in all formats, and its map', () => {
   assert.match(glsl, /layout\(binding = 2\) uniform sampler2DArrayShadow/);
   assert.match(glsl, /layout\(binding = 1\) uniform sampler2DArray /);
   assert.match(r.text('mesh.place.glsl'), /gl_BaseInstance/);
-  if (process.platform !== 'win32') return;
+  if (!windows) return;
   assert.match(r.text('mesh.paint.dxil.hlsl'), /SamplerComparisonState compare : register\(s5, space1\);/);
   assert.match(r.text('mesh.paint.dxbc.hlsl'), /SamplerComparisonState compare : register\(s1\);/);
   assert.match(r.text('mesh.place.dxil.hlsl'), /cbuffer BgameDraw : register\(b0, space15\)/);
@@ -101,4 +115,136 @@ test('another naga is refused', () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /this needs naga 31\.0\.1/);
   assert.ok(execFileSync('naga', ['--version'], { encoding: 'utf8' }).startsWith('31.0.1'));
+});
+
+test('the number of workgroups is refused for Direct3D, whatever it is called', () => {
+  const code = '@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(1) fn go(@builtin(num_workgroups) count: vec3u) { o[0] = count.x; }\n';
+  if (windows) for (const format of ['dxil', 'dxbc']) fails(one(code, '--formats', format), /num_workgroups/);
+  works(one(code, '--formats', 'spv,glsl'));
+  works(one('struct Told { num_workgroups: vec3u }\n@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n@group(0) @binding(1) var<uniform> told: Told;\n@compute @workgroup_size(1) fn go() { o[0] = told.num_workgroups.x; }\n'));
+});
+
+test('two globals at one binding, for two entry points', () => {
+  const r = works(one(`@group(0) @binding(0) var ta: texture_2d<f32>;
+@group(0) @binding(0) var tb: texture_2d<f32>;
+@group(0) @binding(1) var<storage, read> sa: array<f32>;
+@group(0) @binding(1) var<storage, read> sb: array<f32>;
+@group(0) @binding(2) var last: texture_2d<f32>;
+@fragment fn a() -> @location(0) vec4f { return textureLoad(ta, vec2i(0), 0) * sa[0] + textureLoad(last, vec2i(0), 0); }
+@fragment fn b() -> @location(0) vec4f { return textureLoad(tb, vec2i(0), 0) * sb[0] + textureLoad(last, vec2i(0), 0); }
+`));
+  assert.deepEqual(r.map('s').bindings.map((b) => [b.name, b.d3d11.slot]), [['ta', 0], ['tb', 0], ['sa', 1], ['sb', 1], ['last', 2]]);
+});
+
+test('matrices with two rows are refused in uniforms for GLSL, and work in storage buffers', () => {
+  const code = (space, type) => `struct A { a: f32, m: ${type} }
+@group(0) @binding(0) var<${space}> m: ${type};
+@group(0) @binding(1) var<${space}> s: A;
+@group(0) @binding(2) var<storage, read_write> o: array<vec2f>;
+@compute @workgroup_size(1) fn alone() { o[0] = m[1]; }
+@compute @workgroup_size(1) fn member() { o[0] = s.m[1]; }
+`;
+  for (const type of ['mat2x2f', 'mat3x2f', 'mat4x2f']) {
+    const r = one(code('uniform', type), '--formats', 'glsl');
+    fails(r, /alone, glsl: m would lie differently/);
+    assert.match(r.stderr, /member, glsl: s would lie differently/);
+    works(one(code('storage, read', type)));
+  }
+  works(one(code('uniform', 'mat3x3f').replaceAll('vec2f', 'vec3f')));
+});
+
+test('a depth texture that is loaded, measured, sampled and compared', () => {
+  const r = works(one(`@group(0) @binding(0) var d: texture_depth_2d;
+@group(0) @binding(1) var usual: sampler;
+@group(0) @binding(2) var less: sampler_comparison;
+@group(0) @binding(3) var list: texture_depth_2d_array;
+@fragment fn all(@location(0) uv: vec2f) -> @location(0) vec4f {
+  return textureSample(d, usual, uv) + textureSampleLevel(d, usual, uv, 1) + textureGather(d, usual, uv) + textureSampleCompare(d, less, uv, 0.5) + textureLoad(d, vec2i(1), 0)
+    + textureSampleLevel(list, usual, uv, 2, 1) + textureGather(list, usual, uv, 1) + f32(textureNumLayers(list));
+}
+@fragment fn sampled(@location(0) uv: vec2f) -> @location(0) vec4f { return vec4f(textureSample(d, usual, uv)); }
+`));
+  assert.deepEqual(r.map('s').glUnits, [{ unit: 0, texture: [0, 0], sampler: [0, 1] }, { unit: 1, texture: [0, 0], sampler: [0, 2] }, { unit: 2, texture: [0, 3], sampler: [0, 1] }]);
+  // Which is which can't be told once naga has renamed them.
+  fails(one('@group(0) @binding(0) var d: texture_depth_2d;\n@fragment fn far_() -> @location(0) vec4f { return vec4f(textureLoad(d, vec2i(0), 0)); }\n@fragment fn far() -> @location(0) vec4f { return vec4f(2); }\n', '--formats', 'glsl'), /far_ and far differ only at the end/);
+  fails(one('@group(0) @binding(0) var d: texture_depth_2d;\n@group(0) @binding(1) var s: sampler;\nfn f(t: texture_depth_2d) -> f32 { return textureSampleLevel(t, s, vec2f(0), 0); }\n@fragment fn go() -> @location(0) vec4f { return vec4f(f(d)); }\n', '--formats', 'glsl'), /can only compare with a depth texture that is a parameter/);
+});
+
+test('sizes count what @size and @align add', () => {
+  const r = works(one('struct U { a: f32, @size(64) b: f32 }\nstruct V { @align(32) a: vec4f, b: vec4f, c: f32 }\n@group(0) @binding(0) var<uniform> u: U;\n@group(0) @binding(1) var<storage, read_write> v: V;\n@compute @workgroup_size(1) fn go() { v.c = u.b; }\n', '--formats', formats.replace(',glsl', '')));
+  assert.deepEqual(r.map('s').bindings.map((b) => b.size), [68, 64]);
+});
+
+test('what a list asks for in vain is an error', () => {
+  const code = 'override TWICE = false;\n@group(0) @binding(0) var<storage, read_write> o: array<f32>;\n@compute @workgroup_size(1) fn go() { o[0] = select(1.0, 2.0, TWICE); }\n';
+  fails(listed(code, { instead: { 'tint.wgsl': 'red.wgsl' } }), /instead of tint\.wgsl, which nothing here includes/);
+  fails(listed(code, { constants: [{ TWICE: 'yes' }] }), /TWICE of s must be a number or true or false, not "yes"/);
+  fails(listed(code, { constants: [{ TWICE: null }] }), /must be a number/);
+  fails(listed(code, { constants: [] }), /at least one set of values/);
+  fails(listed(code, { constants: [{ THRICE: 1 }] }), /has no override THRICE/);
+  fails(listed(code, { constants: [{ TWICE: 1 }, { TWICE: true }] }), /go\.TWICE1 twice/);
+  works(listed(code, { constants: [{ TWICE: true }] }));
+  fails(one(code, '--formats', 'spv,'), /there is no ""/);
+});
+
+test('another library beside the compiler is another compiler', { skip: !windows && 'only on Windows' }, () => {
+  const kits = 'C:/Program Files (x86)/Windows Kits/10/bin', kit = readdirSync(kits).filter((v) => /^10\./.test(v)).map((v) => join(kits, v, 'x64')).findLast((v) => { try { return statSync(join(v, 'fxc.exe')).isFile(); } catch { return false; } });
+  const code = '@compute @workgroup_size(1) fn go() {}\n', own = mkdtempSync(join(folder, 'kit-')), cache = join(own, 'cache'), out = join(own, 'out');
+  for (const [format, program, libraries] of [['dxbc', 'fxc', ['d3dcompiler_47.dll']], ['dxil', 'dxc', ['dxcompiler.dll', 'dxil.dll']]]) {
+    const at = join(own, program);
+    mkdirSync(at);
+    for (const f of [`${program}.exe`, ...libraries]) copyFileSync(join(kit, f), join(at, f));
+    const go = () => { const r = spawnSync(process.execPath, [tool, '--out', out, '--formats', format, '--cache', cache, `--${program}`, join(at, `${program}.exe`), join(own, 's.wgsl')], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr); return readdirSync(cache).length; };
+    writeFileSync(join(own, 's.wgsl'), code);
+    const first = go();
+    assert.equal(go(), first);
+    for (const [i, l] of libraries.entries()) { writeFileSync(join(at, l), Buffer.concat([readFileSync(join(at, l)), Buffer.alloc(16)])); assert.equal(go(), first + i + 1, l); }
+  }
+});
+
+test('formats have the names WebGPU gives them', () => {
+  const r = works(one('@group(0) @binding(0) var a: texture_storage_2d<rg11b10ufloat, write>;\n@group(0) @binding(1) var b: texture_storage_2d<bgra8unorm, write>;\n@group(0) @binding(2) var c: texture_storage_2d<rgb10a2unorm, write>;\n@compute @workgroup_size(1) fn go() { textureStore(a, vec2i(0), vec4f(1)); textureStore(b, vec2i(0), vec4f(1)); textureStore(c, vec2i(0), vec4f(1)); }\n', '--formats', formats.replace(',glsl', '')));
+  assert.deepEqual(r.map('s').bindings.map((b) => b.format), ['rg11b10ufloat', 'bgra8unorm', 'rgb10a2unorm']);
+});
+
+test('two sources for blending are one target', () => {
+  const r = works(one('enable dual_source_blending;\nstruct O { @location(0) @blend_src(0) a: vec4f, @location(0) @blend_src(1) b: vec4f }\n@fragment fn go() -> O { return O(vec4f(1), vec4f(0.5)); }\n'));
+  assert.deepEqual(r.map('s').entries[0].outputs, [{ location: 0, type: 'vec4<f32>', blendSource: 0 }, { location: 0, type: 'vec4<f32>', blendSource: 1 }]);
+});
+
+test('what is only named, and what is in a comment', () => {
+  const r = works(one('/* @fragment fn never() {} /* nor */ @compute fn this() {} */\n// @fragment fn nor_this() {}\n@group(0) @binding(0) var t: texture_2d<f32>;\n@group(0) @binding(1) var d: texture_depth_2d;\n@group(0) @binding(2) var s: sampler_comparison;\n@fragment fn go() -> @location(0) vec4f { _ = t; _ = d; _ = s; return vec4f(0); }\n')), map = r.map('s');
+  assert.deepEqual(map.entries.map((e) => e.name), ['go']);
+  assert.equal(map.bindings[2].comparison, true);
+});
+
+test('a place in a vector or a matrix that is not known beforehand', () => {
+  const r = works(one(`struct S { v: vec3f, m: mat3x3f, two: mat2x2f }
+@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;
+@group(0) @binding(1) var<uniform> i: vec4u;
+@compute @workgroup_size(1) fn go() {
+  var a = mat4x4f(); var s: S; var l: array<vec4f, 3>;
+  a[i.x] = vec4f(1); a[i.y][i.z] = 2; a[i.x].y = 3; a[1][i.x] = 4;
+  s.v[i.x] = 1; s.m[i.x] = vec3f(2); s.m[i.x][2] = 9; s.two[i.x] = vec2f(3); s.two[i.x][i.y] = 7;
+  l[i.x] = vec4f(1); l[i.y].y = 2; l[i.x][i.y] = 5;
+  o[0] = a[0] + a[1] + a[2] + a[3] + vec4f(s.v, 1) + vec4f(s.m[1], 1) + vec4f(s.two[0], s.two[1]) + l[0] + l[1] + l[2];
+}
+`));
+  // Without `inout`, what is written to such a matrix is lost.
+  if (windows) for (const format of ['dxil', 'dxbc']) assert.match(r.text(`s.go.${format}.hlsl`), /void SetMatVectwoOnS\(inout S obj/);
+});
+
+test('OpenGL takes all GLSL of these tests', (t) => {
+  // Mesa's software driver, in WSL on Windows.
+  const inside = (path) => (windows ? path.replaceAll('\\', '/').replace(/^([A-Z]):/i, (_, d) => `/mnt/${d.toLowerCase()}`) : path), command = [...(windows ? ['wsl'] : []), 'python3'];
+  const all = join(folder, 'all-glsl');
+  mkdirSync(all);
+  let many = 0;
+  built.forEach((out, i) => { for (const f of readdirSync(out).filter((f) => f.endsWith('.glsl'))) { copyFileSync(join(out, f), join(all, `${i}.${f}`)); many++; } });
+  assert.ok(many > 10);
+  const has = spawnSync(command[0], [...command.slice(1), '-c', 'import ctypes; ctypes.CDLL("libEGL.so.1")'], { encoding: 'utf8' });
+  if (has.status !== 0) { t.skip(`no python3 with Mesa's libEGL${windows ? ' in WSL' : ''}`); return; }
+  const r = spawnSync(command[0], [...command.slice(1), inside(join(here, 'check-gl.py')), inside(all)], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, new RegExp(`^${many} files, 0 pairs, 0 failed`, 'm'));
 });

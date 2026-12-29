@@ -77,7 +77,9 @@ def root(m):
     parameters = []
     for group in range(4):
         for samplers in (False, True):
-            ranges = [Range('tubs'.index(b['d3d12']['register']), 1, b['d3d12']['index'], b['d3d12']['space'], 0xFFFFFFFF) for b in m['bindings'] if b['group'] == group and (b['kind'] == 'sampler') == samplers]
+            # Two globals can share a register, for different entry points.
+            mine = {(b['d3d12']['register'], b['d3d12']['index']): b['d3d12'] for b in m['bindings'] if b['group'] == group and (b['kind'] == 'sampler') == samplers}
+            ranges = [Range('tubs'.index(b['register']), 1, b['index'], b['space'], 0xFFFFFFFF) for b in mine.values()]
             if ranges:
                 p = Parameter(0)
                 p.what.table = Table(len(ranges), (Range * len(ranges))(*ranges))
@@ -94,6 +96,11 @@ def root(m):
         r = call(twelve, 16, U(0), P(at), S(long), guid('c54a6b66-72df-4ee8-8be5-a946a1429214'), c.byref(made))
     tell(f"{m['name']} root signature", r)
     return made
+
+
+def targets(entry):
+    """Two sources for blending are one target."""
+    return [o for o in entry['outputs'] if not o.get('blendSource')]
 
 
 def layout(entry):
@@ -117,8 +124,8 @@ for one, two in pairs:
     d, elements, made = Graphics(), layout(v), P()
     d.root, d.vs, d.ps, d.sample_mask, d.samples, d.topology = roots[m['name']], Bytes(*code(v, 'dxil')), Bytes(*code(f, 'dxil')), 0xFFFFFFFF, 1, 3
     d.raster = Raster(3, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0)
-    d.elements, d.targets = Elements(c.cast(elements, P), len(v['inputs'])), len(f['outputs'])
-    for i, o in enumerate(f['outputs']):
+    d.elements, d.targets = Elements(c.cast(elements, P), len(v['inputs'])), len(targets(f))
+    for i, o in enumerate(targets(f)):
         d.formats[i] = 3 if 'u32' in o['type'] else 2
     for b in d.blend:
         b.a[:] = [2, 1, 1, 2, 1, 1]
