@@ -1,31 +1,5 @@
-/// A window that nobody sees, for the tests of the flip chain. `bgame_windows.window` has the real one.
+/// The flip chain of a real window, which is seen for a moment.
 namespace bgame_windows.d3d12
-
-priv extern service HiddenWindow {
-    fn create(ex: u32, class: std.ffi.CStr, title: std.ffi.CStr, style: u32, x: i32, y: i32, width: i32, height: i32, parent: Option<Com>, menu: Option<Com>, instance: Option<Com>, more: Option<Com>) -> Option<bgame.Win32Window> = "CreateWindowExA"
-    fn destroy(window: bgame.Win32Window) -> i32 = "DestroyWindow"
-}
-
-priv fn window_slot() -> std.sync.Mutex<Option<bgame.Win32Window>> { std.sync.Mutex.new(Option<bgame.Win32Window>.None) }
-
-/// One at a time, as `Window.Hosted` has it.
-priv layer Hidden: bgame.WindowDriver, bgame.Win32Platform needs { HiddenWindow } {
-    let st: std.sync.Mutex<Option<bgame.Win32Window>> = window_slot()
-
-    fn message() -> str { "" }
-    fn open(id: bgame.WindowId, desc: bgame.WindowDesc) fails { bgame.WindowError } {
-        // WS_POPUP: no edge, so the whole of it is for drawing.
-        let made = HiddenWindow.create(0, c"STATIC", c"bgame", 0x8000_0000, 0, 0, desc.width.to_i32(), desc.height.to_i32(), .None, .None, .None, .None)
-        if made is .None { fail .Refused }
-        st.with { mut w => w = made }
-    }
-    fn close(id: bgame.WindowId) { if st.with({ mut w => w }) is .Some(it) { let _ = HiddenWindow.destroy(it) } }
-    fn poll(id: bgame.WindowId) -> Option<bgame.WindowEvent> { .None }
-    fn set_title(id: bgame.WindowId, title: str) {}
-    fn set_fullscreen(id: bgame.WindowId, on: bool) {}
-    fn capture_cursor(id: bgame.WindowId, on: bool) {}
-    fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { st.with { mut w => w } }
-}
 
 priv fn clear_frame(f: bgame.SurfaceFrame, green: f32) needs { bgame.Gpu } {
     let r = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: f.view(), load: .Clear(bgame.ClearColor { g: green, a: 1.0 }) }] })
@@ -60,8 +34,8 @@ priv fn prove_frames() needs { bgame.Gpu } {
     }
 }
 
-priv fn on_window(o: Options, times: u32) needs { HiddenWindow, Dx12 } fails { bgame.WindowError, bgame.GpuError } {
-    provide { Hidden, bgame.Window.Hosted } {
+priv fn on_window(o: Options, times: u32) needs { bgame_windows.window.Win, Dx12 } fails { bgame.WindowError, bgame.GpuError } {
+    provide { bgame_windows.window.Driver, bgame.Window.Hosted } {
         let w = bgame.Window.open(bgame.WindowDesc { title: "bgame", width: 64, height: 48 })?
         defer bgame.Window.close(move w)
         for _ in 0..times { provide { Driver(w, o), bgame.Gpu.Hosted } { prove_frames() } }
@@ -71,10 +45,10 @@ priv fn on_window(o: Options, times: u32) needs { HiddenWindow, Dx12 } fails { b
 // Both need a desktop, which CI's machines don't have.
 @target(os: "windows")
 @tag("gpu")
-test "card: window" { provide { HiddenWindow, Dx12 } { on_window(ON_CARD, 2)? } }
+test "card: window" { provide { bgame_windows.window.Win, Dx12 } { on_window(ON_CARD, 2)? } }
 @target(os: "windows")
 @tag("gpu")
-test "warp: window" { provide { HiddenWindow, Dx12 } { on_window(ON_WARP, 2)? } }
+test "warp: window" { provide { bgame_windows.window.Win, Dx12 } { on_window(ON_WARP, 2)? } }
 
 /// The card goes while a frame is open, so nobody gives that back and the layer has to end with it. The next one can
 /// have the window.
@@ -89,8 +63,8 @@ priv fn prove_lost_frame() needs { bgame.Gpu, Dx12 } {
 @target(os: "windows")
 @tag("gpu")
 test "warp: lost with a frame open" {
-    provide { HiddenWindow, Dx12 } {
-        provide { Hidden, bgame.Window.Hosted } {
+    provide { bgame_windows.window.Win, Dx12 } {
+        provide { bgame_windows.window.Driver, bgame.Window.Hosted } {
             let w = bgame.Window.open(bgame.WindowDesc { title: "bgame", width: 64, height: 48 })?
             defer bgame.Window.close(move w)
             provide { Driver(w, ON_WARP), bgame.Gpu.Hosted } { prove_lost_frame() }

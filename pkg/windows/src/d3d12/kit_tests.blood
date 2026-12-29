@@ -1,4 +1,4 @@
-/// What the tests of this layer share: small things on the card, and a window that nobody sees.
+/// What the tests of this layer share: small things on the card.
 namespace bgame_windows.d3d12
 
 /// Traps.

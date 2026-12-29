@@ -57,9 +57,6 @@ Package {
             // audio
 
             // d3d12
-            // The next two are for its tests, which open a window that nobody sees.
-            "CreateWindowExA",
-            "DestroyWindow",
             "bgame_d3d12_release",
             "bgame_d3d12_put",
             "bgame_d3d12_take",
