@@ -58,6 +58,51 @@ priv fn hear_all(mut tap: AudioTap) -> Option<u64> {
     if good { .Some(heard) } else { .None }
 }
 
+/// Feeds for a while from the place that it takes for itself, if it gets it.
+priv fn feed_first(ends: std.sync.Channel<AudioFeed>) -> (bool, Option<NoPlace>) needs { AudioPlaces } {
+    let place = AudioPlaces.take()
+    defer AudioPlaces.leave(move place)
+    (feed_there(ends, 5000), place.missing())
+}
+
+test "a task takes a place for itself and gives it back, and feeds without one too" {
+    for why in [Option<NoPlace>.None, .Some(.Unsupported), .Some(.Refused { code: 5 })] {
+        provide { std.tasks.PoolTasks, AudioPlaces.Sim } {
+            AudioPlaceTape.refuse(why)
+            let ends = std.sync.Channel.new<AudioFeed>(1)
+            defer std.sync.Channel.close_drain(move ends) { move f => f.close() }
+            let (feed, tap) = audio_ring(AudioDesc { room: 64 })
+            defer tap.close()
+            match ends.send(move feed) { .Ok(_) => {}, .Err(.Closed(f) | .Full(f)) => f.close() }
+            let (heard, fed, missing) = scope {
+                let work = fork { feed_first(ends) }
+                let heard = hear_all(mut tap)
+                let (fed, missing) = work.join_ok()
+                (heard, fed, missing)
+            }
+            assert fed && heard == .Some(5000) && missing == why
+            assert AudioPlaceTape.held() == 0
+            let notes: Vec<PlaceNote> = if why is .Some(w) { [.Missed(w)] } else { [.Taken, .Left] }
+            assert AudioPlaceTape.notes() == notes
+        }
+    }
+}
+
+test "a thread has one place at a time, and the second doesn't end the first" {
+    provide { AudioPlaces.Sim } {
+        let first = AudioPlaces.take()
+        let second = AudioPlaces.take()
+        assert first.missing() is .None && second.missing() is .Some(.Refused(_))
+        AudioPlaces.leave(move second)
+        assert AudioPlaceTape.held() == 1
+        AudioPlaces.leave(move first)
+        let again = AudioPlaces.take()
+        assert again.missing() is .None
+        AudioPlaces.leave(move again)
+        assert AudioPlaceTape.held() == 0
+    }
+}
+
 test "two threads: all that is fed on the one is heard on the other, in order" {
     provide { std.tasks.PoolTasks } {
         let ends = std.sync.Channel.new<AudioFeed>(1)

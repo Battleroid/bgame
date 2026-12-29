@@ -12,5 +12,6 @@ Work nobody has finished and no session owns. One bullet each: `**<prefix>: <tit
 - **test: what only a person can try.** Sound: unplug the device, change the default, Bluetooth. Window: pads, a second monitor with another scale, AltGr, a held cursor with Alt+Tab. `docs/guide/windows.md` and `windows-audio.md` say how.
 - **test: gamepads on Linux with a real one.** Only made-up events have tested `pkg/linux/src/pads/`. Start `look window 60` in `pkg/linux/examples/look` with a pad plugged in, press everything, and look at what X and Y say.
 - **test: bgame_linux on a real Linux desktop.** Sound at a real card or sound server, and the captured mouse under a window manager. `look tour` and `look tone 2`.
+- **feat: a place for the feeding thread on Linux.** `bgame_linux.SoundPlaces` always says `Unsupported`. Where a person may (`RLIMIT_RTPRIO`), `SCHED_RR` with `SCHED_RESET_ON_FORK` works, and RealtimeKit gives it over D-Bus elsewhere. Start in `pkg/linux/src/sound/places.blood`.
 - **feat: input methods on Linux,** for Chinese, Japanese and Korean. `docs/guide/linux.md` says what text does today.
 - **fix: a buffer that a shader only measures is 0 long in NVIDIA's OpenGL.** `tools/shaders` could add a read to such a shader; `compute.lengths` in `examples/conformance` shows it.

@@ -1,0 +1,10 @@
+/// The place of a sound thread, for a game's own thread that feeds it.
+namespace bgame_linux
+
+/// There is none: `SCHED_RR` and a lower nice value need rights that a person usually doesn't have. A game takes a larger
+/// ring instead.
+pub layer SoundPlaces: bgame.AudioPlaceDriver {
+    fn take() -> bgame.ThreadPlace fails { bgame.NoPlace } { fail .Unsupported }
+    /// Never called, since none is ever given.
+    fn leave(p: bgame.ThreadPlace) {}
+}
