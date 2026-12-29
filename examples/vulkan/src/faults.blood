@@ -15,7 +15,7 @@ priv fn all_faults(mut r: Report, w: bgame.OpenWindow, word: str, options: bgame
             let call: [u8; 48] = [0; 48]
             Sys.fault_name(mut call)
             r.same("things left after call $at, ${text_of(call)}, gave $name", Sys.live(), 0)
-            r.same("lists sent after call $at, ${text_of(call)}, gave $name", Sys.late(), 0)
+            r.same("lists begun after call $at, ${text_of(call)}, gave $name", Sys.late(), 0)
             if Sys.failed() == 0 {
                 r.same("a life in which nothing failed with $name", how, .Ok(12))
                 break

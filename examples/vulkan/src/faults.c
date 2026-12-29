@@ -13,14 +13,14 @@ static const char* where = "";
 
 void faults_reset(uint32_t at, int32_t e) { calls = 0; wanted = at; hit = 0; late = 0; error = e; live = 0; where = ""; }
 uint32_t bgame_vkt_failed(void) { return hit; }
-// Submissions to a card that had said it is lost.
+// Lists begun for a card that had said it is lost. A submission without one is fine: it frees a semaphore.
 uint32_t bgame_vkt_late(void) { return late; }
 int32_t bgame_vkt_live(void) { return live; }
 void bgame_vkt_fault_name(char* out, size_t n) { size_t k = strlen(where); memcpy(out, where, k < n ? k : n); }
 
 static int fails(const char* name, int can) {
     int bit = error == OUT_OF_MEMORY ? MEMORY : error == LOST ? DEVICE : error == SURFACE_LOST ? SURFACE : DATE;
-    late += hit && error == LOST && strcmp(name, "QueueSubmit") == 0;
+    late += hit && error == LOST && strcmp(name, "BeginCommandBuffer") == 0;
     if (!(can & bit) || ++calls != wanted) return 0;
     where = name;
     hit = 1;
