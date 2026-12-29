@@ -1,0 +1,175 @@
+/// Pictures whose every pixel is known beforehand.
+namespace bgame_vulkan_tests
+
+/// A shader, its first layout, and a target of 8 by 8.
+priv linear struct Easel { priv shader: bgame.Shader, priv places: bgame.BindGroupLayout, priv target: bgame.Texture }
+
+priv fn easel() -> Easel needs { bgame.Gpu, std.sys.Stdio } { Easel { shader: must(try draw_shader()), places: place_layout(), target: texture(8, 8, .Rgba8Unorm, TARGET | bgame.TEX_SAMPLED) } }
+priv fn put_away(move z: Easel) needs { bgame.Gpu } {
+    let Easel { shader, places, target } = move z
+    bgame.Gpu.destroy_shader(move shader)
+    bgame.Gpu.destroy_bind_group_layout(move places)
+    bgame.Gpu.destroy_texture(move target)
+}
+
+priv fn pipeline(d: bgame.RenderPipelineDesc) -> bgame.RenderPipeline needs { bgame.Gpu, std.sys.Stdio } {
+    let p = must(try bgame.Gpu.create_render_pipeline(d))
+    while !must(try bgame.Gpu.render_pipeline_ready(p)) {}
+    p
+}
+priv const PLAIN: bgame.ColorTarget = bgame.ColorTarget { format: .Rgba8Unorm }
+
+/// 8 by 8 pixels: `inside` where `x` and `y` are in the box, `outside` elsewhere.
+priv fn boxed(x0: u64, y0: u64, x1: u64, y1: u64, inside: u32, outside: u32) -> Vec<u32> {
+    [if i % 8 >= x0 && i % 8 < x1 && i / 8 >= y0 && i / 8 < y1 { inside } else { outside } for i in 0u64..64]
+}
+
+priv fn check_places(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } {
+    let z = easel()
+    let p = pipeline(bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [z.places.id()], targets: [PLAIN] })
+    let front = pipeline(bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [z.places.id()], targets: [PLAIN], cull: .Back })
+    let back = pipeline(bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [z.places.id()], targets: [PLAIN], cull: .Back, front: .Cw })
+    let no_front = pipeline(bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [z.places.id()], targets: [PLAIN], cull: .Front })
+    let b = places([place([-1.0, 0.0, 0.0, 1.0], RED, 0.0, 0), place(ALL, GREEN, 0.0, 0), place([0.0, -1.0, 1.0, 0.0], BLUE, 0.0, 0)])
+    let g = group(z.places, [bgame.bind(0, part(b, 0, 48).bound())])
+
+    // The upper left quarter in red, the lower right one in blue. The group is set before there is a pipeline.
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(z.target.view(), bgame.ClearColor {})] })
+    q.set_bind_group(0, g.id(), [0])
+    q.set_pipeline(p.id())
+    q.draw(6, 1, 0, 0)
+    q.set_bind_group(0, g.id(), [512])
+    q.draw(6, 1, 0, 0)
+    finish(q.end())
+    let want = [if i % 8 < 4 && i / 8 < 4 { RED_PIXEL } else if i % 8 >= 4 && i / 8 >= 4 { BLUE_PIXEL } else { 0 } for i in 0u64..64]
+    r.same("y points up, and dynamic offsets move", pixels_of(z.target, 0, 0), want)
+
+    // Counterclockwise is the front.
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(z.target.view(), bgame.ClearColor {})] })
+    q.set_bind_group(0, g.id(), [0])
+    q.set_pipeline(front.id())
+    q.draw(6, 1, 0, 0)
+    q.set_bind_group(0, g.id(), [256])
+    q.set_pipeline(back.id())
+    q.draw(6, 1, 0, 0)
+    q.set_pipeline(no_front.id())
+    q.draw(6, 1, 0, 0)
+    finish(q.end())
+    r.same("culling", pixels_of(z.target, 0, 0), boxed(0, 0, 4, 4, RED_PIXEL, 0))
+
+    // The whole of clip space in a part of the target, and a scissor in that.
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(z.target.view(), bgame.ClearColor {})] })
+    q.set_pipeline(p.id())
+    q.set_bind_group(0, g.id(), [0])
+    q.set_viewport(2.0, 0.0, 4.0, 4.0)
+    q.draw(6, 1, 0, 0)
+    q.set_bind_group(0, g.id(), [256])
+    q.set_viewport(0.0, 0.0, 8.0, 8.0)
+    q.set_scissor(gpu.DeviceBox { x: 5, y: 6, width: 3, height: 1 })
+    q.draw(6, 1, 0, 0)
+    finish(q.end())
+    let want = [if i % 8 >= 2 && i % 8 < 4 && i / 8 < 2 { RED_PIXEL } else if i % 8 >= 5 && i / 8 == 6 { GREEN_PIXEL } else { 0 } for i in 0u64..64]
+    r.same("viewport and scissor", pixels_of(z.target, 0, 0), want)
+
+    // What is there stays with `Load`.
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: z.target.view(), load: .Load }] })
+    q.set_pipeline(p.id())
+    q.set_bind_group(0, g.id(), [512])
+    q.draw(6, 1, 0, 0)
+    finish(q.end())
+    for i in 0u64..64 { if i % 8 >= 4 && i / 8 >= 4 { want[i] = BLUE_PIXEL } }
+    r.same("a pass that loads", pixels_of(z.target, 0, 0), want)
+
+    for x in [move p, move front, move back, move no_front] { bgame.Gpu.destroy_render_pipeline(move x) }
+    bgame.Gpu.destroy_bind_group(move g)
+    bgame.Gpu.destroy_buffer(move b)
+    put_away(move z)
+}
+
+priv fn check_vertices(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } {
+    let z = easel()
+    let colors = layout([bgame.LayoutEntry { binding: 0, stages: seen_by(bgame.STAGE_VERTEX), kind: .ReadStorage }])
+    let corners: [bgame.VertexAttribute; 2] = [bgame.VertexAttribute { location: 0, format: .Float32x2, offset: 0 }, bgame.VertexAttribute { location: 1, format: .Unorm8x4, offset: 8 }]
+    let offsets: [bgame.VertexAttribute; 1] = [bgame.VertexAttribute { location: 2, format: .Float32x2, offset: 0 }]
+    let buffers: [bgame.VertexLayout; 2] = [bgame.VertexLayout { stride: 12, attributes: corners }, bgame.VertexLayout { stride: 8, step: .Instance, attributes: offsets }]
+    let p = pipeline(bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "input_vertex", fragment: .Some("color_fragment"), buffers, targets: [PLAIN] })
+    let strip = pipeline(bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "input_vertex", fragment: .Some("color_fragment"), buffers, targets: [PLAIN], topology: .TriangleStrip })
+    let cells = pipeline(bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "cell_vertex", fragment: .Some("color_fragment"), groups: [z.places.id(), colors.id()], targets: [PLAIN] })
+
+    // Four corners of a quarter of the picture, behind one that must not be drawn; a strip and a list of them.
+    let corner: (f32, f32) -> Vec<u32> = { x, y => [std.f32.to_bits(x), std.f32.to_bits(y), GREEN_PIXEL] }
+    let v: Vec<u32> = []
+    for c in [corner(9.0, 9.0), corner(-1.0, 0.0), corner(0.0, 0.0), corner(-1.0, 1.0), corner(0.0, 1.0)] { for n in c { v.push(n) } }
+    let vertices = filled(v, bgame.BUF_VERTEX)
+    let moves = filled(floats([0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, -1.0]), bgame.BUF_VERTEX)
+    // Two at the front that must not be drawn.
+    let small = filled([0x0000_0000, 0x0001_0000, 0x0002_0001, 0x0003_0002], bgame.BUF_INDEX)
+    let large = filled([9, 1, 2, 3, 3, 2, 4], bgame.BUF_INDEX)
+
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(z.target.view(), bgame.ClearColor {})] })
+    q.set_vertex_buffer(0, vertices.whole())
+    q.set_vertex_buffer(1, moves.whole())
+    q.set_pipeline(strip.id())
+    q.draw(4, 1, 1, 2)
+    finish(q.end())
+    r.same("first vertex and first instance", pixels_of(z.target, 0, 0), boxed(0, 4, 4, 8, GREEN_PIXEL, 0))
+
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(z.target.view(), bgame.ClearColor {})] })
+    q.set_pipeline(p.id())
+    q.set_vertex_buffer(0, vertices.whole())
+    q.set_vertex_buffer(1, part(moves, 8, 24))
+    q.set_index_buffer(large.whole(), .U32)
+    q.draw_indexed(6, 1, 1, 0, 0)
+    finish(q.end())
+    r.same("indices of 32 bits, and a vertex buffer from its middle on", pixels_of(z.target, 0, 0), boxed(4, 0, 8, 4, GREEN_PIXEL, 0))
+
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(z.target.view(), bgame.ClearColor {})] })
+    q.set_pipeline(p.id())
+    q.set_vertex_buffer(0, vertices.whole())
+    q.set_vertex_buffer(1, moves.whole())
+    q.set_index_buffer(part(small, 4, 12), .U16)
+    // 0 1 1 2 2 3 from `small`, one further each: a triangle of nothing, then 2 3 3... so the list starts at 1.
+    q.draw_indexed(3, 4, 3, 1, 0)
+    finish(q.end())
+    let half = pixels_of(z.target, 0, 0)
+    r.holds("indices of 16 bits with a base vertex draw in all four quarters", half.view_of()[0..32].len() == 32 && quarters_alike(half))
+
+    // Each instance reads its own color.
+    let eight = filled(floats([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0]), bgame.BUF_STORAGE)
+    let g = group(colors, [bgame.bind(0, eight.whole().bound())])
+    let b = places([place(ALL, RED, 0.0, 0)])
+    let at = group(z.places, [bgame.bind(0, part(b, 0, 48).bound())])
+    let q = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(z.target.view(), bgame.ClearColor {})] })
+    q.set_pipeline(cells.id())
+    q.set_bind_group(0, at.id(), [0])
+    q.set_bind_group(1, g.id(), [])
+    q.draw(6, 3, 0, 1)
+    q.draw(6, 1, 0, 7)
+    finish(q.end())
+    let line: [u32; 8] = [0, GREEN_PIXEL, BLUE_PIXEL, 0xFFFF_FFFF, 0, 0, 0, BLUE_PIXEL]
+    r.same("instance_index counts from the first instance", pixels_of(z.target, 0, 0), [line[i % 8] for i in 0u64..64])
+
+    for x in [move p, move strip, move cells] { bgame.Gpu.destroy_render_pipeline(move x) }
+    for x in [move vertices, move moves, move small, move large, move eight, move b] { bgame.Gpu.destroy_buffer(move x) }
+    bgame.Gpu.destroy_bind_group(move g)
+    bgame.Gpu.destroy_bind_group(move at)
+    bgame.Gpu.destroy_bind_group_layout(move colors)
+    put_away(move z)
+}
+priv fn quarters_alike(p: Vec<u32>) -> bool {
+    let some = false
+    for y in 0u64..4 { for x in 0u64..4 {
+        let first = p[y * 8 + x]
+        if first != 0 { some = true }
+        if p[y * 8 + x + 4] != first || p[(y + 4) * 8 + x] != first || p[(y + 4) * 8 + x + 4] != first { return false }
+    } }
+    some
+}
+
+priv fn check_blending(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } {
+    let z = easel()
+    let way: (bgame.Blend, u32) -> bgame.RenderPipelineDesc = { blend, write => bgame.RenderPipelineDesc { shader: z.shader.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [z.places.id()], targets: [bgame.ColorTarget { format: .Rgba8Unorm, blend: .Some(blend), write }] } }
+    let _ = way
+    put_away(move z)
+    let _ = r
+}

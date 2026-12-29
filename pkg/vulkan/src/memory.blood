@@ -1,0 +1,138 @@
+/// The card's memory. Vulkan allows only so many pieces of it (4096 on some cards), so buffers and images share blocks.
+namespace bgame_vulkan
+
+/// What memory is for.
+@derive(Copy, Eq, Show)
+priv enum Keep {
+    /// The card alone uses it.
+    Card
+    /// The program writes to it once, the card reads it.
+    Upload
+    /// The card writes to it, the program reads it.
+    Readback
+}
+
+/// A piece of memory that the driver gave. Without `memory` its place is free for the next one.
+priv linear struct Block {
+    priv memory: Option<MemoryHandle>
+    priv mapped: Option<MappedHandle> = .None
+    priv size: u64 = 0
+    /// Which of the card's types of memory.
+    priv kind: u32 = 0
+    /// For images. They don't share a block with buffers, so `bufferImageGranularity` never matters.
+    priv images: bool = false
+    /// Made for one thing that is too big to share.
+    priv single: bool = false
+    priv holes: Vec<Hole> = []
+}
+
+/// Part of a block. Goes back with `give_back`.
+priv linear struct Room { priv block: u32, priv at: u64, priv size: u64, priv memory: MemoryHandle, priv mapped: Option<MappedHandle> }
+
+priv linear struct Heap { priv blocks: Vec<Block>, priv types: AdapterMemory }
+
+priv const BLOCK_SIZE: u64 = 67_108_864
+
+priv fn heap_new(types: AdapterMemory) -> Heap { Heap { blocks: [], types } }
+
+/// The type of memory that fits best among those that `allowed` has a bit for.
+priv fn pick_type(types: AdapterMemory, allowed: u32, keep: Keep) -> Option<u32> {
+    let coherent = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    // What it must have, what is good to have, and what is better left to others.
+    let (must, good, bad) = match keep {
+        .Card => (0u32, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+        .Upload => (coherent, 0u32, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+        .Readback => (coherent, VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    }
+    let best: Option<u32> = .None
+    let most: u32 = 0
+    for i in 0..types.type_count {
+        let flags = types.types[i].flags
+        // The first seven kinds of flags are for memory of its own sort, such as protected or lazily allocated.
+        if allowed & (1u32 << i) == 0 || flags & must != must || flags & ~PLAIN_MEMORY != 0 { continue }
+        let score = 1 + (if flags & good == good { 4u32 } else { 0 }) + (if flags & bad == 0 { 2u32 } else { 0 })
+        if score > most {
+            most = score
+            best = .Some(i)
+        }
+    }
+    best
+}
+priv const PLAIN_MEMORY: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+
+/// Room for something with these needs.
+priv fn take_room(d: Device, mut h: Heap, needs: Needs, keep: Keep, images: bool) -> Room needs { Vk } fails { Refused } {
+    let .Some(kind) = pick_type(h.types, needs.types, keep) else { fail refused(.AllocateMemory, VK_ERROR_OUT_OF_DEVICE_MEMORY) }
+    let shared = std.num.min<u64>(BLOCK_SIZE, h.types.heaps[h.types.types[kind].heap].size / 16)
+    let single = needs.size > shared / 2
+    if !single {
+        for i in 0..h.blocks.len() {
+            if h.blocks[i].kind == kind && h.blocks[i].images == images && !h.blocks[i].single {
+                if take_from(mut h.blocks[i], i.to_u32(), needs) is .Some(room) { return room }
+            }
+        }
+    }
+    let i = add_block(d, mut h, if single { needs.size } else { shared }, kind, images, single, keep)?
+    let .Some(room) = take_from(mut h.blocks[i], i.to_u32(), needs) else { fail refused(.AllocateMemory, VK_ERROR_OUT_OF_DEVICE_MEMORY) }
+    room
+}
+
+priv fn take_from(mut b: Block, i: u32, needs: Needs) -> Option<Room> {
+    let .Some(memory) = b.memory else { return .None }
+    let .Some(at) = take_hole(mut b.holes, needs.size, needs.align) else { return .None }
+    .Some(Room { block: i, at, size: needs.size, memory, mapped: b.mapped })
+}
+
+/// Gives its place.
+priv fn add_block(d: Device, mut h: Heap, size: u64, kind: u32, images: bool, single: bool, keep: Keep) -> u64 needs { Vk } fails { Refused } {
+    let r: i32 = 0
+    let memory = made(.AllocateMemory, Vk.allocate(d.table, d.handle, size, kind, mut r), r)?
+    let mapped: Option<MappedHandle> = .None
+    if !(keep is .Card) {
+        mapped = Vk.map(d.table, d.handle, memory, mut r)
+        if mapped is .None {
+            Vk.free(d.table, d.handle, memory)
+            fail refused(.MapMemory, r)
+        }
+    }
+    let at: u64 = 0
+    while at < h.blocks.len() && h.blocks[at].memory is .Some(_) { at += 1 }
+    if at == h.blocks.len() { h.blocks.push(Block { memory: .None }) }
+    h.blocks[at].memory = .Some(memory)
+    h.blocks[at].mapped = mapped
+    h.blocks[at].size = size
+    h.blocks[at].kind = kind
+    h.blocks[at].images = images
+    h.blocks[at].single = single
+    h.blocks[at].holes.clear()
+    h.blocks[at].holes.push(Hole { at: 0, size })
+    at
+}
+
+/// A block that nothing uses then goes back to the driver, unless it is the only one of its kind.
+priv fn give_back(d: Device, mut h: Heap, move room: Room) needs { Vk } {
+    let Room { block, at, size, .. } = move room
+    return_hole(mut h.blocks[block].holes, at, size)
+    let (kind, images, single) = (h.blocks[block].kind, h.blocks[block].images, h.blocks[block].single)
+    if h.blocks[block].holes.len() != 1 || h.blocks[block].holes[0].size != h.blocks[block].size { return }
+    let another = false
+    for i in 0..h.blocks.len() {
+        if i != block.to_u64() && h.blocks[i].memory is .Some(_) && h.blocks[i].kind == kind && h.blocks[i].images == images && !h.blocks[i].single { another = true }
+    }
+    if single || another { free_block(d, mut h.blocks[block]) }
+}
+
+priv fn free_block(d: Device, mut b: Block) needs { Vk } {
+    if b.memory is .Some(m) { Vk.free(d.table, d.handle, m) }
+    b.memory = .None
+    b.mapped = .None
+    b.holes.clear()
+}
+
+priv fn heap_close(d: Device, move h: Heap) needs { Vk } {
+    let Heap { blocks, .. } = move h
+    Vec.drain_with(move blocks) { move b =>
+        free_block(d, mut b)
+        let Block { .. } = move b
+    }
+}

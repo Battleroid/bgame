@@ -1,0 +1,304 @@
+/// The way to the driver: loader, instance, card, device, each opened after the other and closed the other way around.
+namespace bgame_vulkan
+
+/// The calls that can fail, for the message.
+@derive(Copy, Eq, Show)
+priv enum Call {
+    AllocateMemory, MapMemory, CreateBuffer, BindBufferMemory, CreateImage, BindImageMemory, CreateImageView, CreateSampler, CreateShaderModule
+    CreateDescriptorSetLayout, CreateDescriptorPool, AllocateDescriptorSets, FreeDescriptorSets, CreatePipelineLayout, CreatePipelineCache
+    CreateGraphicsPipelines, CreateComputePipelines, CreateQueryPool, GetQueryPoolResults, CreateSemaphore, GetSemaphoreCounterValue, WaitSemaphores
+    CreateCommandPool, ResetCommandPool, AllocateCommandBuffers, BeginCommandBuffer, EndCommandBuffer, QueueSubmit, DeviceWaitIdle
+    GetPhysicalDeviceSurfaceCapabilitiesKHR, GetPhysicalDeviceSurfaceFormatsKHR, GetPhysicalDeviceSurfacePresentModesKHR
+    CreateSwapchainKHR, GetSwapchainImagesKHR, AcquireNextImageKHR, QueuePresentKHR
+}
+
+/// What the driver answered instead of doing it.
+@derive(Copy)
+priv struct Refused { priv call: Call, priv result: i32 }
+@inline
+priv fn refused(call: Call, result: i32) -> Refused { Refused { call, result } }
+
+/// The device with its functions. Whatever is made on it is freed before.
+@derive(Copy)
+priv struct Device { priv table: Table, priv handle: DeviceHandle }
+
+/// Raises what isn't a success.
+@inline
+priv fn check(call: Call, result: i32) fails { Refused } { if result < 0 { fail refused(call, result) } }
+/// What a call made, or its failure.
+@inline
+priv fn made<T: std.Copy>(call: Call, move it: Option<T>, result: i32) -> T fails { Refused } {
+    let .Some(x) = move it else { fail refused(call, result) }
+    x
+}
+
+/// Which card to use.
+@derive(Copy, Eq, Show)
+pub enum Choice {
+    /// The fastest kind there is.
+    Best
+    /// One that is made of software, such as Mesa's or SwiftShader: slow, and the same everywhere.
+    Software
+}
+
+/// Whether Khronos' validation layer looks at every call. It has to be installed: `Driver` fails `Unsupported` without it.
+/// What it finds goes to the standard error output and to `Gpu.message()`.
+@derive(Copy, Eq, Show)
+pub enum Validation {
+    Off
+    On
+    /// The program traps when the layer closes and anything was found. For tests.
+    Strict
+}
+
+/// How `DriverAt` opens.
+@derive(Copy, Eq, Show)
+pub struct Options { pub card: Choice = .Best, pub validation: Validation = .Off }
+
+/// A card as `cards` finds it.
+pub struct Card {
+    pub name: str
+    pub software: bool
+    /// Vulkan's version: major, minor.
+    pub version: (u32, u32)
+    /// Why bgame can't use it, or `None` if it can.
+    pub lacks: Option<str>
+}
+
+/// All cards of this machine, whether bgame can use them or not: what to show when `Driver` fails `NoDevice`.
+pub fn cards() -> Vec<Card> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
+    let i = open_instance(.None, .Off)?
+    defer close_instance(move i)
+    let found: Vec<Card> = []
+    for a in adapters_of(i)? {
+        let c = card_of(i, a)
+        found.push(Card { name: text_of(c.info.name), software: c.info.kind == VK_PHYSICAL_DEVICE_TYPE_CPU, version: ((c.info.api >> 22) & 0x7f, (c.info.api >> 12) & 0x3ff), lacks: lacks(i, c) })
+    }
+    found
+}
+
+// --- Instance ---------------------------------------------------------------------------------
+
+priv linear struct Instance {
+    priv table: Table
+    priv handle: bgame.VkInstance
+    priv surface: Option<bgame.VkSurface> = .None
+    priv log: Option<LogHandle> = .None
+    priv messenger: Option<MessengerHandle> = .None
+}
+
+priv const VALIDATION_LAYER: str = "VK_LAYER_KHRONOS_validation"
+
+priv fn open_instance(window: Option<bgame.WindowId>, validation: Validation) -> Instance needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
+    let loader = try { bgame.VkPlatform.loader()? } catch { _ => fail .NoDevice }
+    let .Some(table) = Vk.table_new(loader) else { fail .OutOfMemory }
+    errdefer Vk.table_free(table)
+    // A loader of Vulkan 1.0 lacks `vkEnumerateInstanceVersion`.
+    if Vk.load_global(table) != 0 { fail .NoDevice }
+    let version: u32 = 0
+    if Vk.instance_version(table, mut version) < 0 || version < API_1_1 { fail .NoDevice }
+
+    let extensions: Vec<u8> = []
+    let layers: Vec<u8> = []
+    if window is .Some(_) { for name in bgame.VkPlatform.instance_extensions() { push_name(mut extensions, name) } }
+    let log: Option<LogHandle> = .None
+    if validation != .Off {
+        if !can_validate(table) { fail .Unsupported }
+        push_name(mut layers, VALIDATION_LAYER)
+        push_name(mut extensions, "VK_EXT_debug_utils")
+        log = Vk.log_new()
+        if log is .None { fail .OutOfMemory }
+    }
+    errdefer free_log(log)
+    let r: i32 = 0
+    let .Some(handle) = Vk.create_instance(table, API_1_3, layers, extensions, log, mut r) else { fail open_error(r) }
+    errdefer Vk.destroy_instance(table, handle)
+    if Vk.load_instance(table, handle) != 0 { fail .NoDevice }
+
+    let messenger: Option<MessengerHandle> = .None
+    if log is .Some(l) {
+        if Vk.load_debug(table, handle) != 0 { fail .Unsupported }
+        messenger = Vk.create_messenger(table, handle, l, mut r)
+        if messenger is .None { fail open_error(r) }
+    }
+    errdefer free_messenger(table, handle, messenger)
+    let surface: Option<bgame.VkSurface> = .None
+    if window is .Some(w) {
+        if Vk.load_surface(table, handle) != 0 { fail .NoSurface }
+        surface = .Some(try { bgame.VkPlatform.create_surface(handle, w)? } catch { _ => fail .NoSurface })
+    }
+    Instance { table, handle, surface, log, messenger }
+}
+
+/// What a failure while opening means: there is nothing to be told about before.
+priv fn open_error(result: i32) -> bgame.GpuError {
+    let e = gpu_error(result)
+    if e is .Unsupported { .NoDevice } else { e }
+}
+
+priv fn free_log(log: Option<LogHandle>) needs { Vk } { if log is .Some(l) { Vk.log_free(l) } }
+priv fn free_messenger(t: Table, i: bgame.VkInstance, m: Option<MessengerHandle>) needs { Vk } { if m is .Some(x) { Vk.destroy_messenger(t, i, x) } }
+
+priv fn close_instance(move i: Instance) needs { Vk } {
+    let Instance { table, handle, surface, log, messenger } = move i
+    if surface is .Some(s) { Vk.destroy_surface(table, handle, s) }
+    free_messenger(table, handle, messenger)
+    Vk.destroy_instance(table, handle)
+    free_log(log)
+    Vk.table_free(table)
+}
+
+/// Whether the validation layer is there, and can say what it finds.
+priv fn can_validate(t: Table) -> bool needs { Vk } {
+    let no_layers: [InstanceLayer; 0] = []
+    let none: [Extension; 0] = []
+    let count: u32 = 0
+    if Vk.instance_layers(t, mut count, mut no_layers) < 0 { return false }
+    let layers = Vec.filled(count.to_u64(), InstanceLayer {})
+    if Vk.instance_layers(t, mut count, mut layers) < 0 { return false }
+    if !layers.any({ l => is_name(l.name, VALIDATION_LAYER) }) { return false }
+    if Vk.layer_extensions(t, c"VK_LAYER_KHRONOS_validation", mut count, mut none) < 0 { return false }
+    let extensions = Vec.filled(count.to_u64(), Extension {})
+    if Vk.layer_extensions(t, c"VK_LAYER_KHRONOS_validation", mut count, mut extensions) < 0 { return false }
+    if extensions.any({ e => is_name(e.name, "VK_EXT_debug_utils") }) { return true }
+    if Vk.instance_extensions(t, mut count, mut none) < 0 { return false }
+    let more = Vec.filled(count.to_u64(), Extension {})
+    if Vk.instance_extensions(t, mut count, mut more) < 0 { return false }
+    more.any { e => is_name(e.name, "VK_EXT_debug_utils") }
+}
+
+/// Adds a name and a zero, as `vk.c` takes lists of names.
+priv fn push_name(mut to: Vec<u8>, name: str) {
+    for i in 0..name.len() { to.push(name.byte(i)) }
+    to.push(0)
+}
+priv fn is_name(from: [u8; 256], name: str) -> bool {
+    if name.len() >= 256 || from[name.len()] != 0 { return false }
+    for i in 0..name.len() { if from[i] != name.byte(i) { return false } }
+    true
+}
+priv fn text_of(from: [u8; 256]) -> str {
+    let n: u64 = 0
+    while n < 256 && from[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(from[0..n])
+}
+
+// --- The card ---------------------------------------------------------------------------------
+
+/// All that is asked of a card before it is taken.
+priv struct Adapter {
+    priv handle: AdapterHandle
+    priv info: AdapterInfo
+    priv features: AdapterFeatures
+    /// It draws, computes, and shows pictures in the window if there is one.
+    priv family: Option<u32> = .None
+    priv time_bits: u32 = 0
+    /// Dynamic rendering comes from the extension: a driver of 1.2.
+    priv by_extension: bool = false
+    priv swapchain: bool = false
+}
+
+priv fn adapters_of(i: Instance) -> Vec<AdapterHandle> needs { Vk } fails { bgame.GpuError } {
+    let found: Vec<AdapterHandle> = []
+    let r: i32 = 0
+    while Vk.adapter(i.table, i.handle, found.len().to_u32(), mut r) is .Some(a) { found.push(a) }
+    if r < 0 { fail open_error(r) }
+    found
+}
+
+priv fn card_of(i: Instance, a: AdapterHandle) -> Adapter needs { Vk } {
+    let c = Adapter { handle: a, info: AdapterInfo {}, features: AdapterFeatures {} }
+    Vk.adapter_info(i.table, a, 0, mut c.info)
+    if c.info.api >= API_1_3 { Vk.adapter_info(i.table, a, 1, mut c.info) }
+    if c.info.api < API_1_2 { return c }
+    let none: [Extension; 0] = []
+    let no_families: [QueueFamily; 0] = []
+    let count: u32 = 0
+    let extensions: Vec<Extension> = []
+    if Vk.adapter_extensions(i.table, a, mut count, mut none) >= 0 {
+        extensions = Vec.filled(count.to_u64(), Extension {})
+        if Vk.adapter_extensions(i.table, a, mut count, mut extensions) < 0 { extensions = [] }
+    }
+    c.swapchain = extensions.any { e => is_name(e.name, "VK_KHR_swapchain") }
+    c.by_extension = c.info.api < API_1_3
+    let rendering = !c.by_extension || extensions.any({ e => is_name(e.name, "VK_KHR_dynamic_rendering") })
+    Vk.adapter_features(i.table, a, if rendering { 1 } else { 0 }, mut c.features)
+
+    Vk.adapter_families(i.table, a, mut count, mut no_families)
+    let families = Vec.filled(count.to_u64(), QueueFamily {})
+    Vk.adapter_families(i.table, a, mut count, mut families)
+    let both = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT
+    for f in 0..families.len() {
+        if families[f].flags & both != both || families[f].queues == 0 { continue }
+        if i.surface is .Some(s) {
+            let shows: u32 = 0
+            if Vk.surface_support(i.table, a, f.to_u32(), s, mut shows) < 0 || shows == 0 { continue }
+        }
+        c.family = .Some(f.to_u32())
+        c.time_bits = families[f].time_bits
+        break
+    }
+    c
+}
+
+/// What the contract promises and this card doesn't have. The rest every driver of 1.2 has: those are the least values of
+/// the specification.
+priv fn lacks(i: Instance, c: Adapter) -> Option<str> needs { Vk } {
+    if c.info.api < API_1_2 { return .Some("Vulkan 1.2") }
+    if c.family is .None { return .Some(if i.surface is .Some(_) { "a queue that draws, computes and shows pictures in this window" } else { "a queue that draws and computes" }) }
+    if i.surface is .Some(_) && !c.swapchain { return .Some("VK_KHR_swapchain") }
+    let f = c.features
+    if f.rendering == 0 { return .Some("dynamic rendering: Vulkan 1.3 or VK_KHR_dynamic_rendering") }
+    if f.timeline == 0 { return .Some("timeline semaphores") }
+    if f.robust == 0 { return .Some("robustBufferAccess") }
+    if f.blend == 0 { return .Some("independentBlend") }
+    if f.index_u32 == 0 { return .Some("fullDrawIndexUint32") }
+    if f.anisotropy == 0 || c.info.anisotropy < 16.0 { return .Some("16 samples of anisotropy") }
+    let n = c.info
+    if n.stage_storages < bgame.MAX_STAGE_STORAGE_BUFFERS { return .Some("${bgame.MAX_STAGE_STORAGE_BUFFERS} storage buffers in a stage") }
+    if n.uniform_range < bgame.MAX_UNIFORM_SIZE { return .Some("uniform buffers of ${bgame.MAX_UNIFORM_SIZE} bytes") }
+    if n.colors < bgame.MAX_COLOR_TARGETS || n.outputs < bgame.MAX_COLOR_TARGETS { return .Some("${bgame.MAX_COLOR_TARGETS} color targets") }
+    if n.outputs_combined < bgame.MAX_COLOR_TARGETS + bgame.MAX_STAGE_STORAGE_BUFFERS { return .Some("${bgame.MAX_COLOR_TARGETS} color targets and ${bgame.MAX_STAGE_STORAGE_BUFFERS} storage buffers in one fragment shader") }
+    for format in ALL_FORMATS {
+        let needs = format_needs(format)
+        if Vk.format_features(i.table, c.handle, format_number(format)) & needs != needs { return .Some("all uses of $format") }
+    }
+    .None
+}
+
+/// Higher is better.
+priv fn rank(kind: u32) -> u32 {
+    if kind == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU { return 5 }
+    if kind == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU { return 4 }
+    if kind == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU { return 3 }
+    if kind == VK_PHYSICAL_DEVICE_TYPE_CPU { return 1 }
+    2
+}
+
+priv fn choose(i: Instance, choice: Choice) -> Adapter needs { Vk } fails { bgame.GpuError } {
+    let best: Option<Adapter> = .None
+    let most: u32 = 0
+    for a in adapters_of(i)? {
+        let c = card_of(i, a)
+        let score = rank(c.info.kind)
+        if choice is .Software && c.info.kind != VK_PHYSICAL_DEVICE_TYPE_CPU || score <= most || lacks(i, c) is .Some(_) { continue }
+        most = score
+        best = .Some(move c)
+    }
+    let .Some(c) = move best else { fail .NoDevice }
+    c
+}
+
+priv fn open_device(i: Instance, c: Adapter, family: u32) -> Device needs { Vk } fails { bgame.GpuError } {
+    let extensions: Vec<u8> = []
+    if i.surface is .Some(_) { push_name(mut extensions, "VK_KHR_swapchain") }
+    if c.by_extension { push_name(mut extensions, "VK_KHR_dynamic_rendering") }
+    let r: i32 = 0
+    let .Some(handle) = Vk.create_device(i.table, c.handle, family, extensions, c.features.int8, mut r) else { fail open_error(r) }
+    let d = Device { table: i.table, handle }
+    errdefer Vk.destroy_device(i.table, handle)
+    let missing = if c.by_extension { Vk.load_device(i.table, handle, c"vkCmdBeginRenderingKHR", c"vkCmdEndRenderingKHR") } else { Vk.load_device(i.table, handle, c"vkCmdBeginRendering", c"vkCmdEndRendering") }
+    if missing != 0 { fail .NoDevice }
+    if i.surface is .Some(_) && Vk.load_swapchain(i.table, handle) != 0 { fail .NoDevice }
+    d
+}

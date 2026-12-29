@@ -1,0 +1,331 @@
+/// A submission: the copies that wait, then the contract's commands, with the barriers they need between them.
+namespace bgame_vulkan
+
+/// Memory for the commands of one submission. Used again once the card is done with `number`.
+priv linear struct Slot { priv pool: CommandPoolHandle, priv commands: CommandsHandle, priv number: u64 = 0 }
+
+priv fn close_slot(d: Device, move x: Slot) needs { Vk } {
+    let Slot { pool, .. } = move x
+    Vk.destroy_command_pool(d.table, d.handle, pool)
+}
+
+/// An empty command buffer, and its place.
+priv fn take_slot(mut s: State, done: u64) -> (u64, CommandsHandle) needs { Vk } fails { Refused } {
+    for i in 0..s.slots.len() {
+        if s.slots[i].number > done { continue }
+        check(.ResetCommandPool, Vk.reset_command_pool(s.d.table, s.d.handle, s.slots[i].pool))?
+        return (i, s.slots[i].commands)
+    }
+    let r: i32 = 0
+    let pool = made(.CreateCommandPool, Vk.create_command_pool(s.d.table, s.d.handle, s.family, mut r), r)?
+    errdefer Vk.destroy_command_pool(s.d.table, s.d.handle, pool)
+    let commands = made(.AllocateCommandBuffers, Vk.allocate_commands(s.d.table, s.d.handle, pool, mut r), r)?
+    s.slots.push(Slot { pool, commands })
+    (s.slots.len() - 1, commands)
+}
+
+/// Pipelines were made before, so none can be turned down here. Whatever fails leaves the card in a state that nobody
+/// knows: that is a lost device, and it is left to finish what it has.
+priv fn submit_list(mut s: State, list: bgame.CommandList, number: u64) needs { Vk } fails { bgame.GpuError } {
+    s.sent = number
+    try { send(mut s, list, number)? } catch { x => {
+        let _ = told(mut s, x)
+        s.lost = true
+        // It answers `VK_ERROR_DEVICE_LOST` when there is nothing left to wait for.
+        let _ = Vk.wait_idle(s.d.table, s.d.handle)
+        fail .DeviceLost
+    } }
+}
+
+priv fn send(mut s: State, list: bgame.CommandList, number: u64) needs { Vk } fails { Refused } {
+    let done = finished(s)?
+    rest_chunks(mut s, done)
+    let (slot, c) = take_slot(mut s, done)?
+    check(.BeginCommandBuffer, Vk.begin(s.d.table, c))?
+    flush_pending(mut s, c)
+    record(mut s, c, list)?
+    check(.EndCommandBuffer, Vk.end(s.d.table, c))?
+    let ready = take_ready(mut s, number)
+    check(.QueueSubmit, Vk.queue_submit(s.d.table, s.queue, .Some(c), ready, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, .Some(s.timeline), number))?
+    s.slots[slot].number = number
+    send_chunks(mut s, number)
+}
+
+/// Number of the last submission that is done.
+priv fn finished(s: State) -> u64 needs { Vk } fails { Refused } {
+    let value: u64 = 0
+    check(.GetSemaphoreCounterValue, Vk.semaphore_value(s.d.table, s.d.handle, s.timeline, mut value))?
+    value
+}
+/// The same for the contract: on a lost card all of them are.
+priv fn completed_now(mut s: State) -> u64 needs { Vk } {
+    if s.lost { return s.sent }
+    try { finished(s)? } catch { x => {
+        let _ = told(mut s, x)
+        if s.lost { s.sent } else { 0 }
+    } }
+}
+priv fn wait_for(mut s: State, number: u64) needs { Vk } fails { bgame.GpuError } {
+    if s.lost { fail .DeviceLost }
+    let r = Vk.wait_semaphore(s.d.table, s.d.handle, s.timeline, number, std.u64.MAX)
+    if r != 0 { fail told(mut s, refused(.WaitSemaphores, r)) }
+}
+
+// --- Barriers ---------------------------------------------------------------------------------
+
+priv fn use_buffer(mut s: State, buffer: u32, uses: u32) {
+    let _ = track_use(mut s.buffer_states[buffer].track, uses, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+}
+priv fn use_texture(mut s: State, texture: u32, part: Part, uses: u32, layout: u32) {
+    let image = s.texture_states[texture].image
+    track_image(mut s.texture_states[texture].track, image, part, uses, layout, mut s.barrier)
+}
+priv fn use_group(mut s: State, group: u32) {
+    for i in 0..s.groups[group].uses.len() {
+        let u = s.groups[group].uses[i]
+        match u {
+            .Buffer { buffer, uses } => use_buffer(mut s, buffer, uses)
+            .Texture { texture, part, uses, layout } => use_texture(mut s, texture, part, uses, layout)
+        }
+    }
+}
+
+/// Records what `use_*` found to be needed since the last time.
+priv fn flush_barrier(mut s: State, c: CommandsHandle) needs { Vk } {
+    if s.barrier.after == 0 { return }
+    let (before, written) = masks(s.barrier.before)
+    let (after, seen) = masks(s.barrier.after)
+    let from_access = written & WRITING_ACCESSES
+    for b in mut s.barrier.images {
+        b.from_access = from_access
+        b.to_access = seen
+    }
+    Vk.cmd_barrier(s.d.table, c, if before == 0 { VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT } else { before }, after, from_access, seen, s.barrier.images)
+    s.barrier.before = 0
+    s.barrier.after = 0
+    s.barrier.images.clear()
+}
+
+// --- Commands ---------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct SetGroup { priv group: u32, priv at: u32, priv count: u32 }
+
+/// What is set in a pass.
+@derive(Copy)
+priv struct Bound {
+    priv point: u32
+    priv pipeline: Option<PipelineState> = .None
+    priv groups: [Option<SetGroup>; 4] = [Option<SetGroup>.None; 4]
+    /// The driver doesn't know of it yet, or forgot it when the pipeline changed.
+    priv stale: [bool; 4] = [false; 4]
+}
+
+priv fn record(mut s: State, c: CommandsHandle, list: bgame.CommandList) needs { Vk } fails { Refused } {
+    let t = s.d.table
+    let commands = list.commands()
+    let bound = Bound { point: VK_PIPELINE_BIND_POINT_GRAPHICS }
+    let stamps: Option<bgame.TimestampWrites> = .None
+    // Something was copied to where the program reads it.
+    let reads_back = false
+    for i in 0..commands.len() {
+        let command = commands[i]
+        match command {
+            .BeginRender(pass) => {
+                bound = Bound { point: VK_PIPELINE_BIND_POINT_GRAPHICS }
+                stamps = list.pass(pass).timestamps
+                begin_render(mut s, c, list, pass, commands[i + 1..commands.len()])?
+            }
+            .EndRender => {
+                Vk.cmd_end_rendering(t, c)
+                end_stamp(mut s, c, stamps)
+            }
+            .SetRenderPipeline(pipeline) => set_pipeline(t, c, mut bound, s.renders[pipeline.index()])
+            .SetComputePipeline(pipeline) => set_pipeline(t, c, mut bound, s.computes[pipeline.index()])
+            .SetBindGroup { index, group, at, count } => {
+                bound.groups[index] = .Some(SetGroup { group: group.index(), at, count })
+                bound.stale[index] = true
+            }
+            .SetVertexBuffer { slot, slice } => Vk.cmd_vertex_buffer(t, c, slot, buffer_at(s, slice), slice.offset())
+            .SetIndexBuffer { slice, format } => Vk.cmd_index_buffer(t, c, buffer_at(s, slice), slice.offset(), if format is .U16 { VK_INDEX_TYPE_UINT16 } else { VK_INDEX_TYPE_UINT32 })
+            .SetViewport { x, y, width, height } => set_viewport(t, c, x, y, width, height)
+            .SetScissor { x, y, width, height } => Vk.cmd_scissor(t, c, x, y, width, height)
+            .Draw { vertices, instances, first_vertex, first_instance } => {
+                bind_groups(s, c, list, mut bound)
+                Vk.cmd_draw(t, c, vertices, instances, first_vertex, first_instance)
+            }
+            .DrawIndexed { indices, instances, first_index, base_vertex, first_instance } => {
+                bind_groups(s, c, list, mut bound)
+                Vk.cmd_draw_indexed(t, c, indices, instances, first_index, base_vertex, first_instance)
+            }
+            .DrawIndirect(slice) => {
+                bind_groups(s, c, list, mut bound)
+                Vk.cmd_draw_indirect(t, c, buffer_at(s, slice), slice.offset())
+            }
+            .DrawIndexedIndirect(slice) => {
+                bind_groups(s, c, list, mut bound)
+                Vk.cmd_draw_indexed_indirect(t, c, buffer_at(s, slice), slice.offset())
+            }
+            .BeginCompute(timestamps) => {
+                bound = Bound { point: VK_PIPELINE_BIND_POINT_COMPUTE }
+                stamps = timestamps
+                begin_stamp(mut s, c, stamps)
+            }
+            .EndCompute => end_stamp(mut s, c, stamps)
+            .Dispatch { x, y, z } => {
+                use_groups(mut s, bound)
+                flush_barrier(mut s, c)
+                bind_groups(s, c, list, mut bound)
+                Vk.cmd_dispatch(t, c, x, y, z)
+            }
+            .DispatchIndirect(slice) => {
+                use_groups(mut s, bound)
+                use_buffer(mut s, slice.buffer().index(), USE_INDIRECT)
+                flush_barrier(mut s, c)
+                bind_groups(s, c, list, mut bound)
+                Vk.cmd_dispatch_indirect(t, c, buffer_at(s, slice), slice.offset())
+            }
+            .ClearBuffer(slice) => {
+                use_buffer(mut s, slice.buffer().index(), USE_COPY_TO)
+                flush_barrier(mut s, c)
+                Vk.cmd_fill(t, c, buffer_at(s, slice), slice.offset(), slice.size())
+            }
+            .CopyBuffer { from: source, to } => {
+                use_buffer(mut s, source.buffer().index(), USE_COPY_FROM)
+                use_buffer(mut s, to.buffer().index(), USE_COPY_TO)
+                flush_barrier(mut s, c)
+                Vk.cmd_copy_buffer(t, c, buffer_at(s, source), source.offset(), buffer_at(s, to), to.offset(), to.size())
+                reads_back = reads_back || s.buffer_states[to.buffer().index()].mapped is .Some(_)
+            }
+            .CopyTexture { from: source, from_at, to, to_at, width, height } => {
+                let (a, b) = (spot_of(s, source, from_at), spot_of(s, to, to_at))
+                use_texture(mut s, source.index(), part_at(a), USE_COPY_FROM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                use_texture(mut s, to.index(), part_at(b), USE_COPY_TO, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                flush_barrier(mut s, c)
+                Vk.cmd_copy_image(t, c, s.texture_states[source.index()].image, a, s.texture_states[to.index()].image, b, width, height)
+            }
+            .CopyTextureToBuffer { from: source, at, to, layout } => {
+                let a = spot_of(s, source, at)
+                use_texture(mut s, source.index(), part_at(a), USE_COPY_FROM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                use_buffer(mut s, to.buffer().index(), USE_COPY_TO)
+                flush_barrier(mut s, c)
+                let row = (layout.aligned_bpr() / layout.bytes_per_pixel().to_u64()).to_u32()
+                Vk.cmd_image_to_buffer(t, c, s.texture_states[source.index()].image, a, buffer_at(s, to), to.offset(), row, layout.width(), layout.height())
+                reads_back = true
+            }
+        }
+    }
+    if reads_back {
+        s.barrier.before |= USE_COPY_TO
+        s.barrier.after |= USE_HOST
+    }
+    show_frame(mut s)
+    flush_barrier(mut s, c)
+}
+
+@inline
+priv fn buffer_at(s: State, slice: bgame.BufferSlice) -> BufferHandle { s.buffer_states[slice.buffer().index()].handle }
+priv fn spot_of(s: State, t: bgame.TextureId, at: bgame.TextureOrigin) -> Spot { Spot { aspect: s.texture_states[t.index()].part.aspect, mip: at.mip, layer: at.layer, x: at.x, y: at.y } }
+@inline
+priv fn part_at(p: Spot) -> Part { Part { aspect: p.aspect, mip: p.mip, layer: p.layer } }
+
+/// WebGPU has y up in clip space and Vulkan has it down: a negative height turns it over.
+@inline
+priv fn set_viewport(t: Table, c: CommandsHandle, x: f32, y: f32, width: f32, height: f32) needs { Vk } { Vk.cmd_viewport(t, c, x, y + height, width, 0.0 - height) }
+
+priv fn set_pipeline(t: Table, c: CommandsHandle, mut b: Bound, p: Option<PipelineState>) needs { Vk } {
+    b.pipeline = p
+    // Its layout may be another one, and then what was set doesn't count any more.
+    b.stale = [true; 4]
+    if p is .Some(x) { Vk.cmd_pipeline(t, c, b.point, x.handle) }
+}
+
+/// The groups that the pipeline has. Others may be set, and don't matter.
+priv fn use_groups(mut s: State, b: Bound) {
+    let .Some(p) = b.pipeline else { return }
+    for i in 0..p.groups { if b.groups[i] is .Some(g) { use_group(mut s, g.group) } }
+}
+priv fn bind_groups(s: State, c: CommandsHandle, list: bgame.CommandList, mut b: Bound) needs { Vk } {
+    let .Some(p) = b.pipeline else { return }
+    for i in 0..p.groups {
+        if !b.stale[i] { continue }
+        if b.groups[i] is .Some(g) && s.groups[g.group].handle is .Some(set) {
+            Vk.cmd_set(s.d.table, c, b.point, p.layout, i, set, list.offsets(g.at, g.count))
+            b.stale[i] = false
+        }
+    }
+}
+
+// --- Render passes ----------------------------------------------------------------------------
+
+/// `rest`: the commands of the pass and those after it. No barrier may stand inside, so all that the pass uses is looked
+/// at before it begins.
+priv fn begin_render(mut s: State, c: CommandsHandle, list: bgame.CommandList, pass: u32, rest: [bgame.GpuCommand]) needs { Vk } fails { Refused } {
+    let t = s.d.table
+    let info = list.pass(pass)
+    let targets = list.colors(pass)
+    let nothing = Target { view: ViewHandle { raw: 0 }, layout: VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, load: VK_ATTACHMENT_LOAD_OP_LOAD, store: VK_ATTACHMENT_STORE_OP_STORE, clear: [0; 4] }
+    let colors: [Target; 8] = [nothing; 8]
+    for k in 0..targets.len() {
+        let a = targets[k]
+        let (texture, part) = (a.view.texture().index(), part_of(a.view))
+        use_texture(mut s, texture, part, USE_COLOR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        colors[k].view = view_of(s.d, mut s.texture_states[texture], VK_IMAGE_VIEW_TYPE_2D, part)?
+        colors[k].store = if a.store is .Store { VK_ATTACHMENT_STORE_OP_STORE } else { VK_ATTACHMENT_STORE_OP_DONT_CARE }
+        if a.load is .Clear(color) {
+            colors[k].load = VK_ATTACHMENT_LOAD_OP_CLEAR
+            colors[k].clear = clear_bits(color, a.view.format())
+        }
+        draws_frame(mut s, texture)
+    }
+    let depth: [Target; 1] = [nothing]
+    let depths: u64 = 0
+    if info.depth is .Some(a) {
+        let (texture, part) = (a.view.texture().index(), part_of(a.view))
+        depths = 1
+        // What is only read isn't stored either: a store would count as a write beside the shader's reads.
+        let (uses, layout, store) = if a.read_only { (USE_DEPTH_TEST, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_ATTACHMENT_STORE_OP_NONE) } else { (USE_DEPTH, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, if a.store is .Store { VK_ATTACHMENT_STORE_OP_STORE } else { VK_ATTACHMENT_STORE_OP_DONT_CARE }) }
+        use_texture(mut s, texture, part, uses, layout)
+        depth[0].view = view_of(s.d, mut s.texture_states[texture], VK_IMAGE_VIEW_TYPE_2D, part)?
+        depth[0].layout = layout
+        depth[0].store = store
+        if a.load is .Clear(value) {
+            depth[0].load = VK_ATTACHMENT_LOAD_OP_CLEAR
+            depth[0].clear = [std.f32.to_bits(value), 0, 0, 0]
+        }
+    }
+    for command in rest {
+        match command {
+            .EndRender => break
+            .SetBindGroup { group, .. } => use_group(mut s, group.index())
+            .SetVertexBuffer { slice, .. } => use_buffer(mut s, slice.buffer().index(), USE_VERTEX)
+            .SetIndexBuffer { slice, .. } => use_buffer(mut s, slice.buffer().index(), USE_INDEX)
+            .DrawIndirect(slice) | .DrawIndexedIndirect(slice) => use_buffer(mut s, slice.buffer().index(), USE_INDIRECT)
+            _ => {}
+        }
+    }
+    flush_barrier(mut s, c)
+    begin_stamp(mut s, c, info.timestamps)
+    Vk.cmd_begin_rendering(t, c, info.width, info.height, colors[0..targets.len()], depth[0..depths])
+    set_viewport(t, c, 0.0, 0.0, info.width.to_f32(), info.height.to_f32())
+    Vk.cmd_scissor(t, c, 0, 0, info.width, info.height)
+}
+
+// --- Time -------------------------------------------------------------------------------------
+
+priv fn begin_stamp(mut s: State, c: CommandsHandle, w: Option<bgame.TimestampWrites>) needs { Vk } {
+    let .Some(x) = w else { return }
+    let at = x.set.index()
+    let .Some(q) = s.stamps[at].queries else { return }
+    Vk.cmd_reset_query(s.d.table, c, q, x.begin)
+    Vk.cmd_reset_query(s.d.table, c, q, x.end)
+    Vk.cmd_timestamp(s.d.table, c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, x.begin)
+    s.stamps[at].written[x.begin] = true
+}
+priv fn end_stamp(mut s: State, c: CommandsHandle, w: Option<bgame.TimestampWrites>) needs { Vk } {
+    let .Some(x) = w else { return }
+    let at = x.set.index()
+    let .Some(q) = s.stamps[at].queries else { return }
+    Vk.cmd_timestamp(s.d.table, c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, x.end)
+    s.stamps[at].written[x.end] = true
+}

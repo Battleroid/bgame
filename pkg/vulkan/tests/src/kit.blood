@@ -1,0 +1,124 @@
+/// What the checks have in common.
+namespace bgame_vulkan_tests
+
+/// Counts what was compared.
+pub struct Report { priv checks: u32 = 0, priv failed: u32 = 0 }
+
+/// One comparison. What differs is said at once.
+pub fn Report.same<T: std.Eq + std.Show>(mut r: Report, what: str, got: T, want: T) needs { std.sys.Stdio } {
+    r.checks += 1
+    if got == want { return }
+    r.failed += 1
+    std.sys.Stdio.eprintln("FAILED $what: got $got, want $want")
+}
+pub fn Report.holds(mut r: Report, what: str, yes: bool) needs { std.sys.Stdio } { r.same(what, yes, true) }
+
+/// Traps.
+priv fn never<T: ?Discard>(why: str) -> T requires why.is_empty() { never<T>(why) }
+
+/// What a check counts on. Says why it isn't so, and traps.
+priv fn must<T: ?Discard>(move r: Result<T, bgame.GpuError>) -> T needs { bgame.Gpu, std.sys.Stdio } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("the card said $e: ${bgame.Gpu.message()}")
+            never<T>("$e")
+        }
+    }
+}
+
+priv fn buffer(size: u64, bits: u32) -> bgame.Buffer needs { bgame.Gpu, std.sys.Stdio } {
+    must(try bgame.Gpu.create_buffer(bgame.BufferDesc { size, usage: bgame.BufferUsage.from_bits(bits) }))
+}
+priv fn texture(width: u32, height: u32, format: bgame.TextureFormat, bits: u32) -> bgame.Texture needs { bgame.Gpu, std.sys.Stdio } { layered(width, height, 1, 1, format, bits) }
+priv fn layered(width: u32, height: u32, layers: u32, mips: u32, format: bgame.TextureFormat, bits: u32) -> bgame.Texture needs { bgame.Gpu, std.sys.Stdio } {
+    must(try bgame.Gpu.create_texture(bgame.TextureDesc { width, height, layers, mips, format, usage: bgame.TextureUsage.from_bits(bits) }))
+}
+priv const TARGET: u32 = bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC
+
+priv fn part(b: bgame.Buffer, offset: u64, size: u64) -> bgame.BufferSlice needs { bgame.Gpu, std.sys.Stdio } { must(try b.slice(offset, size)) }
+
+/// A buffer with these numbers in it.
+priv fn filled(numbers: [u32], bits: u32) -> bgame.Buffer needs { bgame.Gpu, std.sys.Stdio } {
+    let b = buffer(numbers.len() * 4, bits | bgame.BUF_COPY_DST)
+    write(b, 0, numbers)
+    b
+}
+priv fn write(b: bgame.Buffer, offset: u64, numbers: [u32]) needs { bgame.Gpu, std.sys.Stdio } {
+    let bytes = Vec.filled(numbers.len() * 4, 0u8)
+    bgame.put_u32s(mut bytes, 0, numbers)
+    must(try bgame.Gpu.write_buffer(b, offset, bytes))
+}
+priv fn floats(numbers: [f32]) -> Vec<u32> { [std.f32.to_bits(n) for n in numbers] }
+
+priv fn finish(move e: bgame.Encoder) needs { bgame.Gpu, std.sys.Stdio } {
+    let fence = must(try bgame.Gpu.submit(move e))
+    must(try bgame.Gpu.wait_fence(fence))
+}
+
+/// All of a buffer that can be copied from.
+priv fn numbers_of(b: bgame.Buffer) -> Vec<u32> needs { bgame.Gpu, std.sys.Stdio } {
+    let back = buffer(b.size(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(b.whole(), back.whole())
+    finish(move e)
+    let bytes = Vec.filled(b.size(), 0u8)
+    must(try bgame.Gpu.read_buffer(back, 0, mut bytes))
+    bgame.Gpu.destroy_buffer(move back)
+    [std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4]
+}
+
+/// One mip of one layer, without gaps between the rows.
+priv fn bytes_of(t: bgame.Texture, mip: u32, layer: u32) -> Vec<u8> needs { bgame.Gpu, std.sys.Stdio } {
+    let d = t.desc()
+    let rows = must(try d.format.copy_rows(bgame.mip_size(d.width, mip), bgame.mip_size(d.height, mip)))
+    let back = buffer((rows.total_bytes() + 3) / 4 * 4, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture_to_buffer(t.id(), bgame.TextureOrigin { mip, layer }, back.whole(), rows)
+    finish(move e)
+    let bytes = Vec.filled(back.size(), 0u8)
+    must(try bgame.Gpu.read_buffer(back, 0, mut bytes))
+    bgame.Gpu.destroy_buffer(move back)
+    let tight: Vec<u8> = []
+    for y in 0..rows.height().to_u64() { for x in 0..rows.tight_bpr() { tight.push(bytes[y * rows.aligned_bpr() + x]) } }
+    tight
+}
+/// The pixels of a texture with 4 bytes each, as 0xAABBGGRR for `Rgba8Unorm`.
+priv fn pixels_of(t: bgame.Texture, mip: u32, layer: u32) -> Vec<u32> needs { bgame.Gpu, std.sys.Stdio } {
+    let bytes = bytes_of(t, mip, layer)
+    [std.bytes.load_u32_le(bytes, i * 4) for i in 0..bytes.len() / 4]
+}
+
+// --- Layouts, and what they are filled with ---------------------------------------------------
+
+priv fn seen_by(bits: u32) -> bgame.ShaderStages { bgame.ShaderStages.from_bits(bits) }
+priv const DRAWS: u32 = bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT
+
+priv fn layout(entries: [bgame.LayoutEntry]) -> bgame.BindGroupLayout needs { bgame.Gpu, std.sys.Stdio } { must(try bgame.Gpu.create_bind_group_layout(entries)) }
+priv fn group(l: bgame.BindGroupLayout, entries: [bgame.BindGroupEntry]) -> bgame.BindGroup needs { bgame.Gpu, std.sys.Stdio } { must(try bgame.Gpu.create_bind_group(l, entries)) }
+/// `Place` of `draw.wgsl` at binding 0, moved by each `set_bind_group`.
+priv fn place_layout() -> bgame.BindGroupLayout needs { bgame.Gpu, std.sys.Stdio } { layout([bgame.LayoutEntry { binding: 0, stages: seen_by(DRAWS), kind: .Uniform(true) }]) }
+
+/// A `Place` as the shader reads it: 12 numbers.
+priv fn place(rect: [f32; 4], color: [f32; 4], depth: f32, layer: u32) -> Vec<u32> {
+    let n = floats([rect[0], rect[1], rect[2], rect[3], color[0], color[1], color[2], color[3], depth])
+    for x in [layer, 0, 0] { n.push(x) }
+    n
+}
+priv const ALL: [f32; 4] = [-1.0, -1.0, 1.0, 1.0]
+priv const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0]
+priv const GREEN: [f32; 4] = [0.0, 1.0, 0.0, 1.0]
+priv const BLUE: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+priv const RED_PIXEL: u32 = 0xFF00_00FF
+priv const GREEN_PIXEL: u32 = 0xFF00_FF00
+priv const BLUE_PIXEL: u32 = 0xFFFF_0000
+
+/// A uniform buffer with a place every 256 bytes.
+priv fn places(list: [Vec<u32>]) -> bgame.Buffer needs { bgame.Gpu, std.sys.Stdio } {
+    let b = buffer(list.len() * 256, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    for i in 0..list.len() { write(b, i * 256, list[i]) }
+    b
+}
+
+/// A pass that clears one target.
+priv fn onto(view: bgame.TextureView, color: bgame.ClearColor) -> bgame.ColorAttachment { bgame.ColorAttachment { view, load: .Clear(color) } }

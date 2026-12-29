@@ -1,0 +1,118 @@
+/// Buffers and textures: zeros, uploads, copies, clears.
+namespace bgame_vulkan_tests
+
+priv const STORE: u32 = bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
+
+priv fn check_buffers(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } {
+    let fresh = buffer(64, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    let bytes: [u8; 64] = [9; 64]
+    must(try bgame.Gpu.read_buffer(fresh, 0, mut bytes))
+    r.holds("a buffer to read back holds zeros before anything was submitted", (0u64..64).all({ i => bytes[i] == 0 }))
+    bgame.Gpu.destroy_buffer(move fresh)
+
+    let a = buffer(64, STORE)
+    r.same("a new buffer holds zeros", numbers_of(a), Vec.filled(16, 0u32))
+    // Two that touch, one apart, one over the first: the last one wins.
+    write(a, 0, [1, 2, 3, 4])
+    write(a, 16, [5, 6])
+    write(a, 56, [7, 8])
+    write(a, 4, [20, 30])
+    r.same("writes count in their order", numbers_of(a), [1, 20, 30, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 7, 8])
+
+    // A write between two submissions is for the second alone.
+    let (b, c) = (buffer(64, STORE), buffer(64, STORE))
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(a.whole(), b.whole())
+    let first = must(try bgame.Gpu.submit(move e))
+    write(a, 0, [100])
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(a.whole(), c.whole())
+    e.clear_buffer(part(a, 8, 8))
+    e.copy_buffer(part(a, 0, 16), part(c, 32, 16))
+    // Within one buffer.
+    e.copy_buffer(part(c, 0, 8), part(c, 48, 8))
+    let second = must(try bgame.Gpu.submit(move e))
+    must(try bgame.Gpu.wait_fence(second))
+    r.holds("the first of two submissions is done with the second", bgame.Gpu.poll_fence(first))
+    r.same("a write after a submission doesn't reach it", numbers_of(b), [1, 20, 30, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 7, 8])
+    r.same("copies and clears count in their order", numbers_of(c), [100, 20, 30, 4, 5, 6, 0, 0, 100, 20, 0, 0, 100, 20, 7, 8])
+    for x in [move a, move b, move c] { bgame.Gpu.destroy_buffer(move x) }
+}
+
+priv fn check_big_upload(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } {
+    // More than a chunk of staging memory, and a block of the card's.
+    let many: u64 = 20_000_000
+    let b = buffer(many * 4, STORE)
+    write(b, 0, [i.to_u32() for i in 0..many])
+    let got = numbers_of(b)
+    let wrong: u64 = 0
+    for i in 0..many { if got[i] != i.to_u32() { wrong += 1 } }
+    r.same("wrong numbers in an upload of 80 MB", wrong, 0)
+    bgame.Gpu.destroy_buffer(move b)
+}
+
+priv fn check_textures(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } {
+    let bits = bgame.TEX_COPY_SRC | bgame.TEX_COPY_DST
+    let a = layered(8, 4, 3, 3, .Rgba8Unorm, bits)
+    r.same("a new texture holds zeros", pixels_of(a, 1, 2), Vec.filled(8, 0u32))
+    // Rows 32 bytes apart with 12 bytes in each, and the last without its gap.
+    let bytes: Vec<u8> = []
+    for i in 0u32..76 { bytes.push(i.to_u8()) }
+    let rows = gpu.RowLayout.new(3, 3, 4, 32)
+    if rows is .Some(l) { must(try bgame.Gpu.write_texture(a, bgame.TextureOrigin { layer: 1, x: 4, y: 1 }, l, bytes)) }
+    let tight = must(try bgame.TextureFormat.Rgba8Unorm.tight_rows(2, 1))
+    must(try bgame.Gpu.write_texture(a, bgame.TextureOrigin { mip: 2, layer: 1 }, tight, [1, 1, 1, 1, 2, 2, 2, 2]))
+    must(try bgame.Gpu.write_texture(a, bgame.TextureOrigin { layer: 1, x: 5, y: 2 }, tight, [3, 3, 3, 3, 4, 4, 4, 4]))
+    let want = Vec.filled(32, 0u32)
+    for y in 0u32..3 { for x in 0u32..3 {
+        let first = y * 32 + x * 4
+        want[(y + 1) * 8 + x + 4] = first | (first + 1) << 8 | (first + 2) << 16 | (first + 3) << 24
+    } }
+    want[2 * 8 + 5] = 0x0303_0303
+    want[2 * 8 + 6] = 0x0404_0404
+    r.same("an upload with gaps, and one over it", pixels_of(a, 0, 1), want)
+    r.same("an upload to a mip", pixels_of(a, 2, 1), [0x0101_0101, 0x0202_0202])
+    r.same("other layers stay as they were", pixels_of(a, 0, 0), Vec.filled(32, 0u32))
+
+    // From one mip to another of the same texture, then to another texture.
+    let b = texture(4, 4, .Rgba8Unorm, bits)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture(a.id(), bgame.TextureOrigin { mip: 2, layer: 1 }, a.id(), bgame.TextureOrigin { mip: 1, layer: 0, x: 1, y: 1 }, 2, 1)
+    e.copy_texture(a.id(), bgame.TextureOrigin { mip: 1 }, b.id(), bgame.TextureOrigin { x: 1, y: 2 }, 3, 2)
+    finish(move e)
+    r.same("copies between mips and textures", pixels_of(b, 0, 0), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0101_0101, 0x0202_0202])
+    bgame.Gpu.destroy_texture(move a)
+    bgame.Gpu.destroy_texture(move b)
+}
+
+/// A clear of each format as a render target, and what its bytes are then.
+priv fn check_formats(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } {
+    let color = bgame.ClearColor { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }
+    // Light that is 188 of 255 in sRGB: ((188 / 255 + 0.055) / 1.055) ^ 2.4.
+    let light = bgame.ClearColor { r: 0.502886, g: 0.0, b: 1.0, a: 0.4 }
+    let whole = bgame.ClearColor { r: 1.0, g: 2.0, b: 70000.0, a: 4.0 }
+    let half = bgame.ClearColor { r: 0.5, g: -2.0, b: 1.0, a: 0.25 }
+    clear_check(mut r, .R8Unorm, color, [51])
+    clear_check(mut r, .Rg8Unorm, color, [51, 102])
+    clear_check(mut r, .Rgba8Unorm, color, [51, 102, 153, 204])
+    clear_check(mut r, .Bgra8Unorm, color, [153, 102, 51, 204])
+    clear_check(mut r, .Rgba8UnormSrgb, light, [188, 0, 255, 102])
+    clear_check(mut r, .Bgra8UnormSrgb, light, [255, 0, 188, 102])
+    clear_check(mut r, .R16Float, half, [0x00, 0x38])
+    clear_check(mut r, .Rg16Float, half, [0x00, 0x38, 0x00, 0xC0])
+    clear_check(mut r, .Rgba16Float, half, [0x00, 0x38, 0x00, 0xC0, 0x00, 0x3C, 0x00, 0x34])
+    clear_check(mut r, .R32Float, half, [0, 0, 0, 0x3F])
+    clear_check(mut r, .Rgba32Float, half, [0, 0, 0, 0x3F, 0, 0, 0, 0xC0, 0, 0, 0x80, 0x3F, 0, 0, 0x80, 0x3E])
+    clear_check(mut r, .R32Uint, whole, [1, 0, 0, 0])
+    clear_check(mut r, .Rgba32Uint, whole, [1, 0, 0, 0, 2, 0, 0, 0, 0x70, 0x11, 1, 0, 4, 0, 0, 0])
+}
+priv fn clear_check(mut r: Report, format: bgame.TextureFormat, color: bgame.ClearColor, want: [u8]) needs { bgame.Gpu, std.sys.Stdio } {
+    let t = texture(5, 3, format, TARGET)
+    let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [onto(t.view(), color)] }).end()
+    finish(move e)
+    let bytes = bytes_of(t, 0, 0)
+    let all: Vec<u8> = []
+    for _ in 0u32..15 { for b in want { all.push(b) } }
+    r.same("a clear of $format", bytes, all)
+    bgame.Gpu.destroy_texture(move t)
+}

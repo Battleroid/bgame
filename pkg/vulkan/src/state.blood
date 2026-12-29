@@ -1,0 +1,168 @@
+/// Everything the backend holds, and how it opens and closes.
+///
+/// What owns something of the driver's is `linear` and lives in a list under the contract's `index()`; what `submit` needs
+/// at every command lies beside it as plain data, so that nothing has to be taken out and put back.
+namespace bgame_vulkan
+
+priv linear struct State {
+    priv up: Instance
+    priv card: Adapter
+    priv limits: bgame.GpuLimits
+    priv d: Device
+    priv family: u32
+    priv queue: QueueHandle
+    priv cache: CacheHandle
+    /// Counts the submissions that are done.
+    priv timeline: SemaphoreHandle
+    priv heap: Heap
+    /// What the driver said last.
+    priv words: str = ""
+    priv strict: bool = false
+    /// The device is gone, or it is unknown how much of a submission it did.
+    priv lost: bool = false
+
+    // resources.blood
+    priv buffers: Vec<Option<BufferObject>> = []
+    priv buffer_states: Vec<BufferState> = []
+    priv textures: Vec<Option<TextureObject>> = []
+    priv texture_states: Vec<TextureState> = []
+    priv samplers: Vec<Option<SamplerHandle>> = []
+    priv stamps: Vec<StampState> = []
+
+    // pipelines.blood
+    priv shaders: Vec<ShaderState> = []
+    priv layouts: Vec<LayoutState> = []
+    priv set_pools: Vec<SetPool> = []
+    priv groups: Vec<GroupState> = []
+    priv renders: Vec<Option<PipelineState>> = []
+    priv computes: Vec<Option<PipelineState>> = []
+
+    // submit.blood
+    priv sent: u64 = 0
+    priv slots: Vec<Slot> = []
+    /// Copies for the next submission, and the memory they come from: the last chunk has room.
+    priv pending: Vec<Pending> = []
+    priv filling: Vec<Chunk> = []
+    /// Chunks that the card may still read, and those that are free.
+    priv flying: Vec<Chunk> = []
+    priv resting: Vec<Chunk> = []
+    /// Counts groups of copies, to find those that touch what one before them wrote.
+    priv run: u64 = 0
+    priv barrier: Barrier = Barrier {}
+
+    // surface.blood
+    priv screen: Screen
+}
+
+priv const MAX_RESTING: u64 = 8
+
+priv fn open_window(w: bgame.OpenWindow) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } { open_state(.Some(w.id()), Options {})? }
+priv fn open_place(p: Place) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
+    let window: Option<bgame.WindowId> = if p.window is .Some(w) { .Some(w.id()) } else { .None }
+    open_state(window, p.options)?
+}
+
+priv fn open_state(window: Option<bgame.WindowId>, o: Options) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
+    let up = open_instance(window, o.validation)?
+    errdefer close_instance(move up)
+    let card = choose(up, o.card)?
+    let .Some(family) = card.family else { fail .NoDevice }
+    let format = pick_format(up, card)?
+    let d = open_device(up, card, family)?
+    errdefer Vk.destroy_device(d.table, d.handle)
+    let r: i32 = 0
+    let .Some(cache) = Vk.create_cache(d.table, d.handle, mut r) else { fail open_error(r) }
+    errdefer Vk.destroy_cache(d.table, d.handle, cache)
+    let .Some(timeline) = Vk.create_semaphore(d.table, d.handle, VK_SEMAPHORE_TYPE_TIMELINE, mut r) else { fail open_error(r) }
+    let types = AdapterMemory {}
+    Vk.adapter_memory(d.table, card.handle, mut types)
+    std.sync.Mutex.new(State {
+        limits: limits_of(card)
+        d
+        family
+        queue: Vk.queue(d.table, d.handle, family)
+        cache
+        timeline
+        heap: heap_new(types)
+        strict: o.validation is .Strict
+        screen: screen_new(window, format)
+        card: move card
+        up: move up
+    })
+}
+
+priv fn limits_of(c: Adapter) -> bgame.GpuLimits {
+    let most = std.num.min<u64>(c.info.allocation, c.info.buffer_size)
+    bgame.GpuLimits {
+        api: .Vulkan
+        max_texture_size: c.info.image_size
+        max_texture_layers: c.info.image_layers
+        max_buffer_size: most
+        max_storage_size: std.num.min<u64>(c.info.storage_range.to_u64(), most)
+        timestamps: c.time_bits > 0 && c.info.period > 0.0
+    }
+}
+
+/// Everything goes, also what nobody destroyed, once the card is done.
+priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
+    let s = std.sync.Mutex.into_inner(move m)
+    // Its failure means that the device is gone, and then nothing uses anything any more.
+    let _ = Vk.wait_idle(s.d.table, s.d.handle)
+    close_screen(mut s)
+    for i in 0..s.renders.len() { drop_render(mut s, i) }
+    for i in 0..s.computes.len() { drop_compute(mut s, i) }
+    for i in 0..s.shaders.len() { drop_shader(mut s, i) }
+    for i in 0..s.layouts.len() { drop_layout(mut s, i) }
+    for i in 0..s.samplers.len() { drop_sampler(mut s, i) }
+    for i in 0..s.stamps.len() { drop_stamps(mut s, i) }
+    for i in 0..s.textures.len() { drop_texture(mut s, i) }
+    for i in 0..s.buffers.len() { drop_buffer(mut s, i) }
+    while s.set_pools.try_pop() is .Some(p) { close_set_pool(s.d, move p) }
+    while s.slots.try_pop() is .Some(x) { close_slot(s.d, move x) }
+    while s.filling.try_pop() is .Some(c) { close_chunk(mut s, move c) }
+    while s.flying.try_pop() is .Some(c) { close_chunk(mut s, move c) }
+    while s.resting.try_pop() is .Some(c) { close_chunk(mut s, move c) }
+    let State { up, d, cache, timeline, heap, strict, buffers, textures, set_pools, slots, filling, flying, resting, .. } = move s
+    Vec.drain_with(move buffers) { move b => no_buffer(move b) }
+    Vec.drain_with(move textures) { move t => no_texture(move t) }
+    Vec.drain_with(move set_pools) { move p => close_set_pool(d, move p) }
+    Vec.drain_with(move slots) { move x => close_slot(d, move x) }
+    Vec.drain_with(move filling) { move c => no_chunk(move c) }
+    Vec.drain_with(move flying) { move c => no_chunk(move c) }
+    Vec.drain_with(move resting) { move c => no_chunk(move c) }
+    heap_close(d, move heap)
+    Vk.destroy_semaphore(d.table, d.handle, timeline)
+    Vk.destroy_cache(d.table, d.handle, cache)
+    Vk.destroy_device(d.table, d.handle)
+    let found = if strict && up.log is .Some(l) { Vk.log_count(l) } else { 0 }
+    close_instance(move up)
+    nothing_found(found)
+}
+
+/// Traps with `Validation.Strict` when the validation layer found something. It is all on the standard error output.
+priv fn nothing_found(messages: u32) requires messages == 0 {}
+
+/// The driver's failure in the words of the contract. Keeps what it was for `Gpu.message()`.
+priv fn told(mut s: State, r: Refused) -> bgame.GpuError {
+    s.words = "vk${r.call}: ${result_name(r.result)}"
+    let e = gpu_error(r.result)
+    if e is .DeviceLost { s.lost = true }
+    e
+}
+
+/// What went wrong last, and all that the validation layer said.
+priv fn message_of(s: State) -> str needs { Vk } {
+    let .Some(log) = s.up.log else { return s.words.clone() }
+    if Vk.log_count(log) == 0 { return s.words.clone() }
+    let text: Vec<u8> = Vec.filled(65536, 0u8)
+    Vk.log_read(log, mut text)
+    let n: u64 = 0
+    while n < text.len() && text[n] != 0 { n += 1 }
+    let said = std.text.from_utf8_lossy(text.view_of()[0..n])
+    if s.words.is_empty() { said } else { "${s.words}\n$said" }
+}
+
+/// Makes a list long enough for `index`.
+priv fn reach<T: ?Discard>(mut list: Vec<T>, index: u32, none: () -> T) {
+    while list.len() <= index { list.push(none()) }
+}

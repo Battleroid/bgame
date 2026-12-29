@@ -1,0 +1,59 @@
+/// The smallest platform there can be: a loader, and a surface with a window or without one.
+namespace bgame_vulkan_tests
+
+@repr(transparent)
+@derive(Copy)
+pub struct Desk { priv raw: u64 }
+
+pub extern service Sys {
+    fn loader() -> Option<bgame.VkLoader> = "bgame_vkt_loader"
+    fn has(name: std.ffi.CStr) -> u32 = "bgame_vkt_has"
+    fn headless(i: bgame.VkInstance) -> Option<bgame.VkSurface> = "bgame_vkt_headless"
+    fn open(width: i32, height: i32) -> Option<Desk> = "bgame_vkt_open"
+    fn close(w: Desk) = "bgame_vkt_close"
+    fn pump(w: Desk) = "bgame_vkt_pump"
+    fn resize(w: Desk, width: i32, height: i32) = "bgame_vkt_resize"
+    fn minimize(w: Desk, on: u32) = "bgame_vkt_minimize"
+    fn pixel(w: Desk, x: i32, y: i32) -> u32 = "bgame_vkt_pixel"
+    fn sleep(ms: u32) = "bgame_vkt_sleep"
+    fn surface(i: bgame.VkInstance, w: Desk) -> Option<bgame.VkSurface> = "bgame_vkt_surface"
+}
+
+/// `desk`: the window to draw in. Without one the surface is Vulkan's own headless one, which software drivers have.
+pub layer Platform(desk: Option<Desk>): bgame.VkPlatform needs { Sys } {
+    fn loader() -> bgame.VkLoader fails { bgame.VkPlatformError } {
+        let .Some(l) = Sys.loader() else { fail .NoLoader }
+        l
+    }
+    fn instance_extensions() -> Vec<str> { ["VK_KHR_surface", if desk is .Some(_) { "VK_KHR_win32_surface" } else { "VK_EXT_headless_surface" }] }
+    fn create_surface(instance: bgame.VkInstance, window: bgame.WindowId) -> bgame.VkSurface fails { bgame.VkPlatformError } {
+        let made = if desk is .Some(w) { Sys.surface(instance, w) } else { Sys.headless(instance) }
+        let .Some(s) = made else { fail .SurfaceRefused }
+        s
+    }
+}
+
+/// How the tests open the driver. `BGAME_VULKAN_SOFTWARE` asks for a driver of software, `BGAME_VULKAN_VALIDATION` for
+/// the validation layer, and then all it says is a failure.
+pub fn options() -> bgame_vulkan.Options needs { Sys } {
+    bgame_vulkan.Options {
+        card: if Sys.has(c"BGAME_VULKAN_SOFTWARE") != 0 { .Software } else { .Best }
+        validation: if Sys.has(c"BGAME_VULKAN_VALIDATION") != 0 { .Strict } else { .Off }
+    }
+}
+
+priv fn unhex(text: str) -> Vec<u8> { [digit(text.byte(i * 2)) * 16 + digit(text.byte(i * 2 + 1)) for i in 0..text.len() / 2] }
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+/// Says which cards there are and what bgame would miss on them.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { bgame.GpuError } {
+    provide { bgame_vulkan.Vk, Sys } {
+        provide { Platform(.None) } {
+            for c in bgame_vulkan.cards()? {
+                let lacks = c.lacks ?? "nothing"
+                std.sys.Stdio.eprintln("${c.name}: Vulkan ${c.version.0}.${c.version.1}, lacks $lacks")
+            }
+        }
+    }
+    0
+}

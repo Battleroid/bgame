@@ -1,0 +1,205 @@
+/// Buffers, textures, samplers and timestamps.
+namespace bgame_vulkan
+
+// --- Buffers ----------------------------------------------------------------------------------
+
+priv linear struct BufferObject { priv handle: BufferHandle, priv room: Room }
+
+/// What recording needs of a buffer.
+@derive(Copy)
+priv struct BufferState {
+    priv handle: BufferHandle
+    priv size: u64 = 0
+    /// For `BUF_MAP_READ`: where the program sees it.
+    priv mapped: Option<MappedHandle> = .None
+    priv at: u64 = 0
+    priv track: Track = Track {}
+    /// Something in `pending` is for it.
+    priv waits: bool = false
+    /// The last run of copies that wrote to it, and from where to where. See `flush_pending`.
+    priv run: u64 = 0
+    priv low: u64 = 0
+    priv high: u64 = 0
+}
+
+priv fn new_buffer(mut s: State, id: u32, desc: bgame.BufferDesc) needs { Vk } fails { Refused } {
+    let reads = desc.usage.has(bgame.BUF_MAP_READ)
+    let b = make_buffer(s.d, mut s.heap, desc.size, buffer_number(desc.usage), if reads { .Readback } else { .Card })?
+    let state = BufferState { handle: b.handle, size: desc.size, mapped: b.room.mapped, at: b.room.at }
+    if state.mapped is .Some(m) {
+        Vk.zero(m, state.at, state.size)
+    } else {
+        s.pending.push(.ZeroBuffer { buffer: id })
+        state.waits = true
+    }
+    reach(mut s.buffers, id, { => .None })
+    reach(mut s.buffer_states, id, { => state })
+    no_buffer(std.mem.replace(mut s.buffers[id], .Some(move b)))
+    s.buffer_states[id] = state
+}
+
+priv fn make_buffer(d: Device, mut h: Heap, size: u64, usage: u32, keep: Keep) -> BufferObject needs { Vk } fails { Refused } {
+    let r: i32 = 0
+    let handle = made(.CreateBuffer, Vk.create_buffer(d.table, d.handle, size, usage, mut r), r)?
+    errdefer Vk.destroy_buffer(d.table, d.handle, handle)
+    let needs = Needs {}
+    Vk.buffer_needs(d.table, d.handle, handle, mut needs)
+    let room = take_room(d, mut h, needs, keep, false)?
+    let r = Vk.bind_buffer(d.table, d.handle, handle, room.memory, room.at)
+    if r < 0 {
+        give_back(d, mut h, move room)
+        fail refused(.BindBufferMemory, r)
+    }
+    BufferObject { handle, room: move room }
+}
+
+priv fn free_buffer(d: Device, mut h: Heap, move b: BufferObject) needs { Vk } {
+    let BufferObject { handle, room } = move b
+    Vk.destroy_buffer(d.table, d.handle, handle)
+    give_back(d, mut h, move room)
+}
+
+priv fn drop_buffer(mut s: State, id: u64) needs { Vk } {
+    let .Some(b) = std.mem.replace(mut s.buffers[id], .None) else { return }
+    if s.buffer_states[id].waits { s.pending.retain { p => !for_buffer(p, id) } }
+    free_buffer(s.d, mut s.heap, move b)
+}
+
+/// Traps if there is one: its place was given away twice.
+priv fn no_buffer(move b: Option<BufferObject>) {
+    let .Some(x) = move b else { return }
+    let BufferObject { room, .. } = move x
+    no_room(move room)
+}
+priv fn no_room(move r: Room) {
+    let Room { size, .. } = move r
+    place_is_free(size == 0)
+}
+priv fn place_is_free(yes: bool) requires yes {}
+
+// --- Textures ---------------------------------------------------------------------------------
+
+priv linear struct TextureObject { priv image: ImageHandle, priv room: Room }
+
+@derive(Copy)
+priv struct CachedView { priv kind: u32, priv part: Part, priv view: ViewHandle }
+
+priv struct TextureState {
+    priv image: ImageHandle
+    priv format: bgame.TextureFormat
+    /// All of it.
+    priv part: Part
+    priv track: ImageTrack
+    /// The views that something asked for.
+    priv views: Vec<CachedView> = []
+    priv waits: bool = false
+    /// The last run of copies that wrote to each mip of each layer. See `flush_pending`.
+    priv runs: Vec<u64> = []
+}
+
+priv fn new_texture(mut s: State, id: u32, desc: bgame.TextureDesc) needs { Vk } fails { Refused } {
+    let (t, h) = (s.d.table, s.d.handle)
+    let r: i32 = 0
+    let image = made(.CreateImage, Vk.create_image(t, h, format_number(desc.format), desc.width, desc.height, desc.mips, desc.layers, image_number(desc), mut r), r)?
+    errdefer Vk.destroy_image(t, h, image)
+    let needs = Needs {}
+    Vk.image_needs(t, h, image, mut needs)
+    let room = take_room(s.d, mut s.heap, needs, .Card, true)?
+    let r = Vk.bind_image(t, h, image, room.memory, room.at)
+    if r < 0 {
+        give_back(s.d, mut s.heap, move room)
+        fail refused(.BindImageMemory, r)
+    }
+    s.pending.push(.ZeroTexture { texture: id })
+    let part = Part { aspect: aspect_of(desc.format), mips: desc.mips, layers: desc.layers }
+    reach(mut s.textures, id, { => .None })
+    no_texture(std.mem.replace(mut s.textures[id], .Some(TextureObject { image, room: move room })))
+    put_texture_state(mut s, id, TextureState { image, format: desc.format, part, track: image_track(desc.mips, desc.layers), waits: true, runs: Vec.filled(desc.mips.to_u64() * desc.layers.to_u64(), 0u64) })
+}
+
+priv fn put_texture_state(mut s: State, id: u32, move t: TextureState) {
+    while s.texture_states.len() < id { s.texture_states.push(no_state()) }
+    if s.texture_states.len() == id { s.texture_states.push(move t) } else { s.texture_states[id] = move t }
+}
+/// What stands where no texture is.
+priv fn no_state() -> TextureState { TextureState { image: ImageHandle { raw: 0 }, format: .R8Unorm, part: Part { aspect: 0 }, track: ImageTrack {} } }
+
+priv fn drop_texture(mut s: State, id: u64) needs { Vk } {
+    let .Some(x) = std.mem.replace(mut s.textures[id], .None) else { return }
+    let TextureObject { image, room } = move x
+    if s.texture_states[id].waits { s.pending.retain { p => !for_texture(p, id) } }
+    drop_views(s.d, mut s.texture_states[id])
+    Vk.destroy_image(s.d.table, s.d.handle, image)
+    give_back(s.d, mut s.heap, move room)
+}
+priv fn drop_views(d: Device, mut t: TextureState) needs { Vk } {
+    for v in t.views { Vk.destroy_view(d.table, d.handle, v.view) }
+    t.views.clear()
+}
+priv fn no_texture(move t: Option<TextureObject>) {
+    let .Some(x) = move t else { return }
+    let TextureObject { room, .. } = move x
+    no_room(move room)
+}
+
+@inline
+priv fn part_of(v: bgame.TextureView) -> Part {
+    let p = v.part()
+    Part { aspect: aspect_of(v.format()), mip: p.base_mip, mips: p.mips, layer: p.base_layer, layers: p.layers }
+}
+priv fn same_part(a: Part, b: Part) -> bool { a.mip == b.mip && a.mips == b.mips && a.layer == b.layer && a.layers == b.layers }
+
+/// The view that shows `part`, made if there is none yet. It goes with its texture.
+priv fn view_of(d: Device, mut t: TextureState, kind: u32, part: Part) -> ViewHandle needs { Vk } fails { Refused } {
+    for v in t.views { if v.kind == kind && same_part(v.part, part) { return v.view } }
+    let r: i32 = 0
+    let view = made(.CreateImageView, Vk.create_view(d.table, d.handle, t.image, kind, format_number(t.format), part, mut r), r)?
+    t.views.push(CachedView { kind, part, view })
+    view
+}
+
+// --- Samplers ---------------------------------------------------------------------------------
+
+priv fn new_sampler(mut s: State, id: u32, desc: bgame.SamplerDesc) needs { Vk } fails { Refused } {
+    let r: i32 = 0
+    let sampler = made(.CreateSampler, Vk.create_sampler(s.d.table, s.d.handle, sampler_info(desc), mut r), r)?
+    reach(mut s.samplers, id, { => .None })
+    s.samplers[id] = .Some(sampler)
+}
+priv fn drop_sampler(mut s: State, id: u64) needs { Vk } {
+    if s.samplers[id] is .Some(x) { Vk.destroy_sampler(s.d.table, s.d.handle, x) }
+    s.samplers[id] = .None
+}
+
+// --- Timestamps -------------------------------------------------------------------------------
+
+/// `written`: which places have a time. Vulkan says nothing about the others.
+priv struct StampState { priv queries: Option<QueriesHandle> = .None, priv written: Vec<bool> = [] }
+
+priv fn new_stamps(mut s: State, id: u32, count: u32) needs { Vk } fails { Refused } {
+    let r: i32 = 0
+    let queries = made(.CreateQueryPool, Vk.create_queries(s.d.table, s.d.handle, count, mut r), r)?
+    reach(mut s.stamps, id, { => StampState {} })
+    s.stamps[id] = StampState { queries: .Some(queries), written: Vec.filled(count.to_u64(), false) }
+}
+priv fn drop_stamps(mut s: State, id: u64) needs { Vk } {
+    if s.stamps[id].queries is .Some(q) { Vk.destroy_queries(s.d.table, s.d.handle, q) }
+    s.stamps[id].queries = .None
+}
+
+priv fn read_stamp(s: State, id: u32, at: u32) -> u64 needs { Vk } fails { Refused } {
+    let .Some(q) = s.stamps[id].queries else { return 0 }
+    if !s.stamps[id].written[at] { return 0 }
+    let ticks: u64 = 0
+    let r = Vk.read_query(s.d.table, s.d.handle, q, at, mut ticks)
+    // The card is done, so `VK_NOT_READY` is a failure, too.
+    if r != 0 { fail refused(.GetQueryPoolResults, r) }
+    nanoseconds(ticks, s.card.time_bits, s.card.info.period)
+}
+
+/// `period`: nanoseconds from one tick to the next. Only the lowest `bits` of `ticks` count.
+priv fn nanoseconds(ticks: u64, bits: u32, period: f32) -> u64 {
+    let t = if bits < 64 { ticks & ((1u64 << bits) - 1) } else { ticks }
+    // A `f64` holds whole numbers up to 2^53, which are 104 days of nanoseconds.
+    if period == 1.0 { t } else { (t.to_f64() * period.to_f64()).to_u64() }
+}
