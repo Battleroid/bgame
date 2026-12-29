@@ -83,6 +83,9 @@ def create(call, what, info):
 
 for path in sorted(glob.glob(os.path.join(folder, '*.json'))):
     m = json.load(open(path))
+    if any(b['kind'] == 'rayScene' for b in m['bindings']):
+        print(f"skip {m['name']}: SwiftShader has no ray queries")
+        continue
     sets = []
     for group in range(1 + max([b['group'] for b in m['bindings']], default=-1)):
         # Two entry points may use one binding for different things. Then each would need a layout of its own.

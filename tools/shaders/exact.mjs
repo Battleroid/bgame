@@ -5,7 +5,7 @@ import { OddStep, TURNS, Types, closes, divided } from './types.mjs';
 
 export { OddStep };
 
-const OP = { import: 11, extended: 12, vector: 23, matrix: 24, float: 22, decorate: 71 };
+const OP = { import: 11, extended: 12, vector: 23, matrix: 24, float: 22, decorate: 71, rayQuery: 4472, rayScene: 5341 };
 /** OpFNegate, OpFAdd, OpFSub, OpFMul, OpFDiv, OpFRem, OpFMod, and the products of vectors and matrices up to OpDot. */
 const STEPS = new Set([127, 129, 131, 133, 136, 140, 141, 142, 143, 144, 145, 146, 147, 148]);
 const NO_CONTRACTION = 42;
@@ -19,7 +19,7 @@ export function exactSpirv(bytes) {
     if (!n) throw new Error('broken SPIR-V');
     if (op === OP.decorate && w[i + 2] === NO_CONTRACTION) has.add(w[i + 1]);
     // Types begin where decorations end.
-    if (op >= 19 && op <= 39) types ||= i;
+    if ((op >= 19 && op <= 39) || op === OP.rayScene || op === OP.rayQuery) types ||= i;
     if (op === OP.float || ((op === OP.vector || op === OP.matrix) && floats.has(w[i + 2]))) floats.add(w[i + 1]);
     if (STEPS.has(op) || (op === OP.extended && floats.has(w[i + 1]))) steps.push(w[i + 2]);
   }
