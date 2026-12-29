@@ -3,9 +3,9 @@ namespace conformance
 
 /// The WGSL files in `shaders/`.
 @derive(Copy, Eq)
-priv enum Wgsl { Rects, Count, Attributes, Targets, Look, Load, Depth, Groups, VertexReads, Steps, Shape, Arguments, Store, Looks, MostFragment, MostCompute }
+priv enum Wgsl { Rects, Count, Attributes, Targets, Look, Load, Depth, Groups, VertexReads, Steps, Shape, Arguments, Store, Looks, MostFragment, MostCompute, MostDynamic }
 
-priv const ALL_WGSL: [Wgsl; 16] = [.Rects, .Count, .Attributes, .Targets, .Look, .Load, .Depth, .Groups, .VertexReads, .Steps, .Shape, .Arguments, .Store, .Looks, .MostFragment, .MostCompute]
+priv const ALL_WGSL: [Wgsl; 17] = [.Rects, .Count, .Attributes, .Targets, .Look, .Load, .Depth, .Groups, .VertexReads, .Steps, .Shape, .Arguments, .Store, .Looks, .MostFragment, .MostCompute, .MostDynamic]
 
 priv fn file_of(w: Wgsl) -> str {
     match w {
@@ -25,6 +25,7 @@ priv fn file_of(w: Wgsl) -> str {
         .Looks => "looks"
         .MostFragment => "most_fragment"
         .MostCompute => "most_compute"
+        .MostDynamic => "most_dynamic"
     }
 }
 

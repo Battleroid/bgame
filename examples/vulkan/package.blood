@@ -4,7 +4,7 @@ Package {
     entry: "bgame_vulkan_tests.main"
     version: "0.1.0"
     src: "src"
-    caps: [.Env, .Stdio]
+    caps: [.Env, .Fs, .Stdio]
     deps: [
         Dep { name: "bgame", caps: [] }
         Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }

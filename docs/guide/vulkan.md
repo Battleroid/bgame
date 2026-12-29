@@ -32,8 +32,8 @@ provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulk
 - **`submit` that fails is `DeviceLost`.** The backend then waits for the card, so that everything can be freed at once.
 - **Pipelines are ready when they are made.** `*_pipeline_ready` is always `true`: a Blood task can't outlive the call that began it.
 - **A swapchain that is out of date** is made again by the backend when the window kept its size. When it didn't, `acquire` gives `None` until `configure_surface`. A lost surface is asked for again from `VkPlatform`.
+- **The next picture is fetched by `present` and `configure_surface`,** which wait up to 100 ms for it. `acquire` asks once more without waiting, and gives `None` when there is none, as the contract wants it (`gpu.md`). It also asks for the window's size each time, 3 us on Windows with NVIDIA's driver, since the picture may be older than a change of that.
 - **A picture that is given back** stays for the next `acquire`, since Vulkan can't take one back.
-- **Dynamic uniform buffers:** Vulkan promises 8 in a pipeline, the contract allows 16. An RTX 4090 has 15. More than the card has fails `Unsupported`.
 - **Uploads use memory that needs no flush** (`HOST_COHERENT`), which every card has.
 
 ## Test it
@@ -47,8 +47,39 @@ blood build bgame_vulkan_tests.screen.main -o build/screen.exe
 ```
 
 - `examples/conformance` proves what is drawn. `examples/vulkan` tries what that can't see: a swapchain, resizing, minimizing, work in flight, frames without an allocation. `vulkan` draws to a headless surface. NVIDIA's driver and Mesa on Windows have none: there it draws offscreen alone and says so. `screen` needs Windows: it opens a window on top of all others and reads its pixels from the screen.
-- **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. Run it after a change to how anything is made or freed. `screen` takes the same words, for a driver without a headless surface.
+- **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. `hidden` lets the screen give no picture back, and adds up who waits for one. Run it after a change to how anything is made or freed. `screen` takes the same words, for a driver without a headless surface.
 - **`software` without a software driver installed:** Chrome and Edge bring SwiftShader. Set `VK_DRIVER_FILES` to the `vk_swiftshader_icd.json` beside their program.
 - **`debug`** needs the validation layer (`vulkan-validationlayers` on Ubuntu) and fails `Unsupported` without it. When that found an error, the program traps as the driver closes; a warning or a note is only printed. `vulkan`, `screen` and `conformance vulkan` take the word `debug`.
 - **Barriers** are looked at only with `VK_LAYER_VALIDATE_SYNC=1` in the environment, and what shaders do to storage only with `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` as well: without that a missing barrier before a dispatch goes unnoticed. Layers before 1.3.296, Ubuntu 24.04's among them, don't follow a timeline semaphore in this check and call a hazard what the program waited for. They take `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`.
 - **llvmpipe passes all of conformance. SwiftShader fails two cases of the conformance program,** and not because of this backend: `depth.bias` (it takes the step of a float at each pixel's depth, not at the triangle's largest) and `load.views` (`textureLoad` from a view that begins at mip 1 reads one mip further).
+
+## `discard` in a shader that writes depth
+
+Such a pass can take several times as long as the same one without `discard`. That is the card and its driver, not this backend: D3D11 and D3D12 have it too, and the numbers differ either way. `examples/vulkan/src/discard.blood` shows it, us of the card, RTX 4090, driver 610.88, 1440 by 1080, four color targets, the nearest layer first, the middle of 40 rounds:
+
+| | Vulkan: without, with | D3D12: without, with | depth first: Vulkan, D3D12 |
+|---|---|---|---|
+| 4 layers of 256 tiles, one draw | 67, 119 | 68, 89 | 74, 73 |
+| the same in 64 draws | 65, 87 | 68, 89 | 74, 74 |
+| 40 layers of 256 tiles, one draw | 75, 93 | 77, 97 | 98, 100 |
+| 4096 stacks of 8 tiles, one draw | 80, 544 | 83, 558 | 124, 126 |
+| 4 layers of 10,000 tiles, 1000 draws | 91, 92 | 90, 97 | 118, 114 |
+| the same, every other draw without `discard` | 123, 327 | 137, 349 | 117, 114 |
+
+- **Why:** depth is still tested before the shader, but with a `discard` it can only be written after it. Whatever comes close behind is tested against the old depth, passes, and is shaded for nothing. Counted on Vulkan with `FRAGMENT_SHADER_INVOCATIONS`, in a changed copy of the backend: 1.85, 1.34, 1.34, 8.00, 1.10 and 1.00 shaded pixels for each pixel of the picture, row by row, and 1.00 in all without `discard`.
+- **Taking turns costs by itself:** in the last row nothing is shaded in vain, and still it takes three times as long. It looks as if the card waits at each change between the two ways to write depth; that is a guess from the times.
+- **How much is shaded in vain is up to the driver,** which takes a draw apart in its own way on each API. In the first row Vulkan does worse than D3D12 until the draw comes in 64 pieces.
+- **What changes nothing on Vulkan,** in these times or those of similar scenes: the usage of the depth and color images (sampled, transfer, storage, input attachment), `GENERAL` for attachments, loading or clearing, storing or not, a render pass in place of dynamic rendering, a stencil part, `D16`, reversed depth, depth clamp, a viewport of positive height, `robustBufferAccess`, SPIR-V from naga with and without `spirv-opt` or from DXC, `OpKill` or demote.
+- **What a game can do:** draw what has no `discard` first and all that has one after it, not by turns. Where cut things stand close behind each other, draw their depth first in a pass of its own, with a fragment shader that only cuts, and then their colors with `Equal`, without writing depth and without `discard`: the last column. WGSL's `@invariant` on the position makes sure that both pipelines get the same depth, and the program compares the pictures. It costs up to a third more where little is drawn in vain.
+
+```powershell
+node tools/shaders/build.mjs --out build/speed/discard examples/vulkan/shaders/discard.wgsl
+```
+
+```powershell
+blood build bgame_vulkan_tests.discard.main -o build/discard.exe
+```
+
+```powershell
+build/discard.exe vulkan build/speed/discard
+```

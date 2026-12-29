@@ -61,7 +61,6 @@ typedef uint64_t U;
     X(GetPhysicalDeviceSurfaceFormatsKHR, (P a, P b, P c, P d), (a, b, c, d), MEMORY | SURFACE, 0) \
     X(GetPhysicalDeviceSurfacePresentModesKHR, (P a, P b, P c, P d), (a, b, c, d), MEMORY | SURFACE, 0) \
     X(GetSwapchainImagesKHR, (P a, P b, P c, P d), (a, b, c, d), MEMORY, 0) \
-    X(AcquireNextImageKHR, (P a, P b, U c, P d, P e, P f), (a, b, c, d, e, f), MEMORY | DEVICE | SURFACE | DATE, 0) \
     X(QueuePresentKHR, (P a, P b), (a, b), DEVICE | SURFACE | DATE, 1)
 
 #define MAKE(name, more) \
@@ -102,12 +101,24 @@ static int32_t CALL my_CreateInstance(P a, P b, P* out) {
     return r;
 }
 
+// A window that nobody can see: the screen gives no picture back, however long one waits. Adds up those nanoseconds.
+static uint32_t hidden;
+static uint64_t waited;
+void bgame_vkt_hide(uint32_t on) { hidden = on; waited = 0; }
+uint64_t bgame_vkt_waited(void) { return waited; }
+static int32_t(CALL* real_AcquireNextImageKHR)(P, P, U, P, P, P);
+static int32_t CALL my_AcquireNextImageKHR(P a, P b, U timeout, P d, P e, P f) {
+    if (fails("AcquireNextImageKHR", MEMORY | DEVICE | SURFACE | DATE)) return error;
+    if (hidden) { waited += timeout; return timeout ? 2 : 1; }
+    return real_AcquireNextImageKHR(a, b, timeout, d, e, f);
+}
+
 static Any CALL device_call(void* device, const char* name);
 #define ONE(name, ...) if (strcmp(asked, "vk" #name) == 0) { real_##name = (void*)real; return (Any)my_##name; }
 static Any mine(const char* asked, Any real) {
     if (!real) return NULL;
     if (strcmp(asked, "vkGetDeviceProcAddr") == 0) { real_device = (Loader)real; return (Any)device_call; }
-    MAKES(ONE) DESTROYS(ONE) ENDS(ONE) PIPELINES(ONE) OTHERS(ONE) ONE(CreateInstance)
+    MAKES(ONE) DESTROYS(ONE) ENDS(ONE) PIPELINES(ONE) OTHERS(ONE) ONE(CreateInstance) ONE(AcquireNextImageKHR)
     return real;
 }
 static Any CALL device_call(void* device, const char* name) { return mine(name, real_device(device, name)); }
