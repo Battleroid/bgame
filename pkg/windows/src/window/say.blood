@@ -1,0 +1,89 @@
+/// Sentences for a screen reader. The call waits for every program that listens, and one of them may hang. So each sentence
+/// has a thread, one at a time, and while it runs only the latest of the others is kept.
+namespace bgame_windows.window
+
+/// So long the end of a window waits for programs that listen, twice at most, in milliseconds.
+priv const SAY_END_MS: u32 = 100
+
+/// Set when nobody waits for the thread any more. One that hasn't begun by then does nothing.
+priv struct SayOver { priv over: std.sync.Atomic<bool> }
+
+/// All that the thread owns. `None`: programs that still hold on to the window's object have to let go of it.
+priv linear struct SayJob { over: std.sync.Shared<SayOver>, sentence: Option<str> }
+priv fn say_job_drop(move job: SayJob) {
+    let SayJob { over, .. } = move job
+    std.sync.Shared.release(move over)
+}
+
+priv fn say_run(move job: SayJob) needs { Win } {
+    let SayJob { over, sentence } = move job
+    let late = over.with { o => o.over.load(.Acquire) }
+    if !late {
+        // Nobody can be told that it failed, for only the reader's user would notice.
+        if sentence is .Some(s) {
+            if Win.say_heard() { let _ = Win.say(wide_text(s)) }
+        } else {
+            let _ = Win.say_end()
+        }
+    }
+    std.sync.Shared.release(move over)
+}
+
+priv linear struct SayThread { thread: Handle, over: std.sync.Shared<SayOver> }
+
+/// `next` waits until the thread is done.
+priv struct Saying { priv thread: Option<SayThread> = .None, priv next: Option<str> = .None, priv said: bool = false }
+
+/// 0, or why there is no thread.
+priv fn say_start(mut s: Saying, sentence: Option<str>) -> u32 needs { Win } {
+    let error: u32 = 0
+    let over = std.sync.Shared.new(SayOver { over: std.sync.Atomic.new(false) })
+    if thread_start(.Say(SayJob { over: over.share(), sentence: sentence.clone() }), mut error) is .Some(thread) {
+        match move std.mem.replace(mut s.thread, .Some(SayThread { thread, over })) { .Some(old) => say_leave(move old), .None => {} }
+        return 0
+    }
+    std.sync.Shared.release(move over)
+    error
+}
+
+/// Lets go of the thread, which may still run: what it uses is its own.
+priv fn say_leave(move t: SayThread) needs { Win } {
+    let SayThread { thread, over } = move t
+    over.with { o => o.over.store(true, .Release) }
+    assert Win.handle_close(thread)
+    std.sync.Shared.release(move over)
+}
+
+/// Whether the last thread is done, after `ms` at most.
+priv fn say_done(s: Saying, ms: u32) -> bool needs { Win } {
+    if s.thread is .Some(t) { Win.wait(t.thread, ms) != STILL_CLOSED } else { true }
+}
+
+/// Once in each `poll`. It only asks Windows for something while a sentence waits.
+priv fn say_go_on(w: Native, mut s: Saying, mut f: Fault) needs { Win } {
+    if s.next is .None || !say_done(s, 0) { return }
+    Win.say_for(.Some(Win.native(w)))
+    // Without a thread it stays the next, and the next `poll` tries again.
+    if went(mut f, .Say, say_start(mut s, s.next)) {
+        s.next = .None
+        s.said = true
+    }
+}
+
+/// Nothing is said for this window any more. A thread that a program holds up is left behind.
+priv fn say_shut(mut s: Saying) needs { Win } {
+    s.next = .None
+    if s.said {
+        s.said = false
+        let _ = say_done(s, SAY_END_MS)
+        // Without that thread the programs keep an object that answers with errors.
+        if say_start(mut s, .None) == 0 { let _ = say_done(s, SAY_END_MS) }
+        Win.say_for(.None)
+    }
+    match move std.mem.take(mut s.thread) { .Some(t) => say_leave(move t), .None => {} }
+}
+priv fn say_end(move s: Saying) needs { Win } {
+    say_shut(mut s)
+    let Saying { thread, .. } = move s
+    match move thread { .Some(t) => say_leave(move t), .None => {} }
+}

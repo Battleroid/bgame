@@ -1,0 +1,15 @@
+namespace bgame
+
+test "sentences for a screen reader, in the order they were said" {
+    provide { Window.Sim } {
+        assert (try ScreenReader.say("a")) == .Err(.NoWindow)
+        let w = Window.open(WindowDesc { title: "a" })?
+        defer Window.close(move w)
+        ScreenReader.say("New game, 1 of 4")?
+        // Cut between two characters, and not inside of one.
+        let long = std.bytes.to_str([if i == 0 { 120u8 } else if i % 2 == 1 { 0xC3 } else { 0xA9 } for i in 0..2049u32])?
+        ScreenReader.say(long)?
+        let said = WindowTape.said()
+        assert said.len() == 2 && said[0] == "New game, 1 of 4" && said[1].len() == SENTENCE_BYTES - 1
+    }
+}

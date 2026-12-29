@@ -5,6 +5,7 @@
 #include <X11/X.h>
 #include <X11/Xatom.h>
 #include <X11/Xproto.h>
+#include <X11/cursorfont.h>
 #include <X11/extensions/XI2.h>
 #include <X11/extensions/XI2proto.h>
 #include <X11/extensions/XKB.h>
@@ -23,9 +24,10 @@ IS(X_CreateWindow, 1); IS(X_ChangeWindowAttributes, 2); IS(X_MapWindow, 8); IS(X
 IS(X_InternAtom, 16); IS(X_ChangeProperty, 18); IS(X_GetProperty, 20); IS(X_SendEvent, 25); IS(X_GrabPointer, 26);
 IS(X_UngrabPointer, 27); IS(X_QueryPointer, 38); IS(X_WarpPointer, 41); IS(X_SetInputFocus, 42); IS(X_GetInputFocus, 43);
 IS(X_QueryKeymap, 44); IS(X_CreatePixmap, 53); IS(X_FreePixmap, 54); IS(X_CreateGC, 55); IS(X_FreeGC, 60);
-IS(X_PolyFillRectangle, 70); IS(X_CreateCursor, 93); IS(X_QueryExtension, 98);
+IS(X_PolyFillRectangle, 70); IS(X_CreateCursor, 93); IS(X_SetSelectionOwner, 22); IS(X_GetSelectionOwner, 23); IS(X_ConvertSelection, 24);
+IS(X_OpenFont, 45); IS(X_CloseFont, 46); IS(X_CreateGlyphCursor, 94); IS(X_QueryExtension, 98);
 IS(X_XISelectEvents, 46); IS(X_XIQueryVersion, 47); IS(X_XIQueryDevice, 48); IS(X_kbSelectEvents, 1);
-IS(CWEventMask, 0x800); IS(CWX | CWY | CWWidth | CWHeight, 0xf); IS(PropModeAppend, 2); IS(RevertToPointerRoot, 1);
+IS(XA_INTEGER, 19); IS(CWCursor, 0x4000); IS(XC_hand2, 60); IS(XC_xterm, 152); IS(CWEventMask, 0x800); IS(CWX | CWY | CWWidth | CWHeight, 0xf); IS(PropModeAppend, 2); IS(RevertToPointerRoot, 1);
 IS(GrabModeAsync, 1); IS(GrabSuccess, 0); IS(ButtonPressMask | ButtonReleaseMask | PointerMotionMask, 0x4c);
 AT(xCreateWindowReq, x, 12); AT(xCreateWindowReq, class, 22); AT(xCreateWindowReq, visual, 24); AT(xCreateWindowReq, mask, 28);
 AT(xConfigureWindowReq, mask, 8); IS(sizeof(xConfigureWindowReq), 12);
@@ -44,7 +46,14 @@ AT(xkbSelectEventsReq, deviceSpec, 4); AT(xkbSelectEventsReq, affectWhich, 6); A
 AT(xkbSelectEventsReq, selectAll, 10); AT(xkbSelectEventsReq, affectMap, 12); AT(xkbSelectEventsReq, map, 14); IS(sizeof(xkbSelectEventsReq), 16);
 IS(XkbUseCoreKbd, 0x100); IS(XkbNewKeyboardNotifyMask | XkbMapNotifyMask, 3); IS(XkbAllMapComponentsMask, 0xff);
 
+AT(xSetSelectionOwnerReq, window, 4); AT(xSetSelectionOwnerReq, selection, 8); AT(xSetSelectionOwnerReq, time, 12);
+AT(xConvertSelectionReq, requestor, 4); AT(xConvertSelectionReq, selection, 8); AT(xConvertSelectionReq, target, 12); AT(xConvertSelectionReq, property, 16); AT(xConvertSelectionReq, time, 20);
+AT(xOpenFontReq, fid, 4); AT(xOpenFontReq, nbytes, 8); IS(sizeof(xOpenFontReq), 12); AT(xGetPropertyReq, delete, 1);
+AT(xCreateGlyphCursorReq, source, 8); AT(xCreateGlyphCursorReq, mask, 12); AT(xCreateGlyphCursorReq, sourceChar, 16); AT(xCreateGlyphCursorReq, maskChar, 18);
+AT(xCreateGlyphCursorReq, foreRed, 20); AT(xCreateGlyphCursorReq, backRed, 26); IS(sizeof(xCreateGlyphCursorReq), 32);
+
 // Answers.
+AT(xGetSelectionOwnerReply, owner, 8); AT(xGetPropertyReply, propertyType, 8); AT(xGetPropertyReply, bytesAfter, 12); AT(xError, resourceID, 4);
 IS(X_Reply, 1); AT(xGenericReply, length, 4);
 AT(xGetPropertyReply, format, 1); AT(xGetPropertyReply, nItems, 16); IS(sizeof(xGetPropertyReply), 32);
 AT(xInternAtomReply, atom, 8); AT(xQueryExtensionReply, present, 8); AT(xQueryExtensionReply, major_opcode, 9); AT(xQueryExtensionReply, first_event, 10);
@@ -60,7 +69,13 @@ AT(xDepth, nVisuals, 2); IS(sizeof(xDepth), 8); IS(sizeof(xVisualType), 24);
 
 // Events.
 IS(FocusIn, 9); IS(FocusOut, 10); IS(DestroyNotify, 17); IS(UnmapNotify, 18); IS(MapNotify, 19); IS(ConfigureNotify, 22);
-IS(PropertyNotify, 28); IS(ClientMessage, 33); IS(MappingNotify, 34); IS(GenericEvent, 35);
+IS(PropertyNotify, 28); IS(SelectionClear, 29); IS(SelectionRequest, 30); IS(SelectionNotify, 31); IS(PropertyNewValue, 0); IS(PropertyDelete, 1);
+AT(xEvent, u.property.state, 16); AT(xEvent, u.selectionClear.time, 4); AT(xEvent, u.selectionClear.window, 8); AT(xEvent, u.selectionClear.atom, 12);
+AT(xEvent, u.selectionRequest.time, 4); AT(xEvent, u.selectionRequest.owner, 8); AT(xEvent, u.selectionRequest.requestor, 12);
+AT(xEvent, u.selectionRequest.selection, 16); AT(xEvent, u.selectionRequest.target, 20); AT(xEvent, u.selectionRequest.property, 24);
+AT(xEvent, u.selectionNotify.time, 4); AT(xEvent, u.selectionNotify.requestor, 8); AT(xEvent, u.selectionNotify.selection, 12);
+AT(xEvent, u.selectionNotify.target, 16); AT(xEvent, u.selectionNotify.property, 20);
+ IS(ClientMessage, 33); IS(MappingNotify, 34); IS(GenericEvent, 35);
 IS(StructureNotifyMask, 0x20000); IS(SubstructureNotifyMask | SubstructureRedirectMask, 0x180000); IS(FocusChangeMask, 0x200000); IS(PropertyChangeMask, 0x400000);
 AT(xEvent, u.u.detail, 1); AT(xEvent, u.focus.mode, 8); IS(NotifyGrab, 1); IS(NotifyUngrab, 2); IS(NotifyPointer, 5);
 AT(xEvent, u.destroyNotify.window, 8); AT(xEvent, u.unmapNotify.window, 8); AT(xEvent, u.mapNotify.window, 8);

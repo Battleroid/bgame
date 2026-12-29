@@ -31,15 +31,26 @@ priv struct Atoms {
     priv supported: u32 = 0
     priv pid: u32 = 0
     priv stamp: u32 = 0
+    priv clipboard: u32 = 0
+    priv targets: u32 = 0
+    priv timestamp: u32 = 0
+    priv incr: u32 = 0
+    priv board_now: u32 = 0
+    /// Taken in turn, so that a text which was given up in the middle doesn't get into the next three.
+    priv paste: [u32; 4] = [0; 4]
 }
-priv const ATOM_NAMES: [str; 12] = [
+priv const ATOM_NAMES: [str; 21] = [
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_STATE", "_NET_WM_STATE_HIDDEN", "_NET_WM_STATE_FULLSCREEN",
     "_NET_WM_NAME", "UTF8_STRING", "_NET_SUPPORTING_WM_CHECK", "_NET_SUPPORTED", "_NET_WM_PID", "_BGAME_NOW",
+    "CLIPBOARD", "TARGETS", "TIMESTAMP", "INCR", "_BGAME_BOARD_NOW",
+    "_BGAME_PASTE_0", "_BGAME_PASTE_1", "_BGAME_PASTE_2", "_BGAME_PASTE_3",
 ]
-priv fn atoms_of(a: [u32; 12]) -> Atoms {
+priv fn atoms_of(a: [u32; 21]) -> Atoms {
     Atoms {
         protocols: a[0], delete: a[1], ping: a[2], state: a[3], hidden: a[4], fullscreen: a[5]
         name: a[6], utf8: a[7], check: a[8], supported: a[9], pid: a[10], stamp: a[11]
+        clipboard: a[12], targets: a[13], timestamp: a[14], incr: a[15], board_now: a[16]
+        paste: [a[17], a[18], a[19], a[20]]
     }
 }
 
@@ -104,6 +115,7 @@ priv struct Front {
     priv releases: u64 = 0
     /// Keys write something else now.
     priv relearn: bool = false
+    priv board: Board = Board {}
     /// An error of the server that nobody waited for, and the request it was about.
     priv fault: Option<(u8, u8)> = .None
     /// The window or the connection is gone, and the game knows.
@@ -269,7 +281,11 @@ priv fn front_back(mut f: Front, mut out: Outbox) {
 /// One event of the server, whole. Gives back a key that may write something.
 priv fn front_take(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> requires b.len() >= 32 {
     match b[0] % 128 {
-        0 => f.fault = .Some((b[1], b[10]))
+        // Somebody who asked for the clipboard may be gone by the time the answer comes: that is no fault.
+        0 => if !((b[10] == 18 || b[10] == 25) && u32_at(b, 4) != f.window) { f.fault = .Some((b[1], b[10])) }
+        SELECTION_CLEAR => if u32_at(b, 8) == f.window && u32_at(b, 12) == f.atoms.clipboard { f.board.own = .None }
+        SELECTION_REQUEST => board_hand(f, b, mut out)
+        SELECTION_NOTIFY => board_handed(mut f, b, mut out)
         FOCUS_IN | FOCUS_OUT => front_focus(mut f, b, mut out)
         DESTROY_NOTIFY => if u32_at(b, 8) == f.window { front_end(mut f, mut out) }
         UNMAP_NOTIFY => if u32_at(b, 8) == f.window {
@@ -288,7 +304,7 @@ priv fn front_take(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> requ
             f.size = (u16_at(b, 20), u16_at(b, 22))
             front_tell_size(mut f)
         }
-        PROPERTY_NOTIFY => front_property(mut f, u32_at(b, 4), u32_at(b, 8), u32_at(b, 12), mut out)
+        PROPERTY_NOTIFY => front_property(mut f, u32_at(b, 4), u32_at(b, 8), u32_at(b, 12), b[16] == 0, mut out)
         CLIENT_MESSAGE => if u32_at(b, 8) == f.atoms.protocols && b[1] == 32 {
             let what = u32_at(b, 12)
             if what == f.atoms.delete { f.events.items.push(.CloseAsked) }
@@ -314,15 +330,18 @@ priv fn front_focus(mut f: Front, b: [u8], mut out: Outbox) {
     if gained { front_gain(mut f, mut out) } else { front_lose(mut f, mut out) }
 }
 
-priv fn front_property(mut f: Front, window: u32, name: u32, time: u32, mut out: Outbox) {
+priv fn front_property(mut f: Front, window: u32, name: u32, time: u32, new: bool, mut out: Outbox) {
     if window == f.screen.root && name == RESOURCE_MANAGER { put_ask_property(mut out, window, name, STRING, 65_536, .Some(.Settings)) }
     if window != f.window { return }
     if name == f.atoms.state { put_ask_property(mut out, window, name, ATOM, 64, .Some(.State)) }
     if name == f.atoms.stamp && f.focus == .New { f.focus = .Since(time) }
+    board_property(mut f, name, time, new, mut out)
 }
 
 priv fn front_answer(mut f: Front, ask: Ask, b: [u8]) {
     match ask {
+        .Owner => board_owned(mut f, b)
+        .Pasted => board_taken(mut f, b)
         .Keys => {
             if !fits(b, 0, 40) || b[0] != 1 { return }
             for i in 0..256u64 { if f.keys[i] && (b[8 + i / 8] >> (i % 8).to_u8()) & 1 == 0 { front_key_up(mut f, i) } }

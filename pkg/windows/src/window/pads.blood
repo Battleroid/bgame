@@ -151,16 +151,46 @@ priv layer PadsOnWindows(over: Handle, timer: Option<TimerHandle>): PadPort need
     }
 }
 
-/// Where Windows starts the thread, with the box that holds its `PadJob`.
+/// What a thread is started for.
+priv linear enum Errand { Pads(PadJob), Board(BoardJob), Say(SayJob) }
+priv fn errand_drop(move e: Errand) { match move e { .Pads(job) => job_drop(move job), .Board(job) => board_job_drop(move job), .Say(job) => say_job_drop(move job) } }
+
+/// `None`, and the error.
+priv fn thread_start(move e: Errand, mut error: u32) -> Option<Handle> needs { Win } {
+    match move std.hot.try_box_new_shared(move e) {
+        .Ok(box) => {
+            if Win.pads_thread_new(box) is .Some(thread) { return .Some(thread) }
+            error = Win.last_error()
+            match move std.hot.try_box_into_inner<Errand>(box) { .Some(back) => errand_drop(move back), .None => {} }
+        }
+        // Blood has room for so many boxes at a time and no more. ERROR_OUTOFMEMORY
+        .Err(back) => {
+            errand_drop(move back)
+            error = 14
+        }
+    }
+    .None
+}
+
+/// Where Windows starts a thread, with the box that holds its `Errand`. One callback for all, because every game that
+/// downloads the package has to allow each by its name.
 @c_fn("bgame_win_pads_thread")
 pub fn pads_thread(raw: u64) -> u32 needs { Win } {
-    let .Some(job) = std.hot.try_box_into_inner<PadJob>(raw) else { return 1 }
+    match move std.hot.try_box_into_inner<Errand>(raw) {
+        .Some(.Pads(job)) => pads_run(move job)
+        .Some(.Board(job)) => board_run(move job)
+        .Some(.Say(job)) => say_run(move job)
+        .None => return 1
+    }
+    0
+}
+
+priv fn pads_run(move job: PadJob) needs { Win } {
     let PadJob { news, over } = move job
     let timer = Win.timer()
     provide { PadsOnWindows(over, timer) } { news.with { q => watch_pads(q) } }
     if timer is .Some(t) { Win.timer_close(t) }
     std.sync.Shared.release(move news)
-    0
 }
 
 // --- The game's side ---------------------------------------------------------------------------
@@ -172,22 +202,10 @@ priv fn pads_start() -> Pads needs { Win } fails { Fault } {
     let .Some(over) = Win.event() else { fail Fault { what: .Pads, error: Win.last_error() } }
     errdefer handle_shut(over)
     let news = std.sync.Shared.new(news_new())
-    let job = PadJob { news: news.share(), over }
-    match move std.hot.try_box_new_shared(move job) {
-        .Ok(box) => {
-            if Win.pads_thread_new(box) is .Some(thread) { return Pads { news, thread, over } }
-            let error = Win.last_error()
-            match move std.hot.try_box_into_inner<PadJob>(box) { .Some(back) => job_drop(move back), .None => {} }
-            std.sync.Shared.release(move news)
-            fail Fault { what: .Pads, error }
-        }
-        // Blood has room for so many boxes at a time and no more. ERROR_OUTOFMEMORY
-        .Err(back) => {
-            job_drop(move back)
-            std.sync.Shared.release(move news)
-            fail Fault { what: .Pads, error: 14 }
-        }
-    }
+    let error: u32 = 0
+    if thread_start(.Pads(PadJob { news: news.share(), over }), mut error) is .Some(thread) { return Pads { news, thread, over } }
+    std.sync.Shared.release(move news)
+    fail Fault { what: .Pads, error }
 }
 priv fn handle_shut(h: Handle) needs { Win } { assert Win.handle_close(h) }
 priv fn job_drop(move job: PadJob) {

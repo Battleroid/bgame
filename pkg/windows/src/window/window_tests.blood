@@ -46,7 +46,11 @@ priv fn room_new() -> Room needs { Win } fails { bgame.WindowError } {
 priv fn room_end(move r: Room) needs { Win } {
     let Room { own, before } = move r
     assert Win.desktop_use(before) == 0
-    assert Win.desktop_close(own) == 0
+    // A thread that was left behind may still be on it for a moment.
+    let from = Win.milliseconds()
+    let error = Win.desktop_close(own)
+    while error != 0 && Win.milliseconds() - from < 3000 { error = Win.desktop_close(own) }
+    assert error == 0
 }
 
 /// `Driver`, on a desktop of its own.
@@ -66,8 +70,14 @@ priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, H
     fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_fullscreen(mut d, id, on)? } }
     fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_capture(mut d, id, on)? } }
     fn set_hidden(id: bgame.WindowId, on: bool) { st.with { mut d => desk_hide(mut d, id, on) } }
+    fn set_cursor(id: bgame.WindowId, shape: bgame.CursorShape) { st.with { mut d => desk_shape(d, id, shape) } }
+    fn clipboard_put(id: bgame.WindowId, text: str) { st.with { mut d => desk_board(mut d, id, .Some(text.clone())) } }
+    fn clipboard_get(id: bgame.WindowId) { st.with { mut d => desk_board(mut d, id, .None) } }
+    fn clipboard_next(id: bgame.WindowId) -> Option<bgame.ClipboardDone> { st.with { mut d => desk_board_next(mut d) } }
+    fn say(id: bgame.WindowId, sentence: str) fails { bgame.ReaderError } { st.with { mut d => desk_say(mut d, id, sentence) } }
     fn next() -> Option<bgame.InputEvent> { st.with { mut d => d.r.inputs.pop_front() } }
     fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { st.with { mut d => desk_native(d, window) } }
+    fn settle(window: bgame.WindowId) { st.with { mut d => desk_settle(d, window) } }
 
     fn send(m: Message) { st.with { mut d => if d.live is .Some(v) { let _ = Win.send(v.w, m.id, m.w, m.l) } } }
     fn style() -> u32 { st.with { mut d => if d.live is .Some(v) { Win.style(v.w) } else { 0 } } }
@@ -292,6 +302,12 @@ test "hidden from the start, shown, hidden, shown" {
                 assert Hand.style() & VISIBLE != 0
                 assert polled(w) == [] && Hand.outside() == place
                 assert bgame.Window.state(w) == bgame.WindowState { hidden: false, ..s }
+                // The end of a backend waits for it.
+                bgame.Win32Platform.settle(w.id())
+                assert Hand.style() & VISIBLE != 0
+                bgame.Window.hide(w)
+                bgame.Win32Platform.settle(w.id())
+                assert Hand.style() & VISIBLE == 0
             }
         }
     }

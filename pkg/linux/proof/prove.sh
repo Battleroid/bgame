@@ -18,7 +18,7 @@ export BLOOD_NO_VERDICT_CACHE=1
 screen() { local from=$1; shift; xvfb-run -n "$from" -a -s '-screen 0 1280x720x24' "$@"; }
 
 # The locale has accents that wait for the next letter.
-window() { LC_ALL=en_US.UTF-8 screen 100 "$blood" --db "$folder/window" test --tag desktop --timeout 60; }
+window() { BGAME_OWN_SERVER=1 LC_ALL=en_US.UTF-8 screen 100 "$blood" --db "$folder/window" test --tag desktop --timeout 60; }
 sound() {
   "$cc" -shared -fPIC -Wall -o "$folder/libspeaker.so" pkg/linux/proof/speaker.c /usr/lib/*/libasound.so.2
   sed "s|FOLDER|$folder|" pkg/linux/proof/asound.conf > "$folder/asound.conf"
