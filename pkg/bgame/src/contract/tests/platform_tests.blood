@@ -37,6 +37,27 @@ test "a window: opened, resized, unfocused, closed" {
     }
 }
 
+test "somebody else makes the window cover the screen, and it's said once" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a" })?
+        defer Window.close(move w)
+        while Window.poll(w) is .Some(_) {}
+        for on in [true, true, false] { WindowTape.happen(.Filled { on }) }
+        assert Window.poll(w) == .Some(.Filled { on: true })
+        assert Window.state(w).fullscreen
+        assert Window.poll(w) == .Some(.Filled { on: false })
+        assert Window.poll(w) == .None
+        assert !Window.state(w).fullscreen
+        // What the program does itself is no news, and what happened before it isn't any more.
+        WindowTape.happen(.Filled { on: true })
+        WindowTape.happen(.Filled { on: false })
+        Window.set_fullscreen(w, true)?
+        WindowTape.happen(.Filled { on: true })
+        assert Window.poll(w) is .Some(.Resized { .. })
+        assert Window.poll(w) == .None
+    }
+}
+
 test "one window at a time, and one that didn't open leaves room for the next" {
     provide { Window.Sim } {
         WindowTape.fail_open(.NoDisplay)

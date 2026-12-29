@@ -3,17 +3,16 @@ namespace bgame_windows.window
 
 /// So many events wait for `InputEvents.next` at most. A program that takes none of them loses them all.
 priv const INPUT_ROOM: u64 = 4096
-priv const PADS: u64 = 4
 
 /// What the messages ask of the one who read them.
 @derive(Copy, Eq, Show)
 priv struct Chores {
-    /// A window over the whole screen has to be fitted to it again.
-    priv refit: bool = false
-    /// The cursor got out of the middle, or the middle moved.
-    priv hold: bool = false
-    /// The capture is over.
+    /// The capture is over here, and maybe not for the window's thread.
     priv let_go: bool = false
+    /// Messages were lost, and the window's thread has to be asked how all is. Stays until it was.
+    priv look: bool = false
+    /// Somebody else made it cover the screen, or gave it back its frame.
+    priv filled: Option<bool> = .None
 }
 
 @derive(Copy)
@@ -25,11 +24,21 @@ priv struct Pad {
     /// As it was last told.
     priv sticks: [i16; 4] = [0; 4]
     priv triggers: [u8; 2] = [0; 2]
+    priv last: PadState = PadState {}
 }
 
 priv struct Reader {
     priv focused: bool = false
+    /// When that came, in `Win.ticks`.
+    priv focused_at: u64 = 0
     priv captured: bool = false
+    /// The last capture, for `HOLD` and `LET_GO`.
+    priv number: u32 = 0
+    /// Whether it covers its screen, as the program knows it.
+    priv full: bool = false
+    /// What the window's thread says about that is about the program's own change until this `MARK` comes,
+    /// and after messages were lost, too. 0: none is due.
+    priv mark: u32 = 0
     priv width: u32 = 0
     priv height: u32 = 0
     /// Dots an inch.
@@ -106,7 +115,11 @@ priv fn settle(mut r: Reader) {
     for _ in 0..r.inputs.len() { if r.inputs.pop_front() is .Some(e) && about_a_pad(e) { r.inputs.push_back(e) } }
     forget(mut r)
     r.inputs.push_back(.AllReleased)
+    pads_again(mut r)
 }
+
+/// Pads only speak when something changes, so what is still held to one side is told from what they said last.
+priv fn pads_again(mut r: Reader) { for slot in 0u32..PADS.to_u32() { if r.pads[slot.to_u64()].here { pad_seen(mut r, slot, r.pads[slot.to_u64()].last) } } }
 
 priv fn move_on(mut r: Reader, x: f32, y: f32) {
     if x == 0.0 && y == 0.0 { return }
@@ -146,6 +159,7 @@ priv fn focus(mut r: Reader, on: bool) {
     if on {
         r.events.push_back(.FocusGained)
         if r.pointer is .Some(p) { point_at(mut r, p) }
+        pads_again(mut r)
         return
     }
     if r.captured { r.chores.let_go = true }
@@ -184,10 +198,6 @@ priv fn key_up(mut r: Reader, scan: u64) {
     r.held[scan] = false
     say(mut r, .KeyUp { key })
 }
-
-/// While both are down, Windows doesn't tell which one goes up first. Whoever reads asks for them as long as one is.
-@inline
-priv fn a_shift(r: Reader) -> bool { r.held[SHIFT_LEFT] || r.held[SHIFT_RIGHT] }
 
 /// Whether the window has the focus, and no event that waits says it went in between.
 priv fn focus_stays(r: Reader) -> bool {
@@ -242,9 +252,20 @@ priv fn mouse_went(mut r: Reader, flags: u64, far: u64) {
     }
 }
 
-/// The scan code of a key's message.
+/// The number of a key's place, or of the one its name has.
 @inline
-priv fn scan_in(m: Message) -> u64 { (bits_of(m.l) >> 16) & 0x1FF }
+priv fn scan_of(m: Message) -> u64 {
+    let l = bits_of(m.l)
+    if (l >> 16) & 0xFF != 0 { (l >> 16) & 0x1FF } else { scan_named(m.w & 0xFF, (l >> 32).to_u32()) }
+}
+
+/// Something else than the program changed it.
+priv fn filled(mut r: Reader, on: bool) {
+    if r.full == on { return }
+    r.full = on
+    r.chores.filled = .Some(on)
+    r.events.push_back(.Filled { on })
+}
 
 priv fn read(mut r: Reader, m: Message) {
     read_one(mut r, m)
@@ -254,31 +275,27 @@ priv fn read(mut r: Reader, m: Message) {
 priv fn read_one(mut r: Reader, m: Message) {
     let l = bits_of(m.l)
     match m.id {
-        // WM_MOVE
-        0x0003 => {
-            // Perhaps to another screen.
-            r.chores.refit = true
-            if r.captured { r.chores.hold = true }
-        }
         // WM_SIZE, and SIZE_MINIMIZED
-        0x0005 => {
-            if m.w == 1 { resized(mut r, 0, 0) } else { resized(mut r, low(l), high_half(l)) }
-            if r.captured { r.chores.hold = true }
-        }
+        0x0005 => if m.w == 1 { resized(mut r, 0, 0) } else { resized(mut r, low(l), high_half(l)) }
         // WM_SETFOCUS, WM_KILLFOCUS
-        0x0007 => focus(mut r, true)
-        0x0008 => focus(mut r, false)
+        0x0007 => {
+            if !r.focused { r.focused_at = l }
+            focus(mut r, true)
+        }
+        0x0008 => {
+            focus(mut r, false)
+            // The window's thread let that one go itself.
+            if l == r.number.to_u64() { r.chores.let_go = false }
+        }
         // WM_CLOSE
         0x0010 => close_asked(mut r)
         // WM_MOUSEACTIVATE, over HTCLIENT
         0x0021 => if !r.focused && low(l) == 1 { r.click = high_half(l) }
-        // WM_DISPLAYCHANGE
-        0x007E => r.chores.refit = true
         // WM_INPUT
         0x00FF => mouse_went(mut r, m.w, l)
         // WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP
-        0x0100 | 0x0104 => if r.focused { key_down(mut r, scan_plain(scan_in(m)), (l >> 30) & 1 == 1, m.time) }
-        0x0101 | 0x0105 => if r.focused { key_up(mut r, scan_plain(scan_in(m))) }
+        0x0100 | 0x0104 => if r.focused { key_down(mut r, scan_plain(scan_of(m)), (l >> 30) & 1 == 1, m.time) }
+        0x0101 | 0x0105 => if r.focused { key_up(mut r, scan_plain(scan_of(m))) }
         // WM_CHAR
         0x0102 => if joined(mut r.typed, low(m.w)) is .Some(c) {
             if r.focused && c >= 32 && !(c >= 127 && c < 160) { say(mut r, .Typed { character: c }) }
@@ -286,10 +303,7 @@ priv fn read_one(mut r: Reader, m: Message) {
         // WM_MOUSEMOVE
         0x0200 => {
             let p = Point { x: signed(low(l)), y: signed(high_half(l)) }
-            if r.captured {
-                if p.x != (r.width / 2).to_i32() || p.y != (r.height / 2).to_i32() { r.chores.hold = true }
-                return
-            }
+            if r.captured { return }
             if r.pointer == .Some(p) { return }
             r.pointer = .Some(p)
             if r.focused { point_at(mut r, p) }
@@ -309,9 +323,16 @@ priv fn read_one(mut r: Reader, m: Message) {
         // WM_CAPTURECHANGED: something else gets the mouse now, and with it the `Up`s
         0x0215 => for i in 0u32..5 { button_up(mut r, i) }
         // WM_DPICHANGED
-        0x02E0 => {
-            scaled(mut r, low(m.w))
-            r.chores.refit = true
+        0x02E0 => scaled(mut r, low(m.w))
+        FILLED => if r.mark == 0 { filled(mut r, m.w == 1) }
+        SCREENS => {
+            r.main = Point { x: signed(low(m.w)), y: signed(high_half(m.w)) }
+            r.all = Point { x: signed(low(l)), y: signed(high_half(l)) }
+        }
+        MARK => if r.mark != 0 && m.w == r.mark.to_u64() {
+            r.mark = 0
+            // How it is now. Minimized it doesn't say, and does later.
+            if m.l >= 0 { filled(mut r, m.l == 1) }
         }
         _ => {}
     }
@@ -333,6 +354,23 @@ priv fn pad_gone(mut r: Reader, slot: u32) requires slot.to_u64() < PADS {
     say(mut r, .PadGone { pad: slot })
 }
 
+/// From the ring of the thread that asks for pads.
+priv fn pad_said(mut r: Reader, n: News) {
+    if n.slot.to_u64() >= PADS { return }
+    let .Some(s) = n.state else {
+        pad_gone(mut r, n.slot)
+        return
+    }
+    // `poll` reads the messages first. So this may be older than the focus, and what may have been down by then has no `Down`. How
+    // the sticks lie is told all the same.
+    if r.focused && n.since < r.focused_at {
+        r.focused = false
+        pad_seen(mut r, n.slot, s)
+        r.focused = true
+    }
+    pad_seen(mut r, n.slot, s)
+}
+
 /// What a pad that is there says about itself.
 priv fn pad_seen(mut r: Reader, slot: u32, s: PadState) requires slot.to_u64() < PADS {
     let i = slot.to_u64()
@@ -341,6 +379,7 @@ priv fn pad_seen(mut r: Reader, slot: u32, s: PadState) requires slot.to_u64() <
         p = Pad { here: true, buttons: s.buttons }
         say(mut r, .PadConnected { pad: slot })
     }
+    p.last = s
     let before = p
     p.buttons = s.buttons
     if !r.focused {

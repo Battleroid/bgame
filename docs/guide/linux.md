@@ -24,7 +24,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 - **Text needs libxkbcommon and libxkbcommon-x11.** Without them, keys work and `Typed` never comes. Accents that wait for the next letter work; input methods, as for Chinese or Japanese, don't.
 - **The server sends raw motion twice** while the pointer is held. `Twins` drops the second copy.
 - **The click that brings the focus** isn't told to the game.
-- **Fullscreen** asks the window manager, or fills the screen itself where there is none. When a window manager changes it by itself, the game sees only `Resized`: the contract has no event for it. One that can't do it makes `open` with `fullscreen` and `set_fullscreen` fail `Unsupported`.
+- **Fullscreen** asks the window manager, or fills the screen itself where there is none. When a window manager changes it by itself, `_NET_WM_STATE` says so and the game gets `Filled`. For a second after `set_fullscreen` nothing is said about it, for no answer names the wish it belongs to. If the property then differs from what the game asked for, that is a `Filled`, too: the window manager didn't do it, or somebody else changed it. One that can't do it makes `open` with `fullscreen` and `set_fullscreen` fail `Unsupported`.
 - **A game that takes no input** for 4096 events gets `AllReleased` instead, and events whose other half is gone are dropped. Moves of a stick are put together, those of a trigger aren't.
 - **Scale** is `Xft.dpi` divided by 96.
 - **Gamepads** are read from `/dev/input/event*` where the person may, and found when plugged in. X and Y are swapped for all but Sony's and Nintendo's, since the kernel's names for them don't agree with where they lie. Only made-up events have tested this, never a real gamepad.
