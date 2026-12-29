@@ -160,10 +160,13 @@ priv fn record(mut c: Card, list: bgame.CommandList) needs { Dx12 } {
             .SetViewport { x, y, width, height } => Dx12.set_viewport(c.list, x, y, width, height)
             .SetScissor { x, y, width, height } => Dx12.set_scissor(c.list, x, y, width, height)
             .Draw { vertices, instances, first_vertex, first_instance } => {
+                // Nothing to do is allowed, but the debug layer warns about it.
+                if vertices == 0 || instances == 0 { continue }
                 ready_to_draw(mut c, mut b, first_vertex, first_instance)
                 Dx12.draw(c.list, vertices, instances, first_vertex, first_instance)
             }
             .DrawIndexed { indices, instances, first_index, base_vertex, first_instance } => {
+                if indices == 0 || instances == 0 { continue }
                 // For a draw with indices the shader's number is the index and the base together.
                 ready_to_draw(mut c, mut b, base_vertex.to_u32(), first_instance)
                 Dx12.draw_indexed(c.list, indices, instances, first_index, base_vertex, first_instance)
@@ -177,6 +180,7 @@ priv fn record(mut c: Card, list: bgame.CommandList) needs { Dx12 } {
                 Dx12.run_indirect(c.list, c.indexed_draws, c.buffers[slice.buffer().index()].memory, slice.offset())
             }
             .Dispatch { x, y, z } => {
+                if x == 0 || y == 0 || z == 0 { continue }
                 ready_to_dispatch(mut c, mut b)
                 Dx12.dispatch(c.list, x, y, z)
             }

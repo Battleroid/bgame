@@ -14,7 +14,7 @@ blood build conformance.main -o build/conformance.exe
 build/conformance.exe sim
 ```
 
-- `conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]`. `software` asks for WARP or Mesa. `debug` is for Vulkan alone and has Khronos' layer look on (`docs/guide/vulkan.md`). `draw` runs all of `draw.*`, `draw.up` only that one. `conformance list` names them all.
+- `conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]`. `software` asks for WARP or Mesa. `debug` turns on the API's own checks, D3D's debug layer ("Graphics Tools", an optional part of Windows), Khronos' validation (the Vulkan SDK) or OpenGL's debug context, and what they find is a failure. `draw` runs all of `draw.*`, `draw.up` only that one. `conformance list` names them all.
 - It ends with 0 when all is well, 1 when a case failed or the backend didn't open, 64 when it didn't understand.
 - A failure says the case, the comparison, the first wrong pixel with what came and what was wanted, how much it may be off and why, and how many pixels are wrong. `--save` writes both pictures as PNG, enlarged so that one pixel is easy to see, always opaque, gray where nothing is expected.
 - **`sim`** draws nothing and looks at no `software`. There a case has to keep every rule, and what copies, uploads and clears leave is compared.
@@ -60,7 +60,7 @@ SwiftShader, the Vulkan driver in Chrome and Edge, misses two, and no other driv
 - `Busy`, `ShaderRefused` and `PipelineRefused`, and the limits: as many dynamic offsets, attributes or bytes of a uniform as the contract allows.
 - Layers in every combination: storage lists only as `Rgba8Unorm`, no whole numbers in a list, no depth with mips.
 - What the contract doesn't say, but the cases ask: that comparing samplers mix with linear filters (`depth.smooth`), that anisotropy picks the mip of the shorter way (`sampler.slanted`), and that a line stays on its pixels (`draw.lines`). Vulkan and OpenGL leave all three to the card.
-- Validation messages: a backend makes those failures itself.
+- Without `debug`: what the API itself would have said.
 - Behind the end of a buffer only that nothing of another buffer is read or written, since Vulkan promises no more.
 - `arrayLength` of a buffer that the shader never reads. NVIDIA's OpenGL driver drops such a buffer and says 0, though the GLSL is right.
 - Which pixel a line begins and ends on.
