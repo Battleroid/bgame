@@ -185,6 +185,8 @@ priv fn write_view(mut c: Card, group: u32, e: bgame.LayoutEntry, r: bgame.Bindi
         }
         // Those are in the other heap.
         .Sampler { .. } => {}
+        // Without `limits().rays` none comes.
+        .RayScene(_) => {}
     }
 }
 

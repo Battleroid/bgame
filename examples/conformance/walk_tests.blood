@@ -1,0 +1,58 @@
+/// The numbers by hand and the walk have to say the same. Neither knows of the other.
+namespace conformance
+
+priv fn agree(asks: [Ask], want: [Option<Answer>], bodies: Vec<Body>) {
+    assert asks.len() == want.len()
+    for i in 0..asks.len() {
+        let .Some(by_hand) = want[i] else { continue }
+        let .Some(walked) = walk(asks[i], bodies) else { assert false; return }
+        match (by_hand, walked) {
+            (.Nothing, .Nothing) => {}
+            (.Hit(a), .Hit(b)) => {
+                assert (i, a.instance, a.number, a.triangle) == (i, b.instance, b.number, b.triangle)
+                assert (a.far - b.far).abs() < 0.00001
+                // Only `rays.triangle` says the one, and only `rays.instances` the others.
+                if a.share != [0.0, 0.0] { assert (a.share[0] - b.share[0]).abs() < 0.00001 && (a.share[1] - b.share[1]).abs() < 0.00001 }
+                if a.own != [0.0, 0.0, 0.0] {
+                    assert a.front == b.front
+                    for k in 0..3u64 { assert (a.own[k] - b.own[k]).abs() < 0.00001 }
+                }
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "what is wanted of a triangle and a square is what the walk finds" {
+    let (asks, want) = triangle_rays()
+    agree(asks, want, triangle_bodies())
+}
+
+test "what is wanted of turned and mirrored places is what the walk finds" {
+    let (asks, want) = place_rays()
+    agree(asks, want, six_places())
+}
+
+test "what is wanted of squares that come and go is what the walk finds" {
+    let all = [Body { mesh: square(), place: bgame.Place { at: bgame.vec3(100.0 * n.to_f32(), 0.0, n.to_f32()) }.to_mat4(), number: n } for n in 0..3u32]
+    agree(square_rays(), squares_met(3), all)
+    for n in 0..3u32 { agree(square_rays(), square_met(n), [Body { mesh: Mesh { corners: moved(square().corners, bgame.vec3(100.0 * n.to_f32(), 0.0, n.to_f32())), indices: square().indices }, place: bgame.Mat4.identity(), number: 0 }]) }
+    let far = many_rays()
+    for i in 0..16u64 { assert (walk(far[i], [Body { mesh: square(), place: bgame.Mat4.identity(), number: 0 }]) is .Some(.Hit(_))) == MANY[i] }
+}
+
+test "the rays from all around meet much, miss much, and are seldom in doubt" {
+    let bodies = heaps()
+    let asks = rays_around()
+    let (hits, misses, doubts) = (0u32, 0u32, 0u32)
+    let each: [u32; 5] = [0; 5]
+    for i in 0..asks.len() / 8 {
+        match walk(asks[i * 8], bodies) {
+            .None => doubts += 1
+            .Some(.Nothing) => misses += 1
+            .Some(.Hit(m)) => { hits += 1; each[m.instance] += 1 }
+        }
+    }
+    assert hits > 150 && misses > 50 && doubts < 40
+    for n in each { assert n > 10 }
+}

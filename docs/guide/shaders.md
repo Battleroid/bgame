@@ -83,7 +83,7 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 ```
 
 - A pipeline asks for an entry point by its `id`, constants included: `main.VERTICAL1`.
-- **A `ShaderFileError` names the file, the entry point and the binding.** What the contract has no place for is `Unsupported` there, on every backend alike: `blendSource`, `sint`, `multisampled`, `1d`, `3d` and `cube` textures, storage textures that are read, buffers and textures written by a shader that draws, `i32` and `f16` inputs and outputs, every capability but `Int8`. So `sample_index`, `@interpolate(…, sample)` and `dot4U8Packed` build, but don't load.
+- **A `ShaderFileError` names the file, the entry point and the binding.** What the contract has no place for is `Unsupported` there, on every backend alike: `blendSource`, `sint`, `multisampled`, `1d`, `3d` and `cube` textures, storage textures that are read, buffers and textures written by a shader that draws, `i32` and `f16` inputs and outputs, every capability but `Int8` and `RayQuery`. So `sample_index`, `@interpolate(…, sample)` and `dot4U8Packed` build, but don't load.
 - **`Invalid` is a map that contradicts itself,** such as two bindings on one register. The tool never writes one.
 - **A new field in the JSON** that a backend has to know about needs a new `version`: the loader skips fields it doesn't know.
 

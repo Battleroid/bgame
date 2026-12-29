@@ -72,6 +72,15 @@ pub service Gpu {
     /// writes to the set is done, so keep a set for each frame in flight. One that was never written is 0.
     fn read_timestamps(t: TimestampSet, first: u32, mut out: [u64]) fails { GpuError }
 
+    /// Room for so many triangles, and for building it. This and the next one fail `Unsupported` without `GpuLimits.rays`.
+    fn create_ray_mesh(desc: RayMeshDesc) -> RayMesh fails { GpuError }
+    fn destroy_ray_mesh(move m: RayMesh)
+    fn create_ray_scene(desc: RaySceneDesc) -> RayScene fails { GpuError }
+    fn destroy_ray_scene(move s: RayScene)
+    /// All that is in it from its next `Encoder.build_ray_scene` on. A new one has none. It counts as `write_buffer` does, and
+    /// shaders see nothing of it before that build. The place of one in the list is the shader's `instance_index`.
+    fn write_ray_scene(s: RayScene, instances: [RayInstance]) fails { GpuError }
+
     /// Empty, with room that an earlier one had: after the first few frames recording allocates nothing.
     fn begin_encoder() -> Encoder
     /// Hands all of it to the card. When it fails `Misuse` or because of a pipeline, none of it is done. Only
@@ -170,6 +179,19 @@ pub service GpuDriver {
     fn destroy_timestamps(id: TimestampSetId)
     /// The card is done with it. Nanoseconds.
     fn read_timestamps(id: TimestampSetId, first: u32, mut out: [u64]) fails { GpuError }
+
+    /// The next five never come when `limits().rays` is `false`, and neither does a `BindingKind.RayScene`.
+    ///
+    /// Takes all the memory that it will ever need, also for building and refitting it: a frame takes none. The mesh stays where it is
+    /// until it is destroyed, so that instances can name it. Its triangles are opaque.
+    fn create_ray_mesh(id: RayMeshId, desc: RayMeshDesc) fails { GpuError }
+    fn destroy_ray_mesh(id: RayMeshId)
+    /// As a mesh. It stays where it is, too, for bind groups name it.
+    fn create_ray_scene(id: RaySceneId, desc: RaySceneDesc) fails { GpuError }
+    fn destroy_ray_scene(id: RaySceneId)
+    /// Comes when `write_buffer` does, and earlier submissions may still build from the old ones. Keep them: the scene can be built
+    /// from the same ones again and again. When it fails, the scene has those that it had. `RayInstance.put` writes one. Their meshes are there, but maybe not built yet.
+    fn write_ray_scene(id: RaySceneId, instances: [RayInstance]) fails { GpuError }
 
     /// Look at the pipelines first: when one of them was turned down, fail before anything of `list` is
     /// done. What fails later can't be taken back, so it is `DeviceLost`. `fence.number()` is one more than
