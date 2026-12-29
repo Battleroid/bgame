@@ -4,7 +4,7 @@ WGSL is the only source. `tools/shaders/build.mjs` turns it into what each backe
 
 | Backend | Gets | By way of |
 |---|---|---|
-| Vulkan | `.spv`, SPIR-V 1.3 (Vulkan 1.1) | `naga` |
+| Vulkan | `.spv`, SPIR-V 1.3 (Vulkan 1.1) | `naga`, `spirv-opt` |
 | D3D12 | `.dxil`, shader model 6.0 | `naga` to HLSL, `dxc` |
 | D3D11 | `.dxbc`, shader model 5.0 (feature level 11.0) | `naga` to HLSL, `fxc` |
 | OpenGL | `.glsl`, 4.60 core, as text | `naga` |
@@ -35,7 +35,8 @@ It takes `.wgsl` files as they are, or a list:
 - `--help` has the rest: `--formats`, `--only`, `--jobs`, `--keep` (the HLSL), `--report` (times), `--no-cache`.
 - `naga` must be **31.0.1**, exactly: the tool changes naga's HLSL and GLSL afterwards and knows how this version writes them. For another version, change `NAGA` in `build.mjs` and run every check below.
 - `dxc` and `fxc` come from the newest Windows SDK in its usual place, or `--dxc` and `--fxc`. The same tools and the same WGSL give the same bytes.
-- What `dxc` and `fxc` gave is kept in the system's temporary folder, by the HLSL and by the compiler with its libraries, so only what has changed is compiled.
+- `spirv-opt` comes from the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) (`VULKAN_SDK`, on Windows also `C:/VulkanSDK`), from `PATH`, or `--spirv-opt`. It was tried with 2026.5; a version that lacks one of the passes refuses it. The JSON says which one it was. Without one the tool stops, unless `--no-spirv-opt` asks for naga's SPIR-V as it is.
+- What `dxc`, `fxc` and `spirv-opt` gave is kept in the system's temporary folder, by what they got and by the compiler with its libraries, so only what has changed is compiled.
 - Errors name the WGSL file and line, through includes. If a compiler refuses naga's HLSL, the message has the entry point's line in WGSL, and the HLSL stays where the message says.
 
 ## The binding map
@@ -56,7 +57,7 @@ It takes `.wgsl` files as they are, or a list:
 - **OpenGL texture units** stand for a texture with a sampler. `glUnits` lists them: `{ unit, texture: [g, b], sampler: [g, b] or null }`. Put the texture and its sampler object on that unit, or for `null` sampler object 0 and the texture's own compare mode off. One texture can be on two units.
 - **First vertex and instance:** D3D's own counts begin at 0 whatever the draw says. Where an entry point has `firstVertex` or `firstInstance`, set `{ u32 first_vertex, u32 first_instance }` before the draw.
 
-The JSON, `version` 1:
+The JSON, `version` 1, begins with `name`, `naga` and, if there is SPIR-V, `spirvOpt`: the version of each, `null` with `--no-spirv-opt`. Then:
 
 | Field | What |
 |---|---|
@@ -92,6 +93,43 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 - **D3D vertex inputs** have the semantic `LOC`, with the location as its index.
 - **Ends of buffers:** SPIR-V and GLSL don't check them. Turn on `robustBufferAccess`, and make a robust context. Loads outside a texture give 0 everywhere.
 
+## Faster SPIR-V
+
+`spirv-opt` runs over fragment and compute shaders with the passes in `optimize.mjs`. Another program's passes got up to 2.8 times faster with them and `combine-access-chains`. bgame's own shaders show no such gain:
+
+| `examples/shaders`, us | naga alone | as built | with `combine-access-chains` | `spirv-opt -O` |
+|---|---|---|---|---|
+| `paint`, fragment | 290 | 295 | 418 | 421 |
+| `fill`, compute | 267 | 271 | 385 | 395 |
+| `paint_lamp`, fragment | 739 | 724 | 724 | 546 |
+| `fill_lamp`, compute | 715 | 696 | 696 | 528 |
+
+RTX 4090, driver 610.88, SPIRV-Tools 2026.5, 1920 by 1080, the middle of 100 rounds in which the two took turns. The same code against itself is within 0.2 %. Other cards weren't measured.
+
+- **`combine-access-chains` is left out.** It looks up a buffer's list anew at each use, where naga does it once at the top of the function. That alone made `paint` 1.4 times slower.
+- **`inline-entry-points-exhaustive` is left out, and so is plain `-O`.** It helped `paint_lamp` by a quarter, and made shaders elsewhere up to 3 times slower.
+- **`merge-return` is for fragment shaders alone.** It made no difference here in either stage.
+- **Vertex shaders stay as naga writes them.** No gain was seen, and two that compute the same place, one of them for the depth alone, keep doing it in the same way.
+- **Before a shader that matters is shipped, measure it both ways.** The program takes any two builds of `speed.wgsl`, and is the pattern for others:
+
+```powershell
+node tools/shaders/build.mjs --formats spv --out build/speed/after examples/shaders/speed.wgsl
+```
+
+```powershell
+node tools/shaders/build.mjs --formats spv --no-spirv-opt --out build/speed/before examples/shaders/speed.wgsl
+```
+
+```powershell
+blood build shader_speed.main -o build/shader_speed.exe
+```
+
+```powershell
+build/shader_speed.exe build/speed/before build/speed/after
+```
+
+After a change to the passes, run it and the tests. They hold that the map stays the same.
+
 ## Traps
 
 - **`fxc` is slow with large shaders:** minutes for one that `dxc` does in seconds. It inlines every call, so a long function called from many places costs each time. `--formats spv,dxil,glsl` leaves it out while you work.
@@ -109,7 +147,7 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 
 ## Checks
 
-None of them uses the graphics card. The pairs are vertex and fragment shaders that belong together.
+None of them uses the graphics card. The tests need `spirv-opt` and `spirv-val`, both in the Vulkan SDK. The pairs are vertex and fragment shaders that belong together.
 
 ```powershell
 node --test tools/shaders/build.test.mjs
@@ -132,5 +170,5 @@ wsl python3 tools/shaders/check-gl.py build/shaders mesh.vertex_main+mesh.fragme
 ```
 
 - The tests end with all their GLSL going through `check-gl.py`; without WSL or Mesa that one is skipped, and says so. `agree.mjs` compares the registers and units in the HLSL and GLSL with the JSON, and needs a build with `--keep`. The tests do that for all they build.
-- `check-d3d.py` makes root signatures, input layouts and pipelines from the JSON on WARP. `check-vk.py` does the same on SwiftShader, which lies in Chrome's and Edge's folder; it is no validator, that would be `spirv-val`. `check-gl.py` compiles and links with Mesa's software driver.
+- `check-d3d.py` makes root signatures, input layouts and pipelines from the JSON on WARP. `check-vk.py` does the same on SwiftShader, which lies in Chrome's and Edge's folder; it is no validator. That is `spirv-val`, through which the tests send all their SPIR-V. `check-gl.py` compiles and links with Mesa's software driver.
 - That a pipeline can be made doesn't say that its picture is right. `examples/conformance` is for that.

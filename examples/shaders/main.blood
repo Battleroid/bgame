@@ -1,0 +1,270 @@
+/// How long the card needs for `speed.wgsl` in two builds, by turns, so that whatever else runs on it meets both alike.
+///
+///     shader_speed <folder> <folder> [software]
+///
+/// Each folder has `speed.json` and its SPIR-V. Ends with 0, with 1 when something fails or the two draw different
+/// pictures, and with 64 when it didn't understand.
+namespace shader_speed
+
+priv const USAGE: str = "shader_speed <folder> <folder> [software]\n"
+priv const WIDTH: u32 = 1920
+priv const HEIGHT: u32 = 1080
+/// Side of the landscape, as in `speed.wgsl`.
+priv const SIDE: u32 = 64
+priv const BLOBS: u32 = 24
+/// Those before the first that counts: the card's clock rises only when it has work.
+priv const WARM: u32 = 20
+priv const ROUNDS: u32 = 100
+
+/// It isn't there, or can't be read.
+@derive(Show)
+priv struct Unreadable { path: str }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let software = args.len() == 3 && args[2] == "software"
+    if args.len() != 2 && !software {
+        std.sys.Stdio.eprintln(USAGE)
+        return 64
+    }
+    try {
+        let (a, b) = (load(args[0])?, load(args[1])?)
+        let options = bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }
+        if std.os.target() is .Windows {
+            provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } { both(a, b)? } } }
+        } else if std.os.target() is .Linux {
+            provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } { both(a, b)? } } }
+        } else { fail bgame.GpuError.NoDevice }
+    } catch {
+        Unreadable { path } => failed("$path is missing. Build it: node tools/shaders/build.mjs --formats spv --out <folder> examples/shaders/speed.wgsl")
+        bgame.ShaderFileError { file, entry, fault, .. } => failed("$file $entry: $fault")
+        std.sys.IoError { kind, path } => failed("$path: $kind")
+        e => failed("$e")
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn load(folder: str) -> bgame.ShaderModule needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
+    let path = std.path.join(folder, "speed.json")
+    let json = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unreadable { path } }
+    let map = bgame.ShaderMap.from_json(path, json, .Vulkan, bgame.ShaderLimits {})?
+    let codes = [read_code(std.path.join(folder, file))? for file in map.files()]
+    map.with_code(move codes)?
+}
+
+priv fn read_code(move path: str) -> Vec<u8> needs { std.sys.Fs } fails { Unreadable } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unreadable { path } }
+}
+
+priv fn buffer(bytes: [u8], usage: u32) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } {
+    let b = bgame.Gpu.create_buffer(bgame.BufferDesc { size: bytes.len(), usage: bgame.BufferUsage.from_bits(usage | bgame.BUF_COPY_DST) })?
+    errdefer bgame.Gpu.destroy_buffer(move b)
+    bgame.Gpu.write_buffer(b, 0, bytes)?
+    b
+}
+
+priv fn floats(numbers: [f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.zeroed_u8(numbers.len() * 4)
+    bgame.put_f32s(mut bytes, 0, numbers)
+    bytes
+}
+
+/// Hills with their valleys at 0.
+priv fn landscape() -> Vec<f32> {
+    let r = bgame.Rng.new(7)
+    [r.range(0.0, 4.0) for _ in 0..SIDE * SIDE]
+}
+
+/// Balls above the hills: middle and radius.
+priv fn balls() -> Vec<f32> {
+    let r = bgame.Rng.new(11)
+    let all: Vec<f32> = []
+    for _ in 0..BLOBS {
+        all.push(r.range(0.0, 64.0))
+        all.push(r.range(4.0, 7.0))
+        all.push(r.range(8.0, 58.0))
+        all.push(r.range(0.8, 2.3))
+    }
+    all
+}
+
+/// Two pipelines of one build.
+priv linear struct Build { priv paint: bgame.RenderPipeline, priv fill: bgame.ComputePipeline }
+
+priv fn build(m: bgame.ShaderModule, paint_name: str, fill_name: str, drawing: [bgame.BindGroupLayoutId], computing: [bgame.BindGroupLayoutId]) -> Build needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = m.create()?
+    defer bgame.Gpu.destroy_shader(move s)
+    let paint = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "cover", fragment: .Some(paint_name), groups: drawing, targets: [bgame.ColorTarget { format: .Rgba8Unorm }] })?
+    errdefer bgame.Gpu.destroy_render_pipeline(move paint)
+    let fill = bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s.id(), entry: fill_name, groups: computing })?
+    Build { paint, fill }
+}
+
+priv fn Build.free(move b: Build) needs { bgame.Gpu } {
+    let Build { paint, fill } = move b
+    bgame.Gpu.destroy_render_pipeline(move paint)
+    bgame.Gpu.destroy_compute_pipeline(move fill)
+}
+
+/// What both builds draw with.
+priv struct Things {
+    priv view: bgame.TextureView
+    priv scene: bgame.BindGroupId
+    priv lit: bgame.BindGroupId
+}
+
+/// The card's microseconds for one picture and for one dispatch.
+priv fn once(b: Build, t: Things, times: bgame.TimestampSet) -> (f64, f64) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: t.view, load: .Clear(bgame.ClearColor {}) }], timestamps: .Some(times.writes(0, 1)?) })
+    pass.set_pipeline(b.paint.id())
+    pass.set_bind_group(0, t.scene, [])
+    pass.draw(3, 1, 0, 0)
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(pass.end())?)?
+    let work = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc { timestamps: .Some(times.writes(2, 3)?) })
+    work.set_pipeline(b.fill.id())
+    work.set_bind_group(0, t.scene, [])
+    work.set_bind_group(1, t.lit, [])
+    work.dispatch((WIDTH + 7) / 8, (HEIGHT + 7) / 8, 1)
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(work.end())?)?
+    let at: [u64; 4] = [0; 4]
+    bgame.Gpu.read_timestamps(times, 0, mut at)?
+    ((at[1] - at[0]).to_f64() / 1000.0, (at[3] - at[2]).to_f64() / 1000.0)
+}
+
+/// Microseconds, all rounds of one build.
+priv struct Times { priv paint: Vec<f64>, priv fill: Vec<f64> }
+
+priv fn both(a: bgame.ShaderModule, b: bgame.ShaderModule) -> u8 needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
+    let first = race(a, b, "paint", "fill")?
+    let second = race(a, b, "paint_lamp", "fill_lamp")?
+    if first == 0 { second } else { first }
+}
+
+priv fn race(a: bgame.ShaderModule, b: bgame.ShaderModule, paint_name: str, fill_name: str) -> u8 needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
+    let seen = bgame.STAGE_FRAGMENT | bgame.STAGE_COMPUTE
+    let scene_layout = bgame.Gpu.create_bind_group_layout([entry(0, seen, .Uniform(false)), entry(1, seen, .ReadStorage), entry(2, seen, .ReadStorage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move scene_layout)
+    let lit_layout = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move lit_layout)
+    let one = build(a, paint_name, fill_name, [scene_layout.id()], [scene_layout.id(), lit_layout.id()])?
+    defer Build.free(move one)
+    let two = build(b, paint_name, fill_name, [scene_layout.id()], [scene_layout.id(), lit_layout.id()])?
+    defer Build.free(move two)
+
+    let told = floats([WIDTH.to_f32(), HEIGHT.to_f32(), 1.0, 0.0])
+    bgame.put_u32s(mut told, 12, [BLOBS])
+    let view = buffer(told, bgame.BUF_UNIFORM)?
+    defer bgame.Gpu.destroy_buffer(move view)
+    let heights = buffer(floats(landscape()), bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move heights)
+    let blobs = buffer(floats(balls()), bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move blobs)
+    let lit = bgame.Gpu.create_buffer(bgame.BufferDesc { size: WIDTH.to_u64() * HEIGHT.to_u64() * 16, usage: bgame.BufferUsage.from_bits(bgame.BUF_STORAGE | bgame.BUF_COPY_SRC) })?
+    defer bgame.Gpu.destroy_buffer(move lit)
+    let to = bgame.Gpu.create_texture(bgame.TextureDesc { width: WIDTH, height: HEIGHT, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC) })?
+    defer bgame.Gpu.destroy_texture(move to)
+    let scene = bgame.Gpu.create_bind_group(scene_layout, [bgame.bind(0, view.whole().bound()), bgame.bind(1, heights.whole().bound()), bgame.bind(2, blobs.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move scene)
+    let group = bgame.Gpu.create_bind_group(lit_layout, [bgame.bind(0, lit.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move group)
+    let times = bgame.Gpu.create_timestamps(4)?
+    defer bgame.Gpu.destroy_timestamps(move times)
+    let things = Things { view: to.view(), scene: scene.id(), lit: group.id() }
+
+    let (first, second) = (Times { paint: [], fill: [] }, Times { paint: [], fill: [] })
+    for i in 0..WARM + ROUNDS {
+        // Who comes first changes, too.
+        for k in 0..2 {
+            let is_first = (i.to_u64() + k) % 2 == 0
+            let (paint, fill) = if is_first { once(one, things, times)? } else { once(two, things, times)? }
+            if i < WARM { continue }
+            if is_first { note(mut first, paint, fill) } else { note(mut second, paint, fill) }
+        }
+    }
+    once(one, things, times)?
+    let (picture, numbers) = (pixels(to)?, bytes_of(lit)?)
+    once(two, things, times)?
+    let (other_picture, other_numbers) = (pixels(to)?, bytes_of(lit)?)
+
+    tell(paint_name, mut first.paint, mut second.paint)?
+    tell(fill_name, mut first.fill, mut second.fill)?
+    let off = pictures_apart(picture, other_picture)
+    let far = numbers_apart(numbers, other_numbers)
+    std.sys.Stdio.write_out("of ${WIDTH * HEIGHT} pixels are more than ${STEPS} of 255 apart: $off drawn, $far computed\n")?
+    if off > ALLOWED || far > ALLOWED { 1 } else { 0 }
+}
+
+priv fn entry(binding: u32, seen_by: u32, kind: bgame.BindingKind) -> bgame.LayoutEntry { bgame.LayoutEntry { binding, stages: bgame.ShaderStages.from_bits(seen_by), kind } }
+
+priv fn note(mut t: Times, paint: f64, fill: f64) {
+    t.paint.push(paint)
+    t.fill.push(fill)
+}
+
+/// The middle one, and between which the middle half lies.
+priv fn tell(what: str, mut a: Vec<f64>, mut b: Vec<f64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    a.sort()
+    b.sort()
+    let (n, q) = (a.len() / 2, a.len() / 4)
+    std.sys.Stdio.write_out("$what, us: ${tenth(a[n])} (${tenth(a[q])} to ${tenth(a[n + q])}), ${tenth(b[n])} (${tenth(b[q])} to ${tenth(b[n + q])}), ${tenth(b[n] / a[n] * 100.0)} %\n")?
+}
+priv fn tenth(x: f64) -> f64 { (x * 10.0).round() / 10.0 }
+
+/// An edge may fall on the other side of a pixel where the order of a sum has changed, and there both are right.
+priv const STEPS: u32 = 2
+priv const ALLOWED: u32 = 200
+
+priv fn pixels(from: bgame.Texture) -> Vec<u8> needs { bgame.Gpu } fails { bgame.GpuError } {
+    let layout = from.desc().format.copy_rows(WIDTH, HEIGHT)?
+    let back = bgame.Gpu.create_buffer(bgame.BufferDesc { size: layout.total_bytes(), usage: bgame.BufferUsage.from_bits(bgame.BUF_MAP_READ | bgame.BUF_COPY_DST) })?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture_to_buffer(from.id(), bgame.TextureOrigin {}, back.whole(), layout)
+    read(move e, back)?
+}
+
+priv fn bytes_of(from: bgame.Buffer) -> Vec<u8> needs { bgame.Gpu } fails { bgame.GpuError } {
+    let back = bgame.Gpu.create_buffer(bgame.BufferDesc { size: from.size(), usage: bgame.BufferUsage.from_bits(bgame.BUF_MAP_READ | bgame.BUF_COPY_DST) })?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(from.whole(), back.whole())
+    read(move e, back)?
+}
+
+priv fn read(move e: bgame.Encoder, back: bgame.Buffer) -> Vec<u8> needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)?
+    let bytes: Vec<u8> = Vec.zeroed_u8(back.size())
+    bgame.Gpu.read_buffer(back, 0, mut bytes)?
+    bytes
+}
+
+/// How many pixels are too far apart. A row of the picture is a multiple of 256 bytes, so nothing lies between rows.
+priv fn pictures_apart(a: [u8], b: [u8]) -> u32 {
+    let many: u32 = 0
+    for i in 0..a.len() / 4 {
+        let far = false
+        for k in 0..4 {
+            let (x, y) = (a[i * 4 + k].to_u32(), b[i * 4 + k].to_u32())
+            if x > y + STEPS || y > x + STEPS { far = true }
+        }
+        if far { many += 1 }
+    }
+    many
+}
+
+priv fn numbers_apart(a: [u8], b: [u8]) -> u32 {
+    let many: u32 = 0
+    for i in 0..a.len() / 16 {
+        let far = false
+        for k in 0..4 {
+            let (x, y) = (std.f32.from_bits(std.bytes.load_u32_le(a, i * 16 + k * 4)), std.f32.from_bits(std.bytes.load_u32_le(b, i * 16 + k * 4)))
+            if !((x - y).abs() <= STEPS.to_f32() / 255.0) { far = true }
+        }
+        if far { many += 1 }
+    }
+    many
+}
