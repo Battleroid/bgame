@@ -81,3 +81,53 @@ pub layer AudioDriver.Sim: AudioDriver, AudioTape {
     fn set_lost(on: bool) { st.with { mut s => s.lost = on } }
     fn is_open() -> bool { st.with { mut s => s.tap is .Some(_) } }
 }
+
+// --- Places for threads that feed --------------------------------------------------------------
+
+pub bundle AudioPlaces.Sim = { AudioPlaceDriver.Sim, AudioPlaces.Hosted }
+
+@derive(Copy, Eq, Show)
+pub enum PlaceNote { Taken, Missed(NoPlace), Left }
+
+pub shareable service AudioPlaceTape {
+    /// Every `take` from here on misses for this reason, or none with `None`.
+    fn refuse(why: Option<NoPlace>)
+    /// What happened, in order.
+    fn notes() -> Vec<PlaceNote>
+    /// Places that are taken and not given back.
+    fn held() -> u64
+}
+
+priv struct SimPlaces { priv why: Option<NoPlace>, priv notes: Vec<PlaceNote>, priv held: Vec<ThreadPlace>, priv next: u64 }
+priv fn places_new() -> std.sync.Mutex<SimPlaces> { std.sync.Mutex.new(SimPlaces { why: .None, notes: [], held: [], next: 1 }) }
+
+pub layer AudioPlaceDriver.Sim: AudioPlaceDriver, AudioPlaceTape {
+    let st: std.sync.Mutex<SimPlaces> = places_new()
+
+    fn take() -> ThreadPlace fails { NoPlace } {
+        st.with { mut s =>
+            if s.why is .Some(why) {
+                s.notes.push(.Missed(why))
+                fail why
+            }
+            let place = ThreadPlace { raw: s.next }
+            s.next += 1
+            s.held.push(place)
+            s.notes.push(.Taken)
+            place
+        }
+    }
+    /// One that isn't held traps.
+    fn leave(p: ThreadPlace) {
+        st.with { mut s =>
+            let before = s.held.len()
+            s.held.retain { x => x != p }
+            assert s.held.len() + 1 == before
+            s.notes.push(.Left)
+        }
+    }
+
+    fn refuse(why: Option<NoPlace>) { st.with { mut s => s.why = why } }
+    fn notes() -> Vec<PlaceNote> { st.with { mut s => s.notes.clone() } }
+    fn held() -> u64 { st.with { mut s => s.held.len() } }
+}

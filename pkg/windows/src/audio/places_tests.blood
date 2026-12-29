@@ -1,0 +1,19 @@
+namespace bgame_windows.audio
+
+@target(os: "windows")
+test "a thread takes the place of a sound thread, gives it back and takes it again" {
+    provide { Avrt, SoundPlaces, bgame.AudioPlaces.Hosted } {
+        let had: Vec<Option<bgame.NoPlace>> = []
+        for _ in 0..3 {
+            let place = bgame.AudioPlaces.take()
+            // One at a time: a second is refused, and giving that back doesn't end the first.
+            let second = bgame.AudioPlaces.take()
+            if place.missing() is .None { assert second.missing() is .Some(.Refused(code)) && code != 0 }
+            bgame.AudioPlaces.leave(move second)
+            had.push(place.missing())
+            bgame.AudioPlaces.leave(move place)
+        }
+        // The service for multimedia classes may be off. Then it says so each time.
+        assert had[1] == had[0] && had[2] == had[0]
+    }
+}

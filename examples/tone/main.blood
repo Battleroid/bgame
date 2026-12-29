@@ -4,14 +4,15 @@ namespace tone
 priv const USAGE: str = """
 tone                        two seconds of a quiet tone
 tone devices                what there is to play on, with IDs
-tone measure [ID] [PART]    what arrives at the device: start, delay, quality, channels, gaps, or all in a minute
+tone measure [ID] [PART]    what arrives at the device: start, delay, quality, channels, gaps, or all in a minute;
+                            feed: a task that feeds, with and without the place of a sound thread, a minute more
 tone switch ID ID           plays on one device and goes to the other
 Take a device that makes no sound, such as a virtual one, and nobody hears it.
 """
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let args = std.os.args()
-    provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Driver, bgame.Audio.Hosted, Loop, std.tasks.PoolTasks } {
+    provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Driver, bgame.Audio.Hosted, bgame_windows.audio.Avrt, bgame_windows.audio.SoundPlaces, bgame.AudioPlaces.Hosted, Loop, std.tasks.PoolTasks } {
         try {
             run(args)?
             0
@@ -29,7 +30,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
 }
 
 priv fn run(args: Vec<str>)
-    needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
+    needs { bgame.Audio, bgame.AudioPlaces, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
 {
     let what: str = if args.len() > 0 { args[0].clone() } else { "" }
     match what {

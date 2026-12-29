@@ -13,6 +13,7 @@ A game that downloads the package also allows its one callback: `Dep { …, allo
 | `driver.blood` | the layer, its report (`WasapiSound`), starting and ending the thread |
 | `thread.blood` | the sound thread: `serve` plays on one device, `find_again` looks for the next one |
 | `endpoint.blood` | `Endpoint`, the device as that thread sees it, and its layer on Windows. The start of the thread |
+| `places.blood` | `SoundPlaces`: the place of a sound thread for a game's own |
 | `fault.blood` | which call failed, and what `Audio.message()` says |
 | `wasapi.blood`, `wasapi.c` | one function for one call |
 | `thread_tests.blood` | a device that comes, goes and fails by script, on every system |
@@ -50,9 +51,35 @@ From `AudioFeed.write` until the sound is on its way to the device, measured wit
 - **`IAudioClient3` wouldn't help here:** every device of the PC this was tried on gives 480 frames as its shortest block, the same as without it.
 - **A new line starts with a buffer of silence** (`prime`). Some drivers swallow three blocks at once when they start, more than there is, and this keeps that hole out of the first sound.
 
-**Gaps:** 8 seconds alone and 8 beside a busy thread for each of 32 cores, three times: the device never ran dry, and two fillings were never more than 11.5 ms apart. It has 22. The game's own thread has no such place: in one of the three loaded runs it was held up for 108 ms, and 194 ms of sound were missing because the ring was empty. A game that has to sound whole on a busy computer needs a larger ring or a thread of its own for the feed.
+**Gaps:** 8 seconds alone and 8 beside a busy thread for each of 32 cores, three times: the device never ran dry, and two fillings were never more than 11.5 ms apart. It has 22. The game's own thread has no such place: in one of the three loaded runs it was held up for 108 ms, and 194 ms of sound were missing because the ring was empty. The next section helps.
 
 A virtual device of Steam's, without electronics behind it, still ran dry once in two of four starts.
+
+## A thread of the game's own that feeds
+
+A game that has to sound whole on a busy computer feeds from a task, and that task asks for the same place as the sound thread:
+
+```blood
+provide { …, bgame_windows.audio.Avrt, bgame_windows.audio.SoundPlaces, bgame.AudioPlaces.Hosted } { game() }
+
+priv fn feed_all(…) needs { bgame.AudioPlaces, … } {          // runs in a `fork`
+    let place = bgame.AudioPlaces.take()
+    defer bgame.AudioPlaces.leave(move place)
+    if place.missing() is .Some(_) { … }                      // the place wasn't given: a larger ring
+}
+```
+
+A task that looks at a ring of 1024 frames every 2 ms, with 7% load, beside a busy thread for 30 of 32 cores. 14 seconds each, in turn (`tone measure ID feed`):
+
+| | Late by at most | Frames missed |
+|---|---|---|
+| without the place | 116 and 124 ms | 132,288 and 179,648 |
+| with it | 1.2 and 0.7 ms | 0 and 0 |
+
+- **It is about the thread that calls.** `AudioPlace` is `linear`, so forgetting to leave doesn't compile, and it holds a `std.Pinned`, so it goes into no `Channel` and no `fork`.
+- **Do little and often there.** The thread goes before the game's other threads and nearly every other program. A task that waits for others inside it may run their work in the meantime, with the same place.
+- A thread has one at a time: a second `take` is `Refused`, and leaving that one doesn't end the first.
+- `Avrt` is a service of its own because it is `shareable`, which `Wasapi` isn't: only one thread at a time may open and close streams.
 
 ## Other rates and channels
 

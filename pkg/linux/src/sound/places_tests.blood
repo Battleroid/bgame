@@ -1,0 +1,9 @@
+namespace bgame_linux
+
+test "Linux gives no place, and says so" {
+    provide { SoundPlaces, bgame.AudioPlaces.Hosted } {
+        let place = bgame.AudioPlaces.take()
+        assert place.missing() == .Some(.Unsupported)
+        bgame.AudioPlaces.leave(move place)
+    }
+}

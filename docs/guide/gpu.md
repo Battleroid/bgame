@@ -35,9 +35,9 @@ provide { Gpu.Sim } { game_test()? }                          // memory
 - **An id that outlived its object** is found when it is used. It holds a number of its `Gpu` that no other in the process has, a place, and how often that place was used: `Rule.StaleHandle`, `Rule.ForeignHandle`.
 - **Every backend gets the same checks,** and the simulated one too, since they are all behind `Gpu.Hosted`. A program that breaks no rule on `Gpu.Sim` breaks none anywhere.
 - **Destroying waits by itself.** `Gpu.Hosted` holds back `destroy_*` until the last submission that uses the object is done. A backend can free at once.
-- `Window`, `Audio` and their drivers work the same way.
+- `Window`, `Audio`, `AudioPlaces` and their drivers work the same way. `AudioPlaces` is `shareable`: a task that feeds an `AudioFeed` calls it on itself, to go before other threads (`docs/guide/windows-audio.md`).
 
-`node pkg/bgame/src/contract/refused/check.mjs` holds the "doesn't compile" part: 20 programs that must be refused, each beside one that differs only in the mistake and must not.
+`node pkg/bgame/src/contract/refused/check.mjs` holds the "doesn't compile" part: 23 programs that must be refused, each beside one that differs only in the mistake and must not.
 
 ## Decisions
 

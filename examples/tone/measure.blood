@@ -82,7 +82,7 @@ priv fn fit(t: Tape, side: u64, hz: f64) -> Fit fails { ToneError } {
 }
 
 priv fn measure(device: Option<str>, part: str)
-    needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
+    needs { bgame.Audio, bgame.AudioPlaces, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
 {
     try { ok(Loop.enter())? } catch { e => fail .Recording(e) }
     defer Loop.leave()
@@ -93,6 +93,8 @@ priv fn measure(device: Option<str>, part: str)
     if all || part == "quality" { qualities(device)? }
     if all || part == "channels" { channels(device)? }
     if all || part == "gaps" { gaps(device)? }
+    // Takes a minute by itself.
+    if part == "feed" { feeders()? }
 }
 
 /// Whether the sound is whole from its first frame on, in a game that draws 60 pictures a second.
@@ -200,6 +202,71 @@ priv fn quiet(device: Option<str>, ms: u64, how: str) needs { bgame.Audio, bgame
 priv fn spin(until: u64) {
     let n: u64 = 1
     while std.perf.now_ns() < until { for _ in 0..10_000 { n = n.wrapping_mul(6364136223846793005).wrapping_add(1).black_box() } }
+}
+
+/// How a task fared that keeps the ring full.
+@derive(Copy)
+priv struct Fed { missing: Option<bgame.NoPlace>, longest_us: u64, starved: u64 }
+
+/// A task of the game's own for the feed, with a ring of 1024 frames, a look at it every 2 ms and 7% load, beside a busy
+/// thread for nearly every core. Without the place and with it in turn, so that both see the same computer.
+priv fn feeders() needs { bgame.Audio, bgame.AudioPlaces, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError } {
+    let hogs = std.tasks.Tasks.width() - 2
+    for i in 0..4u64 {
+        let first = i % 2 == 1
+        let (stream, feed) = try { bgame.Audio.open(bgame.AudioDesc { room: 1024 })? } catch { e => fail .Sound(e) }
+        defer bgame.Audio.close(move stream)
+        let ends = std.sync.Channel.new<bgame.AudioFeed>(1)
+        defer std.sync.Channel.close_drain(move ends) { move f => f.close() }
+        match ends.send(move feed) { .Ok(_) => {}, .Err(.Closed(f) | .Full(f)) => f.close() }
+        let until = std.perf.now_ns() + 14_000_000_000
+        let (fed, started) = scope {
+            let work = fork { feed_until(ends, until, first) }
+            let load = fork { std.tasks.par_for([i for i in 0..hogs], { _ => spin(until) }) }
+            nap(50)
+            let started = try bgame.Audio.start(stream)
+            load.join_ok()
+            (work.join_ok(), started)
+        }
+        if started is .Err(e) { fail .Sound(e) }
+        let .Some(f) = fed else { fail .NotHeard }
+        let place: str = if !first { "none asked for" } else if f.missing is .Some(why) { "$why" } else { "given" }
+        say("feed: place $place: late by ${f.longest_us} us at most, ${f.starved} frames missed, beside $hogs busy threads")
+    }
+}
+priv fn feed_until(ends: std.sync.Channel<bgame.AudioFeed>, until: u64, first: bool) -> Option<Fed> needs { bgame.AudioPlaces, std.sys.Clock } {
+    match try ends.recv() {
+        .Err(_) => .None
+        .Ok(feed) => {
+            let fed = if first {
+                let place = bgame.AudioPlaces.take()
+                let (longest_us, starved) = keep_full(mut feed, until)
+                let missing = place.missing()
+                bgame.AudioPlaces.leave(move place)
+                Fed { missing, longest_us, starved }
+            } else {
+                let (longest_us, starved) = keep_full(mut feed, until)
+                Fed { missing: .None, longest_us, starved }
+            }
+            feed.close()
+            .Some(fed)
+        }
+    }
+}
+/// The longest round, less the 2 ms that it sleeps, and the frames that were missed.
+priv fn keep_full(mut feed: bgame.AudioFeed, until: u64) -> (u64, u64) needs { std.sys.Clock } {
+    let silence: Vec<f32> = Vec.filled(2048, 0.0f32)
+    let longest: u64 = 0
+    let last = std.perf.now_ns()
+    while last < until {
+        let _ = feed.write(silence)
+        spin(last + 150_000)
+        nap(2)
+        let now = std.perf.now_ns()
+        longest = std.num.max(longest, (now - last).saturating_sub(2_000_000))
+        last = now
+    }
+    (longest / 1000, feed.starved())
 }
 
 /// Plays on one device, goes to another as if it had become the default one, and records on that.
