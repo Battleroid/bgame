@@ -43,6 +43,7 @@ priv fn check_due_allocates_nothing(mut s: Scheduler<u32>, mut out: Vec<u32>, no
     s.schedule(Tick { n: now + now % 7 }, 1)
     s.schedule(Tick { n: now + 3 }, 2)
     s.due(Tick { n: now }, mut out)
+    assert s.pending() < 32
 }
 
 test "a step of a scheduler allocates nothing after a few" {

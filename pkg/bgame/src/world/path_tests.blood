@@ -131,3 +131,15 @@ test "a search allocates nothing once the finder has seen the like" {
     for p in pairs { if check_find_allocates_nothing(mut finder, g, p.0, p.1) { found += 1 } }
     assert found > 10
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_grid(mut g: NavGrid) -> bool {
+    let .Some(c) = g.cell(1, 1) else { return false }
+    g.set_blocked(c, true)
+    g.holds(c) && g.is_blocked(c) && c.xy() == (1, 1)
+}
+
+test "asking and changing a grid allocates nothing" {
+    let g = NavGrid.new(2, 2, [false; 4])
+    assert check_lean_grid(mut g)
+}

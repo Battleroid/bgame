@@ -12,6 +12,12 @@
 - `PathFinder` picks the lowest cost, then the first in its open list, and the last entry moves into the gap. The heap follows that rule; `plain_path` in `path_tests.blood` is the rule itself.
 - A new draw from an `Rng` that something else also uses shifts everything after it. Take a `fork`.
 
+### What takes no memory
+
+Everything a frame or a step calls. Each such function has a call under `@budget(max_heap_allocs: 0)`: in `memory_tests.blood` for `number/`, in the file's own tests for `world/`. A new function gets one too.
+
+- **`[f(x) for x in xs]` always makes a `Vec`,** also from a fixed array. Where that isn't wanted: `let out: [f64; 16] = [0.0; 16]` and a loop.
+
 ### How to use it
 
 - **A step:** `World.spawn` and `despawn`, then `Column.each`, `values_mut` or `retain`, and `Column.sweep(world)` for every column after the last `despawn`. A stale `Entity` finds nothing, even when its slot is used again.

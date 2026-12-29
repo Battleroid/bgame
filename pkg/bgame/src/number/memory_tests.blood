@@ -1,0 +1,141 @@
+/// What a game calls in a frame or a step takes no memory. A budget stops at the first allocation, also one further
+/// down. Whoever adds a function to `number/` adds a call to it here; only `Noise.new` has memory of its own.
+namespace bgame
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_scalars(x: f32) -> f32 {
+    clamp(x, 0.0, 1.0) + saturate(x) + mix(x, 2.0, 0.5) + ease(x, 2.0, 0.3) + wrap_angle(x) + smooth(0.0, 1.0, x)
+}
+
+test "plain numbers allocate nothing" { assert check_lean_scalars(0.4).is_finite() }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_curves(t: f32) -> f32 {
+    let sum: f32 = 0.0
+    for c in [Curve.Linear, .InQuad, .OutQuad, .InOutQuad, .InCubic, .OutCubic, .InOutCubic, .OutBack, .OutElastic, .OutBounce] {
+        sum += c.at(t)
+    }
+    sum
+}
+
+test "curves allocate nothing" { assert check_lean_curves(0.4) > 0.0 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_chance(mut r: Rng) -> f32 {
+    let f = r.fork("a label that is longer than what a str holds in place")
+    let n = Rng.new(f.next())
+    n.unit() + r.range(1.0, 2.0) + r.below(9).to_f32() + (if r.chance(0.5) { 1.0 } else { 0.0 })
+}
+
+test "chance allocates nothing" {
+    let r = Rng.new(1)
+    assert check_lean_chance(mut r) >= 1.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_vectors(a: Vec3, b: Vec3) -> f32 {
+    let c = a.add(b).sub(b).scale(2.0).cross(b).mix(a, 0.5).min(b).max(a).unit()
+    let far = vec3(1.0e30, 0.0, 0.0).unit()
+    assert a.is_finite() && c.is_unit() && far.is_unit()
+    c.dot(b) + a.length() + a.distance(b) + a.across().x
+}
+
+test "vectors allocate nothing" { assert check_lean_vectors(vec3(1.0, 2.0, 3.0), vec3(-2.0, 0.5, 1.0)).is_finite() }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_turns(a: Vec3, b: Vec3) -> Vec3 {
+    let q = Quat.from_yaw_pitch_roll(0.3, 0.2, 0.1)
+    let p = Quat.from_to(a, b).times(Quat.about(a.unit(), 0.5)).unit()
+    let back = Quat.from_to(a, a.scale(-1.0))
+    // Far apart, and so close that `slerp` goes straight.
+    let s = q.slerp(p, 0.4).toward(back, 0.2).slerp(q, 0.0)
+    assert s.dot(s) > 0.9 && q.slerp(q, 0.5).dot(q) > 0.9
+    s.inverse().turn(b).add(q.forward()).add(q.right())
+}
+
+test "turns allocate nothing" { assert check_lean_turns(vec3(1.0, 2.0, 3.0), vec3(-2.0, 0.5, 1.0)).is_finite() }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_inverse(m: Mat4) -> Option<Mat4> { m.inverse() }
+
+test "undoing a matrix allocates nothing" {
+    assert check_lean_inverse(Mat4.identity()) == .Some(Mat4.identity())
+    assert check_lean_inverse(mat4([0.0; 16])).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_matrices(at: Vec3, mut out: [Mat4]) -> Vec3 {
+    let view = Mat4.look_at(at, Vec3 {}, vec3(0.0, 1.0, 0.0))
+    let m = Mat4.perspective(1.0, 1.5, 0.1, 100.0).mul(view).transpose().mul(Mat4.identity())
+    let many = [m; 4]
+    Mat4.mul_each(many, many, mut out)
+    assert view.normal_matrix().is_some() && mat4([0.0; 16]).normal_matrix().is_none()
+    out[3].transform_point(at).add(view.transform_dir(at))
+}
+
+test "matrices allocate nothing" {
+    let out = Vec.filled(4, Mat4.identity())
+    assert check_lean_matrices(vec3(1.0, 2.0, 3.0), mut out).is_finite()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_places(at: Vec3) -> Vec3 {
+    let p = Place { at, rot: Quat.about(vec3(0.0, 1.0, 0.0), 0.4), scale: 2.0 }
+    let q = p.inside(p).within(at, p.rot).inside(Place.identity())
+    q.to_mat4().transform_point(at).add(q.place_point(at)).add(q.place_dir(at))
+}
+
+test "places allocate nothing" { assert check_lean_places(vec3(1.0, 2.0, 3.0)).is_finite() }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_camera(at: Vec3, b: Aabb) -> bool {
+    let c = Camera { at, yaw: 0.3, pitch: -0.2 }.with_size(1600, 900)
+    let down = Camera { at, pitch: -PI / 2.0 }
+    assert c.view_proj() == c.projection().mul(c.view()) && down.view() != c.view()
+    c.frustum().sees(b.moved(Mat4.identity())) || Frustum.from_view_proj(down.view_proj()).sees(b)
+        || c.rot().forward() == c.forward()
+}
+
+test "a camera and its culling allocate nothing" {
+    assert check_lean_camera(vec3(1.0, 2.0, 3.0), Aabb.around(Vec3 {}, vec3(1.0, 1.0, 1.0)))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_shapes(r: Ray, b: Aabb) -> bool {
+    let wide = Aabb.EMPTY.with_point(b.min).with_point(b.max)
+    assert wide == b && wide.overlaps(b) && wide.contains(b.center()) && !wide.is_empty() && b.half().x > 0.0
+    let floor = Plane { normal: vec3(0.0, 1.0, 0.0), offset: 0.0 }
+    assert floor.distance(r.at(1.0)).is_finite()
+    r.meets_box(b, 99.0).is_some() && r.meets_triangle(b.min, b.max, vec3(b.min.x, b.max.y, b.min.z), 99.0).is_some()
+}
+
+test "boxes, planes and rays allocate nothing" {
+    let b = Aabb.around(Vec3 {}, vec3(1.0, 1.0, 1.0))
+    assert check_lean_shapes(Ray { from: vec3(-0.3, 0.3, 5.0), dir: vec3(0.0, 0.0, -1.0) }, b)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_distances(from: Vec3) -> bool {
+    let o = Vec3 {}
+    let up = vec3(0.0, 1.0, 0.0)
+    assert closest_on_segment(from, o, up).is_finite()
+    let met = march(from, from.scale(-1.0), 20.0, { p =>
+        std.f32.min(sd_plane(p, -9.0), std.f32.min(sd_sphere(p, o, 1.0), std.f32.min(sd_box(p, up, up), sd_capsule(p, o, up, 0.5))))
+    })
+    met.is_some()
+}
+
+test "distances and following a ray allocate nothing" { assert check_lean_distances(vec3(1.0, 2.0, 5.0)) }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_noise(n: Noise, xs: [f32], mut out: [f32]) -> f32 {
+    n.fbm_each(xs, xs, 4, mut out)
+    n.at(1.5, 2.5) + n.fbm(1.5, 2.5, 5) + n.ridge(1.5, 2.5, 5) + n.solid(1.5, 2.5, 3.5) + out[9]
+}
+
+test "noise allocates nothing once its tables are there" {
+    let n = Noise.new(mut Rng.new(7))
+    let xs = [i.to_f32() * 0.3 for i in 0u32..10]
+    let out = Vec.filled(10, 0.0f32)
+    assert check_lean_noise(n, xs, mut out) > 0.0
+}
