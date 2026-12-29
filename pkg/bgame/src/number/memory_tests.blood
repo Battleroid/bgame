@@ -59,6 +59,11 @@ test "turns allocate nothing" { assert check_lean_turns(vec3(1.0, 2.0, 3.0), vec
 priv fn check_lean_inverse(m: Mat4) -> Option<Mat4> { m.inverse() }
 
 test "undoing a matrix allocates nothing" {
+    let place = Place { at: vec3(1.0, 2.0, 3.0), rot: Quat.about(vec3(0.0, 1.0, 0.0), 0.4) }.to_mat4()
+    let before = std.perf.heap_allocs()
+    let back = place.inverse()
+    assert std.perf.heap_allocs() == before
+    assert back.is_some()
     assert check_lean_inverse(Mat4.identity()) == .Some(Mat4.identity())
     assert check_lean_inverse(mat4([0.0; 16])).is_none()
 }
