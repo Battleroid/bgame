@@ -24,15 +24,16 @@ A game that downloads the package also allows its one callback: `Dep { …, allo
 - **Everything that belongs to COM is made, used and freed there,** between `Endpoint.enter` and `leave`. The game's thread never enters COM.
 - **It gets the tap in a box and owns it** until it ends. `close` waits for the thread, so nothing reads the tap after that.
 - **Between it and the game there are only atomics and events.** `start` and `pause` say what is wanted and come back at once. If the device goes at that moment, `state` says `Lost`.
-- **From one block to the next it takes no lock and allocates nothing:** a test with `@budget(max_heap_allocs: 0)` around `serve`, and `SoundReport.allocs` for the real thread. Opening another device does both, inside Windows, but nothing plays then.
+- **From one block to the next it takes no lock and allocates nothing:** a test with `@budget(max_heap_allocs: 0)` around `serve`, and `SoundReport.allocs` for the real thread. Both count what Blood allocates. Windows itself allocates when a device is opened, when nothing plays, and when the thread asks for the default device after a change.
 - It is in the multimedia class "Pro Audio". If Windows refuses that it plays anyway; `SoundReport.first` is false and `message` says so.
 
 ## Devices
 
-- **Default device:** `IMMNotificationClient` rings an event, and the thread compares the default device with its own. Its C object only rings; Windows holds a bare pointer to it from registering to unregistering and never counts or asks (tried on Windows 11 26100).
+- **Default device:** `IMMNotificationClient` rings an event, and the thread compares the default device with its own. That takes about 1.2 ms, and at least 12 are in the buffer: asked for a chosen device 20 times a second for 8 seconds, also beside 32 busy threads, the device never ran dry. A microphone that is plugged in rings too. If Windows can't answer, the device that plays goes on and the thread asks again after 500 ms. The C object only rings; Windows holds a bare pointer to it from registering to unregistering and never counts or asks (tried on Windows 11 26100).
 - **Gone, with no other:** `Lost`. The ring stays as it is. The thread looks again when Windows reports a change, and every 500 ms by itself, because nothing is reported when the sound service comes back.
 - **None at `open`:** `NoDevice`.
-- `WasapiSound.choose(id)` plays on a certain device, on the same way as a change of the default one.
+- **Opens but doesn't play:** tried again at once, and after that every 500 ms. `state` says `Lost` until it has started.
+- `WasapiSound.choose(id)` plays on a certain device, the same way as a change of the default one. With an ID that Windows doesn't know an open stream stays where it is and a new one fails with `NoDevice`; one of a device that is unplugged is `Lost` until it is back.
 
 ## Delay
 
@@ -44,12 +45,12 @@ From `AudioFeed.write` until the sound is on its way to the device, measured wit
 | 1024 | 61 ms |
 | 2048, the default | 81 ms |
 
-- 43 ms of it are behind the ring: 22 in the device's buffer, which is always kept full, and the rest in Windows. The device's own electronics come on top, and only a microphone could tell how much.
+- About 40 ms of it are behind the ring (Windows says 43): 22 in the device's buffer, which is always kept full, and the rest in Windows. The device's own electronics come on top, and only a microphone could tell how much.
 - **The ring is what a game can save.** It has to last from one picture to the next and a block of 10 ms: 1024 are 21 ms.
 - **`IAudioClient3` wouldn't help here:** every device of the PC this was tried on gives 480 frames as its shortest block, the same as without it.
 - **A new line starts with a buffer of silence** (`prime`). Some drivers swallow three blocks at once when they start, more than there is, and this keeps that hole out of the first sound.
 
-**Gaps:** 8 seconds alone and 8 beside a busy thread for each of 32 cores: the device never ran dry, the game missed nothing, and two fillings were never more than 11.5 ms apart. It has 22.
+**Gaps:** 8 seconds alone and 8 beside a busy thread for each of 32 cores, three times: the device never ran dry, and two fillings were never more than 11.5 ms apart. It has 22. The game's own thread has no such place: in one of the three loaded runs it was held up for 108 ms, and 194 ms of sound were missing because the ring was empty. A game that has to sound whole on a busy computer needs a larger ring or a thread of its own for the feed.
 
 A virtual device of Steam's, without electronics behind it, still ran dry once in two of four starts.
 

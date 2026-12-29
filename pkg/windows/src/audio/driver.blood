@@ -29,7 +29,7 @@ pub service WasapiSound {
     /// `None` when no stream is open.
     fn report() -> Option<SoundReport>
     /// Plays on the device with this ID, as `IMMDevice.GetId` gives it, or on the default one again. For the stream that
-    /// is open and those after it.
+    /// is open and those after it. While that device is unknown to Windows the open stream stays where it is.
     fn choose(device: Option<str>)
 }
 
@@ -43,7 +43,7 @@ priv linear struct Host {
     now: Option<Running>
     /// UTF-16 with a 0 at its end, or empty for the default device
     name: Vec<u16>
-    /// Why the last `open` failed
+    /// The last trouble of a stream that is closed or didn't open
     said: str
 }
 
@@ -142,7 +142,7 @@ priv fn want(h: Host, to: u32) needs { Wasapi } {
     }
 }
 
-/// The stream's own trouble if it had any, or else why the last one didn't open.
+/// The stream's own trouble if it had any, or else that of the one before.
 priv fn host_said(h: Host) -> str {
     let .Some(r) = h.now else { return h.said.clone() }
     let fault = r.link.with { k => link_fault(k) }
@@ -159,7 +159,11 @@ pub layer Driver: bgame.AudioDriver, WasapiSound needs { Wasapi } {
         let (busy, name) = st.with { mut h => (h.now is .Some(_), h.name.clone()) }
         if busy {
             tap.close()
-            st.with { mut h => h.said = "a stream is open already" }
+            st.with { mut h =>
+                h.said = "a stream is open already"
+                // That is the newest trouble, not what the open one had before.
+                if h.now is .Some(r) { r.link.with { k => k.fault.store(0, .Release) } }
+            }
             fail .Refused
         }
         match move (try launch(desc, name, move tap)) {
@@ -175,7 +179,10 @@ pub layer Driver: bgame.AudioDriver, WasapiSound needs { Wasapi } {
         }
     }
     fn close(id: bgame.AudioId) {
-        let now = st.with { mut h => std.mem.replace(mut h.now, .None) }
+        let now = st.with { mut h =>
+            h.said = host_said(h)
+            std.mem.replace(mut h.now, .None)
+        }
         match move now { .Some(r) => finish(move r), .None => {} }
     }
     /// Only says what is wanted: the sound thread does it. If the device goes at that moment, `state` says so.

@@ -82,7 +82,10 @@ priv fn pour(stream: bgame.AudioStream, mut feed: bgame.AudioFeed, rate: u32) ne
     let block: Vec<f32> = Vec.filled(512, 0.0f32)
     let blocks = rate.to_u64() * 2 / 256
     let i: u64 = 0
+    let until = std.perf.now_ns() + 10_000_000_000
     while i < blocks {
+        // The device went and none came back.
+        if std.perf.now_ns() > until { fail .NotHeard }
         while i < blocks && feed.room() >= 256 {
             for x in mut block { x = 0.0 }
             let gains = if i == 0 || i + 1 == blocks { bgame.Gains {} } else { bgame.Gains.pan(0.01, 0.5) }

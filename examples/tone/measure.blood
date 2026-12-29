@@ -3,11 +3,12 @@ namespace tone
 
 priv const RATE: u64 = 48_000
 
+/// What was recorded of a stream, and how it went.
+priv struct Take { tape: Tape, report: bgame_windows.audio.SoundReport, starved: u64, message: str, late_us: u64 }
+
 /// Opens a stream, lets `next` say every frame that is played for `ms`, and records it. `step` is how many of them the
 /// game sleeps between two looks at the ring. `next` gets the number of the
 /// frame and one place for each channel.
-priv struct Take { tape: Tape, report: bgame_windows.audio.SoundReport, starved: u64, message: str, late_us: u64 }
-
 priv fn take(device: Option<str>, desc: bgame.AudioDesc, ms: u64, step: u64, next: (u64, mut [f32]) -> ()) -> Take
     needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Clock } fails { ToneError }
 {
@@ -55,7 +56,7 @@ priv fn ms_text(ns: f64) -> str {
 @derive(Copy)
 priv struct Fit { level: f64, rest: f64 }
 
-/// Fits sine and cosine to half a second from the middle by least squares. Whole periods, so the two don't mix.
+/// Fits sine and cosine to the last half second by least squares. Whole periods, so the two don't mix.
 priv fn fit(t: Tape, side: u64, hz: f64) -> Fit fails { ToneError } {
     let n: u64 = RATE / 2
     let have = t.samples.len() / 2
@@ -112,7 +113,7 @@ priv fn starts(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.Was
     }
 }
 
-/// A click every 50 ms or so, noted when it is written and looked for in the recording.
+/// A click every 200 ms, noted when it is written and looked for in the recording.
 priv fn delays(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
     for room in [512u32, 1024, 2048] {
         let written: Vec<u64> = []

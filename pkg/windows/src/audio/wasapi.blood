@@ -15,7 +15,8 @@ namespace bgame_windows.audio
 @repr(transparent) @derive(Copy) pub struct Clock { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Room { priv raw: u64 }
 
-/// Windows itself. A program's `main` provides it under `Driver`.
+/// Windows itself. A program's `main` provides it under `Driver`. It isn't `shareable`, so Blood lets only one thread of
+/// the game at a time reach the driver, and `Driver` counts on that: `open` looks and acts in two steps.
 pub extern service Wasapi {
     fn event_new() -> Option<Event> = "bgame_wasapi_event_new"
     fn event_set(e: Event) -> i32 = "bgame_wasapi_event_set"

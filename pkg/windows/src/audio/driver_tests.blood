@@ -49,10 +49,25 @@ test "opens, plays, pauses and closes, and nothing reads the ring after that" {
     }
 }
 
+priv fn opens(d: bgame.AudioDesc) -> bool needs { bgame.Audio } {
+    match move (try bgame.Audio.open(d)) {
+        .Err(e) => {
+            assert e is .NoDevice
+            false
+        }
+        .Ok((stream, feed)) => {
+            feed.close()
+            bgame.Audio.close(move stream)
+            true
+        }
+    }
+}
+
 @target(os: "windows")
 test "a device that isn't there is a typed failure, and the next stream may go to the default one" {
     provide { Wasapi } {
         provide { Driver, bgame.Audio.Hosted } {
+            let usual = opens(bgame.AudioDesc {})
             WasapiSound.choose(.Some("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}"))
             match move (try bgame.Audio.open(bgame.AudioDesc {})) {
                 .Err(e) => {
@@ -66,19 +81,13 @@ test "a device that isn't there is a typed failure, and the next stream may go t
                 }
             }
             WasapiSound.choose(.None)
-            match move (try bgame.Audio.open(bgame.AudioDesc { rate: 11_025, channels: 6 })) {
-                .Err(e) => assert e is .NoDevice
-                .Ok((stream, feed)) => {
-                    feed.close()
-                    bgame.Audio.close(move stream)
-                }
-            }
+            assert opens(bgame.AudioDesc { rate: 11_025, channels: 6 }) == usual
         }
     }
 }
 
 @target(os: "windows")
-test "a format that Windows refuses is a typed failure too" {
+test "a format that Windows refuses is a fault of Initialize" {
     provide { Wasapi } {
         provide { OnWindows } {
             let entered = Endpoint.enter()?
@@ -88,8 +97,15 @@ test "a format that Windows refuses is a typed failure too" {
             let bells = Bells { asked: e, changed: e, ready: e }
             let watch = Endpoint.watch(bells)?
             defer Endpoint.unwatch(move watch)
+            let there = match move (try Endpoint.open(watch, [], Shape { rate: 48_000, channels: 2 }, bells)) {
+                .Err(_) => false
+                .Ok(line) => {
+                    Endpoint.close(move line)
+                    true
+                }
+            }
             match move (try Endpoint.open(watch, [], Shape { rate: 48_000, channels: 300 }, bells)) {
-                .Err(f) => assert f.call is .Initialize | .FindDevice
+                .Err(f) => assert f.call == (if there { Call.Initialize } else { .FindDevice })
                 .Ok(line) => {
                     Endpoint.close(move line)
                     assert false

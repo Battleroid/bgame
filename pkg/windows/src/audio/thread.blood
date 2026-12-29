@@ -45,8 +45,14 @@ priv fn link_report(k: Link) -> SoundReport {
 }
 /// Leaves a name for the thread to take, in place of one that it hasn't taken.
 priv fn link_choose(k: Link, name: [u16]) {
-    let old = k.name.swap(std.hot.box_new_shared(name.to_vec()), .AcqRel)
-    if old != 0 { let _ = std.hot.try_box_drop<Vec<u16>>(old) }
+    match move std.hot.try_box_new_shared(name.to_vec()) {
+        .Ok(box) => {
+            let old = k.name.swap(box, .AcqRel)
+            if old != 0 { let _ = std.hot.try_box_drop<Vec<u16>>(old) }
+        }
+        // Blood has room for so many boxes at a time and no more. It stays on its device.
+        .Err(_) => link_note(k, Fault { call: .FindDevice, code: 0x8007_000E })
+    }
 }
 /// The name that `choose` left, if it left one.
 priv fn link_name(k: Link) -> Option<Vec<u16>> {
@@ -81,10 +87,12 @@ priv fn connect(k: Link, name: [u16], bells: Bells, shape: Shape) -> Session nee
         Endpoint.unwatch(move watch)
         fail e
     } }
-    k.frames.store(line.frames, .Relaxed)
-    let _ = k.opened.fetch_add(1, .Relaxed)
-    k.lost.store(false, .Release)
+    connected(k, line)
     Session { watch, line }
+}
+priv fn connected(k: Link, l: Line) {
+    k.frames.store(l.frames, .Relaxed)
+    let _ = k.opened.fetch_add(1, .Relaxed)
 }
 priv fn disconnect(move s: Session) needs { Endpoint } {
     let Session { watch, line } = move s
@@ -111,20 +119,22 @@ priv fn sound_in(mut tap: bgame.AudioTap, k: Link, bells: Bells, opened: Event, 
         return
     } }
     Endpoint.tell(opened)
+    // Devices in a row that opened and then failed before they played a block.
+    let useless: u32 = 0
     loop (s: Session = move first) {
         let blocks = k.blocks.load(.Relaxed)
         let end = try serve(mut tap, k, s, mut name, bells, shape)
         disconnect(move s)
-        // A device that opens but never plays would be opened again and again without a rest.
-        let rest = match end {
+        match end {
             .Ok(.Closed) => return
-            .Ok(.Moved) => false
+            .Ok(.Moved) => useless = 0
             .Err(e) => {
                 link_note(k, e)
-                k.blocks.load(.Relaxed) == blocks
+                useless = if k.blocks.load(.Relaxed) == blocks { std.num.min(useless + 1, 2) } else { 0 }
             }
         }
-        let .Some(next) = find_again(k, mut name, bells, shape, rest) else { return }
+        // The second time it rests first, or it would open such a device again and again.
+        let .Some(next) = find_again(k, mut name, bells, shape, useless > 1) else { return }
         continue(move next)
     }
 }
@@ -139,15 +149,29 @@ priv fn find_again(k: Link, mut name: Vec<u16>, bells: Bells, shape: Shape, rest
     loop {
         if k.want.load(.Acquire) == CLOSED { return .None }
         if link_name(k) is .Some(other) { name = other }
-        if resting { resting = false } else {
-            match move (try connect(k, name, bells, shape)) {
-                .Ok(s) => return .Some(move s)
-                .Err(e) => link_note(k, e)
+        // A new one every time: the old one is deaf if the sound service was restarted.
+        match move (try Endpoint.watch(bells)) {
+            .Ok(watch) => {
+                if resting { resting = false } else {
+                    match move (try Endpoint.open(watch, name, shape, bells)) {
+                        .Ok(line) => {
+                            connected(k, line)
+                            return .Some(Session { watch, line })
+                        }
+                        .Err(e) => link_note(k, e)
+                    }
+                }
+                // Sleeps while it still watches, so that Windows can wake it. Whatever does, it looks again.
+                k.lost.store(true, .Release)
+                let _ = Endpoint.wait(bells, LOOK_AGAIN_MS)
+                Endpoint.unwatch(move watch)
+            }
+            .Err(e) => {
+                link_note(k, e)
+                k.lost.store(true, .Release)
+                let _ = Endpoint.wait(bells, LOOK_AGAIN_MS)
             }
         }
-        k.lost.store(true, .Release)
-        // Whatever wakes it, it looks again.
-        if (try Endpoint.wait(bells, LOOK_AGAIN_MS)) is .Err(e) { link_note(k, e) }
     }
 }
 
@@ -159,7 +183,8 @@ priv const STALLED_MS: u32 = 2000
 priv const FOR_EVER: u32 = 0xFFFF_FFFF
 
 /// Plays on one device until the game or Windows wants something else. From a block to the next it takes no lock and
-/// allocates nothing.
+/// allocates nothing. Only when Windows reports a change does it ask which device is the default one, which takes about
+/// a millisecond of the 12 or more that the device has left.
 priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, bells: Bells, shape: Shape) -> End needs { Endpoint } fails { Fault } {
     // Frames times channels that go to the device at once. Its buffer has about 1000 frames, so that is one or a few rounds.
     let block: [f32; 2048] = [0.0; 2048]
@@ -169,6 +194,8 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
     let written: u64 = 0
     let last: u64 = 0
     let allocs = std.perf.heap_allocs()
+    // When to see whether another device is the right one, in the time of `now_ns`.
+    let look_at: Option<u64> = .None
     loop {
         match k.want.load(.Acquire) {
             CLOSED => return .Closed
@@ -185,11 +212,14 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
             }
             _ => {}
         }
-        match Endpoint.wait(bells, if playing { STALLED_MS } else { FOR_EVER })? {
+        // Only here: a device that opens but won't start is no better than none.
+        k.lost.store(false, .Release)
+        let bell = Endpoint.wait(bells, if playing { STALLED_MS } else if look_at is .Some(_) { LOOK_AGAIN_MS } else { FOR_EVER })
+        match bell {
             .Asked => {}
             .Changed => {
                 if link_name(k) is .Some(other) { name = other }
-                if Endpoint.is_other(s.watch, name, s.line)? { return .Moved }
+                look_at = .Some(0)
             }
             // One may be left from before a pause.
             .Ready => if playing {
@@ -203,9 +233,24 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
                 let ahead = written.to_f64() / shape.rate.to_f64() - Endpoint.heard(s.line)?
                 k.ahead_us.store((std.num.max(ahead, 0.0) * 1_000_000.0).to_u32_sat(), .Relaxed)
                 let _ = k.blocks.fetch_add(1, .Relaxed)
-                k.allocs.store(std.perf.heap_allocs() - allocs, .Relaxed)
+                let count = std.perf.heap_allocs()
+                let _ = k.allocs.fetch_add(count - allocs, .Relaxed)
+                allocs = count
             }
-            .Quiet => fail Fault { call: .Stalled, code: 0 }
+            .Quiet => if playing { fail Fault { call: .Stalled, code: 0 } }
+        }
+        if look_at is .Some(at) && (bell is .Quiet || std.perf.now_ns() >= at) {
+            // Fails if this device is the one that went, also in a pause.
+            let _ = Endpoint.waiting(s.line)?
+            match try Endpoint.is_other(s.watch, name, s.line) {
+                .Ok(true) => return .Moved
+                .Ok(false) => look_at = .None
+                // Windows doesn't know right now, or the chosen device isn't there. This one still plays.
+                .Err(e) => {
+                    link_note(k, e)
+                    look_at = .Some(std.perf.now_ns() + LOOK_AGAIN_MS.to_u64() * 1_000_000)
+                }
+            }
         }
     }
 }

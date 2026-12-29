@@ -47,8 +47,11 @@ priv fn both_ends() -> (bgame.AudioStream, bgame.AudioFeed, bgame.AudioTap) need
 priv enum Cue {
     /// The device plays so many frames and asks for more
     Plays(u32)
-    /// This one is the default device from here on. 0: there is none, and the one that plays is gone
+    /// This one is the default device from here on, and Windows tells whoever watches. 0: there is none, and the one that
+    /// plays is gone
     Usual(u64)
+    /// The same, and Windows says nothing
+    Slips(u64)
     /// The game wants something else
     Wants(u32)
     /// The game writes so many frames
@@ -124,8 +127,9 @@ priv fn next_bell(mut d: Desk, k: Link, mut feed: bgame.AudioFeed, mut seen: u64
             }
             .Usual(n) => {
                 d.usual = n
-                return .Changed
+                if d.watches > 0 { return .Changed }
             }
+            .Slips(n) => d.usual = n
             .Wants(w) => {
                 k.want.store(w, .Release)
                 return .Asked
@@ -179,8 +183,9 @@ priv layer Script(move cues: Vec<Cue>, usual: u64, link: view std.sync.Shared<Li
     }
     fn open(w: Watch, name: [u16], shape: Shape, bells: Bells) -> Line fails { Fault } {
         let id = st.with { mut d =>
-            break_at(mut d, .Activate)?
+            break_at(mut d, .FindDevice)?
             let id = found(d)?
+            break_at(mut d, .Activate)?
             d.lines += 1
             d.waiting = 0
             d.running = false
@@ -192,7 +197,12 @@ priv layer Script(move cues: Vec<Cue>, usual: u64, link: view std.sync.Shared<Li
         let Line { .. } = move l
         st.with { mut d => d.lines -= 1 }
     }
-    fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault } { st.with { mut d => found(d)? != l.id.raw } }
+    fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault } {
+        st.with { mut d =>
+            break_at(mut d, .FindDevice)?
+            found(d)? != l.id.raw
+        }
+    }
     fn start(l: Line) fails { Fault } {
         st.with { mut d =>
             break_at(mut d, .Start)?
@@ -226,7 +236,7 @@ priv layer Script(move cues: Vec<Cue>, usual: u64, link: view std.sync.Shared<Li
         }
     }
     fn heard(l: Line) -> f64 fails { Fault } { st.with { mut d => break_at(mut d, .GetPosition)? }; 0.0 }
-    fn wait(bells: Bells, ms: u32) -> Bell fails { Fault } {
+    fn wait(bells: Bells, ms: u32) -> Bell {
         link.with { k => st.with { mut d => writer.with { mut p => next_bell(mut d, k, mut p.feed, mut p.seen, ms) } } }
     }
 
@@ -310,7 +320,7 @@ test "a start that fails halfway cleans up" {
             let bells = Bells { asked: e, changed: e, ready: e }
             provide { Script([.Breaks(fault)], 1, link, move feed) } {
                 // Reads the cue; the script has ended then.
-                assert (try Endpoint.wait(bells, 0)) == .Ok(.Asked)
+                assert Endpoint.wait(bells, 0) is .Asked
                 link.with { k => sound_in(mut tap, k, bells, e, Shape { rate: 48_000, channels: 2 }) }
                 assert Stage.is_clean() && Stage.told() == 1
             }
@@ -334,8 +344,25 @@ test "headphones pulled out with nothing else there, and put back" {
 }
 
 test "it comes back by itself, also when Windows says nothing" {
-    let p = perform([.Wants(PLAYING), .Usual(0), .Breaks(Fault { call: .Listen, code: 0x8889_0010 }), .Nothing, .Sees(.Lost), .Usual(2), .Sees(.Playing), .Plays(480)], 1)?
+    let p = perform([
+        .Wants(PLAYING), .Breaks(Fault { call: .Listen, code: 0x8889_0010 }), .Usual(0), .Sees(.Lost), .Nothing, .Sees(.Lost)
+        .Slips(2), .Sees(.Lost), .Nothing, .Sees(.Playing), .Plays(480)
+    ], 1)?
     assert p.clean && p.opened == 2
+}
+
+test "a device that goes in a pause is lost too" {
+    let p = perform([.Usual(0), .Sees(.Lost), .Usual(1), .Sees(.Paused)], 1)?
+    assert p.clean && p.opened == 2
+}
+
+test "a device that plays isn't given up because Windows can't say which is the default one" {
+    let unsure = Cue.Breaks(Fault { call: .FindDevice, code: 0x8007_0057 })
+    let p = perform([.Writes(2000), .Wants(PLAYING), .Plays(480), unsure, .Usual(1), .Sees(.Playing), .Plays(480)], 1)?
+    assert p.clean && p.opened == 1 && sounds(p).len() == 960
+    // It asks again later, also in a pause.
+    let q = perform([unsure, .Usual(2), .Sees(.Paused), .Nothing, .Wants(PLAYING), .Plays(480)], 1)?
+    assert q.clean && q.opened == 2
 }
 
 test "a device that comes back while the game pauses stays paused" {
@@ -352,8 +379,11 @@ test "it follows the default device, and stays when that is still the same" {
 
 test "a device that opens but won't play isn't tried without a rest" {
     let no = Cue.Breaks(Fault { call: .Start, code: 0x8000_4005 })
-    let p = perform([no, .Wants(PLAYING), .Sees(.Lost), no, .Nothing, .Sees(.Lost), .Nothing, .Sees(.Playing), .Plays(480)], 1)?
-    assert p.clean && p.opened == 3
+    // Once is tried again at once.
+    let p = perform([no, .Wants(PLAYING), .Sees(.Playing), .Plays(480)], 1)?
+    assert p.clean && p.opened == 2
+    let q = perform([.Slips(0), .Wants(PLAYING), .Sees(.Lost), .Slips(1), no, .Nothing, .Sees(.Lost), .Nothing, .Sees(.Playing), .Plays(480)], 1)?
+    assert q.clean && q.opened == 3
 }
 
 test "a device that says nothing for two seconds is opened again" {
@@ -371,7 +401,8 @@ test "whatever fails and in whatever order, nothing stays open and no sound is p
     for _ in 0..40 {
         let cues: Vec<Cue> = []
         for _ in 0..60 {
-            cues.push(match r.next() % 12 {
+            cues.push(match r.next() % 13 {
+                12 => .Slips(r.next() % 3)
                 0 => .Usual(r.next() % 3)
                 1 => .Wants(PLAYING)
                 2 => .Wants(PAUSED)

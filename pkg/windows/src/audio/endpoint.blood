@@ -58,7 +58,7 @@ priv service Endpoint {
     fn put(l: Line, frames: u32, samples: [f32]) fails { Fault }
     /// Seconds of the stream that have been heard.
     fn heard(l: Line) -> f64 fails { Fault }
-    fn wait(bells: Bells, ms: u32) -> Bell fails { Fault }
+    fn wait(bells: Bells, ms: u32) -> Bell
 }
 
 /// Which speaker each channel is for, as Windows numbers them. The order of the channels is that of the bits.
@@ -188,13 +188,16 @@ priv layer OnWindows: Endpoint needs { Wasapi } {
         at.to_f64() / l.clock_rate.to_f64()
     }
 
-    fn wait(bells: Bells, ms: u32) -> Bell fails { Fault } {
+    fn wait(bells: Bells, ms: u32) -> Bell {
         match Wasapi.wait_three(bells.asked, bells.changed, bells.ready, ms) {
             0 => .Asked
             1 => .Changed
             2 => .Ready
-            258 => .Quiet
-            _ => fail Fault { call: .WaitForEvents, code: Wasapi.last_error() }
+            n => {
+                // Anything else is an event that isn't open, and `Driver` keeps them open longer than this thread.
+                assert n == 258
+                .Quiet
+            }
         }
     }
 }

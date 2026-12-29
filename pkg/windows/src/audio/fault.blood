@@ -3,7 +3,7 @@ namespace bgame_windows.audio
 
 @derive(Copy, Eq, Show)
 pub enum Call {
-    CreateEvent, SetEvent, WaitForEvents, StartThread
+    CreateEvent, StartThread
     JoinThreadClass, EnterCom
     MakeEnumerator, Listen, FindDevice, GetDeviceId
     Activate, Initialize, SetEventHandle, GetBufferSize, GetRenderer, GetClock
@@ -12,8 +12,8 @@ pub enum Call {
     Stalled
 }
 
-priv const CALLS: [Call; 23] = [
-    .CreateEvent, .SetEvent, .WaitForEvents, .StartThread, .JoinThreadClass, .EnterCom, .MakeEnumerator, .Listen, .FindDevice
+priv const CALLS: [Call; 21] = [
+    .CreateEvent, .StartThread, .JoinThreadClass, .EnterCom, .MakeEnumerator, .Listen, .FindDevice
     .GetDeviceId, .Activate, .Initialize, .SetEventHandle, .GetBufferSize, .GetRenderer, .GetClock, .Start, .Stop, .GetPadding
     .GetBuffer, .ReleaseBuffer, .GetPosition, .Stalled
 ]
