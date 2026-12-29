@@ -1,0 +1,44 @@
+# Whether drawing works without a graphics card on GitHub's runners: with Mesa on Linux, with WARP and Mesa on Windows.
+# A track that draws adds its program after the proof. docs/guide/ci.md says what works where, and what it takes.
+name: Drawing
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+concurrency:
+  group: drawing-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    name: Linux, Vulkan and OpenGL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+      LIBGL_ALWAYS_SOFTWARE: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get -o Acquire::Retries=5 update -q
+          sudo apt-get -o Acquire::Retries=5 install -qy --no-install-recommends xvfb xauth mesa-vulkan-drivers vulkan-tools libgl1-mesa-dri mesa-utils
+      - run: bash .github/scripts/prove-linux.sh
+  windows:
+    name: Windows, D3D12, D3D11, OpenGL and Vulkan
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\mesa-release
+          key: mesa-26.3.3-msvc
+      - shell: pwsh
+        run: .github/scripts/get-mesa.ps1 -Downloads "$env:RUNNER_TEMP\mesa-release" -Folder "$env:RUNNER_TEMP\mesa"
+      - shell: pwsh
+        run: .github/scripts/prove-windows.ps1 -Mesa "$env:RUNNER_TEMP\mesa"

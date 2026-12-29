@@ -1,0 +1,37 @@
+namespace bgame
+
+test "one seed gives one sequence" (seed: u64) {
+    let a = Rng.new(seed)
+    let b = Rng.new(seed)
+    for _ in 0u32..100 { assert a.next() == b.next() }
+    let c = Rng.new(seed + 1)
+    assert a.next() != c.next()
+}
+
+test "a fork stands alone and leaves its parent as it was" {
+    let a = Rng.new(5)
+    let before = a.state
+    let f = a.fork("sub")
+    assert a.state == before
+    assert f.state != a.fork("world").state
+}
+
+test "draws stay in range" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..1000 {
+        let u = r.unit()
+        assert u >= 0.0 && u < 1.0
+        assert r.below(7) < 7
+        assert r.below(1) == 0
+        let x = r.range(-2.0, 3.0)
+        assert x >= -2.0 && x <= 3.0
+        assert !r.chance(0.0) && r.chance(1.0)
+    }
+}
+
+test "every number below n comes up about as often" {
+    let r = Rng.new(3)
+    let seen: [u32; 6] = [0; 6]
+    for _ in 0u32..60_000 { seen[r.below(6).to_u64()] += 1 }
+    for n in seen { assert n > 9_500 && n < 10_500 }
+}

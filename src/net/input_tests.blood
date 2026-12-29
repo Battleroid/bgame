@@ -1,0 +1,70 @@
+namespace bgame
+
+priv fn draw_float(mut t: std.Tape) -> f32 { std.f32.from_bits(t.draw<u32>()) }
+
+priv fn draw_input(mut t: std.Tape) -> Input {
+    if t.pick(8) == 0 { return Input { gone: true } }
+    Input {
+        held: t.draw<u32>(), pressed: t.draw<u32>(), choice: t.pick(12).to_u32(), look_x: draw_float(mut t), look_y: draw_float(mut t), hand_x: draw_float(mut t), hand_y: draw_float(mut t)
+        move_x: draw_float(mut t), move_y: draw_float(mut t), wheel: draw_float(mut t), point_x: draw_float(mut t), point_y: draw_float(mut t)
+    }
+}
+
+test "bad input is pulled into range or refused, and a missing player does nothing" {
+    let words: [u32; 48] = [0; 48]
+    let two = Seat { at: 2 }
+    let at: u64 = 32
+    assert Input.from_words(words, two)? == Input { gone: true }
+    words[at] = INPUT_ABI + 1
+    assert (try Input.from_words(words, two)) is .Err(.Version(2))
+    words[at] = INPUT_ABI
+    words[at + IN_MOVEX.to_u64()] = std.f32.to_bits(9.0)
+    words[at + IN_LOOKY.to_u64()] = std.f32.to_bits(std.f32.NAN)
+    words[at + IN_PRESSED.to_u64()] = BTN_SIGHT
+    words[at + IN_CHOICE.to_u64()] = 77
+    let i = Input.from_words(words, two)?
+    assert i.move_x == 1.0 && i.look_y == 0.0 && i.choice == 0
+    assert i.is_pressed(BTN_SIGHT) && !i.is_pressed(BTN_USE)
+    assert Input.from_words(words, Seat { at: 1 })? == Input { gone: true }
+    assert (try Input.from_words(words, Seat { at: 3 })) is .Err(.Short)
+    assert (try i.to_words(mut words, Seat { at: 3 })) is .Err(.Short)
+}
+
+test "whatever the words are, they give a clean input or a failure" (seed: u64, mut t: std.Tape) {
+    let words = t.vec(20) { mut t => t.draw<u32>() }
+    if t.pick(4) != 0 && words.len() > 0 { words[0] = INPUT_ABI }
+    let i = try { Input.from_words(words, Seat.HOST)? } catch {
+        InputError.Short => {
+            assert words.len() < 16
+            return
+        }
+        InputError.Version(other) => {
+            assert words[0] == other && other > INPUT_ABI
+            return
+        }
+    }
+    assert words[0] <= INPUT_ABI && i == i.clean()
+    let back: [u32; 16] = [0; 16]
+    i.to_words(mut back, Seat.HOST)?
+    assert Input.from_words(back, Seat.HOST)? == i
+}
+
+test "an input arrives clean, and an unchanged one costs a bit" (seed: u64, mut t: std.Tape) {
+    let last = draw_input(mut t)
+    let i = draw_input(mut t)
+    let o = Pen.new(100)
+    i.tell(last, mut o)
+    i.tell(i, mut o)
+    o.finish()?
+    let r = Reader.of(o.bytes())
+    assert Input.hear(last, mut r)? == i.clean()
+    assert Input.hear(i, mut r)? == i.clean()
+    r.finish()?
+}
+
+test "a step left out loses no press and no turn, and one more repeats none" {
+    let a = Input { held: BTN_FIRE, pressed: BTN_FIRE, choice: 3, look_x: 0.5, move_x: 1.0, wheel: 1.0 }
+    let b = Input { pressed: BTN_USE, look_x: 0.25, move_x: -1.0 }
+    assert a.joined(b) == Input { pressed: BTN_FIRE | BTN_USE, choice: 3, look_x: 0.75, move_x: -1.0, wheel: 1.0 }
+    assert a.carried() == Input { held: BTN_FIRE, move_x: 1.0 }
+}

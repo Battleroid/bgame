@@ -1,0 +1,131 @@
+/// What the numbers were before anything here was made faster or tidier, bit for bit. A game's worlds, replays and
+/// netcode rest on them: if one of these fails, the change is wrong, not the test.
+namespace bgame
+
+/// Folds the bits of `x` into `h`, so that one number stands for thousands.
+@overflow(wrap)
+priv fn check_in(mut h: u64, x: f32) { h = (h ^ x.to_bits().to_u64()) * 0x100000001b3 }
+
+priv fn check_in3(mut h: u64, v: Vec3) { check_in(mut h, v.x); check_in(mut h, v.y); check_in(mut h, v.z) }
+
+const SEAL: u64 = 0xcbf29ce484222325
+
+priv fn golden_point(mut r: Rng, far: f32) -> Vec3 {
+    let x = r.range(-far, far)
+    let y = r.range(-far, far)
+    vec3(x, y, r.range(-far, far))
+}
+
+test "golden: chance" {
+    let r = Rng.new(42)
+    assert r.next() == 2949826092126892291
+    assert r.next() == 5139283748462763858
+    let f = r.fork("weather")
+    assert f.next() == 17394149721992580959
+    let h = SEAL
+    for i in 1u32..2000 {
+        check_in(mut h, r.unit())
+        check_in(mut h, r.range(-3.0, 9.5))
+        check_in(mut h, r.below(i).to_f32())
+        check_in(mut h, if r.chance(0.3) { 1.0 } else { 0.0 })
+    }
+    assert h == 17039968709639326149
+}
+
+test "golden: noise" {
+    let r = Rng.new(7)
+    let n = Noise.new(mut r)
+    assert n.at(1.5, 2.5).to_bits() == 1058336246
+    assert n.fbm(-31.25, 407.125, 5).to_bits() == 1058031962
+    let h = SEAL
+    for _ in 0u32..3000 {
+        let p = golden_point(mut r, 900.0)
+        check_in(mut h, n.at(p.x, p.z))
+        check_in(mut h, n.fbm(p.x, p.z, Octaves(1 + r.below(8))))
+        check_in(mut h, n.ridge(p.x, p.z, 4))
+        check_in(mut h, n.solid(p.x, p.y, p.z))
+        check_in(mut h, smooth(-200.0, 300.0, p.x))
+        check_in(mut h, smooth(300.0, -200.0, p.y))
+    }
+    assert h == 609854342248172569
+}
+
+test "golden: distances" {
+    let r = Rng.new(11)
+    let h = SEAL
+    for _ in 0u32..3000 {
+        let p = golden_point(mut r, 5.0)
+        let a = golden_point(mut r, 5.0)
+        let b = golden_point(mut r, 5.0)
+        let size = vec3(r.range(0.1, 3.0), r.range(0.1, 3.0), r.range(0.1, 3.0))
+        check_in(mut h, sd_sphere(p, a, size.x))
+        check_in(mut h, sd_box(p, a, size))
+        check_in(mut h, sd_capsule(p, a, b, size.y))
+        check_in(mut h, sd_plane(p, a.y))
+        check_in3(mut h, closest_on_segment(p, a, b))
+        let met = march(p, b.sub(p), 20.0, { q => sd_box(q, a, size) })
+        if met is .Some(hit) {
+            check_in(mut h, hit.t)
+            check_in3(mut h, hit.at)
+        }
+    }
+    assert h == 9151281165559007936
+}
+
+test "golden: vectors, turns and angles" {
+    let r = Rng.new(13)
+    let h = SEAL
+    for _ in 0u32..3000 {
+        let a = golden_point(mut r, 8.0)
+        let b = golden_point(mut r, 8.0)
+        let t = r.unit()
+        check_in3(mut h, a.cross(b))
+        check_in3(mut h, a.unit())
+        check_in3(mut h, a.mix(b, t))
+        check_in(mut h, a.distance(b))
+        let q = Quat.from_yaw_pitch_roll(a.x, a.y, a.z)
+        let p = Quat.about(b.unit(), t * 6.0)
+        let s = q.toward(p, t)
+        check_in3(mut h, q.turn(b))
+        check_in3(mut h, s.turn(a))
+        check_in3(mut h, p.inverse().forward())
+        for x in [s.x, s.y, s.z, s.w, wrap_angle(a.x * 9.0), ease(a.x, b.x, 0.05 + t), saturate(a.y), mix(a.z, b.z, t)] {
+            check_in(mut h, x)
+        }
+        let place = Place { at: a, rot: q, scale: 0.5 + t }
+        check_in3(mut h, place.place_point(b))
+        check_in3(mut h, place.place_dir(b))
+        check_in3(mut h, Place { at: a, rot: q }.within(b, p).at)
+    }
+    assert h == 13248551599298315569
+}
+
+test "golden: matrices and cameras" {
+    let r = Rng.new(17)
+    let h = SEAL
+    for _ in 0u32..2000 {
+        let at = golden_point(mut r, 50.0)
+        let c = Camera {
+            at
+            yaw: r.range(-3.0, 3.0)
+            pitch: r.range(-1.4, 1.4)
+            fov_y: r.range(0.5, 2.0)
+            aspect: r.range(0.5, 2.5)
+            near: r.range(0.05, 1.0)
+            far: r.range(50.0, 2000.0)
+        }
+        for x in c.view().m { check_in(mut h, x) }
+        // Recorded when clip space was +Y down, so Y is turned over here and below.
+        let m = c.projection().m
+        m[5] = -m[5]
+        for x in m { check_in(mut h, x) }
+        let vp = c.view_proj().m
+        for i in [1u64, 5, 9, 13] { vp[i] = -vp[i] }
+        for x in vp { check_in(mut h, x) }
+        let p = c.view_proj().transform_point(golden_point(mut r, 50.0))
+        check_in3(mut h, vec3(p.x, -p.y, p.z))
+        let up = golden_point(mut r, 1.0)
+        for x in Mat4.look_at(at, golden_point(mut r, 50.0), up).m { check_in(mut h, x) }
+    }
+    assert h == 7202668857503870756
+}

@@ -1,0 +1,60 @@
+/// Distance functions, and following a ray through them. A signed distance is positive outside a shape, negative
+/// inside and 0 on its surface. A ray that steps by it can never pass the surface.
+namespace bgame
+
+/// Closer than this counts as touching, in meters.
+const TOUCH: f32 = 0.001
+
+pub fn sd_sphere(p: Vec3, center: Vec3, radius: f32) -> f32 { p.sub(center).length() - radius }
+
+/// A box along the axes that reaches `half` to every side of `center`.
+pub fn sd_box(p: Vec3, center: Vec3, half: Vec3) -> f32 {
+    let qx = std.f32.abs(p.x - center.x) - half.x
+    let qy = std.f32.abs(p.y - center.y) - half.y
+    let qz = std.f32.abs(p.z - center.z) - half.z
+    let outside = vec3(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0), std.f32.max(qz, 0.0)).length()
+    let inside = std.f32.min(std.f32.max(qx, std.f32.max(qy, qz)), 0.0)
+    outside + inside
+}
+
+/// All points within `radius` of the line from `a` to `b`. A sphere if both are the same point.
+pub fn sd_capsule(p: Vec3, a: Vec3, b: Vec3, radius: f32) -> f32 {
+    let pa = p.sub(a)
+    let ba = b.sub(a)
+    pa.sub(ba.scale(part_along(pa, ba))).length() - radius
+}
+
+/// Above the ground at height `y`.
+pub fn sd_plane(p: Vec3, y: f32) -> f32 { p.y - y }
+
+/// The point between `a` and `b` that is closest to `p`.
+pub fn closest_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ba = b.sub(a)
+    a.add(ba.scale(part_along(p.sub(a), ba)))
+}
+
+/// Which part of the way along `ba` is closest to `pa`, 0 to 1. 0 if there is no way to go.
+priv fn part_along(pa: Vec3, ba: Vec3) -> f32 {
+    let l = ba.dot(ba)
+    if l > 0.0 { clamp(pa.dot(ba) / l, 0.0, 1.0) } else { 0.0 }
+}
+
+/// Where a ray met something.
+@derive(Copy, Eq)
+pub struct Hit { pub t: f32, pub at: Vec3 }
+
+/// Follows a ray from `from` along `dir` until it touches the shape whose distance function is `sd`, or has gone
+/// `reach` meters without. Always ends, also where the numbers are too large for a step to count, and where `sd` gives
+/// none.
+pub fn march(from: Vec3, dir: Vec3, reach: f32, sd: Vec3 -> f32) -> Option<Hit> {
+    let d = dir.unit()
+    let t: f32 = 0.0
+    while t <= reach && t < std.f32.INFINITY {
+        let at = from.add(d.scale(t))
+        let gap = sd(at)
+        // So far out that adding the gap changes nothing: the surface is closer than `t` can say.
+        if gap < TOUCH || t + gap == t { return .Some(Hit { t, at }) }
+        t += gap
+    }
+    .None
+}

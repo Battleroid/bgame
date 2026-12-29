@@ -1,30 +1,10 @@
-/// A direct-to-driver native game engine/framework in Blood (Vulkan, D3D12, D3D11, OpenGL) with no
-/// Dawn/wgpu-native/SDL layer. Ships a backend-agnostic Gpu service, ECS, asset loading, a frame
-/// graph, and deterministic math/RNG/input/wire/netcode primitives.
+/// The core of bgame, a native game framework that talks straight to the graphics drivers: the contracts its backends
+/// fulfill, entities, a frame graph, and math, chance, input and netcode that give the same result everywhere. Pure Blood.
 Package {
     name: "bgame"
+    version: "0.1.0"
+    src: "src"
     caps: []
-    ffi: Ffi {
-        symbols: [
-            "@indirect",
-            "GetModuleHandleA", "GetProcAddress", "LoadLibraryA", "Sleep",
-            "RegisterClassA", "CreateWindowExA", "ShowWindow", "UpdateWindow",
-            "PeekMessageA", "TranslateMessage", "DispatchMessageA", "DestroyWindow",
-            "GetDC", "ReleaseDC", "GetAsyncKeyState",
-            "ChoosePixelFormat", "SetPixelFormat", "SwapBuffers",
-            "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglGetProcAddress",
-            "glClearColor", "glClear", "glBegin", "glEnd", "glColor3f", "glVertex3f",
-            "glMatrixMode", "glLoadIdentity", "glOrtho", "glViewport",
-            "glGenTextures", "glBindTexture", "glTexImage2D", "glTexParameteri", "glDeleteTextures",
-            "bgame_vk_vert_spv", "bgame_vk_vert_spv_len", "bgame_vk_frag_spv", "bgame_vk_frag_spv_len",
-            "bgame_dxil_vs_ptr", "bgame_dxil_vs_len", "bgame_dxil_ps_ptr", "bgame_dxil_ps_len",
-            "bgame_dxbc_vs_ptr", "bgame_dxbc_vs_len", "bgame_dxbc_ps_ptr", "bgame_dxbc_ps_len",
-            "bgame_alloc", "bgame_free", "bgame_trace", "bgame_trace_str", "bgame_trace_hex",
-        ]
-        windows: Link {
-            c_sources: ["vk_shim.c"]
-            c_flags: ["-std=c23"]
-            libs: ["user32", "gdi32", "opengl32"]
-        }
-    }
+    deps: [Dep { name: "image", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
 }

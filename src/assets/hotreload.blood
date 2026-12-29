@@ -1,0 +1,29 @@
+/// Which files changed since they were last looked at, so that a game loads anew only what somebody just saved.
+/// The game reads the times (`std.sys.Fs.stat(path)?.modified`) and hands them in.
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum FileNews {
+    /// Never asked about before
+    First
+    Same
+    Changed
+}
+
+pub struct Watcher { priv seen: Map<str, std.time.Timestamp> = Map.new() }
+
+pub fn Watcher.new() -> Watcher { Watcher {} }
+
+/// Compares the time a file was changed with the one from the last call, and remembers it. An older time counts as a
+/// change too: that is a file somebody put back.
+pub fn Watcher.look(mut w: Watcher, path: str, modified: std.time.Timestamp) -> FileNews {
+    let news: FileNews = match w.seen.get_view(path) {
+        .Some(last) => if last.ns == modified.ns { .Same } else { .Changed }
+        .None => .First
+    }
+    if !(news is .Same) { w.seen.insert(path.clone(), modified) }
+    news
+}
+
+/// Stops keeping track of a file, for example one that was deleted.
+pub fn Watcher.forget(mut w: Watcher, path: str) { let _ = w.seen.remove(path) }

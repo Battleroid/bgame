@@ -1,0 +1,50 @@
+/// Things to do in a later step. It counts steps, not time, so two games in lockstep do the same.
+namespace bgame
+
+@derive(Copy)
+priv struct Waiting<T: Copy + Storable> { at: Tick, what: T }
+
+/// What waits for its step. `T` says what is to be done: an enum of the game, for one.
+pub struct Scheduler<T: Copy + Storable> {
+    priv waiting: Vec<Waiting<T>>
+    /// No event is due before this step. Most steps have none, and end here.
+    priv soonest: Tick
+}
+
+pub fn Scheduler.new<T: Copy + Storable>() -> Scheduler<T> { Scheduler { waiting: [], soonest: Tick { n: std.u64.MAX } } }
+
+/// Room for `n` waiting events without allocating.
+pub fn Scheduler.with_capacity<T: Copy + Storable>(n: u64) -> Scheduler<T> {
+    Scheduler { waiting: Vec.with_capacity(n), soonest: Tick { n: std.u64.MAX } }
+}
+
+/// Has `what` fire in step `at`, or in the next one that asks if that has passed.
+pub fn Scheduler.schedule<T: Copy + Storable>(mut s: Scheduler<T>, at: Tick, what: T) {
+    s.waiting.push(Waiting { at, what })
+    if at.n < s.soonest.n { s.soonest = at }
+}
+
+/// Puts everything due by `now` into `out`, instead of what was there, and forgets it. The order is the one it was
+/// scheduled in, also among events of different steps. Keep `out` from step to step, and nothing is allocated.
+pub fn Scheduler.due<T: Copy + Storable>(mut s: Scheduler<T>, now: Tick, mut out: Vec<T>) {
+    out.clear()
+    if now.n < s.soonest.n { return }
+    let kept: u64 = 0
+    let soonest: u64 = std.u64.MAX
+    for i in 0..s.waiting.len() {
+        let at = s.waiting[i].at
+        let what = s.waiting[i].what
+        if at.n <= now.n {
+            out.push(what)
+        } else {
+            s.waiting[kept] = Waiting { at, what }
+            kept += 1
+            soonest = std.num.min(soonest, at.n)
+        }
+    }
+    s.waiting.truncate(kept)
+    s.soonest = Tick { n: soonest }
+}
+
+/// How many are still waiting.
+pub fn Scheduler.pending<T: Copy + Storable>(s: Scheduler<T>) -> u64 { s.waiting.len() }

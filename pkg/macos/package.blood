@@ -1,0 +1,8 @@
+/// bgame on macOS: a skeleton. It opens no window and draws nothing. Whatever opens the system fails with `Unsupported`,
+/// until somebody has a Mac to build and test it on.
+Package {
+    name: "bgame_macos"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

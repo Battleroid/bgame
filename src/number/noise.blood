@@ -1,0 +1,89 @@
+/// Value noise from tables that a generator fills, so the same seed gives the same world. A lookup costs a little
+/// arithmetic, not a hash. Many points at once are in `noise_kernel.blood`. What isn't a number answers none either.
+namespace bgame
+
+/// Lumps in the ground table along each side, and in the one for space. The noise repeats after that many units.
+const FLAT: u64 = 256
+const DEEP: u64 = 32
+
+pub struct Noise { priv flat: Vec<f32>, priv deep: Vec<f32> }
+
+/// How many layers of noise lie on each other. Each is half as large and half as strong as the one before; past
+/// sixteen, none is left to see.
+pub type Octaves = u32 where self >= 1 && self <= 16
+
+pub fn Noise.new(mut r: Rng) -> Noise {
+    let flat: Vec<f32> = Vec.with_capacity(FLAT * FLAT)
+    let deep: Vec<f32> = Vec.with_capacity(DEEP * DEEP * DEEP)
+    for _ in 0..FLAT * FLAT { flat.push(r.unit()) }
+    for _ in 0..DEEP * DEEP * DEEP { deep.push(r.unit()) }
+    Noise { flat, deep }
+}
+
+/// 0 to 1, one lump for each unit.
+@overflow(wrap)
+pub fn Noise.at(n: Noise, x: f32, z: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fz = std.f32.floor(z)
+    let u = x - fx
+    let v = z - fz
+    let su = u * u * (3.0 - 2.0 * u)
+    let sv = v * v * (3.0 - 2.0 * v)
+    let i = (fx.to_i32() & 255).to_u64()
+    let k = (fz.to_i32() & 255).to_u64()
+    let i1 = (i + 1) & 255
+    let k0 = k * FLAT
+    let k1 = ((k + 1) & 255) * FLAT
+    let a = n.flat[k0 + i]
+    let b = n.flat[k0 + i1]
+    let c = n.flat[k1 + i]
+    let d = n.flat[k1 + i1]
+    let top = a + (b - a) * su
+    top + (c + (d - c) * su - top) * sv
+}
+
+/// Several octaves, each turned against the one before so that the grid never shows. Around 0.5.
+pub fn Noise.fbm(n: Noise, x: f32, z: f32, octaves: Octaves) -> f32 {
+    let px = x
+    let pz = z
+    let sum: f32 = 0.0
+    let part: f32 = 0.5
+    let all: f32 = 0.0
+    for _ in 0..octaves {
+        sum += part * n.at(px, pz)
+        all += part
+        part *= 0.5
+        let qx = px * 1.6 + pz * 1.2 + 17.3
+        pz = pz * 1.6 - px * 1.2 + 5.9
+        px = qx
+    }
+    sum / all
+}
+
+/// Sharp crests: 1 on a crest, 0 far from it.
+pub fn Noise.ridge(n: Noise, x: f32, z: f32, octaves: Octaves) -> f32 {
+    let r = 1.0 - std.f32.abs(2.0 * n.fbm(x, z, octaves) - 1.0) * 1.6
+    if r < 0.0 { 0.0 } else { r * r }
+}
+
+/// 0 to 1 in space, linear between the corners. Changes by at most 1 for each unit along an axis.
+@overflow(wrap)
+pub fn Noise.solid(n: Noise, x: f32, y: f32, z: f32) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let fz = std.f32.floor(z)
+    let u = x - fx
+    let v = y - fy
+    let t = z - fz
+    let i = (fx.to_i32() & 31).to_u64()
+    let j = (fy.to_i32() & 31).to_u64()
+    let k = (fz.to_i32() & 31).to_u64()
+    let i1 = (i + 1) & 31
+    let j0 = j * DEEP
+    let j1 = ((j + 1) & 31) * DEEP
+    let k0 = k * DEEP * DEEP
+    let k1 = ((k + 1) & 31) * DEEP * DEEP
+    let a = mix(mix(n.deep[k0 + j0 + i], n.deep[k0 + j0 + i1], u), mix(n.deep[k0 + j1 + i], n.deep[k0 + j1 + i1], u), v)
+    let b = mix(mix(n.deep[k1 + j0 + i], n.deep[k1 + j0 + i1], u), mix(n.deep[k1 + j1 + i], n.deep[k1 + j1 + i1], u), v)
+    a + (b - a) * t
+}

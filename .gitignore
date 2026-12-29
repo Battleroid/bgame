@@ -19,3 +19,7 @@ bgame_trace.txt
 # Editor
 .vscode/
 .idea/
+
+# Built programs, captures
+build/
+captures/

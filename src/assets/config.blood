@@ -1,0 +1,86 @@
+/// Settings as text: a `key = value` on each line. Empty lines and lines that begin with `#` are skipped.
+namespace bgame
+
+/// `line` counts from 1.
+@derive(Eq, Show)
+pub enum ConfigError {
+    /// A line without `=`, or with nothing in front of it
+    NoKey { line: u32 }
+    /// A value that isn't what the game asks for
+    WrongValue { line: u32, key: str, expected: str }
+    /// A key the game doesn't have
+    UnknownKey { line: u32, key: str }
+}
+
+/// Read once, then asked by name. Each `get` gives `.None` for a key that isn't there and fails for a value it can't
+/// read, so a value with a typing mistake is never taken for a default: `let speed = config.get_f32("speed")? ?? 4.0`. For keys,
+/// `only` does the same.
+pub struct Config { priv entries: Vec<ConfigEntry> }
+
+priv struct ConfigEntry { key: str, value: str, line: u32 }
+
+/// If a key is there twice, the later one counts. A value may itself have a `=` in it.
+pub fn Config.parse(text: str) -> Config fails { ConfigError } {
+    let entries: Vec<ConfigEntry> = []
+    let line: u32 = 0
+    for whole in std.text.lines_views(text) {
+        line = line.wrapping_add(1)
+        let t: view str = std.text.trim_view(if line == 1 { without_mark(whole) } else { whole })
+        if t.is_empty() || t.starts_with("#") { continue }
+        let at = t.find("=") catch { NotFound { .. } => fail .NoKey { line } }
+        let key: view str = std.text.trim_view(t[..at])
+        if key.is_empty() { fail .NoKey { line } }
+        entries.push(ConfigEntry { key: key.to_owned(), value: std.text.trim_view(t[at + 1..]).to_owned(), line })
+    }
+    // Sorted, so that looking up is a search by halving and no file can make it slow. The latest of a key comes first.
+    entries.sort_by { a, b => a.key.cmp(b.key).then(b.line.cmp(a.line)) }
+    entries.dedup_by { a, b => a.key == b.key }
+    Config { entries }
+}
+
+/// Some editors put a byte order mark in front of UTF-8. It isn't part of the text.
+priv fn without_mark(text: str) -> view str { if text.starts_with("\u{feff}") { text[3..] } else { text } }
+
+/// Fails for a key that isn't one of these, so that `sped = 9` is found.
+pub fn Config.only(c: Config, keys: [str]) fails { ConfigError } {
+    for e in c.entries {
+        if !keys.any({ k => k == e.key }) { fail .UnknownKey { line: e.line, key: e.key.clone() } }
+    }
+}
+
+priv fn Config.entry(c: Config, key: str) -> Option<view ConfigEntry> {
+    let at = c.entries.view_of().partition_point { e => e.key < key }
+    if at < c.entries.len() && c.entries[at].key == key { .Some(c.entries[at]) } else { .None }
+}
+
+priv fn wrong_value(e: ConfigEntry, expected: str) -> ConfigError {
+    .WrongValue { line: e.line, key: e.key.clone(), expected: expected.clone() }
+}
+
+/// The value as it stands, without the blanks around it.
+pub fn Config.get_str(c: Config, key: str) -> Option<view str> {
+    if c.entry(key) is .Some(e) { .Some(e.value) } else { .None }
+}
+
+pub fn Config.get_f32(c: Config, key: str) -> Option<f32> fails { ConfigError } {
+    let .Some(e) = c.entry(key) else { return .None }
+    let x = std.num.parse_f32(e.value) catch { std.Malformed { .. } => fail wrong_value(e, "a number") }
+    if !std.f32.is_finite(x) { fail wrong_value(e, "a finite number") }
+    .Some(x)
+}
+
+pub fn Config.get_u32(c: Config, key: str) -> Option<u32> fails { ConfigError } {
+    let .Some(e) = c.entry(key) else { return .None }
+    let x = std.num.parse_u32(e.value) catch { std.Malformed { .. } | std.Overflow { .. } => fail wrong_value(e, "a whole number from 0 to 4294967295") }
+    .Some(x)
+}
+
+/// `true`, `yes` and `1`, or `false`, `no` and `0`.
+pub fn Config.get_bool(c: Config, key: str) -> Option<bool> fails { ConfigError } {
+    let .Some(e) = c.entry(key) else { return .None }
+    match e.value {
+        "true" | "yes" | "1" => .Some(true)
+        "false" | "no" | "0" => .Some(false)
+        _ => fail wrong_value(e, "true or false")
+    }
+}

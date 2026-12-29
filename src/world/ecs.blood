@@ -1,0 +1,151 @@
+/// Entities and what they carry. A `World` hands out entities; a `Column` holds one kind of component for some of
+/// them, packed, so that a step walks through plain arrays. Every single operation takes the same time however many
+/// there are. Nothing is allocated once world and columns have reached their size, or were made `with_capacity`.
+namespace bgame
+
+/// Something in the world. Only `World.spawn` makes one. After `despawn` it stays dead for good, also when its slot is
+/// used again: the new entity there has another generation.
+@derive(Copy, Eq)
+pub struct Entity { priv idx: u32, priv gen: u32 }
+
+/// Which entities live. A slot's generation is odd while an entity lives in it, even while it is free.
+pub struct World { priv gen: Vec<u32>, priv free: Vec<u32> }
+
+pub fn World.new() -> World { World { gen: [], free: [] } }
+
+/// Room for `n` entities without allocating.
+pub fn World.with_capacity(n: u64) -> World { World { gen: Vec.with_capacity(n), free: Vec.with_capacity(n) } }
+
+/// A new entity, in the slot that became free last.
+pub fn World.spawn(mut w: World) -> Entity {
+    let .Some(idx) = w.free.try_pop() else {
+        assert w.gen.len() < std.u32.MAX.to_u64()
+        w.gen.push(1)
+        return Entity { idx: (w.gen.len() - 1).to_u32(), gen: 1 }
+    }
+    w.gen[idx.to_u64()] += 1
+    Entity { idx, gen: w.gen[idx.to_u64()] }
+}
+
+/// Ends `e`. False if it was dead already. What it carried stays in the columns until `Column.sweep`, or until
+/// another entity in its slot gets that component; nobody can read it there.
+pub fn World.despawn(mut w: World, e: Entity) -> bool {
+    if !w.is_alive(e) { return false }
+    // The last generation there is: the slot is never used again, so that `e` can't come back to life. Its generation
+    // goes to 0, which no entity has.
+    if e.gen == std.u32.MAX {
+        w.gen[e.idx.to_u64()] = 0
+        return true
+    }
+    w.gen[e.idx.to_u64()] += 1
+    w.free.push(e.idx)
+    true
+}
+
+pub fn World.is_alive(w: World, e: Entity) -> bool {
+    e.idx.to_u64() < w.gen.len() && w.gen[e.idx.to_u64()] == e.gen
+}
+
+/// How many are alive. Counts the slots that ran out of generations as well: one after two billion entities in it.
+pub fn World.len(w: World) -> u64 { w.gen.len() - w.free.len() }
+
+/// One kind of component: plain data that borrows nothing. `entities()[i]` carries `values()[i]`. The order is the same for the same calls, but
+/// removing one moves the last into its place.
+pub struct Column<T: Copy + Storable> {
+    /// For each slot of the world, where its component is, plus 1. 0 if it has none.
+    priv slots: Vec<u32>
+    priv owners: Vec<Entity>
+    priv data: Vec<T>
+}
+
+pub fn Column.new<T: Copy + Storable>() -> Column<T> { Column { slots: [], owners: [], data: [] } }
+
+/// Room for the components of a world of `n` entities without allocating.
+pub fn Column.with_capacity<T: Copy + Storable>(n: u64) -> Column<T> {
+    Column { slots: Vec.filled(n, 0), owners: Vec.with_capacity(n), data: Vec.with_capacity(n) }
+}
+
+/// Where the component of `e` is. An entity that lived in the same slot before or after is another one.
+priv fn Column.find<T: Copy + Storable>(c: Column<T>, e: Entity) -> Option<u64> {
+    if e.idx.to_u64() >= c.slots.len() { return .None }
+    let slot = c.slots[e.idx.to_u64()].to_u64()
+    if slot == 0 || c.owners[slot - 1] != e { return .None }
+    .Some(slot - 1)
+}
+
+/// Gives `e` this component. False, and nothing changes, if it has one already (`set` changes it) or if `e` is older
+/// than the entity that has one in the same slot, and so must be dead. A column doesn't know who is alive: a dead entity
+/// whose slot is empty here gets the component, until `sweep`.
+pub fn Column.insert<T: Copy + Storable>(mut c: Column<T>, e: Entity, value: T) -> bool {
+    while c.slots.len() <= e.idx.to_u64() { c.slots.push(0) }
+    let slot = c.slots[e.idx.to_u64()].to_u64()
+    if slot == 0 {
+        c.owners.push(e)
+        c.data.push(value.clone())
+        c.slots[e.idx.to_u64()] = c.data.len().to_u32()
+        return true
+    }
+    if c.owners[slot - 1].gen >= e.gen { return false }
+    c.owners[slot - 1] = e
+    c.data[slot - 1] = value.clone()
+    true
+}
+
+/// Takes the component away from `e` and answers it.
+pub fn Column.remove<T: Copy + Storable>(mut c: Column<T>, e: Entity) -> Option<T> {
+    let .Some(at) = c.find(e) else { return .None }
+    let value = c.data[at].clone()
+    c.cut(at)
+    .Some(value)
+}
+
+/// Removes the component at `at`; the last one moves there.
+priv fn Column.cut<T: Copy + Storable>(mut c: Column<T>, at: u64) {
+    let last = c.data.len() - 1
+    c.slots[c.owners[at].idx.to_u64()] = 0
+    if at != last {
+        c.data.swap(at, last)
+        c.owners.swap(at, last)
+        c.slots[c.owners[at].idx.to_u64()] = at.to_u32() + 1
+    }
+    c.data.truncate(last)
+    c.owners.truncate(last)
+}
+
+pub fn Column.get<T: Copy + Storable>(c: Column<T>, e: Entity) -> Option<T> {
+    let .Some(at) = c.find(e) else { return .None }
+    .Some(c.data[at].clone())
+}
+
+/// Changes the component of `e`. False if it has none.
+pub fn Column.set<T: Copy + Storable>(mut c: Column<T>, e: Entity, value: T) -> bool {
+    let .Some(at) = c.find(e) else { return false }
+    c.data[at] = value.clone()
+    true
+}
+
+pub fn Column.contains<T: Copy + Storable>(c: Column<T>, e: Entity) -> bool { c.find(e).is_some() }
+pub fn Column.len<T: Copy + Storable>(c: Column<T>) -> u64 { c.data.len() }
+
+/// Everyone who has this component, in the order of `values`. A component can't be added or removed while a loop goes
+/// through this; `retain` is the way to do that.
+pub fn Column.entities<T: Copy + Storable>(c: Column<T>) -> [Entity] { c.owners.view_of() }
+pub fn Column.values<T: Copy + Storable>(c: Column<T>) -> [T] { c.data.view_of() }
+pub fn Column.values_mut<T: Copy + Storable>(mut c: Column<T>) -> [T] { c.data.view_of_mut() }
+
+/// Goes through all components once, to change them.
+pub fn Column.each<T: Copy + Storable>(mut c: Column<T>, f: (Entity, mut T) -> ()) {
+    for i in 0..c.data.len() { f(c.owners[i], mut c.data[i]) }
+}
+
+/// Goes through all components once. `keep` may change each, and answers whether it stays.
+pub fn Column.retain<T: Copy + Storable>(mut c: Column<T>, keep: (Entity, mut T) -> bool) {
+    let i: u64 = 0
+    while i < c.data.len() {
+        let owner = c.owners[i]
+        if keep(owner, mut c.data[i]) { i += 1 } else { c.cut(i) }
+    }
+}
+
+/// Drops the components of everyone who is dead. Once a step, after the last `despawn`.
+pub fn Column.sweep<T: Copy + Storable>(mut c: Column<T>, w: World) { c.retain { e, _ => w.is_alive(e) } }

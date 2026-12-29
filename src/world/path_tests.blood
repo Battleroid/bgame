@@ -1,0 +1,133 @@
+namespace bgame
+
+/// The search as it was at first, which looks at every open cell to find the best: which of several shortest paths
+/// comes out is what it says.
+priv fn plain_path(g: NavGrid, start: u32, goal: u32) -> Option<Vec<u32>> {
+    let n = g.blocked.len()
+    if g.blocked[start.to_u64()] || g.blocked[goal.to_u64()] { return .None }
+    let steps = Vec.filled(n, 0x7fff_ffffu32)
+    let from = Vec.filled(n, NONE)
+    let closed = Vec.filled(n, false)
+    let open: Vec<u32> = [start]
+    steps[start.to_u64()] = 0
+    while !open.is_empty() {
+        let best: u64 = 0
+        let least = std.u32.MAX
+        for k in 0..open.len() {
+            let cost = steps[open[k].to_u64()] + steps_between(g, open[k], goal)
+            if cost < least {
+                best = k
+                least = cost
+            }
+        }
+        let cell = open[best]
+        open.swap(best, open.len() - 1)
+        open.truncate(open.len() - 1)
+        if cell == goal {
+            let path: Vec<u32> = []
+            let at = goal
+            while at != NONE {
+                path.push(at)
+                at = from[at.to_u64()]
+            }
+            path.reverse()
+            return .Some(path)
+        }
+        closed[cell.to_u64()] = true
+        let x = cell % g.width
+        let y = cell / g.width
+        for (ok, to) in [
+            (y > 0, cell.wrapping_sub(g.width)), (y + 1 < g.depth, cell + g.width), (x > 0, cell.wrapping_sub(1)), (x + 1 < g.width, cell + 1),
+        ] {
+            if !ok || g.blocked[to.to_u64()] || closed[to.to_u64()] || steps[cell.to_u64()] + 1 >= steps[to.to_u64()] { continue }
+            steps[to.to_u64()] = steps[cell.to_u64()] + 1
+            from[to.to_u64()] = cell
+            open.push(to)
+        }
+    }
+    .None
+}
+
+test "the search finds the same path as the plain one, cell by cell" (seed: u64) {
+    let r = Rng.new(seed)
+    let finder = PathFinder.new()
+    for _ in 0u32..60 {
+        let w = 1 + r.below(30)
+        let d = 1 + r.below(30)
+        let fill = r.range(0.0, 0.45)
+        let g = NavGrid.new(w, d, [r.chance(fill) for _ in 0u32..w * d])
+        for _ in 0u32..5 {
+            let start = r.below(w * d)
+            let goal = r.below(w * d)
+            let got: Option<Vec<u32>> = .None
+            if finder.find(g, nth(g, start), nth(g, goal)) is .Some(path) { got = .Some([number(g, c) for c in path]) }
+            assert got == plain_path(g, start, goal)
+        }
+    }
+}
+
+test "a path goes around a wall, one free step at a time" {
+    // A wall in the middle column that leaves the top and the bottom row open.
+    let g = NavGrid.new(5, 5, [i % 5 == 2 && i / 5 >= 1 && i / 5 <= 3 for i in 0u32..25])
+    let .Some(start) = g.cell(0, 2) else { assert false; return }
+    let .Some(goal) = g.cell(4, 2) else { assert false; return }
+    let finder = PathFinder.new()
+    let .Some(path) = finder.find(g, start, goal) else { assert false; return }
+    assert path.len() == 9 && path[0] == start && path[8] == goal
+    for i in 1..path.len() { assert steps_between(g, number(g, path[i - 1]), number(g, path[i])) == 1 && !g.is_blocked(path[i]) }
+}
+
+test "no path where there is none" {
+    let g = NavGrid.new(2, 2, [false, true, true, false])
+    let finder = PathFinder.new()
+    assert finder.find(g, nth(g, 0), nth(g, 3)).is_none()
+    assert finder.find(g, nth(g, 0), nth(g, 1)).is_none() && finder.find(g, nth(g, 1), nth(g, 0)).is_none()
+    g.set_blocked(nth(g, 1), false)
+    let .Some(path) = finder.find(g, nth(g, 0), nth(g, 3)) else { assert false; return }
+    assert path.len() == 3
+}
+
+test "the way to where one stands is that cell" {
+    let g = NavGrid.new(1, 1, [false])
+    let finder = PathFinder.new()
+    let .Some(path) = finder.find(g, nth(g, 0), nth(g, 0)) else { assert false; return }
+    assert path.len() == 1
+}
+
+test "outside a grid there are no cells, and it leads to none" {
+    let g = NavGrid.new(5, 2, [false; 10])
+    assert g.cell(5, 0).is_none() && g.cell(0, 2).is_none()
+    let .Some(c) = g.cell(3, 1) else { assert false; return }
+    assert c.xy() == (3, 1)
+    let finder = PathFinder.new()
+    let .Some(right) = g.cell(3, 0) else { assert false; return }
+    assert finder.find(NavGrid.new(2, 2, [false; 4]), Cell { x: 0, y: 0 }, right).is_none()
+    assert finder.find(NavGrid.new(2, 2, [false; 4]), Cell { x: 0, y: 0 }, c).is_none()
+    let empty = NavGrid.new(0, 7, [])
+    assert empty.cell(0, 0).is_none() && finder.find(empty, Cell { x: 0, y: 0 }, Cell { x: 0, y: 0 }).is_none()
+}
+
+test "searches don't mix, also when their count starts over" {
+    let g = NavGrid.new(8, 8, [false; 64])
+    let finder = PathFinder.new()
+    finder.search = std.u32.MAX - 3
+    for _ in 0u32..8 {
+        let .Some(path) = finder.find(g, nth(g, 0), nth(g, 63)) else { assert false; return }
+        assert path.len() == 15
+    }
+    assert finder.search == 5
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_find_allocates_nothing(mut f: PathFinder, g: NavGrid, a: Cell, b: Cell) -> bool { f.find(g, a, b).is_some() }
+
+test "a search allocates nothing once the finder has seen the like" {
+    let r = Rng.new(6)
+    let g = NavGrid.new(32, 32, [r.chance(0.2) for _ in 0u32..1024])
+    let pairs = [(nth(g, r.below(1024)), nth(g, r.below(1024))) for _ in 0u32..40]
+    let finder = PathFinder.new()
+    let found: u32 = 0
+    for p in pairs { let _ = finder.find(g, p.0, p.1) }
+    for p in pairs { if check_find_allocates_nothing(mut finder, g, p.0, p.1) { found += 1 } }
+    assert found > 10
+}

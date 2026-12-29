@@ -1,0 +1,235 @@
+/// Shortest paths over a grid, in steps left, right, up and down. The same grid gives the same path everywhere, also
+/// where several are equally short, so two games in lockstep walk the same way.
+namespace bgame
+
+/// One cell of a grid, by column and row. Only a grid makes one, so it is never outside that grid. In a smaller one it
+/// may be: `NavGrid.holds` tells.
+@derive(Copy, Eq)
+pub struct Cell { priv x: u32, priv y: u32 }
+
+/// The column and the row.
+pub fn Cell.xy(c: Cell) -> (u32, u32) { (c.x, c.y) }
+
+/// `width` by `depth` cells, each free or blocked.
+pub struct NavGrid { priv width: u32, priv depth: u32, priv blocked: Vec<bool> }
+
+/// `blocked` goes row by row: cell (x, y) is at `y * width + x`.
+pub fn NavGrid.new(width: u32, depth: u32, blocked: [bool]) -> NavGrid
+    requires blocked.len() == width.to_u64() * depth.to_u64() && blocked.len() <= 0x7fff_ffff
+{
+    NavGrid { width, depth, blocked: blocked.to_vec() }
+}
+
+/// `.None` outside the grid.
+pub fn NavGrid.cell(g: NavGrid, x: u32, y: u32) -> Option<Cell> {
+    if x < g.width && y < g.depth { .Some(Cell { x, y }) } else { .None }
+}
+
+/// Its place in `blocked`, and back.
+priv fn number(g: NavGrid, c: Cell) -> u32 { c.y * g.width + c.x }
+priv fn nth(g: NavGrid, id: u32) -> Cell { Cell { x: id % g.width, y: id / g.width } }
+
+/// Whether the grid reaches as far as `c`.
+pub fn NavGrid.holds(g: NavGrid, c: Cell) -> bool { c.x < g.width && c.y < g.depth }
+
+pub fn NavGrid.is_blocked(g: NavGrid, c: Cell) -> bool requires g.holds(c) { g.blocked[number(g, c).to_u64()] }
+
+/// A door that closes, a wall that falls.
+pub fn NavGrid.set_blocked(mut g: NavGrid, c: Cell, blocked: bool) requires g.holds(c) {
+    g.blocked[number(g, c).to_u64()] = blocked
+}
+
+/// Steps from `a` to `b` if nothing were in the way: never more than there really are.
+priv fn steps_between(g: NavGrid, a: u32, b: u32) -> u32 {
+    apart(a % g.width, b % g.width) + apart(a / g.width, b / g.width)
+}
+
+priv fn apart(a: u32, b: u32) -> u32 { if a < b { b - a } else { a - b } }
+
+const NONE: u32 = 0xffff_ffff
+
+/// What a search knows about a cell.
+@derive(Copy)
+priv struct Visit {
+    /// The search that wrote this. Of an older one nothing counts, so a new search doesn't have to clear the grid.
+    search: u32 = 0
+    closed: bool = false
+    /// From the start to here, and the cell before this one.
+    steps: u32 = 0
+    from: u32 = NONE
+    /// Its newest entry in the open list.
+    entry: u32 = NONE
+}
+
+/// A cell that waits to be looked at. One that a shorter way was found to waits more than once.
+@derive(Copy)
+priv struct Open {
+    cell: u32
+    /// Steps to it and at least that many from it to the goal.
+    cost: u32
+    /// Where the heap has it.
+    rank: u32
+    /// The next older entry of the same cell.
+    older: u32
+}
+
+/// Finds paths, and keeps its working memory from one search to the next: nothing is allocated once it has seen a
+/// grid's size and its longest searches. One can serve many grids.
+///
+/// Which of several shortest paths comes out is fixed: of the open cells with the lowest cost, the first in the list
+/// is next, and the last in the list moves into the gap. The heap only finds that one without looking at all.
+pub struct PathFinder {
+    priv search: u32
+    priv visits: Vec<Visit>
+    priv open: Vec<Open>
+    /// Places in `open`; the one with the lowest cost, and of those the first, is on top.
+    priv heap: Vec<u32>
+    priv path: Vec<Cell>
+}
+
+pub fn PathFinder.new() -> PathFinder { PathFinder { search: 0, visits: [], open: [], heap: [], path: [] } }
+
+/// The cells of a shortest path, `start` and `goal` included, good until the next search. `.None` if there is none, or
+/// if either is blocked or outside this grid.
+pub fn PathFinder.find(mut f: PathFinder, g: NavGrid, start: Cell, goal: Cell) -> Option<[Cell]> from { f } {
+    if !g.holds(start) || !g.holds(goal) || g.is_blocked(start) || g.is_blocked(goal) { return .None }
+    f.begin(g.blocked.len())
+    let end = number(g, goal)
+    f.reach(g, number(g, start), NONE, 0, end)
+    while !f.heap.is_empty() {
+        let cell = f.take_best()
+        if cell == end { return .Some(f.walk_back(g, end)) }
+        if f.visits[cell.to_u64()].closed { continue }
+        f.visits[cell.to_u64()].closed = true
+        let steps = f.visits[cell.to_u64()].steps + 1
+        let x = cell % g.width
+        if cell >= g.width { f.reach(g, cell - g.width, cell, steps, end) }
+        if cell / g.width + 1 < g.depth { f.reach(g, cell + g.width, cell, steps, end) }
+        if x > 0 { f.reach(g, cell - 1, cell, steps, end) }
+        if x + 1 < g.width { f.reach(g, cell + 1, cell, steps, end) }
+    }
+    .None
+}
+
+/// Forgets the last search.
+priv fn PathFinder.begin(mut f: PathFinder, cells: u64) {
+    f.open.clear()
+    f.heap.clear()
+    f.path.clear()
+    if f.search == std.u32.MAX {
+        f.visits.clear()
+        f.search = 0
+    }
+    f.search += 1
+    if f.visits.len() < cells {
+        f.visits.reserve(cells - f.visits.len())
+        while f.visits.len() < cells { f.visits.push(Visit {}) }
+    }
+}
+
+/// Notes a way to `cell` through `from`, if it is free and no way as short is known.
+priv fn PathFinder.reach(mut f: PathFinder, g: NavGrid, cell: u32, from: u32, steps: u32, goal: u32) {
+    if g.blocked[cell.to_u64()] { return }
+    let known = f.visits[cell.to_u64()]
+    if known.search != f.search {
+        known = Visit { search: f.search }
+    } else if known.closed || known.steps <= steps {
+        return
+    }
+    let cost = steps + steps_between(g, cell, goal)
+    // The entries it already has got better as well.
+    let old = known.entry
+    while old != NONE {
+        f.open[old.to_u64()].cost = cost
+        f.rise(f.open[old.to_u64()].rank)
+        old = f.open[old.to_u64()].older
+    }
+    let place = f.open.len().to_u32()
+    f.open.push(Open { cell, cost, rank: place, older: known.entry })
+    f.heap.push(place)
+    f.rise(place)
+    f.visits[cell.to_u64()] = Visit { search: f.search, steps, from, entry: place }
+}
+
+/// Takes the best cell out of the open list. The last entry moves into its place.
+priv fn PathFinder.take_best(mut f: PathFinder) -> u32 {
+    let best = f.heap[0]
+    let taken = f.open[best.to_u64()]
+    f.relink(taken.cell, best, taken.older)
+    let end = f.heap.len() - 1
+    if end > 0 { f.put(0, f.heap[end]) }
+    f.heap.truncate(end)
+    if end > 0 { f.sink() }
+
+    let last = (f.open.len() - 1).to_u32()
+    if best != last {
+        let moved = f.open[last.to_u64()]
+        f.relink(moved.cell, last, best)
+        f.open[best.to_u64()] = moved
+        f.put(moved.rank, best)
+        f.rise(moved.rank)
+    }
+    f.open.truncate(last.to_u64())
+    taken.cell
+}
+
+/// Has whatever points to the entry `old` of `cell` point to `new`.
+priv fn PathFinder.relink(mut f: PathFinder, cell: u32, old: u32, new: u32) {
+    let at = f.visits[cell.to_u64()].entry
+    if at == old {
+        f.visits[cell.to_u64()].entry = new
+        return
+    }
+    while f.open[at.to_u64()].older != old { at = f.open[at.to_u64()].older }
+    f.open[at.to_u64()].older = new
+}
+
+/// Whether the entry in place `a` comes before the one in `b`.
+priv fn PathFinder.before(f: PathFinder, a: u32, b: u32) -> bool {
+    let x = f.open[a.to_u64()].cost
+    let y = f.open[b.to_u64()].cost
+    x < y || x == y && a < b
+}
+
+priv fn PathFinder.put(mut f: PathFinder, rank: u32, place: u32) {
+    f.heap[rank.to_u64()] = place
+    f.open[place.to_u64()].rank = rank
+}
+
+/// Moves what is at `rank` up the heap to where it belongs.
+priv fn PathFinder.rise(mut f: PathFinder, rank: u32) {
+    let place = f.heap[rank.to_u64()]
+    let at = rank
+    while at > 0 {
+        let above = f.heap[((at - 1) / 2).to_u64()]
+        if !f.before(place, above) { break }
+        f.put(at, above)
+        at = (at - 1) / 2
+    }
+    f.put(at, place)
+}
+
+/// Moves what is on top down the heap to where it belongs.
+priv fn PathFinder.sink(mut f: PathFinder) {
+    let count = f.heap.len().to_u32()
+    let place = f.heap[0]
+    let at: u32 = 0
+    while at * 2 + 1 < count {
+        let child = at * 2 + 1
+        if child + 1 < count && f.before(f.heap[(child + 1).to_u64()], f.heap[child.to_u64()]) { child += 1 }
+        if !f.before(f.heap[child.to_u64()], place) { break }
+        f.put(at, f.heap[child.to_u64()])
+        at = child
+    }
+    f.put(at, place)
+}
+
+priv fn PathFinder.walk_back(mut f: PathFinder, g: NavGrid, goal: u32) -> [Cell] {
+    let at = goal
+    while at != NONE {
+        f.path.push(nth(g, at))
+        at = f.visits[at.to_u64()].from
+    }
+    f.path.reverse()
+    f.path.view_of()
+}

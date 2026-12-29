@@ -1,0 +1,43 @@
+/// A camera with perspective: where it stands, where it looks, and the matrices and culling planes that follow.
+namespace bgame
+
+@derive(Copy, Eq)
+pub struct Camera {
+    pub at: Vec3 = Vec3 {}
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub fov_y: f32 = 1.0471976
+    /// Width of the picture divided by its height.
+    pub aspect: f32 = 1.7777778
+    pub near: f32 = 0.1
+    pub far: f32 = 1000.0
+}
+
+/// For a picture of `width` by `height` pixels. A minimized window has none, and changes nothing.
+pub fn Camera.with_size(c: Camera, width: u32, height: u32) -> Camera {
+    if width == 0 || height == 0 { return c }
+    Camera { aspect: width.to_f32() / height.to_f32(), ..c }
+}
+
+/// The camera's orientation. Positive yaw turns left, positive pitch looks up.
+pub fn Camera.rot(c: Camera) -> Quat { Quat.from_yaw_pitch_roll(c.yaw, c.pitch, 0.0) }
+
+/// The unit direction the camera faces.
+pub fn Camera.forward(c: Camera) -> Vec3 { c.rot().forward() }
+
+/// From the world to the camera's space. Straight up and straight down, its right side follows from yaw.
+pub fn Camera.view(c: Camera) -> Mat4 {
+    let rot = c.rot()
+    // Through a point ahead and back: a recorded picture depends on that rounding.
+    let f = c.at.add(rot.forward()).sub(c.at).unit()
+    look_along(c.at, f, vec3(0.0, 1.0, 0.0), rot.right())
+}
+
+/// From the camera's space to clip space.
+pub fn Camera.projection(c: Camera) -> Mat4 { Mat4.perspective(c.fov_y, c.aspect, c.near, c.far) }
+
+/// From the world to clip space.
+pub fn Camera.view_proj(c: Camera) -> Mat4 { c.projection().mul(c.view()) }
+
+/// What the camera can see, to leave out the rest.
+pub fn Camera.frustum(c: Camera) -> Frustum { Frustum.from_view_proj(c.view_proj()) }

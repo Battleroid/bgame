@@ -1,0 +1,39 @@
+name: Blood
+description: Puts the Blood compiler on the runner, its path into BLOOD, and fetches the packages of package.lock.
+inputs:
+  version:
+    description: Such as 0.0.26. Left out, it is the one in tools/blood-version. With another one no packages are fetched, since package.lock belongs to that one.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - id: version
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        version="${VERSION:-$(tr -d '[:space:]' < tools/blood-version)}"
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::'$version' is not a version"; exit 1; }
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    # The archive as released. It is compared again on every run. A version nobody has looked at yet never goes into the cache.
+    - if: inputs.version == ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/blood-release
+        key: blood-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.version.outputs.version }}
+    - shell: bash
+      env:
+        VERSION: ${{ steps.version.outputs.version }}
+        PINNED: ${{ inputs.version == '' && '--pinned' || '' }}
+      run: node "$GITHUB_ACTION_PATH/install.mjs" "$VERSION" "$RUNNER_TEMP/blood-release" "$RUNNER_TEMP/blood-$VERSION" $PINNED
+    - shell: bash
+      run: echo "BLOOD_PKG_CACHE=$RUNNER_TEMP/blood-packages" >> "$GITHUB_ENV"
+    # Blood compares each package with the hash in package.lock, whether it comes from here or from GitHub.
+    - if: inputs.version == ''
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/blood-packages
+        key: blood-packages-${{ runner.os }}-${{ hashFiles('package.lock') }}
+    - if: inputs.version == ''
+      shell: bash
+      run: for wait in 5 20 0; do "$BLOOD" pkg fetch && exit 0; sleep "$wait"; done; exit 1

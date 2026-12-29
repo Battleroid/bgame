@@ -1,0 +1,54 @@
+/// A fixed number of particles, each moving in a straight line until its time is up. Nothing is allocated after `new`.
+/// Moving and counting them is in `particles_kernel.blood`.
+namespace bgame
+
+/// A point moving at constant velocity, gone after `life` seconds.
+@derive(Copy, Eq)
+pub struct Particle {
+    pub at: Vec3 = Vec3 {}
+    pub vel: Vec3 = Vec3 {}
+    pub age: f32 = 0.0
+    pub life: f32 = 1.0
+}
+
+pub fn Particle.alive(p: Particle) -> bool { p.age < p.life }
+
+/// A particle taken apart, so that the pool has an array for each number and eight particles move at once. Public only
+/// because `std.SoA` hides the views of a private one from us too.
+@derive(Copy, std.SoA)
+pub struct Pool.Mote { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, age: f32, life: f32 }
+
+/// A ring of particles.
+pub struct Pool { priv motes: Pool.Mote.SoA, priv next: u64 }
+
+/// Room for `size` particles. One without any takes every `spawn` and shows nothing.
+pub fn Pool.new(size: u64) -> Pool {
+    let motes = Pool.Mote.SoA.with_capacity(size)
+    for _ in 0..size { motes.push(Pool.Mote { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, age: 0.0, life: 0.0 }) }
+    Pool { motes, next: 0 }
+}
+
+/// How many particles there is room for.
+pub fn Pool.size(p: Pool) -> u64 { p.motes.len() }
+
+/// Takes the place of the one that was spawned longest ago, also if that is still alive.
+pub fn Pool.spawn(mut p: Pool, at: Vec3, vel: Vec3, life: f32) {
+    if p.size() == 0 { return }
+    let mote = Pool.Mote { x: at.x, y: at.y, z: at.z, vx: vel.x, vy: vel.y, vz: vel.z, age: 0.0, life }
+    p.motes.set(p.next, mote) catch { NotFound { .. } => assert false }
+    p.next = if p.next + 1 == p.size() { 0 } else { p.next + 1 }
+}
+
+/// The particle in place `i`, alive or not.
+pub fn Pool.get(p: Pool, i: u64) -> Particle requires i < p.size() {
+    let m = p.motes.view_of()
+    Particle { at: vec3(m.x[i], m.y[i], m.z[i]), vel: vec3(m.vx[i], m.vy[i], m.vz[i]), age: m.age[i], life: m.life[i] }
+}
+
+/// Goes through those that are alive, to draw them.
+pub fn Pool.each_alive(p: Pool, f: Particle -> ()) {
+    for i in 0..p.size() {
+        let one = p.get(i)
+        if one.alive() { f(one) }
+    }
+}

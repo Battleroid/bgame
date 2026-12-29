@@ -1,0 +1,88 @@
+/// The unified engine entry. Game code is backend-agnostic: it writes `needs { bgame.Gpu }` and never
+/// names a driver. `main` selects a backend, builds that backend's stateful `Gpu` layer, and runs
+/// the same loop on it.
+namespace triangle
+
+/// The available direct-to-driver backends.
+@derive(Copy, Eq)
+enum Backend { Vulkan, D3d12, D3d11, OpenGl }
+
+fn Backend.named(name: str) -> Option<Backend> {
+    if name == "vulkan" { return .Some(.Vulkan) }
+    if name == "d3d12" { return .Some(.D3d12) }
+    if name == "d3d11" { return .Some(.D3d11) }
+    if name == "opengl" { return .Some(.OpenGl) }
+    .None
+}
+
+/// A backend-agnostic game loop: it only knows `Gpu`, never Vulkan/D3D/GL.
+pub fn game_loop() -> u8 needs { bgame.Gpu } {
+    loop (frame: u64 = 0) {
+        if frame >= 120 { break }
+        bgame.Gpu.clear(bgame.ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+        bgame.Gpu.present()
+        continue(frame + 1)
+    }
+    0
+}
+
+/// Run the selected backend through the raw triangle demos (M2-M5) — the pre-`Gpu` spike. Kept so
+/// each backend's triangle stays reachable for smoke tests; `main` below uses the `Gpu` service.
+pub fn run(backend: Backend) -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl, Vk, VkShim, D3d12, D3d12Shim, D3d11, D3d11Shim } {
+    match backend {
+        .Vulkan => vk_triangle(),
+        .D3d12 => d3d12_triangle(),
+        .D3d11 => d3d11_triangle(),
+        .OpenGl => gl_triangle(),
+    }
+}
+
+/// The game's entry point. One `Backend` selection builds that backend's state, boxes it, provides
+/// its `Gpu.*` layer, runs the same backend-agnostic `game_loop`, then unwraps the state and shuts
+/// the device down. The first argument picks it: `vulkan` (also without one), `d3d12`, `d3d11` or `opengl`.
+pub fn main() -> u8 needs { std.sys.Env } {
+    let args = std.os.args()
+    let .Some(backend) = Backend.named(if args.len() > 0 { args[0].clone() } else { "vulkan" }) else { return 64 }
+    provide { std.Unsafe } {
+        provide { Win32, Gdi, Wgl, Gl, Vk, VkShim, D3d12, D3d12Shim, D3d11, D3d11Shim } {
+            match backend {
+                .Vulkan => {
+                    let s = vk_init()
+                    if s.err != 0 { return s.err }
+                    let raw: u64 = std.hot.box_new<VkState>(s)
+                    let code = provide { Gpu.Vulkan(raw) } { game_loop() }
+                    let state = std.hot.box_take<VkState>(raw)
+                    vk_shutdown(state)
+                    code
+                }
+                .D3d12 => {
+                    let s = d3d12_init()
+                    if s.err != 0 { return s.err }
+                    let raw: u64 = std.hot.box_new<D3d12State>(s)
+                    let code = provide { Gpu.D3d12(raw) } { game_loop() }
+                    let state = std.hot.box_take<D3d12State>(raw)
+                    d3d12_shutdown(state)
+                    code
+                }
+                .D3d11 => {
+                    let s = d3d11_init()
+                    if s.err != 0 { return s.err }
+                    let raw: u64 = std.hot.box_new<D3d11State>(s)
+                    let code = provide { Gpu.D3d11(raw) } { game_loop() }
+                    let state = std.hot.box_take<D3d11State>(raw)
+                    d3d11_shutdown(state)
+                    code
+                }
+                .OpenGl => {
+                    let s = gl_init()
+                    if s.err != 0 { return s.err }
+                    let raw: u64 = std.hot.box_new<GlState>(s)
+                    let code = provide { Gpu.OpenGl(raw) } { game_loop() }
+                    let state = std.hot.box_take<GlState>(raw)
+                    gl_shutdown(state)
+                    code
+                }
+            }
+        }
+    }
+}

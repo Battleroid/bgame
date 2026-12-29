@@ -1,0 +1,75 @@
+/// FFI primitives spike: `@indirect` calls a function pointer fetched at runtime (via GetProcAddress),
+/// which is the exact shape of the Vulkan loader table, wglGetProcAddress and COM vtable slots.
+namespace triangle
+
+@repr(C) @derive(Copy)
+struct Point2 { x: f32, y: f32 }
+
+@target(os: "windows")
+test "call a runtime function pointer through @indirect" {
+    provide { std.Unsafe } {
+        provide { Win32 } {
+            let k32 = Win32.get_module_handle(.Some(c"kernel32.dll"))
+            let fp = Win32.get_proc(k32, c"GetTickCount64")
+            assert fp != 0
+            let t0 = Win32.call_tick(fp)
+            let t1 = Win32.call_tick(fp)
+            assert t1 >= t0
+            assert t0 > 0
+        }
+    }
+}
+
+@target(os: "windows")
+test "malloc + MutPtr roundtrip writes and reads a @repr(C) struct" {
+    provide { std.Unsafe } {
+        provide { VkShim } {
+            let p = VkShim.alloc(std.mem.size_of<Point2>())
+            assert p != 0
+            let mp: std.ffi.MutPtr<Point2> = std.ffi.MutPtr.from_raw(p)
+            mp.write(Point2 { x: 1.5, y: -2.5 })
+            let back: Point2 = mp.read()
+            assert back.x == 1.5
+            assert back.y == -2.5
+            VkShim.free(p)
+        }
+    }
+}
+
+fn physical_device_count() -> u32 needs { std.Unsafe, Win32, Vk } {
+    let vulkan = Win32.load_library(c"vulkan-1.dll")
+    if vulkan == 0 { return 0 }
+    let gipa = Win32.get_proc(vulkan, c"vkGetInstanceProcAddr")
+    if gipa == 0 { return 0 }
+    let fp_create = Vk.get_instance_proc(gipa, 0, c"vkCreateInstance")
+    if fp_create == 0 { return 0 }
+    let info = InstanceCreateInfo {
+        s_type: 1,
+        p_next: 0,
+        flags: 0,
+        p_app_info: 0,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: 0,
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: 0,
+    }
+    let instance: u64 = 0
+    let rc = Vk.create_instance(fp_create, info, 0, mut instance)
+    if rc != VK_SUCCESS { return 0 }
+    let fp_enum = Vk.get_instance_proc(gipa, instance, c"vkEnumeratePhysicalDevices")
+    if fp_enum == 0 { return 0 }
+    let count: u32 = 0
+    let rc2 = Vk.enumerate_physical_devices(fp_enum, instance, mut count, 0)
+    if rc2 != VK_SUCCESS { return 0 }
+    count
+}
+
+/// Needs a Vulkan driver, which a machine without a graphics card doesn't have: `--skip-tag gpu` leaves it out.
+@tag("gpu") @target(os: "windows")
+test "vulkan loader creates an instance and counts GPUs" {
+    provide { std.Unsafe } {
+        provide { Win32, Vk } {
+            assert physical_device_count() >= 1
+        }
+    }
+}

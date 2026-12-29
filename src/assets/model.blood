@@ -1,0 +1,292 @@
+/// A loaded model: nodes, meshes, materials, skins and clips, whatever file they came from.
+/// `Model.from_glb` in `glb.blood` makes one.
+namespace bgame
+
+// ---------------------------------------------------------------------------
+// Places in a model. Only a model gives them out, and they are good for that model alone.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show) pub struct NodeId { priv i: u32 }
+@derive(Copy, Eq, Show) pub struct MeshId { priv i: u32 }
+@derive(Copy, Eq, Show) pub struct MaterialId { priv i: u32 }
+@derive(Copy, Eq, Show) pub struct PictureId { priv i: u32 }
+@derive(Copy, Eq, Show) pub struct SkinId { priv i: u32 }
+@derive(Copy, Eq, Show) pub struct ClipId { priv i: u32 }
+
+/// The place in `model.nodes`, and in anything that has one entry for each node.
+pub fn NodeId.index(id: NodeId) -> u32 { id.i }
+pub fn MeshId.index(id: MeshId) -> u32 { id.i }
+pub fn MaterialId.index(id: MaterialId) -> u32 { id.i }
+pub fn PictureId.index(id: PictureId) -> u32 { id.i }
+pub fn SkinId.index(id: SkinId) -> u32 { id.i }
+pub fn ClipId.index(id: ClipId) -> u32 { id.i }
+
+// ---------------------------------------------------------------------------
+// What can be wrong with a file
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum ModelPart { File, Json, Buffer, BufferView, Accessor, Mesh, Primitive, Material, Texture, Sampler, Image, Node, Scene, Skin, Clip, Channel, Vertex, Index, Key }
+
+/// Which part of the file, counted from 0 as the file does. For a `Primitive` or a `Channel`, `index` is the mesh or the
+/// clip and `item` the place in it.
+@derive(Copy, Eq, Show)
+pub struct ModelSpot { pub part: ModelPart, pub index: u32 = 0, pub item: u32 = 0 }
+
+@derive(Eq, Show)
+pub enum ModelError {
+    /// It doesn't begin like a GLB, or its first chunk isn't JSON
+    NotGlb
+    /// A glTF this can't read. 2 is the one it can.
+    Version { found: u32 }
+    /// The file ends before something it announced, at byte `at`
+    Truncated { at: u64, need: u64, have: u64 }
+    /// Bad JSON, or a field that is missing or of the wrong type. `at` counts from the start of the file.
+    Json { at: u64, field: Option<str>, expected: str }
+    /// More than the caller's limits allow
+    TooMuch { of: ModelPart, limit: u64 }
+    /// `spot` names a part that isn't there
+    Missing { spot: ModelSpot, part: ModelPart, index: u32 }
+    /// `spot` reaches past the end of what it is in
+    OutOfRange { spot: ModelSpot }
+    /// `spot` holds something glTF doesn't allow there
+    Invalid { spot: ModelSpot, expected: str }
+    /// glTF allows it, this doesn't read it
+    Unsupported { spot: ModelSpot, feature: str }
+}
+
+/// 256, because a vertex has one byte for each joint it hangs on.
+pub type JointLimit = u16 where self <= 256
+
+/// How much a file may ask for. A small file can ask for as much as these allow: glTF lets one say "four million zeros"
+/// in a few bytes. So lower them for files from strangers. What they add up to is in `docs/guide/assets.md`.
+@derive(Copy, Eq, Show)
+pub struct ModelLimits {
+    pub file_bytes: u64 = 268_435_456
+    pub json_bytes: u64 = 8_388_608
+    /// Everything in braces: nodes, materials, accessors, keys, and so on. A busy figure with 55 clips has about 12,000.
+    pub json_objects: u32 = 100_000
+    pub nodes: u32 = 4096
+    pub skins: u32 = 256
+    /// Of one skin
+    pub joints: JointLimit = 64
+    /// Of all meshes together
+    pub vertices: u64 = 4_000_000
+    pub indices: u64 = 12_000_000
+    /// Numbers in all clips together: times and values
+    pub key_numbers: u64 = 32_000_000
+}
+
+// ---------------------------------------------------------------------------
+// The model
+// ---------------------------------------------------------------------------
+
+pub struct Model {
+    /// A parent always comes before its children, whatever the order in the file.
+    pub nodes: Vec<ModelNode>
+    pub meshes: Vec<ModelMesh>
+    pub materials: Vec<Material>
+    /// Still packed: `ModelPicture.packed` gives the bytes for `Picture.decode`.
+    pub pictures: Vec<ModelPicture>
+    pub skins: Vec<Skin>
+    pub clips: Vec<Clip>
+    pub extras: Extras
+    /// Places in `nodes`, by name
+    priv by_name: Vec<u32>
+    priv skeleton: SkeletonId
+}
+
+/// What a pose, a clip and a model have to agree on: the nodes, their names and their parents. Models with the same ones
+/// can share poses and clips. Anything else is caught where they meet.
+@derive(Copy, Eq)
+pub struct SkeletonId { priv nodes: u64 = 0, priv hash: u64 = 0 }
+
+pub fn Model.skeleton(m: Model) -> SkeletonId { m.skeleton }
+
+priv fn skeleton_of(nodes: [ModelNode]) -> SkeletonId {
+    let bytes: Vec<u8> = []
+    for n in nodes {
+        bytes.push_str(n.name)
+        bytes.push(0)
+        bytes.push_u32_le(if n.parent is .Some(p) { p.i } else { std.u32.MAX })
+    }
+    SkeletonId { nodes: nodes.len(), hash: std.hash.xxh64(bytes, 0) }
+}
+
+pub struct ModelNode {
+    /// Empty when the file gives none
+    pub name: str
+    pub parent: Option<NodeId>
+    /// Where it is in its parent when no clip moves it
+    pub rest: NodePlace
+    pub mesh: Option<MeshId>
+    /// With a skin the mesh follows the joints, and this node's own place doesn't count.
+    pub skin: Option<SkinId>
+    /// Whether the file's scene shows it. The rest is there to be used, for example by a skin.
+    pub in_scene: bool
+    pub extras: Extras
+}
+
+pub struct ModelMesh {
+    pub name: str
+    pub parts: Vec<MeshPart>
+    pub extras: Extras
+}
+
+/// What is drawn at once: one mesh with one material. `.None` is glTF's plain white.
+pub struct MeshPart { pub mesh: Mesh, pub material: Option<MaterialId> }
+
+@derive(Copy, Eq, Show)
+pub enum AlphaMode {
+    Opaque
+    /// Solid where alpha is at least `cutoff`, not there elsewhere
+    Mask { cutoff: f32 }
+    Blend
+}
+
+@derive(Copy, Eq, Show)
+pub enum MapWrap { Repeat, Mirror, Clamp }
+@derive(Copy, Eq, Show)
+pub enum MapFilter { Nearest, Linear }
+
+/// How a picture lies on a material.
+@derive(Copy, Eq, Show)
+pub struct MaterialMap {
+    pub picture: PictureId
+    /// Takes `Mesh.uvs2` instead of `Mesh.uvs`
+    pub second_uvs: bool = false
+    pub wrap_u: MapWrap = .Repeat
+    pub wrap_v: MapWrap = .Repeat
+    pub magnify: MapFilter = .Linear
+    pub minify: MapFilter = .Linear
+    /// Between the sizes of a mip chain; `.None` never leaves the largest one
+    pub between_mips: Option<MapFilter> = .Some(.Linear)
+}
+
+pub struct Material {
+    pub name: str
+    /// Red, green, blue, alpha in linear light, times `color_map`
+    pub color: [f32; 4]
+    pub metalness: f32
+    pub roughness: f32
+    /// Red, green, blue in linear light, times `glow_map`. More than 1 with KHR_materials_emissive_strength.
+    pub glow: [f32; 3]
+    pub normal_scale: f32
+    pub occlusion_strength: f32
+    pub color_map: Option<MaterialMap>
+    /// Roughness in green, metalness in blue
+    pub metal_rough_map: Option<MaterialMap>
+    pub normal_map: Option<MaterialMap>
+    /// In red
+    pub occlusion_map: Option<MaterialMap>
+    pub glow_map: Option<MaterialMap>
+    pub alpha: AlphaMode
+    pub double_sided: bool
+    pub extras: Extras
+}
+
+/// A PNG or JPEG inside the file. A picture that is used both as color and as data is there twice, once for each.
+pub struct ModelPicture {
+    pub name: str
+    pub kind: PictureKind
+    priv from: u64
+    priv to: u64
+    priv file_len: u64
+}
+
+/// The packed bytes. `file` has to be the one the model was read from; one of another length traps.
+pub fn ModelPicture.packed(p: ModelPicture, file: [u8]) -> [u8] requires file.len() == p.file_len {
+    file[p.from..p.to]
+}
+
+pub struct Skin {
+    pub name: str
+    pub joints: Vec<NodeId>
+    /// For each joint, from the mesh as it was modeled into the joint
+    pub inverse_binds: Vec<Mat4>
+}
+
+/// A place in a parent, with a scale for each axis. `Place` has one scale for all three.
+@derive(Copy, Eq, Default)
+pub struct NodePlace {
+    pub at: Vec3 = Vec3 {}
+    pub turn: Quat = Quat {}
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+pub fn NodePlace.matrix(t: NodePlace) -> Mat4 {
+    let q = t.turn
+    let (x2, y2, z2) = (q.x + q.x, q.y + q.y, q.z + q.z)
+    let (xx, yy, zz) = (q.x * x2, q.y * y2, q.z * z2)
+    let (xy, xz, yz) = (q.x * y2, q.x * z2, q.y * z2)
+    let (wx, wy, wz) = (q.w * x2, q.w * y2, q.w * z2)
+    let s = t.scale
+    mat4([
+        (1.0 - yy - zz) * s.x, (xy + wz) * s.x, (xz - wy) * s.x, 0.0,
+        (xy - wz) * s.y, (1.0 - xx - zz) * s.y, (yz + wx) * s.y, 0.0,
+        (xz + wy) * s.z, (yz - wx) * s.z, (1.0 - xx - yy) * s.z, 0.0,
+        t.at.x, t.at.y, t.at.z, 1.0,
+    ])
+}
+
+pub fn Model.node(m: Model, id: NodeId) -> view ModelNode { m.nodes[id.i] }
+pub fn Model.mesh(m: Model, id: MeshId) -> view ModelMesh { m.meshes[id.i] }
+pub fn Model.material(m: Model, id: MaterialId) -> view Material { m.materials[id.i] }
+pub fn Model.picture(m: Model, id: PictureId) -> view ModelPicture { m.pictures[id.i] }
+pub fn Model.skin(m: Model, id: SkinId) -> view Skin { m.skins[id.i] }
+pub fn Model.clip(m: Model, id: ClipId) -> view Clip { m.clips[id.i] }
+
+/// The node of that name, such as an empty that something is mounted on. If several have it, the first.
+pub fn Model.find_node(m: Model, name: str) -> Option<NodeId> {
+    let at = m.by_name.view_of().partition_point { i => m.nodes[i].name < name }
+    if at < m.by_name.len() && m.nodes[m.by_name[at]].name == name { .Some(NodeId { i: m.by_name[at] }) } else { .None }
+}
+
+/// `find_node`, but `.None` if several have the name.
+priv fn find_only_node(m: Model, name: str) -> Option<NodeId> {
+    let id = m.find_node(name)?
+    let at = m.by_name.view_of().partition_point { i => m.nodes[i].name <= name }
+    if at >= 2 && m.nodes[m.by_name[at - 2]].name == name { .None } else { .Some(id) }
+}
+
+pub fn Model.find_clip(m: Model, name: str) -> Option<ClipId> {
+    let i = m.clips.find_index({ c => c.name == name })?
+    .Some(ClipId { i: i.to_u32() })
+}
+
+pub fn Model.find_material(m: Model, name: str) -> Option<MaterialId> {
+    let i = m.materials.find_index({ x => x.name == name })?
+    .Some(MaterialId { i: i.to_u32() })
+}
+
+// ---------------------------------------------------------------------------
+// Extras
+// ---------------------------------------------------------------------------
+
+/// What the author wrote beside a part for the game to read ("custom properties" in Blender): any JSON, kept as text.
+@derive(Default)
+pub struct Extras { priv text: str = "" }
+
+pub fn Extras.is_empty(e: Extras) -> bool { e.text.is_empty() }
+
+/// The JSON text, or "" if there is none. `std.json.decode` turns it into a type of the game's own.
+pub fn Extras.json(e: Extras) -> view str { e.text }
+
+/// One property. `.None` if it isn't there, and a failure if it is something else than asked for.
+pub fn Extras.get_f32(e: Extras, key: str) -> Option<f32> fails { std.json.Bad } {
+    if e.is_empty() { return .None }
+    let .Some(x) = std.json.Cursor.new(e.text).opt_f64(key)? else { return .None }
+    let small = x.to_f32()
+    if !std.f32.is_finite(small) { fail std.json.Bad { at: 0, field: .Some(key.clone()), expected: "a number that fits in 32 bits", found: .Number } }
+    .Some(small)
+}
+
+pub fn Extras.get_bool(e: Extras, key: str) -> Option<bool> fails { std.json.Bad } {
+    if e.is_empty() { return .None }
+    std.json.Cursor.new(e.text).opt_bool(key)?
+}
+
+pub fn Extras.get_str(e: Extras, key: str) -> Option<str> fails { std.json.Bad } {
+    if e.is_empty() { return .None }
+    std.json.Cursor.new(e.text).opt_str(key)?
+}

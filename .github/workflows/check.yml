@@ -1,0 +1,48 @@
+# What a pull request has to pass. docs/guide/ci.md says how it works and how to run each step on your own computer.
+name: Check
+on:
+  pull_request:
+  push:
+    branches: [master]
+permissions:
+  contents: read
+concurrency:
+  # A newer push to a pull request replaces the run of the older one. Every commit on master gets its own.
+  group: check-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+env:
+  BLOOD_TOOLCHAIN_AUTO: '0'
+defaults:
+  run:
+    shell: bash
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # bank-check clones this repository, and Git may refuse a commit from a shallow one
+      - uses: ./.github/actions/blood
+      - run: '"$BLOOD" check'
+      - run: '"$BLOOD" lint'
+      - run: '"$BLOOD" test --skip-tag gpu'
+      - run: node tools/bank-check.mjs
+  windows:
+    name: Windows
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      BLOOD_CC: C:\Program Files\LLVM\bin\clang.exe
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH" # for lld-link
+      - uses: ./.github/actions/blood
+      - run: '"$BLOOD" check'
+      - run: '"$BLOOD" lint'
+      - run: '"$BLOOD" test --skip-tag gpu'
+      - run: mkdir -p build && "$BLOOD" build triangle.main -o build/triangle.exe

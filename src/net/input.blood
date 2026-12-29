@@ -1,0 +1,179 @@
+/// One player's input for one step, in a fixed record of 16 words: small enough to keep for every step,
+/// and defensive. What is out of range is pulled in and not-a-number counts as 0, so nothing a peer
+/// sends can break a run. The words are the same in every game that uses them.
+///
+/// `Controls`, beside the live input service in `src/contract/`, fills it from keys, a mouse and pads.
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub struct Input {
+    pub held: u32 = 0
+    pub pressed: u32 = 0
+    /// A number key, 1 to 9, pressed since the last step. 0 is none.
+    pub choice: u32 = 0
+    /// How far the head turned, and the hand controls, in radians. Left and up are positive.
+    pub look_x: f32 = 0.0
+    pub look_y: f32 = 0.0
+    pub hand_x: f32 = 0.0
+    pub hand_y: f32 = 0.0
+    /// -1 to 1. Right and forward are positive.
+    pub move_x: f32 = 0.0
+    pub move_y: f32 = 0.0
+    pub wheel: f32 = 0.0
+    pub point_x: f32 = 0.0
+    pub point_y: f32 = 0.0
+    /// Nobody plays this seat: its record had version 0.
+    pub gone: bool = false
+}
+
+/// Where each word is in one player's record. A step has one record for each seat, in order.
+pub const IN_VERSION: u32 = 0
+pub const IN_HELD: u32 = 1
+pub const IN_PRESSED: u32 = 2
+pub const IN_CHOICE: u32 = 3
+pub const IN_LOOKX: u32 = 4
+pub const IN_LOOKY: u32 = 5
+pub const IN_HANDX: u32 = 6
+pub const IN_HANDY: u32 = 7
+pub const IN_MOVEX: u32 = 8
+pub const IN_MOVEY: u32 = 9
+pub const IN_WHEEL: u32 = 10
+pub const IN_POINTX: u32 = 11
+pub const IN_POINTY: u32 = 12
+pub const IN_WORDS: u32 = 16
+pub const INPUT_ABI: u32 = 1
+
+/// Bits of `held` and `pressed` that games share. The others are free for a game's own.
+pub const BTN_USE: u32 = 0x1
+pub const BTN_ALT: u32 = 0x2
+pub const BTN_FIRE: u32 = 0x4
+pub const BTN_RELOAD: u32 = 0x8
+pub const BTN_SIGHT: u32 = 0x10
+pub const BTN_ZOOM: u32 = 0x20
+pub const BTN_LAMP: u32 = 0x40
+pub const BTN_MAP: u32 = 0x80
+pub const BTN_NIGHT: u32 = 0x100
+pub const BTN_MARK: u32 = 0x200
+
+pub fn Input.is_held(i: Input, button: u32) -> bool { i.held & button != 0 }
+pub fn Input.is_pressed(i: Input, button: u32) -> bool { i.pressed & button != 0 }
+/// The player touches nothing.
+pub fn Input.is_idle(i: Input) -> bool { i == Input { gone: i.gone } }
+
+/// Why 16 words aren't an input.
+@derive(Copy, Eq, Show)
+pub enum InputError {
+    /// Fewer words than the seat's record needs.
+    Short
+    /// Another version wrote them.
+    Version(u32)
+}
+
+const MOST_LOOK: f32 = 3.0
+const MOST_WHEEL: f32 = 12.0
+const MOST_CHOICE: u32 = 9
+
+/// The record of `seat` among all of them. A record of version 0 is a seat nobody plays, and does nothing.
+pub fn Input.from_words(words: [u32], seat: Seat) -> Input fails { InputError } {
+    let from = seat.index() * IN_WORDS.to_u64()
+    if words.len() < from + IN_WORDS.to_u64() { fail .Short }
+    let w = words[from..from + IN_WORDS.to_u64()]
+    match w[IN_VERSION.to_u64()] {
+        0 => Input { gone: true }
+        INPUT_ABI => Input {
+            held: w[IN_HELD.to_u64()], pressed: w[IN_PRESSED.to_u64()], choice: w[IN_CHOICE.to_u64()]
+            look_x: float_at(w, IN_LOOKX), look_y: float_at(w, IN_LOOKY), hand_x: float_at(w, IN_HANDX), hand_y: float_at(w, IN_HANDY)
+            move_x: float_at(w, IN_MOVEX), move_y: float_at(w, IN_MOVEY), wheel: float_at(w, IN_WHEEL), point_x: float_at(w, IN_POINTX), point_y: float_at(w, IN_POINTY)
+        }.clean()
+        other => fail .Version(other)
+    }
+}
+
+/// Writes the record of `seat`: the inverse of `from_words` for a clean input. The last three words
+/// are left as they are.
+pub fn Input.to_words(i: Input, mut words: [u32], seat: Seat) fails { InputError } {
+    let from = seat.index() * IN_WORDS.to_u64()
+    if words.len() < from + IN_WORDS.to_u64() { fail .Short }
+    let w = i.words()
+    for k in 0..w.len() { words[from + k] = w[k] }
+}
+
+/// The words that say something, in the order of the record.
+priv fn Input.words(i: Input) -> [u32; 13] {
+    [
+        if i.gone { 0 } else { INPUT_ABI }, i.held, i.pressed, i.choice
+        i.look_x.to_bits(), i.look_y.to_bits(), i.hand_x.to_bits(), i.hand_y.to_bits()
+        i.move_x.to_bits(), i.move_y.to_bits(), i.wheel.to_bits(), i.point_x.to_bits(), i.point_y.to_bits()
+    ]
+}
+
+/// As it arrives at everybody else. The step that a player sees has to run on this one too, or a
+/// replay and the other players see another run.
+pub fn Input.clean(i: Input) -> Input {
+    if i.gone { return Input { gone: true } }
+    Input {
+        choice: if i.choice > MOST_CHOICE { 0 } else { i.choice }
+        look_x: bounded(i.look_x, MOST_LOOK), look_y: bounded(i.look_y, MOST_LOOK)
+        hand_x: bounded(i.hand_x, MOST_LOOK), hand_y: bounded(i.hand_y, MOST_LOOK)
+        move_x: bounded(i.move_x, 1.0), move_y: bounded(i.move_y, 1.0)
+        wheel: bounded(i.wheel, MOST_WHEEL)
+        point_x: bounded(i.point_x, 1.0), point_y: bounded(i.point_y, 1.0)
+        ..i
+    }
+}
+
+priv fn float_at(words: [u32], at: u32) -> f32 { std.f32.from_bits(words[at.to_u64()]) }
+
+priv fn bounded(x: f32, limit: f32) -> f32 { if std.f32.is_nan(x) { 0.0 } else { clamp(x, -limit, limit) } }
+
+/// What a player most likely does in the step after this one: the same, without what happens only once.
+pub fn Input.carried(i: Input) -> Input { Input { pressed: 0, choice: 0, look_x: 0.0, look_y: 0.0, hand_x: 0.0, hand_y: 0.0, wheel: 0.0, ..i } }
+
+/// Two steps' worth in one, so that no press and no turn is lost when a step is left out.
+pub fn Input.joined(first: Input, then: Input) -> Input {
+    if first.gone { return then }
+    Input {
+        pressed: first.pressed | then.pressed
+        choice: if then.choice != 0 { then.choice } else { first.choice }
+        look_x: first.look_x + then.look_x, look_y: first.look_y + then.look_y
+        hand_x: first.hand_x + then.hand_x, hand_y: first.hand_y + then.hand_y
+        wheel: first.wheel + then.wheel
+        ..then
+    }.clean()
+}
+
+/// Writes it as what differs from `last`: one bit when nothing does.
+pub fn Input.tell(i: Input, last: Input, mut o: Pen) {
+    let now = i.clean().words()
+    let old = last.clean().words()
+    o.bit(now != old)
+    if now == old { return }
+    for k in 0..now.len() {
+        o.bit(now[k] != old[k])
+        if now[k] != old[k] { o.put(now[k].to_u64(), 32) }
+    }
+}
+
+/// Reads what `tell` wrote against the same `last`.
+pub fn Input.hear(last: Input, mut i: Reader) -> Input fails { WireError } {
+    if !i.bit()? { return last.clean() }
+    let words: [u32; 16] = [0; 16]
+    let old = last.clean().words()
+    for k in 0..old.len() { words[k] = if i.bit()? { i.get(32)?.to_u32() } else { old[k] } }
+    Input.from_words(words, Seat.HOST) catch { _ => fail WireError.Nonsense }
+}
+
+/// The most who can play at once.
+pub const MOST_SEATS: u64 = 8
+/// How many seats a game has. The first is the host's.
+pub type SeatCount = u32 where self >= 1 && self <= 8
+
+/// One player's place among all of them.
+@derive(Copy, Eq, Show)
+pub struct Seat { priv at: u32 }
+
+pub const Seat.HOST: Seat = Seat { at: 0 }
+
+pub fn Seat.of(at: u32) -> Option<Seat> { if at < MOST_SEATS { .Some(Seat { at }) } else { .None } }
+/// Its place among the inputs of a step.
+pub fn Seat.index(s: Seat) -> u64 { s.at.to_u64() }

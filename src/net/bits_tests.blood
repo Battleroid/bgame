@@ -1,0 +1,72 @@
+namespace bgame
+
+test "numbers come back as they were written" (seed: u64) {
+    let r = Rng.new(seed)
+    let first = r
+    let o = Pen.new(8192)
+    for _ in 0u32..200 {
+        let v = r.next() >> (63 - r.below(64).to_u64())
+        o.uint(v, r.below(9).to_u64())
+        o.int(-(v >> 1).to_i64(), 3)
+        o.bit(v & 1 == 1)
+        o.exact(r.range(-5000.0, 5000.0))
+    }
+    o.finish()?
+    let i = Reader.of(o.bytes())
+    r = first
+    for _ in 0u32..200 {
+        let v = r.next() >> (63 - r.below(64).to_u64())
+        assert i.uint(r.below(9).to_u64())? == std.num.min(v, MOST_NUMBER)
+        assert i.int(3)? == -std.num.min((v >> 1).to_i64(), MOST_INT + 1)
+        assert i.bit()? == (v & 1 == 1)
+        assert i.exact()? == r.range(-5000.0, 5000.0)
+    }
+    i.finish()?
+}
+
+test "whatever the bytes are, reading them ends, and nothing is read after a failure" (seed: u64, mut t: std.Tape) {
+    let bytes = t.bytes(60)
+    let i = Reader.of(bytes)
+    let failed = false
+    for _ in 0u32..600 {
+        let read: Result<u64, WireError> = match t.pick(5) {
+            0 => try i.uint(t.pick(41))
+            1 => try i.get(t.pick(48) + 1)
+            2 => try { i.int(t.pick(41))?.to_u64() }
+            3 => try { std.f32.to_bits(i.exact()?).to_u64() }
+            _ => try { if i.bit()? { 1 } else { 0 } }
+        }
+        if failed { assert read.is_err() }
+        failed = failed || read.is_err()
+    }
+    assert failed
+}
+
+test "the furthest numbers an int can hold keep their sign" {
+    let o = Pen.new(64)
+    for v in [std.i64.MAX, std.i64.MIN, MOST_INT, -MOST_INT, -MOST_INT - 1] { o.int(v, 3) }
+    o.finish()?
+    let i = Reader.of(o.bytes())
+    for want in [MOST_INT, -MOST_INT - 1, MOST_INT, -MOST_INT, -MOST_INT - 1] { assert i.int(3)? == want }
+}
+
+test "a pen without room says so and writes nothing past it" {
+    let o = Pen.new(3)
+    o.put(0xabcdef, 24)
+    o.finish()?
+    o.bit(true)
+    assert (try o.finish()).is_err() && o.bytes().len() == 3
+    o.clear()
+    o.finish()?
+    assert o.bytes().is_empty()
+}
+
+test "a reader refuses what lies behind the end" {
+    let bytes: [u8; 2] = [0x80, 0x00]
+    let i = Reader.of(bytes)
+    assert i.bit()?
+    assert (try i.finish()) is .Err(.Nonsense)
+    let j = Reader.of(bytes[..1])
+    assert j.bit()?
+    j.finish()?
+}

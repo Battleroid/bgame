@@ -1,0 +1,181 @@
+/// Bit-packed serialization: `Pen` writes whole bits and small integers in an exponential Golomb code,
+/// `Reader` reads them back. A network line may carry anything, so a `Reader` never stops the program:
+/// past the end, or where the bits make no sense, it fails with a `WireError`, and from then on always.
+namespace bgame
+
+/// Why bytes from outside were refused.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    /// They end too early.
+    Short
+    /// No `Pen` writes this.
+    Nonsense
+}
+
+/// A `Pen` had less room than what was written with it.
+@derive(Copy, Eq, Show)
+pub struct PenFull {}
+
+/// Writes into memory that it asked for once. What doesn't fit is left out, and `finish` says so.
+pub struct Pen { priv bytes: Vec<u8>, priv room: u64, priv acc: u64 = 0, priv n: u64 = 0, priv full: bool = false }
+
+/// Where a pen stood, to go back to.
+@derive(Copy)
+priv struct PenMark { len: u64, acc: u64, n: u64, full: bool }
+
+/// The most bits `put` and `get` take at once.
+const MOST_BITS: u64 = 48
+/// The largest number `uint` can write. More is pulled in.
+const MOST_NUMBER: u64 = 0xff_ffff_ffff
+
+pub fn Pen.new(room: u64) -> Pen { Pen { bytes: Vec.with_capacity(room), room } }
+
+/// Starts over, in the same memory.
+pub fn Pen.clear(mut o: Pen) {
+    o.bytes.clear()
+    o.acc = 0
+    o.n = 0
+    o.full = false
+}
+
+/// The low `n` bits of a number.
+pub fn Pen.put(mut o: Pen, v: u64, n: u64) requires n <= 48 {
+    o.acc = (o.acc << n) | (v & ((1u64 << n) - 1))
+    o.n += n
+    while o.n >= 8 {
+        o.n -= 8
+        if o.bytes.len() < o.room { o.bytes.push((o.acc >> o.n).to_u8()) } else { o.full = true }
+    }
+    o.acc = o.acc & ((1u64 << o.n) - 1)
+}
+
+pub fn Pen.bit(mut o: Pen, on: bool) { o.put(if on { 1 } else { 0 }, 1) }
+
+priv fn pen_zeros(mut o: Pen, n: u64) {
+    let left = n
+    while left > MOST_BITS {
+        o.put(0, MOST_BITS)
+        left -= MOST_BITS
+    }
+    o.put(0, left)
+}
+
+/// A number that is mostly below 2 to the `k`, and 2 to the 40 at the most.
+pub fn Pen.uint(mut o: Pen, v: u64, k: u64) requires k <= 40 {
+    let q = std.num.min(v, MOST_NUMBER) + (1u64 << k)
+    let n = 64 - q.leading_zeros()
+    o.put(0, n - 1 - k)
+    o.put(q, n)
+}
+
+/// A number mostly nearer to 0 than 2 to the `k - 1`, and 2 to the 39 at the most.
+pub fn Pen.int(mut o: Pen, v: i64, k: u64) requires k <= 40 {
+    let far = std.num.clamp(v, -MOST_INT - 1, MOST_INT)
+    o.uint(if far >= 0 { far.to_u64() * 2 } else { (-far).to_u64() * 2 - 1 }, k)
+}
+
+/// The largest number `int` can write. The smallest is one further from 0.
+const MOST_INT: i64 = 0x7f_ffff_ffff
+
+/// A number just as it is.
+pub fn Pen.exact(mut o: Pen, x: f32) { o.put(std.f32.to_bits(x).to_u64(), 32) }
+
+pub fn Pen.exact3(mut o: Pen, p: Vec3) { for x in [p.x, p.y, p.z] { o.exact(x) } }
+
+/// Fills the last byte up with zeros. What comes after it begins a new byte.
+pub fn Pen.finish(mut o: Pen) fails { PenFull } {
+    if o.n > 0 { o.put(0, 8 - o.n) }
+    if o.full { fail PenFull {} }
+}
+
+/// The whole bytes so far. `finish` adds the bits that are left.
+pub fn Pen.bytes(o: Pen) -> [u8] { o.bytes.view_of() }
+
+/// What it wrote, for whoever keeps it.
+priv fn pen_into(move o: Pen) -> Vec<u8> {
+    let Pen { bytes, .. } = move o
+    bytes
+}
+
+priv fn pen_mark(o: Pen) -> PenMark { PenMark { len: o.bytes.len(), acc: o.acc, n: o.n, full: o.full } }
+
+priv fn pen_rewind(mut o: Pen, to: PenMark) {
+    o.bytes.truncate(to.len)
+    o.acc = to.acc
+    o.n = to.n
+    o.full = to.full
+}
+
+/// Reads what a Pen wrote, where it lies.
+pub struct Reader { priv bytes: [u8], priv at: u64 = 0 }
+
+pub fn Reader.of(bytes: [u8]) -> Reader { Reader { bytes } }
+
+/// Nothing can be read after a failure, so nobody goes on in the middle of something.
+priv fn Reader.refuse(mut i: Reader, why: WireError) fails { WireError } {
+    i.at = i.bytes.len() * 8
+    fail why
+}
+
+priv fn Reader.left(i: Reader) -> u64 { i.bytes.len() * 8 - i.at }
+
+/// The bits from here on, the next one highest: 57 of them at least, with zeros behind the end.
+priv fn Reader.window(i: Reader) -> u64 {
+    let from = i.at >> 3
+    if from + 8 <= i.bytes.len() { return std.bytes.load_u64_be(i.bytes, from) << (i.at & 7) }
+    let w: u64 = 0
+    for k in from..from + 8 { w = (w << 8) | (if k < i.bytes.len() { i.bytes[k].to_u64() } else { 0 }) }
+    w << (i.at & 7)
+}
+
+pub fn Reader.get(mut i: Reader, n: u64) -> u64 fails { WireError } requires n <= 48 {
+    if n > i.left() { i.refuse(.Short)? }
+    if n == 0 { return 0 }
+    let v = i.window() >> (64 - n)
+    i.at += n
+    v
+}
+
+pub fn Reader.bit(mut i: Reader) -> bool fails { WireError } {
+    if i.left() == 0 { i.refuse(.Short)? }
+    let on = (i.bytes[i.at >> 3] >> (7 - (i.at & 7)).to_u8()) & 1 == 1
+    i.at += 1
+    on
+}
+
+pub fn Reader.uint(mut i: Reader, k: u64) -> u64 fails { WireError } requires k <= 40 {
+    let zeros = i.window().leading_zeros()
+    if zeros >= i.left() { i.refuse(.Short)? }
+    if zeros + k > 46 { i.refuse(.Nonsense)? }
+    i.at += zeros
+    i.get(zeros + k + 1)? - (1u64 << k)
+}
+
+pub fn Reader.int(mut i: Reader, k: u64) -> i64 fails { WireError } requires k <= 40 {
+    let u = i.uint(k)?
+    if u & 1 == 1 { -((u + 1) / 2).to_i64() } else { (u / 2).to_i64() }
+}
+
+/// Infinite, not-a-number and anything beyond a billion count as 0.
+pub fn Reader.exact(mut i: Reader) -> f32 fails { WireError } {
+    let x = std.f32.from_bits(i.get(32)?.to_u32())
+    if std.f32.is_nan(x) || std.f32.abs(x) > 1.0e9 { 0.0 } else { x }
+}
+
+pub fn Reader.exact3(mut i: Reader) -> Vec3 fails { WireError } {
+    let x = i.exact()?
+    let y = i.exact()?
+    vec3(x, y, i.exact()?)
+}
+
+/// Goes on at the next whole byte, and says whether there is one.
+pub fn Reader.next_part(mut i: Reader) -> bool {
+    i.at = (i.at + 7) / 8 * 8
+    i.at < i.bytes.len() * 8
+}
+
+/// Refuses what goes on behind the end.
+pub fn Reader.finish(mut i: Reader) fails { WireError } {
+    let rest = i.left()
+    if rest >= 8 || i.get(rest)? != 0 { i.refuse(.Nonsense)? }
+}
