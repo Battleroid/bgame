@@ -6,11 +6,12 @@ namespace conformance
 
 /// Those that this program was built with.
 @derive(Copy, Eq)
-priv enum Backend { Sim }
+priv enum Backend { Sim, D3d11 }
 
 /// What it is called on the command line.
-priv const BACKENDS: [(str, Backend, bgame.GpuApi); 1] = [
+priv const BACKENDS: [(str, Backend, bgame.GpuApi); 2] = [
     ("sim", .Sim, .Simulated)
+    ("d3d11", .D3d11, .D3d11)
 ]
 
 priv const USAGE: str = "conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
@@ -73,6 +74,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let r = ready(o)?
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
+            // Elsewhere nothing of it is left to link.
+            .D3d11 => if std.os.target() is .Windows {
+                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+            } else { fail bgame.GpuError.NoDevice }
         }
         result(r)?
     } catch {

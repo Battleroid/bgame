@@ -1,0 +1,142 @@
+/// The window's pictures, looked at where they end: on the screen.
+namespace bgame_windows.d3d11
+
+/// Straight from Windows, for these tests alone: what a person would do to the window, and see of it.
+priv extern service Desk {
+    fn screen(w: Option<bgame.Win32Window>) -> Option<Paint> = "GetDC"
+    fn release(w: Option<bgame.Win32Window>, d: Paint) -> i32 = "ReleaseDC"
+    fn color(d: Paint, x: i32, y: i32) -> u32 = "GetPixel"
+    fn to_screen(w: bgame.Win32Window, mut p: Spot) -> i32 = "ClientToScreen"
+    fn place(w: bgame.Win32Window, after: i64, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn show(w: bgame.Win32Window, how: i32) -> i32 = "ShowWindowAsync"
+    /// -4: everything in pixels of the screen, as the window has them.
+    fn aware(how: i64) -> i64 = "SetThreadDpiAwarenessContext"
+    fn sleep(milliseconds: u32) = "Sleep"
+}
+@repr(transparent)
+@derive(Copy)
+priv struct Paint { priv raw: u64 }
+@repr(C)
+@derive(Copy)
+priv struct Spot { priv x: i32, priv y: i32 }
+
+priv const TOPMOST: i64 = -1
+priv const NO_SIZE: u32 = 0x1
+priv const NO_MOVE: u32 = 0x2
+priv const NO_ACTIVATE: u32 = 0x10
+priv const MINIMIZE: i32 = 6
+priv const RESTORE: i32 = 9
+
+/// What the screen shows at a pixel of the window: blue, green, red.
+priv fn seen(w: bgame.Win32Window, x: u32, y: u32) -> u32 needs { Desk } {
+    let p = Spot { x: x.to_i32(), y: y.to_i32() }
+    assert Desk.to_screen(w, mut p) != 0
+    let .Some(d) = Desk.screen(.None) else { return never("no screen") }
+    let c = Desk.color(d, p.x, p.y)
+    let _ = Desk.release(.None, d)
+    c
+}
+
+/// Lets the window have its events until it is `width` pixels wide, or no more than some seconds.
+priv fn wait_width(w: bgame.OpenWindow, wanted: (u32) -> bool) -> bgame.WindowState needs { bgame.Window, Desk } {
+    for _ in 0..300u32 {
+        while bgame.Window.poll(w) is .Some(_) {}
+        let s = bgame.Window.state(w)
+        if wanted(s.width) { return s }
+        Desk.sleep(10)
+    }
+    never("the window never got that size")
+}
+
+/// One picture: the left half white, the rest in `back`.
+priv fn show(q: Quads, pipeline: bgame.RenderPipeline, back: bgame.ClearColor) -> bool needs { bgame.Gpu } {
+    let .Some(f) = must(try bgame.Gpu.acquire()) else { return false }
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: f.view(), load: .Clear(back) }] })
+    set_quads(mut p, q, pipeline, 0)
+    p.draw(4, 1, LEFT, 2)
+    e = p.end()
+    let _ = must(try bgame.Gpu.submit(move e))
+    must(try bgame.Gpu.present(move f))
+    true
+}
+
+/// Shows it until the screen has it.
+priv fn show_until_seen(w: bgame.Win32Window, q: Quads, pipeline: bgame.RenderPipeline, back: bgame.ClearColor, want: u32, s: bgame.WindowState) needs { bgame.Gpu, Desk } {
+    // Windows 11 rounds the corners off.
+    let (x, y) = (s.width - 20, s.height - 20)
+    for _ in 0..200u32 {
+        assert show(q, pipeline, back)
+        if seen(w, x, y) == want && seen(w, 1, 1) == 0xFF_FFFF { return }
+        Desk.sleep(5)
+    }
+    never("the screen shows ${seen(w, x, y)} and ${seen(w, 1, 1)}")
+}
+
+priv fn no_picture() needs { bgame.Gpu } {
+    if must(try bgame.Gpu.acquire()) is .Some(f) {
+        bgame.Gpu.discard_frame(move f)
+        never<()>("a picture of the wrong size")
+    }
+}
+
+priv fn on_screen(w: bgame.OpenWindow, native: bgame.Win32Window, larger: i32) needs { bgame.Gpu, bgame.Window, Desk } {
+    assert bgame.Gpu.surface_format() == .Some(.Bgra8Unorm)
+    let q = quads()
+    let pipeline = quad_pipeline(q, How { targets: [bgame.ColorTarget { format: .Bgra8Unorm }] })
+    let s = wait_width(w, { n => n > 0 })
+    must(try bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: s.width, height: s.height }))
+    // 51, 102 and 153 of 255, which the screen gets as they are.
+    show_until_seen(native, q, pipeline, bgame.ClearColor { r: 0.2, g: 0.4, b: 0.6, a: 1.0 }, 0x99_6633, s)
+
+    // A picture that is given back unseen, then a larger window: nothing to draw to until it is configured.
+    if must(try bgame.Gpu.acquire()) is .Some(f) { bgame.Gpu.discard_frame(move f) } else { never<()>("no picture") }
+    let old = s.width
+    assert Desk.place(native, TOPMOST, 0, 0, larger, 400, NO_MOVE | NO_ACTIVATE) != 0
+    s = wait_width(w, { n => n != old })
+    no_picture()
+    must(try bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: s.width, height: s.height, present: .Immediate }))
+    show_until_seen(native, q, pipeline, bgame.ClearColor { r: 0.6, g: 0.2, b: 0.4, a: 1.0 }, 0x66_3399, s)
+
+    let _ = Desk.show(native, MINIMIZE)
+    let _ = wait_width(w, { n => n == 0 })
+    no_picture()
+    let _ = Desk.show(native, RESTORE)
+    s = wait_width(w, { n => n > 0 })
+    must(try bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: s.width, height: s.height }))
+    show_until_seen(native, q, pipeline, bgame.ClearColor { r: 0.2, g: 0.4, b: 0.6, a: 1.0 }, 0x99_6633, s)
+
+    bgame.Gpu.destroy_render_pipeline(move pipeline)
+    drop_quads(move q)
+}
+
+/// Tests may run beside each other, so each has its own place on the screen.
+///
+/// Twice on one window: the first driver leaves nothing behind that keeps the second from its swap chain.
+priv fn window_twice(o: Options) needs { D3d11, bgame.Window, bgame.Win32Platform, Desk } {
+    let _ = Desk.aware(-4)
+    let w = match move try bgame.Window.open(bgame.WindowDesc { title: "bgame: D3D11", width: 320, height: 200 }) {
+        .Ok(w) => w
+        .Err(_) => never<bgame.OpenWindow>("no window")
+    }
+    let .Some(native) = bgame.Win32Platform.native_window(w.id()) else { return never_closed(move w) }
+    assert Desk.place(native, TOPMOST, if o.renderer is .Card { 700 } else { 60 }, 60, 0, 0, NO_SIZE | NO_ACTIVATE) != 0
+    for larger in [500i32, 560] {
+        try { provide { Driver(.Some(w), o), bgame.Gpu.Hosted } { on_screen(w, native, larger) } } catch { e => never<()>("no driver: $e") }
+    }
+    bgame.Window.close(move w)
+}
+priv fn never_closed(move w: bgame.OpenWindow) needs { bgame.Window } {
+    bgame.Window.close(move w)
+    never("the window has no handle")
+}
+
+// A runner of CI has no desktop to make a swap chain on, so both are for a PC with a screen.
+@tag("gpu") @target(os: "windows")
+test "window: the screen shows what was drawn, also after another size, on WARP" {
+    provide { D3d11, bgame_windows.window.Win, Desk } { provide { bgame_windows.window.Driver, bgame.Window.Hosted } { window_twice(WARP) } }
+}
+@tag("gpu") @target(os: "windows")
+test "window: the screen shows what was drawn, also after another size, on the card" {
+    provide { D3d11, bgame_windows.window.Win, Desk } { provide { bgame_windows.window.Driver, bgame.Window.Hosted } { window_twice(CARD) } }
+}

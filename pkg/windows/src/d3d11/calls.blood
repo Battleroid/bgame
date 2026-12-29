@@ -1,0 +1,388 @@
+/// D3D11 as Blood sees it: each function of `d3d11.c` is one call. What it gives back is a `Com`, a small value that
+/// owns nothing; an `Own` has to be released, or the program doesn't compile.
+namespace bgame_windows.d3d11
+
+/// A COM object, never NULL but in the lists that D3D takes.
+@repr(transparent)
+@derive(Copy, Eq)
+pub struct Com<T> { priv raw: u64 }
+
+/// What it is.
+@derive(Copy)
+pub struct Unknown {}
+@derive(Copy)
+pub struct Device {}
+@derive(Copy)
+pub struct BaseContext {}
+@derive(Copy)
+pub struct Context {}
+@derive(Copy)
+pub struct DxgiDevice {}
+@derive(Copy)
+pub struct Adapter {}
+@derive(Copy)
+pub struct Factory {}
+@derive(Copy)
+pub struct Factory5 {}
+@derive(Copy)
+pub struct Swapchain {}
+@derive(Copy)
+pub struct InfoQueue {}
+/// A `Buffer` or a `Texture`.
+@derive(Copy)
+pub struct Resource {}
+@derive(Copy)
+pub struct Buffer {}
+@derive(Copy)
+pub struct Texture {}
+@derive(Copy)
+pub struct ReadView {}
+@derive(Copy)
+pub struct WriteView {}
+@derive(Copy)
+pub struct ColorView {}
+@derive(Copy)
+pub struct DepthView {}
+@derive(Copy)
+pub struct Sampler {}
+@derive(Copy)
+pub struct VertexShader {}
+@derive(Copy)
+pub struct PixelShader {}
+@derive(Copy)
+pub struct ComputeShader {}
+@derive(Copy)
+pub struct InputLayout {}
+@derive(Copy)
+pub struct BlendState {}
+@derive(Copy)
+pub struct DepthState {}
+@derive(Copy)
+pub struct RasterState {}
+@derive(Copy)
+pub struct Query {}
+
+/// Memory of the card that is mapped, until `unmap`.
+@repr(transparent)
+@derive(Copy)
+pub struct Mapped { priv raw: u64 }
+
+/// An event of Windows that resets itself.
+@repr(transparent)
+@derive(Copy)
+pub struct Event { priv raw: u64 }
+
+/// Each starts at 4 bytes: C puts the name to it, which is the same for all.
+@repr(C)
+@derive(Copy)
+pub struct VertexInput {
+    priv location: u32
+    priv format: u32
+    priv slot: u32
+    priv offset: u32
+    priv per_instance: u32
+    priv step: u32
+}
+
+/// `D3D11_RENDER_TARGET_BLEND_DESC`
+@repr(C)
+@derive(Copy)
+pub struct TargetBlend {
+    priv on: i32 = 0
+    priv src: u32 = 2
+    priv dst: u32 = 1
+    priv op: u32 = 1
+    priv src_alpha: u32 = 2
+    priv dst_alpha: u32 = 1
+    priv op_alpha: u32 = 1
+    priv write: u8 = 0
+}
+
+/// The calls themselves. A program's `main` provides it to give access to the card, and nobody else can use it.
+pub extern service D3d11 {
+    fn create_device(driver: u32, flags: u32, mut hr: i32) -> Option<Com<Device>> = "bgame_d3d11_create_device"
+    fn get_context(d: Com<Device>) -> Option<Com<BaseContext>> = "bgame_d3d11_get_context"
+    fn as_context1(o: Com<Unknown>, mut hr: i32) -> Option<Com<Context>> = "bgame_d3d11_as_context1"
+    fn as_dxgi_device2(o: Com<Unknown>, mut hr: i32) -> Option<Com<DxgiDevice>> = "bgame_d3d11_as_dxgi_device2"
+    fn as_factory5(o: Com<Unknown>, mut hr: i32) -> Option<Com<Factory5>> = "bgame_d3d11_as_factory5"
+    fn as_info_queue(o: Com<Unknown>, mut hr: i32) -> Option<Com<InfoQueue>> = "bgame_d3d11_as_info_queue"
+    fn get_adapter(d: Com<DxgiDevice>, mut hr: i32) -> Option<Com<Adapter>> = "bgame_d3d11_get_adapter"
+    fn get_factory2(a: Com<Adapter>, mut hr: i32) -> Option<Com<Factory>> = "bgame_d3d11_get_factory2"
+    fn own_memory(a: Com<Adapter>, mut bytes: u64) -> i32 = "bgame_d3d11_own_memory"
+    fn can_offset_constants(d: Com<Device>, mut yes: u32) -> i32 = "bgame_d3d11_can_offset_constants"
+    fn can_tear(f: Com<Factory5>, mut yes: u32) -> i32 = "bgame_d3d11_can_tear"
+    fn set_latency(d: Com<DxgiDevice>, frames: u32) -> i32 = "bgame_d3d11_set_latency"
+    /// How many hold it still.
+    fn release(o: Com<Unknown>) -> u32 = "bgame_d3d11_release"
+    fn removed_reason(d: Com<Device>) -> i32 = "bgame_d3d11_removed_reason"
+
+    fn messages(q: Com<InfoQueue>) -> u64 = "bgame_d3d11_messages"
+    fn clear_messages(q: Com<InfoQueue>) = "bgame_d3d11_clear_messages"
+    fn message(q: Com<InfoQueue>, at: u64, mut severity: u32, mut text: [u8], mut length: u64) -> i32 = "bgame_d3d11_message"
+    fn deny(q: Com<InfoQueue>, ids: [u32]) -> i32 = "bgame_d3d11_deny"
+
+    fn create_buffer(d: Com<Device>, size: u32, usage: u32, bind: u32, cpu: u32, misc: u32, mut hr: i32) -> Option<Com<Buffer>> = "bgame_d3d11_create_buffer"
+    fn create_texture(d: Com<Device>, width: u32, height: u32, mips: u32, layers: u32, format: u32, usage: u32, bind: u32, cpu: u32, mut hr: i32) -> Option<Com<Texture>> = "bgame_d3d11_create_texture"
+    fn create_sampler(d: Com<Device>, filter: u32, u: u32, v: u32, anisotropy: u32, compare: u32, lod_min: f32, lod_max: f32, mut hr: i32) -> Option<Com<Sampler>> = "bgame_d3d11_create_sampler"
+    fn create_query(d: Com<Device>, kind: u32, mut hr: i32) -> Option<Com<Query>> = "bgame_d3d11_create_query"
+
+    /// `first` and `count` are words of 4 bytes.
+    fn view_words(d: Com<Device>, r: Com<Resource>, first: u32, count: u32, mut hr: i32) -> Option<Com<ReadView>> = "bgame_d3d11_view_words"
+    fn view_flat(d: Com<Device>, r: Com<Resource>, format: u32, mip: u32, mips: u32, mut hr: i32) -> Option<Com<ReadView>> = "bgame_d3d11_view_flat"
+    fn view_layers(d: Com<Device>, r: Com<Resource>, format: u32, mip: u32, mips: u32, layer: u32, layers: u32, mut hr: i32) -> Option<Com<ReadView>> = "bgame_d3d11_view_layers"
+    fn write_words(d: Com<Device>, r: Com<Resource>, first: u32, count: u32, mut hr: i32) -> Option<Com<WriteView>> = "bgame_d3d11_write_words"
+    fn write_flat(d: Com<Device>, r: Com<Resource>, format: u32, mip: u32, mut hr: i32) -> Option<Com<WriteView>> = "bgame_d3d11_write_flat"
+    fn write_layers(d: Com<Device>, r: Com<Resource>, format: u32, mip: u32, layer: u32, layers: u32, mut hr: i32) -> Option<Com<WriteView>> = "bgame_d3d11_write_layers"
+    fn target_flat(d: Com<Device>, r: Com<Resource>, format: u32, mip: u32, mut hr: i32) -> Option<Com<ColorView>> = "bgame_d3d11_target_flat"
+    fn target_layer(d: Com<Device>, r: Com<Resource>, format: u32, mip: u32, layer: u32, mut hr: i32) -> Option<Com<ColorView>> = "bgame_d3d11_target_layer"
+    fn depth_flat(d: Com<Device>, r: Com<Resource>, flags: u32, mip: u32, mut hr: i32) -> Option<Com<DepthView>> = "bgame_d3d11_depth_flat"
+    fn depth_layer(d: Com<Device>, r: Com<Resource>, flags: u32, mip: u32, layer: u32, mut hr: i32) -> Option<Com<DepthView>> = "bgame_d3d11_depth_layer"
+
+    fn create_vertex_shader(d: Com<Device>, code: [u8], mut hr: i32) -> Option<Com<VertexShader>> = "bgame_d3d11_create_vertex_shader"
+    fn create_pixel_shader(d: Com<Device>, code: [u8], mut hr: i32) -> Option<Com<PixelShader>> = "bgame_d3d11_create_pixel_shader"
+    fn create_compute_shader(d: Com<Device>, code: [u8], mut hr: i32) -> Option<Com<ComputeShader>> = "bgame_d3d11_create_compute_shader"
+    fn create_input_layout(d: Com<Device>, inputs: [VertexInput], code: [u8], mut hr: i32) -> Option<Com<InputLayout>> = "bgame_d3d11_create_input_layout"
+    fn blend_size() -> u64 = "bgame_d3d11_blend_size"
+    fn create_blend(d: Com<Device>, targets: [TargetBlend], mut hr: i32) -> Option<Com<BlendState>> = "bgame_d3d11_create_blend"
+    fn create_depth_state(d: Com<Device>, on: u32, write: u32, compare: u32, mut hr: i32) -> Option<Com<DepthState>> = "bgame_d3d11_create_depth_state"
+    fn create_raster(d: Com<Device>, cull: u32, ccw: u32, bias: i32, slope: f32, mut hr: i32) -> Option<Com<RasterState>> = "bgame_d3d11_create_raster"
+
+    fn update_all(c: Com<Context>, to: Com<Resource>, bytes: [u8]) = "bgame_d3d11_update_all"
+    fn update_bytes(c: Com<Context>, to: Com<Resource>, at: u32, bytes: [u8]) = "bgame_d3d11_update_bytes"
+    fn update_pixels(c: Com<Context>, to: Com<Resource>, sub: u32, x: u32, y: u32, width: u32, height: u32, pitch: u32, bytes: [u8]) = "bgame_d3d11_update_pixels"
+    fn copy_bytes(c: Com<Context>, to: Com<Resource>, to_at: u32, from: Com<Resource>, from_at: u32, size: u32) = "bgame_d3d11_copy_bytes"
+    fn copy_pixels(c: Com<Context>, to: Com<Resource>, to_sub: u32, to_x: u32, to_y: u32, from: Com<Resource>, from_sub: u32, x: u32, y: u32, width: u32, height: u32) = "bgame_d3d11_copy_pixels"
+    fn map(c: Com<Context>, r: Com<Resource>, mut pitch: u32, mut hr: i32) -> Option<Mapped> = "bgame_d3d11_map"
+    /// `size` bytes from `from` on, to `at` of `out`. Only `take` calls it, which looks at the ends.
+    fn copy_out(m: Mapped, from: u64, mut out: [u8], at: u64, size: u64) = "bgame_d3d11_copy_out"
+    fn unmap(c: Com<Context>, r: Com<Resource>) = "bgame_d3d11_unmap"
+
+    fn clear_state(c: Com<Context>) = "bgame_d3d11_clear_state"
+    fn flush(c: Com<Context>) = "bgame_d3d11_flush"
+    fn set_targets(c: Com<Context>, colors: [Com<ColorView>], depth: Option<Com<DepthView>>) = "bgame_d3d11_set_targets"
+    fn clear_color(c: Com<Context>, v: Com<ColorView>, r: f32, g: f32, b: f32, a: f32) = "bgame_d3d11_clear_color"
+    fn clear_depth(c: Com<Context>, v: Com<DepthView>, depth: f32) = "bgame_d3d11_clear_depth"
+    fn discard_color(c: Com<Context>, v: Com<ColorView>) = "bgame_d3d11_discard_color"
+    fn discard_depth(c: Com<Context>, v: Com<DepthView>) = "bgame_d3d11_discard_depth"
+    fn set_viewport(c: Com<Context>, x: f32, y: f32, width: f32, height: f32) = "bgame_d3d11_set_viewport"
+    fn set_scissor(c: Com<Context>, x: u32, y: u32, width: u32, height: u32) = "bgame_d3d11_set_scissor"
+    fn set_vertex_shader(c: Com<Context>, s: Com<VertexShader>) = "bgame_d3d11_set_vertex_shader"
+    fn set_pixel_shader(c: Com<Context>, s: Option<Com<PixelShader>>) = "bgame_d3d11_set_pixel_shader"
+    fn set_compute_shader(c: Com<Context>, s: Com<ComputeShader>) = "bgame_d3d11_set_compute_shader"
+    fn set_input_layout(c: Com<Context>, l: Option<Com<InputLayout>>) = "bgame_d3d11_set_input_layout"
+    fn set_topology(c: Com<Context>, t: u32) = "bgame_d3d11_set_topology"
+    fn set_blend(c: Com<Context>, s: Com<BlendState>) = "bgame_d3d11_set_blend"
+    fn set_depth_state(c: Com<Context>, s: Com<DepthState>) = "bgame_d3d11_set_depth_state"
+    fn set_raster(c: Com<Context>, s: Com<RasterState>) = "bgame_d3d11_set_raster"
+    fn set_vertex_buffer(c: Com<Context>, slot: u32, b: Com<Buffer>, stride: u32, offset: u32) = "bgame_d3d11_set_vertex_buffer"
+    fn set_index_buffer(c: Com<Context>, b: Com<Buffer>, format: u32, offset: u32) = "bgame_d3d11_set_index_buffer"
+
+    /// Slots `from` to `to` of lists that begin at slot 0: so in all of these.
+    fn vertex_constants(c: Com<Context>, from: u32, to: u32, b: [Com<Buffer>], first: [u32], count: [u32]) = "bgame_d3d11_vertex_constants"
+    fn pixel_constants(c: Com<Context>, from: u32, to: u32, b: [Com<Buffer>], first: [u32], count: [u32]) = "bgame_d3d11_pixel_constants"
+    fn compute_constants(c: Com<Context>, from: u32, to: u32, b: [Com<Buffer>], first: [u32], count: [u32]) = "bgame_d3d11_compute_constants"
+    fn vertex_views(c: Com<Context>, from: u32, to: u32, v: [Com<ReadView>]) = "bgame_d3d11_vertex_views"
+    fn pixel_views(c: Com<Context>, from: u32, to: u32, v: [Com<ReadView>]) = "bgame_d3d11_pixel_views"
+    fn compute_views(c: Com<Context>, from: u32, to: u32, v: [Com<ReadView>]) = "bgame_d3d11_compute_views"
+    fn vertex_samplers(c: Com<Context>, from: u32, to: u32, s: [Com<Sampler>]) = "bgame_d3d11_vertex_samplers"
+    fn pixel_samplers(c: Com<Context>, from: u32, to: u32, s: [Com<Sampler>]) = "bgame_d3d11_pixel_samplers"
+    fn compute_samplers(c: Com<Context>, from: u32, to: u32, s: [Com<Sampler>]) = "bgame_d3d11_compute_samplers"
+    fn compute_writes(c: Com<Context>, from: u32, to: u32, v: [Com<WriteView>]) = "bgame_d3d11_compute_writes"
+
+    fn draw(c: Com<Context>, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) = "bgame_d3d11_draw"
+    fn draw_indexed(c: Com<Context>, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) = "bgame_d3d11_draw_indexed"
+    fn draw_indirect(c: Com<Context>, b: Com<Buffer>, at: u32) = "bgame_d3d11_draw_indirect"
+    fn draw_indexed_indirect(c: Com<Context>, b: Com<Buffer>, at: u32) = "bgame_d3d11_draw_indexed_indirect"
+    fn dispatch(c: Com<Context>, x: u32, y: u32, z: u32) = "bgame_d3d11_dispatch"
+    fn dispatch_indirect(c: Com<Context>, b: Com<Buffer>, at: u32) = "bgame_d3d11_dispatch_indirect"
+
+    fn begin_query(c: Com<Context>, q: Com<Query>) = "bgame_d3d11_begin_query"
+    fn end_query(c: Com<Context>, q: Com<Query>) = "bgame_d3d11_end_query"
+    /// 0 when the result is there, `STILL_COMING` before.
+    fn ticks(c: Com<Context>, q: Com<Query>, mut ticks: u64) -> i32 = "bgame_d3d11_ticks"
+    fn frequency(c: Com<Context>, q: Com<Query>, mut frequency: u64, mut disjoint: u32) -> i32 = "bgame_d3d11_frequency"
+    fn create_event() -> Option<Event> = "bgame_d3d11_create_event"
+    fn close_event(e: Event) = "bgame_d3d11_close_event"
+    fn wait_event(e: Event, milliseconds: u32) -> u32 = "bgame_d3d11_wait_event"
+    fn enqueue_event(d: Com<DxgiDevice>, e: Event) -> i32 = "bgame_d3d11_enqueue_event"
+
+    /// How the window sees its pixels, and how the thread does. Setting gives what was before.
+    fn window_scale(w: bgame.Win32Window) -> i64 = "bgame_d3d11_window_scale"
+    fn set_scale(scale: i64) -> i64 = "bgame_d3d11_set_scale"
+    fn window_size(w: bgame.Win32Window, mut width: u32, mut height: u32) -> u32 = "bgame_d3d11_window_size"
+    fn create_swapchain(f: Com<Factory>, d: Com<Unknown>, w: bgame.Win32Window, width: u32, height: u32, format: u32, pictures: u32, flags: u32, mut hr: i32) -> Option<Com<Swapchain>> = "bgame_d3d11_create_swapchain"
+    fn leave_keys_alone(f: Com<Factory>, w: bgame.Win32Window) -> i32 = "bgame_d3d11_leave_keys_alone"
+    fn resize(s: Com<Swapchain>, width: u32, height: u32, flags: u32) -> i32 = "bgame_d3d11_resize"
+    fn get_picture(s: Com<Swapchain>, mut hr: i32) -> Option<Com<Texture>> = "bgame_d3d11_get_picture"
+    fn present(s: Com<Swapchain>, interval: u32, flags: u32) -> i32 = "bgame_d3d11_present"
+}
+
+// --- Owners ----------------------------------------------------------------------------------
+
+/// One hold on a COM object.
+priv linear struct Own<T> { priv it: Com<T> }
+
+/// Gives how many still hold it.
+priv fn free<T>(move o: Own<T>) -> u32 needs { D3d11 } {
+    let Own { it } = move o
+    D3d11.release(any(it))
+}
+priv fn drop_own<T>(move o: Own<T>) needs { D3d11 } { let _ = free(move o) }
+priv fn drop_some<T>(move o: Option<Own<T>>) needs { D3d11 } {
+    match move o {
+        .Some(x) => drop_own(move x)
+        .None => {}
+    }
+}
+
+@inline
+priv fn any<T>(o: Com<T>) -> Com<Unknown> { Com { raw: o.raw } }
+/// Of a buffer or a texture.
+@inline
+priv fn memory<T>(o: Com<T>) -> Com<Resource> { Com { raw: o.raw } }
+/// An empty slot. Only for lists: as an argument of its own it traps.
+@inline
+priv fn nothing<T>() -> Com<T> { Com { raw: 0 } }
+
+priv linear struct OwnEvent { priv it: Event }
+priv fn drop_event(move e: OwnEvent) needs { D3d11 } {
+    let OwnEvent { it } = move e
+    D3d11.close_event(it)
+}
+
+// --- Answers ---------------------------------------------------------------------------------
+
+priv const STILL_COMING: i32 = 1
+priv const OUT_OF_MEMORY: u32 = 0x8007_000E
+/// Asked for the debug layer, which isn't installed.
+priv const NO_DEBUG_LAYER: u32 = 0x887A_002D
+
+@inline
+priv fn is_bad(hr: i32) -> bool { hr < 0 }
+
+/// What an answer means. `otherwise`: when it isn't one that means the same everywhere.
+priv fn error_of(hr: i32, otherwise: bgame.GpuError) -> bgame.GpuError {
+    match hr.to_u32() {
+        // Removed, hung, reset, an error inside the driver.
+        0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020 => .DeviceLost
+        OUT_OF_MEMORY => .OutOfMemory
+        _ => otherwise
+    }
+}
+
+priv fn hex(hr: i32) -> str {
+    let out = "0x"
+    let digits = "0123456789ABCDEF"
+    for i in 0..8u32 {
+        let at = ((hr.to_u32() >> (28 - i * 4)) & 0xF).to_u64()
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+/// Copies from mapped memory that is known to reach so far.
+priv fn take(m: Mapped, from: u64, mut out: [u8], at: u64, size: u64) needs { D3d11 } requires at <= out.len() && size <= out.len() - at {
+    D3d11.copy_out(m, from, mut out, at, size)
+}
+
+// --- Numbers of the headers ------------------------------------------------------------------
+
+priv const DRIVER_HARDWARE: u32 = 1
+priv const DRIVER_WARP: u32 = 5
+priv const DEVICE_SINGLETHREADED: u32 = 0x1
+priv const DEVICE_DEBUG: u32 = 0x2
+/// `DEVICE_DRAW_VIEW_DIMENSION_MISMATCH` and `DEVICE_UNORDEREDACCESSVIEW_DIMENSION_MISMATCH`.
+priv const OTHER_DIMENSION: [u32; 2] = [354, 2_097_375]
+
+priv const USAGE_DEFAULT: u32 = 0
+priv const USAGE_STAGING: u32 = 3
+priv const CPU_READ: u32 = 0x2_0000
+
+priv const BIND_VERTEX: u32 = 0x1
+priv const BIND_INDEX: u32 = 0x2
+priv const BIND_CONSTANT: u32 = 0x4
+priv const BIND_READ: u32 = 0x8
+priv const BIND_TARGET: u32 = 0x20
+priv const BIND_DEPTH: u32 = 0x40
+priv const BIND_WRITE: u32 = 0x80
+priv const MISC_INDIRECT: u32 = 0x10
+priv const MISC_RAW: u32 = 0x20
+
+priv const DEPTH_READ_ONLY: u32 = 0x1
+priv const QUERY_TIMESTAMP: u32 = 2
+priv const QUERY_TIMESTAMP_DISJOINT: u32 = 3
+
+priv const FORMAT_R32_TYPELESS: u32 = 39
+priv const FORMAT_R32_FLOAT: u32 = 41
+priv const FORMAT_R32_UINT: u32 = 42
+priv const FORMAT_R16_UINT: u32 = 57
+
+priv const SWAP_ALLOW_TEARING: u32 = 0x800
+priv const PRESENT_ALLOW_TEARING: u32 = 0x200
+
+priv const WAIT_DONE: u32 = 0
+
+priv fn pixel_format(f: bgame.TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => 61
+        .Rg8Unorm => 49
+        .Rgba8Unorm => 28
+        .Rgba8UnormSrgb => 29
+        .Bgra8Unorm => 87
+        .Bgra8UnormSrgb => 91
+        .R16Float => 54
+        .Rg16Float => 34
+        .Rgba16Float => 10
+        .R32Float => FORMAT_R32_FLOAT
+        .Rgba32Float => 2
+        .R32Uint => FORMAT_R32_UINT
+        .Rgba32Uint => 3
+        .Depth32Float => 40
+    }
+}
+
+priv fn vertex_format(f: bgame.VertexFormat) -> u32 {
+    match f {
+        .Float32 => FORMAT_R32_FLOAT
+        .Float32x2 => 16
+        .Float32x3 => 6
+        .Float32x4 => 2
+        .Float16x2 => 34
+        .Float16x4 => 10
+        .Uint32 => FORMAT_R32_UINT
+        .Uint32x4 => 3
+        .Uint16x4 => 12
+        .Uint8x4 => 30
+        .Unorm16x2 => 35
+        .Unorm8x4 => 28
+        .Snorm8x4 => 31
+    }
+}
+
+priv fn compare_number(c: bgame.CompareOp) -> u32 {
+    match c { .Never => 1, .Less => 2, .Equal => 3, .LessEqual => 4, .Greater => 5, .NotEqual => 6, .GreaterEqual => 7, .Always => 8 }
+}
+
+priv fn address_number(a: bgame.AddressMode) -> u32 {
+    match a { .Repeat => 1, .MirrorRepeat => 2, .ClampToEdge => 3 }
+}
+
+/// `alpha`: D3D11 wants the factors that name the alpha there.
+priv fn factor_number(f: bgame.BlendFactor, alpha: bool) -> u32 {
+    match f {
+        .Zero => 1
+        .One => 2
+        .Src => if alpha { 5 } else { 3 }
+        .OneMinusSrc => if alpha { 6 } else { 4 }
+        .SrcAlpha => 5
+        .OneMinusSrcAlpha => 6
+        .DstAlpha => 7
+        .OneMinusDstAlpha => 8
+        .Dst => if alpha { 7 } else { 9 }
+        .OneMinusDst => if alpha { 8 } else { 10 }
+    }
+}
+
+priv fn blend_number(o: bgame.BlendOp) -> u32 {
+    match o { .Add => 1, .Subtract => 2, .ReverseSubtract => 3, .Min => 4, .Max => 5 }
+}
