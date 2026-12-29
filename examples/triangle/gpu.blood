@@ -1,7 +1,6 @@
-/// The backend-agnostic GPU contract. A game `needs { Gpu }` and calls these each frame; a backend
-/// layer (Vulkan, D3D12, D3D11 or OpenGL) provides the implementation, so game code never names a
-/// backend. The heavier primitives (mesh/buffer/texture/passes) build on this core.
-namespace bgame
+/// What this example asks of a backend: far less than `bgame.Gpu`, from before that contract. It stays until the four
+/// backend packages draw the triangle.
+namespace triangle
 
 /// A clear color (RGBA, linear).
 @derive(Copy, Eq)

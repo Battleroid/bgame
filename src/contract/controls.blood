@@ -151,17 +151,16 @@ pub fn Controls.take(mut c: Controls) -> Input {
         }
         h.tapped = false
     }
-    // The limits that `Input.from_words` holds a record to.
-    i.move_x = std.num.clamp<f32>(i.move_x + x.down + x.up, -1.0, 1.0)
-    i.move_y = std.num.clamp<f32>(i.move_y + y.down + y.up, -1.0, 1.0)
-    i.look_x = std.num.clamp<f32>(c.look.x - right.x * c.pad_turn * c.slow, -3.0, 3.0)
-    i.look_y = std.num.clamp<f32>(c.look.y + right.y * c.pad_turn * c.slow, -3.0, 3.0)
-    i.wheel = std.num.clamp<f32>(c.wheel, -12.0, 12.0)
-    i.point_x = std.num.clamp<f32>(c.point.x, -1.0, 1.0)
-    i.point_y = std.num.clamp<f32>(c.point.y, -1.0, 1.0)
+    i.move_x = i.move_x + x.down + x.up
+    i.move_y = i.move_y + y.down + y.up
+    i.look_x = c.look.x - right.x * c.pad_turn * c.slow
+    i.look_y = c.look.y + right.y * c.pad_turn * c.slow
+    i.wheel = c.wheel
+    i.point_x = c.point.x
+    i.point_y = c.point.y
     c.pressed = 0
     c.choice = 0
     c.look = Two {}
     c.wheel = 0.0
-    i
+    i.clean()
 }

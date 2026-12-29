@@ -1,0 +1,51 @@
+/// bgame on Windows: window, input, clock and sound, and graphics through D3D12, D3D11 and OpenGL. Straight to the
+/// system, with nothing between.
+Package {
+    name: "bgame_windows"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "bgame", caps: [] }]
+    ffi: Ffi {
+        // One symbol on a line, under its folder in `src/`, so that branches merge.
+        symbols: [
+            // window
+
+            // audio
+
+            // d3d12
+
+            // d3d11
+
+            // gl
+
+        ]
+        windows: Link {
+            c_flags: ["-std=c23"]
+            c_sources: [
+                // window
+
+                // audio
+
+                // d3d12
+
+                // d3d11
+
+                // gl
+
+            ]
+            libs: [
+                // window
+
+                // audio
+
+                // d3d12
+
+                // d3d11
+
+                // gl
+
+            ]
+        }
+    }
+}

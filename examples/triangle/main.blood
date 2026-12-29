@@ -1,4 +1,4 @@
-/// The unified engine entry. Game code is backend-agnostic: it writes `needs { bgame.Gpu }` and never
+/// The unified engine entry. Game code is backend-agnostic: it writes `needs { Gpu }` and never
 /// names a driver. `main` selects a backend, builds that backend's stateful `Gpu` layer, and runs
 /// the same loop on it.
 namespace triangle
@@ -16,11 +16,11 @@ fn Backend.named(name: str) -> Option<Backend> {
 }
 
 /// A backend-agnostic game loop: it only knows `Gpu`, never Vulkan/D3D/GL.
-pub fn game_loop() -> u8 needs { bgame.Gpu } {
+pub fn game_loop() -> u8 needs { Gpu } {
     loop (frame: u64 = 0) {
         if frame >= 120 { break }
-        bgame.Gpu.clear(bgame.ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
-        bgame.Gpu.present()
+        Gpu.clear(ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
+        Gpu.present()
         continue(frame + 1)
     }
     0

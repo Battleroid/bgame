@@ -1,1 +1,1 @@
-{"affine": ["bgame.Reader", "bgame.Kite"]}
+{"allow": ["large_copy_struct"], "affine": ["bgame.Reader", "bgame.Kite", "bgame.SimTime"]}

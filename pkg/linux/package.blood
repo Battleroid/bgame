@@ -1,0 +1,9 @@
+/// bgame on Linux: window and input through X11, sound through ALSA, and what Vulkan needs of the system. All three are
+/// opened while the program runs, so building needs no development packages.
+Package {
+    name: "bgame_linux"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    deps: [Dep { name: "bgame", caps: [] }]
+}
