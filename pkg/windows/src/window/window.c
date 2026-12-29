@@ -293,9 +293,9 @@ uint32_t bgame_win_pad(uint32_t slot, XINPUT_STATE* s) { return XInputGetState(s
 unsigned __stdcall bgame_win_pads_thread(void* job); // in pads.blood
 HANDLE bgame_win_pads_thread_new(uint64_t job) { return (HANDLE)_beginthreadex(NULL, 0, bgame_win_pads_thread, (void*)job, 0, NULL); }
 HANDLE bgame_win_event(void) { return CreateEventW(NULL, TRUE, FALSE, NULL); }
-void bgame_win_event_set(HANDLE event) { SetEvent(event); }
+bool bgame_win_event_set(HANDLE event) { return SetEvent(event); }
 uint32_t bgame_win_wait(HANDLE handle, uint32_t ms) { return WaitForSingleObject(handle, ms); }
-void bgame_win_handle_close(HANDLE handle) { CloseHandle(handle); }
+bool bgame_win_handle_close(HANDLE handle) { return CloseHandle(handle); }
 uint32_t bgame_win_last_error(void) { return GetLastError(); }
 
 // A desktop that nobody sees, where neither the mouse nor the focus ever is. For tests: with one of its own, no thread

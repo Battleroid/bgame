@@ -361,9 +361,9 @@ priv fn pad_said(mut r: Reader, n: News) {
         pad_gone(mut r, n.slot)
         return
     }
-    // `poll` reads the messages first. So this may be older than the focus, and what was down by then has no `Down`. How
+    // `poll` reads the messages first. So this may be older than the focus, and what may have been down by then has no `Down`. How
     // the sticks lie is told all the same.
-    if r.focused && n.at < r.focused_at {
+    if r.focused && n.since < r.focused_at {
         r.focused = false
         pad_seen(mut r, n.slot, s)
         r.focused = true

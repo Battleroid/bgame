@@ -67,101 +67,158 @@ const A: PadState = PadState { buttons: 0x1000 }
 
 test "empty places: all at the start, then one every quarter of a second" {
     provide { Played([]) } {
-        let news = news_new()
-        defer std.sync.Shared.release(move news)
-        news.with { q =>
-            let w = Watch {}
-            rounds(mut w, q, 100)
-            assert Person.asked() == [1, 1, 1, 1]
-            rounds(mut w, q, 500)
-            // At 250, 500, 750 and 1000 ms.
-            assert Person.asked() == [1, 1, 1, 1]
-            assert takes_all(q) == []
-        }
+        let q = news_new()
+        let w = Watch {}
+        rounds(mut w, q, 100)
+        assert Person.asked() == [1, 1, 1, 1]
+        rounds(mut w, q, 500)
+        // At 250, 500, 750 and 1000 ms.
+        assert Person.asked() == [1, 1, 1, 1]
+        assert takes_all(q) == []
     }
 }
 
 test "a pad is found, told when it changes, and told when it goes" {
     provide { Played([]) } {
-        let news = news_new()
-        defer std.sync.Shared.release(move news)
-        news.with { q =>
-            let w = Watch {}
-            rounds(mut w, q, 1)
-            Person.does(2, A)
-            rounds(mut w, q, 510)
-            let found = takes_all(q)
-            assert found.len() == 1 && found[0].slot == 2 && found[0].state == .Some(A)
-            assert watch_any(w)
-            // One that is there is asked each time, and the others as seldom as before.
-            let _ = Person.asked()
-            rounds(mut w, q, 100)
-            let asked = Person.asked()
-            assert asked[2] == 100 && asked[0] + asked[1] + asked[3] <= 1
-            assert takes_all(q) == []
+        let q = news_new()
+        let w = Watch {}
+        rounds(mut w, q, 1)
+        Person.does(2, A)
+        rounds(mut w, q, 510)
+        let found = takes_all(q)
+        assert found.len() == 1 && found[0].slot == 2 && found[0].state == .Some(A)
+        assert watch_any(w)
+        // One that is there is asked each time, and the others as seldom as before.
+        let _ = Person.asked()
+        rounds(mut w, q, 100)
+        let asked = Person.asked()
+        assert asked[2] == 100 && asked[0] + asked[1] + asked[3] <= 1
+        assert takes_all(q) == []
 
-            // Every value comes out as it went in.
-            let s = PadState { buttons: 0xF3FF, trigger_left: 1, trigger_right: 255, left_x: -32768, left_y: 32767, right_x: 0, right_y: -1 }
-            Person.does(2, s)
-            rounds(mut w, q, 3)
-            let changed = takes_all(q)
-            assert changed.len() == 1 && changed[0].state == .Some(s) && changed[0].at > found[0].at
+        // Every value comes out as it went in.
+        let s = PadState { buttons: 0xF3FF, trigger_left: 1, trigger_right: 255, left_x: -32768, left_y: 32767, right_x: 0, right_y: -1 }
+        Person.does(2, s)
+        rounds(mut w, q, 3)
+        let changed = takes_all(q)
+        assert changed.len() == 1 && changed[0].state == .Some(s) && changed[0].since > found[0].since
 
-            Person.unplugs(2)
-            rounds(mut w, q, 3)
-            let gone = takes_all(q)
-            assert gone.len() == 1 && gone[0].slot == 2 && gone[0].state is .None
-            assert !watch_any(w)
-        }
+        Person.unplugs(2)
+        rounds(mut w, q, 3)
+        let gone = takes_all(q)
+        assert gone.len() == 1 && gone[0].slot == 2 && gone[0].state is .None
+        assert !watch_any(w)
     }
 }
 
 test "a full ring: the thread tries again, and the last that is told is how the pad is" {
     provide { Played([]) } {
-        let news = news_new()
-        defer std.sync.Shared.release(move news)
-        news.with { q =>
-            let w = Watch {}
-            for i in 0..400u32 {
-                Person.does(0, PadState { left_x: i.to_i16() })
-                rounds(mut w, q, 1)
-            }
-            let first = takes_all(q)
-            assert first.len() == NEWS_ROOM && first[0].state == .Some(PadState {})
-            rounds(mut w, q, 2)
-            let last = takes_all(q)
-            assert last.len() == 1 && last[0].state == .Some(PadState { left_x: 399 })
-
-            // One that goes while there is no room is told later, too.
-            for i in 0..300u32 {
-                Person.does(0, PadState { left_x: i.to_i16() })
-                rounds(mut w, q, 1)
-            }
-            Person.unplugs(0)
-            rounds(mut w, q, 5)
-            assert watch_any(w)
-            let _ = takes_all(q)
-            rounds(mut w, q, 5)
-            let gone = takes_all(q)
-            assert gone.len() == 1 && gone[0].state is .None && !watch_any(w)
+        let q = news_new()
+        let w = Watch {}
+        for i in 0..400u32 {
+            Person.does(0, PadState { left_x: i.to_i16() })
+            rounds(mut w, q, 1)
         }
+        let first = takes_all(q)
+        assert first.len() == NEWS_ROOM && first[0].state == .Some(PadState {})
+        rounds(mut w, q, 2)
+        let last = takes_all(q)
+        assert last.len() == 1 && last[0].state == .Some(PadState { left_x: 399 })
+
+        // One that goes while there is no room is told later, too.
+        for i in 0..300u32 {
+            Person.does(0, PadState { left_x: i.to_i16() })
+            rounds(mut w, q, 1)
+        }
+        Person.unplugs(0)
+        rounds(mut w, q, 5)
+        assert watch_any(w)
+        let _ = takes_all(q)
+        rounds(mut w, q, 5)
+        let gone = takes_all(q)
+        assert gone.len() == 1 && gone[0].state is .None && !watch_any(w)
+    }
+}
+
+test "another pad in the place of one that went while there was no room" {
+    provide { Played([]) } {
+        let q = news_new()
+        let w = Watch {}
+        for i in 0..300u32 {
+            Person.does(0, PadState { left_x: i.to_i16() })
+            rounds(mut w, q, 1)
+        }
+        Person.unplugs(0)
+        rounds(mut w, q, 2)
+        Person.does(0, A)
+        rounds(mut w, q, 2)
+        let _ = takes_all(q)
+        rounds(mut w, q, 2)
+        let last = takes_all(q)
+        assert last.len() == 2 && last[0].state is .None && last[1].state == .Some(A)
+    }
+}
+
+test "pressed before the focus, seen after it: no press" {
+    provide { Played([]) } {
+        let q = news_new()
+        let (w, r) = (Watch {}, ready())
+        read(mut r, plain(0x8))
+        Person.does(0, PadState {})
+        rounds(mut w, q, 1)
+        // Between two looks: down at once, the focus a millisecond later.
+        Person.does(0, A)
+        Person.waits(1)
+        read(mut r, Message { id: 0x7, l: (PadPort.ticks()).to_i64() })
+        Person.waits(1)
+        rounds(mut w, q, 1)
+        news_read(q, mut r)
+        assert !inputs(mut r).contains(.PadDown { pad: 0, button: .South })
+
+        // And while the ring was full: nobody can say when it was.
+        read(mut r, plain(0x8))
+        for i in 0..300u32 {
+            Person.does(0, PadState { left_x: i.to_i16() })
+            rounds(mut w, q, 1)
+        }
+        Person.does(0, A)
+        rounds(mut w, q, 500)
+        read(mut r, Message { id: 0x7, l: (PadPort.ticks()).to_i64() })
+        news_read(q, mut r)
+        rounds(mut w, q, 1)
+        news_read(q, mut r)
+        assert !inputs(mut r).contains(.PadDown { pad: 0, button: .South })
+        Person.does(0, PadState {})
+        rounds(mut w, q, 1)
+        Person.does(0, A)
+        rounds(mut w, q, 1)
+        news_read(q, mut r)
+        assert inputs(mut r).contains(.PadDown { pad: 0, button: .South })
+    }
+}
+
+test "the only empty place is looked at every quarter of a second" {
+    provide { Played([]) } {
+        let q = news_new()
+        for i in 0..3u32 { Person.does(i, A) }
+        let w = Watch {}
+        rounds(mut w, q, 1)
+        let _ = Person.asked()
+        rounds(mut w, q, 500)
+        assert Person.asked() == [500, 500, 500, 4]
     }
 }
 
 test "the thread's whole life, and what the game hears" {
     provide { Played([.Nothing, .Does(1, PadState {}), .Nothing, .Nothing, .Nothing, .Does(1, A), .Does(1, PadState {}), .Unplugs(1), .Nothing]) } {
-        let news = news_new()
-        defer std.sync.Shared.release(move news)
-        news.with { q =>
-            watch_pads(q)
-            let r = ready()
-            news_read(q, mut r)
-            assert inputs(mut r) == [.PadConnected { pad: 1 }, .PadDown { pad: 1, button: .South }, .PadUp { pad: 1, button: .South }, .PadGone { pad: 1 }]
-        }
+        let q = news_new()
+        watch_pads(q)
+        let r = ready()
+        news_read(q, mut r)
+        assert inputs(mut r) == [.PadConnected { pad: 1 }, .PadDown { pad: 1, button: .South }, .PadUp { pad: 1, button: .South }, .PadGone { pad: 1 }]
     }
 }
 
-priv fn says(mut r: Reader, at: u64, s: PadState) { pad_said(mut r, News { slot: 1, at, state: .Some(s) }) }
+priv fn says(mut r: Reader, at: u64, s: PadState) { pad_said(mut r, News { slot: 1, since: at, state: .Some(s) }) }
 
 test "what a pad said before the focus came: no press, but how the sticks lie" {
     let r = ready()
@@ -180,8 +237,8 @@ test "what a pad said before the focus came: no press, but how the sticks lie" {
 
 test "a stick that was held while the focus was elsewhere is told when it's back" {
     let r = ready()
-    pad_said(mut r, News { slot: 1, at: 1, state: .Some(PadState {}) })
-    pad_said(mut r, News { slot: 1, at: 2, state: .Some(PadState { left_x: -32768 }) })
+    pad_said(mut r, News { slot: 1, since: 1, state: .Some(PadState {}) })
+    pad_said(mut r, News { slot: 1, since: 2, state: .Some(PadState { left_x: -32768 }) })
     let _ = inputs(mut r)
     // Nothing changes, so the thread says nothing more.
     read(mut r, plain(0x8))
@@ -196,16 +253,14 @@ priv fn round_free(mut w: Watch, q: NewsRing, mut r: Reader) needs { PadPort } {
 }
 test "neither side allocates" {
     provide { Played([]) } {
-        let news = news_new()
-        defer std.sync.Shared.release(move news)
-        news.with { q =>
-            let (w, r) = (Watch {}, ready())
-            for i in 0..2000u32 {
-                Person.does(3, PadState { buttons: (i % 2).to_u16() << 12, left_x: i.to_i16() })
-                round_free(mut w, q, mut r)
-                while r.inputs.pop_front() is .Some(_) {}
-            }
+        let q = news_new()
+        let (w, r, heard) = (Watch {}, ready(), 0u32)
+        for i in 0..2000u32 {
+            Person.does(3, PadState { buttons: (i % 2).to_u16() << 12, left_x: i.to_i16() })
+            round_free(mut w, q, mut r)
+            while r.inputs.pop_front() is .Some(_) { heard += 1 }
         }
+        assert heard > 2000
     }
 }
 
@@ -219,5 +274,31 @@ test "Windows starts the thread, and it ends when it's told to" {
         }
         // It rests for a quarter of a second when there is no pad, and doesn't sleep through its end.
         assert Win.milliseconds() - since < 4000
+    }
+}
+
+priv fn numbered(i: u64) -> News { News { slot: (i % 4).to_u32(), since: i, state: .Some(PadState { buttons: low(i).to_u16(), right_y: whole(i) }) } }
+
+test "two threads at the ring: all of it arrives, whole and in order" {
+    provide { std.tasks.PoolTasks } {
+        let q = news_new()
+        // A pool may run the task on the thread that waits for it. Then nobody makes room, and both give up in time.
+        let until = std.perf.now_ns() + 20_000_000_000
+        let (put, got) = scope {
+            let work = fork {
+                let n: u64 = 0
+                while n < 200_000 && std.perf.now_ns() < until { if news_put(q, numbered(n)) { n += 1 } }
+                n
+            }
+            let n: u64 = 0
+            while n < 200_000 && std.perf.now_ns() < until {
+                if news_take(q) is .Some(x) {
+                    assert x == numbered(n)
+                    n += 1
+                }
+            }
+            (work.join_ok(), n)
+        }
+        assert put == 200_000 && got == put
     }
 }
