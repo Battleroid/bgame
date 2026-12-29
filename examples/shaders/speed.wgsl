@@ -240,6 +240,31 @@ fn color_shadow(pixel: vec2f) -> vec3f {
     lit[id.y * size.x + id.x] = vec4f(color_shadow(vec2f(id.xy) + 0.5), 1.0);
 }
 
+// A filter by hand: 49 places of a depth map around a pixel, each loaded. Some lie outside.
+fn color_loads(pixel: vec2u) -> vec3f {
+    let at = vec2i(pixel) / 2;
+    let own = textureLoad(maps, at, 0, 0);
+    var sum = 0.0;
+    var all = 0.0;
+    for (var y = -3; y <= 3; y++) {
+        for (var x = -3; x <= 3; x++) {
+            let d = textureLoad(maps, at + vec2i(x, y), 0, 0);
+            let w = exp(-abs(d - own) * 20.0);
+            sum += d * w;
+            all += w;
+        }
+    }
+    return vec3f(sum / all);
+}
+@fragment fn paint_loads(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return vec4f(color_loads(vec2u(at.xy)), 1.0);
+}
+@compute @workgroup_size(8, 8) fn fill_loads(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2u(view.size);
+    if (any(id.xy >= size)) { return; }
+    lit[id.y * size.x + id.x] = vec4f(color_loads(id.xy), 1.0);
+}
+
 // A walk through a tree with the places still to go to on a stack, as rays through boxes have it. For drivers that are slow with an
 // array of an invocation's own.
 var<private> stack: array<u32, 32>;

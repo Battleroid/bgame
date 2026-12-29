@@ -114,6 +114,7 @@ pub struct AdapterFeatures {
     pub timeline: u32 = 0
     pub int8: u32 = 0
     pub rendering: u32 = 0
+    pub image_robust: u32 = 0
 }
 
 @repr(C)
@@ -307,7 +308,7 @@ pub shareable extern service Vk {
     /// Blood takes a handle only as a result, so these come one by one. `None` after the last.
     fn adapter(t: Table, instance: bgame.VkInstance, at: u32, mut result: i32) -> Option<AdapterHandle> = "bgame_vk_adapter"
     fn adapter_info(t: Table, a: AdapterHandle, sizes: u32, mut out: AdapterInfo) = "bgame_vk_adapter_info"
-    fn adapter_features(t: Table, a: AdapterHandle, rendering: u32, mut out: AdapterFeatures) = "bgame_vk_adapter_features"
+    fn adapter_features(t: Table, a: AdapterHandle, rendering: u32, image_robust: u32, mut out: AdapterFeatures) = "bgame_vk_adapter_features"
     fn adapter_extensions(t: Table, a: AdapterHandle, mut count: u32, mut out: [Extension]) -> i32 = "bgame_vk_adapter_extensions"
     fn adapter_memory(t: Table, a: AdapterHandle, mut out: AdapterMemory) = "bgame_vk_adapter_memory"
     fn adapter_families(t: Table, a: AdapterHandle, mut count: u32, mut out: [QueueFamily]) = "bgame_vk_adapter_families"

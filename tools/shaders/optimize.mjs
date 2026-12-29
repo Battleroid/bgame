@@ -17,10 +17,11 @@ const PASSES = [
 /** `merge-return` comes behind the first `eliminate-dead-branches`, which it needs, as in `-O`. */
 const MERGED = PASSES.toSpliced(2, 0, 'merge-return');
 
-/** The arguments for an entry point of this stage, without the files. `null`: naga's code stays as it is. */
-export function passesFor(stage) {
+/** The arguments for an entry point of this stage, without the files. `null`: naga's code stays as it is. `merge`: with
+ * `merge-return` in a compute shader, too. */
+export function passesFor(stage, merge = false) {
   if (stage === 'vertex') return null;
-  return ['--target-env=vulkan1.1', '--preserve-bindings', '--preserve-interface', ...(stage === 'fragment' ? MERGED : PASSES).map((p) => `--${p}`)];
+  return ['--target-env=vulkan1.1', '--preserve-bindings', '--preserve-interface', ...(merge || stage === 'fragment' ? MERGED : PASSES).map((p) => `--${p}`)];
 }
 
 /** A program of SPIRV-Tools: that of the Vulkan SDK in `VULKAN_SDK`, of the newest one in its usual place on Windows, or the one in `PATH`. */

@@ -11,6 +11,8 @@ priv fn sampling_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs 
     if wants(mut r, "load.formats") { took(mut r, try load_formats(mut r.trial))? }
     if wants(mut r, "load.views") { took(mut r, try load_views(mut r.trial))? }
     if wants(mut r, "load.outside") { took(mut r, try load_outside(mut r.trial))? }
+    if wants(mut r, "load.outside_formats") { took(mut r, try load_outside_formats(mut r.trial))? }
+    if wants(mut r, "load.outside_depth") { took(mut r, try load_outside_depth(mut r.trial))? }
 }
 
 /// What `look.wgsl` binds.
@@ -198,10 +200,11 @@ priv fn show_load(mut t: Trial, label: str, fragment: str, from: bgame.TextureVi
     let is_uint = from.format().is_uint()
     let is_flat = from.part().dimension is .D2
     // Each entry point has a texture of its own.
-    let binding: u32 = if is_uint { 3 } else if is_flat { 1 } else { 2 }
+    let is_depth = from.format().is_depth()
+    let binding: u32 = if is_depth { if is_flat { 4 } else { 5 } } else if is_uint { 3 } else if is_flat { 1 } else { 2 }
     let l = bgame.Gpu.create_bind_group_layout([
         entry(0, bgame.STAGE_FRAGMENT, .Uniform(false))
-        entry(binding, bgame.STAGE_FRAGMENT, .Texture { sample: if is_uint { .Uint } else { .UnfilterableFloat }, dimension: from.part().dimension })
+        entry(binding, bgame.STAGE_FRAGMENT, .Texture { sample: if is_depth { .Depth } else if is_uint { .Uint } else { .UnfilterableFloat }, dimension: from.part().dimension })
     ])?
     defer bgame.Gpu.destroy_bind_group_layout(move l)
     let format: bgame.TextureFormat = if is_uint { .Rgba32Uint } else { .Rgba32Float }
@@ -272,4 +275,71 @@ priv fn load_outside(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } 
     show_load(mut t, "a layer too many", "layered", all, Texel { layer: 4 }, EXACT) { _, _ => .Some(NOTHING) }?
     let some = from.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 0, layers: 2 })?
     show_load(mut t, "a layer that only the texture has", "layered", some, Texel { layer: 2 }, EXACT) { _, _ => .Some(NOTHING) }?
+    // The same by numbers without a sign, and in the first mip alone, where no shader looks whether the mip is there.
+    for fragment in ["flat_one", "flat_far", "first_one"] {
+        for (x, y) in FAR { show_load(mut t, "$fragment at $x, $y", fragment, one, Texel { x, y }, EXACT) { a, b => .Some(told_or_nothing(2, x + a.to_i32(), y + b.to_i32())) }? }
+    }
+    for fragment in ["layered", "layered_far", "first_layered"] {
+        for (x, y) in FAR { show_load(mut t, "$fragment at $x, $y", fragment, all, Texel { x, y, layer: 1 }, EXACT) { a, b => .Some(told_or_nothing(1, x + a.to_i32(), y + b.to_i32())) }? }
+        for layer in [-1i32, 4, 5, 2048, std.i32.MAX, std.i32.MIN] { show_load(mut t, "$fragment, layer $layer", fragment, all, Texel { layer }, EXACT) { _, _ => .Some(NOTHING) }? }
+    }
+    for level in [-1i32, 3, 15, 16, 32, std.i32.MAX, std.i32.MIN] {
+        for fragment in ["flat_one", "flat_far"] { show_load(mut t, "$fragment, mip $level", fragment, one, Texel { level }, EXACT) { _, _ => .Some(NOTHING) }? }
+        for fragment in ["layered", "layered_far"] { show_load(mut t, "$fragment, mip $level", fragment, all, Texel { level }, EXACT) { _, _ => .Some(NOTHING) }? }
+    }
+    // The texture has this mip, the view hasn't.
+    let less = from.view_with(bgame.ViewDesc { base_layer: 2, mips: 2 })?
+    show_load(mut t, "a mip that only the texture has", "flat_one", less, Texel { level: 2 }, EXACT) { _, _ => .Some(NOTHING) }?
+    let later = from.view_with(bgame.ViewDesc { base_layer: 2, base_mip: 1 })?
+    show_load(mut t, "a mip before the view's first", "flat_one", later, Texel { level: -1 }, EXACT) { _, _ => .Some(NOTHING) }?
+}
+
+/// Places around the texture of `told_texture`, each next to it and far away.
+priv const FAR: [(i32, i32); 10] = [(-1, 0), (0, -1), (31, 0), (0, 31), (-16, 0), (0, 32), (16_384, 0), (0, 65_536), (std.i32.MIN, 0), (0, std.i32.MAX - 15)]
+priv fn told_or_nothing(layer: u32, x: i32, y: i32) -> [f64; 4] { if x >= 0 && y >= 0 && x < 32 && y < 32 { told_texel(layer, 0, x.to_u32(), y.to_u32()) } else { NOTHING } }
+
+/// Outside, every channel that a format has is 0. The alpha of one without is left out: Vulkan lets it be 0 or 1.
+priv fn load_outside_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    for format in COLORS {
+        let from = texture(4, 4, format, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST)?
+        defer bgame.Gpu.destroy_texture(move from)
+        upload(from, 0, 0) { _, _ => [1.0, 1.0, 1.0, 1.0] }?
+        let has_alpha = channels(format) == 4
+        for (known, at) in [(true, Texel { x: -8, y: -8 }), (false, Texel { x: -8, y: -8 }), (true, Texel { x: 4 }), (false, Texel { level: 1 })] {
+            let fragment = match (format.is_uint(), known) {
+                (false, false) => if has_alpha { "flat_one" } else { "flat_colors" }
+                (false, true) => if has_alpha { "first_one" } else { "first_colors" }
+                (true, false) => if has_alpha { "whole" } else { "whole_colors" }
+                (true, true) => if has_alpha { "first_whole" } else { "first_whole_colors" }
+            }
+            show_load(mut t, "$format, $fragment, ${at.x}, ${at.y}, mip ${at.level}", fragment, from.view(), at, EXACT) { x, y =>
+                let (a, b) = (x.to_i32() + at.x, y.to_i32() + at.y)
+                let there = loaded(format, [1.0, 1.0, 1.0, 1.0])
+                if !has_alpha { there[3] = 0.0 }
+                .Some(if at.level == 0 && a >= 0 && a < 4 && b >= 0 && b < 4 { there } else { NOTHING })
+            }?
+        }
+    }
+}
+
+/// A depth texture, flat and in layers. What is drawn is 0.5 in the first mip and 0.25 in the second.
+priv fn load_outside_depth(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = bgame.Gpu.create_texture(bgame.TextureDesc { width: 8, height: 8, layers: 2, mips: 2, format: .Depth32Float, usage: usage_of(DEPTH_TEXTURE) })?
+    defer bgame.Gpu.destroy_texture(move from)
+    for mip in 0..2u32 { for layer in 0..2u32 {
+        run(bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(cleared_depth(from.mip_view(mip, layer)?, if mip == 0 { 0.5 } else { 0.25 })) }).end())?
+    } }
+    let one = from.view_with(bgame.ViewDesc { dimension: .D2, base_layer: 1, layers: 1 })?
+    let all = from.view_with(bgame.ViewDesc { dimension: .D2Array, layers: 2 })?
+    for (fragment, view, at) in [
+        ("deep", one, Texel { x: -4, y: -4 }), ("first_deep", one, Texel { x: -4, y: -4 }), ("deep", one, Texel { level: 1 }), ("deep", one, Texel { level: 2 }), ("deep", one, Texel { level: -1 })
+        ("deep_layered", all, Texel { x: -4, y: -4, layer: 1 }), ("deep_layered", all, Texel { layer: 2 }), ("deep_layered", all, Texel { layer: -1 }), ("deep_layered", all, Texel { level: 2 })
+    ] {
+        show_load(mut t, "$fragment at ${at.x}, ${at.y}, layer ${at.layer}, mip ${at.level}", fragment, view, at, EXACT) { x, y =>
+            let side = if at.level == 1 { 4 } else { 8 }
+            let (a, b) = (x.to_i32() + at.x, y.to_i32() + at.y)
+            let inside = a >= 0 && b >= 0 && a < side && b < side && at.level >= 0 && at.level < 2 && at.layer >= 0 && at.layer < 2
+            .Some([if !inside { 0.0 } else if at.level == 1 { 0.25 } else { 0.5 }, 0.0, 0.0, 1.0])
+        }?
+    }
 }

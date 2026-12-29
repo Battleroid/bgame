@@ -30,7 +30,7 @@ It takes `.wgsl` files as they are, or a list:
 ```
 
 - A line `// include: name.wgsl` is replaced with that file, looked for beside the file it is in, then in `include`. `instead` takes another file in its place; one that nothing includes is an error.
-- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`. `keepLoopCounters`: see "Loops". `noContraction`: see "Every step rounded".
+- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`. `keepLoopCounters`: see "Loops". `keepLoadChecks`: see "Loads outside a texture". `mergeReturn`: see "Faster SPIR-V". `noContraction`: see "Every step rounded".
 - Results are `<name>.<id>.<format>`, where `id` is the entry point and its constants (`main.VERTICAL1`), and one `<name>.json`.
 - `--help` has the rest: `--formats`, `--only`, `--jobs`, `--keep` (the HLSL), `--report` (times), `--no-cache`.
 - `naga` must be **31.0.1**, exactly: the tool changes naga's code afterwards and knows how this version writes them. For another version, change `NAGA` in `build.mjs` and run every check below.
@@ -91,13 +91,14 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 - **Coordinates stay WebGPU's.** Vulkan: a viewport of negative height. OpenGL: `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`, and turn the picture over in the last blit.
 - **Entry points:** `main` in GLSL, the WGSL name in SPIR-V. D3D doesn't ask.
 - **D3D vertex inputs** have the semantic `LOC`, with the location as its index.
-- **Ends of buffers:** SPIR-V and GLSL don't check them. Turn on `robustBufferAccess`, and make a robust context. Loads outside a texture give 0 everywhere.
+- **Ends of buffers:** SPIR-V and GLSL don't check them. Turn on `robustBufferAccess`, and make a robust context.
+- **Loads outside a texture:** SPIR-V and GLSL leave those to the card, too. Turn on `robustImageAccess`, and make the same robust context.
 
 ## Loops
 
 **Every loop must end.** One that doesn't is undefined for the driver: the compiler may drop what comes after it, or the card is lost.
 
-naga ends every loop in SPIR-V and HLSL after 2^64 turns with a counter, and drivers can't unroll such a loop. A browser needs that for strangers' shaders. The tool takes the counters out, before `spirv-opt`, `dxc` and `fxc` (`tools/shaders/loops.mjs`). To keep them: `--keep-loop-counters`, or `"keepLoopCounters": true` for one shader of a list. The checks of indices and of loads outside a texture stay in any case.
+naga ends every loop in SPIR-V and HLSL after 2^64 turns with a counter, and drivers can't unroll such a loop. A browser needs that for strangers' shaders. The tool takes the counters out, before `spirv-opt`, `dxc` and `fxc` (`tools/shaders/loops.mjs`). To keep them: `--keep-loop-counters`, or `"keepLoopCounters": true` for one shader of a list. The checks of indices stay in any case.
 
 naga gives GLSL no counters. There it puts what a loop does between two turns at its beginning, behind a flag, and that stops NVIDIA's driver from unrolling, too. The tool puts it at the end. A loop with a `continue` keeps its flag if it also has a `switch` and a `break if`.
 
@@ -130,8 +131,35 @@ All numbers here: RTX 4090, driver 610.88, SPIRV-Tools 2026.5, 1920 by 1080, the
 
 - **`combine-access-chains` is left out.** It looks up a buffer's list anew at each use, where naga does it once at the top of the function. That alone made `paint` 1.4 times slower.
 - **`inline-entry-points-exhaustive` is left out, and so is plain `-O`.** It helped the `lamp` ones by more than a quarter, and made shaders elsewhere up to 3 times slower.
-- **`merge-return` is for fragment shaders alone.** Here it changes less than 3 %, one way or the other.
-- **Vertex shaders stay as naga writes them, but for the counters.** No gain was seen, and two that compute the same place, one of them for the depth alone, keep doing it in the same way.
+- **`merge-return` is for fragment shaders alone,** unless `"mergeReturn": true` asks for it for the compute shaders of one shader of a list. Here it changes 3 % at most. Set it only where a measurement says so.
+- **Vertex shaders stay as naga writes them, but for the counters and the loads.** No gain was seen, and two that compute the same place, one of them for the depth alone, keep doing it in the same way.
+
+## Loads outside a texture
+
+**What a shader may count on, on every backend:** `textureLoad` from a column, row, layer or mip that the view doesn't have, below 0 or too large, gives 0 in every channel of the format. The alpha of a format without one is 0 or 1 there (1 on all that was tried), so don't use it. `load.outside`, `load.outside_formats` and `load.outside_depth` in `examples/conformance` hold every backend to that.
+
+naga would ask the texture for its size before every load, compare and branch. The card does that by itself where the API is told to, so the tool leaves it out:
+
+| | Promised by | What is left in the shader |
+|---|---|---|
+| Vulkan | `robustImageAccess`: columns, rows, layers and samples. A mip that doesn't exist is left open; only `robustImageAccess2` covers it, an extension that not every card has | a look at the mip, unless it is the constant 0 (`tools/shaders/loads.mjs`) |
+| D3D12, D3D11 | Direct3D itself | nothing, as ever |
+| OpenGL | a robust context: "Texel Fetches", 11.1.3.2 in the specification of 4.6, mips and layers included. It says nothing of samples | nothing, or naga's checks in a shader that reads a texture with several samples |
+
+`examples/shaders`, 49 loads for each pixel, us, with naga's checks and without:
+
+| | Vulkan | OpenGL |
+|---|---|---|
+| `paint_loads`, fragment, mip 0 | 194, 56 | 66, 60 |
+| `fill_loads`, compute, mip 0 | 196, 58 | 66, 60 |
+| `paint_loads`, a mip that the compiler can't know | 234, 78 | 89, 81 |
+| `fill_loads`, the same | 238, 81 | 89, 80 |
+
+- D3D12 takes 59 for `fill_loads`. The other shaders load nothing and take as long as before.
+- The rows with an unknown mip are the same filter with `i32(view.blobs) - 24`, which is 0, in place of `0`.
+- **Write `0` where it is mip 0.** A variable costs the look, 1.4 times here.
+- **`"keepLoadChecks": true`** for one shader of a list, or `--keep-load-checks`, leaves naga's checks in. No shader here is faster with them, so set it only where a measurement says so.
+- **Code built like this needs a bgame that turns `robustImageAccess` on.** Without it what lies outside is undefined.
 
 ## Shadow maps in OpenGL
 
