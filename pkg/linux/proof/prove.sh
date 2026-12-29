@@ -14,8 +14,11 @@ trap 'rm -rf "$folder"' EXIT
 # What a real server or thread answers may differ each time, so nothing is taken from an earlier run.
 export BLOOD_NO_VERDICT_CACHE=1
 
+# Each looks for a free number from its own on. From the same one, two that start together can land on one screen, which goes when the first of them ends.
+screen() { local from=$1; shift; xvfb-run -n "$from" -a -s '-screen 0 1280x720x24' "$@"; }
+
 # The locale has accents that wait for the next letter.
-window() { LC_ALL=en_US.UTF-8 xvfb-run -a -s '-screen 0 1280x720x24' "$blood" --db "$folder/window" test --tag desktop --timeout 60; }
+window() { LC_ALL=en_US.UTF-8 screen 100 "$blood" --db "$folder/window" test --tag desktop --timeout 60; }
 sound() {
   "$cc" -shared -fPIC -Wall -o "$folder/libspeaker.so" pkg/linux/proof/speaker.c /usr/lib/*/libasound.so.2
   sed "s|FOLDER|$folder|" pkg/linux/proof/asound.conf > "$folder/asound.conf"
@@ -28,8 +31,8 @@ surface() {
   cp -r pkg package.lock pkg/linux/examples/look "$folder/ws/"
   sed 's|"examples/\*"|"look"|' workspace.blood > "$folder/ws/workspace.blood"
   (cd "$folder/ws" && "$blood" --db "$folder/look" build look.main -o "$folder/look.bin")
-  xvfb-run -a -s '-screen 0 1280x720x24' "$folder/look.bin" surface
-  xvfb-run -a -s '-screen 0 1280x720x24' "$folder/look.bin" tour
+  screen 200 "$folder/look.bin" surface
+  screen 300 "$folder/look.bin" tour
 }
 headers() { bash pkg/linux/proof/headers.sh; }
 

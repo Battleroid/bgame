@@ -11,6 +11,7 @@ Bytes in, data out: nothing in `pkg/bgame/src/assets/` opens a file, starts a ta
 | `picture.blood` | `Picture`: PNG and JPEG through Blood's `image`, mip chains, rows for upload |
 | `shader.blood` | `ShaderMap`, `ShaderModule`: what `tools/shaders` built, for `Gpu.create_shader` (`docs/guide/shaders.md`) |
 | `sound.blood`, `mixer.blood` | `Sound.from_wav`; `Voice` plays one into a stereo block |
+| `font.blood`, `glyph.blood` | `Typeface`: letters from a TrueType file as coverage (`docs/guide/text.md`) |
 | `config.blood`, `hotreload.blood` | settings as text, `Config.only` finds misspelled keys; which files changed |
 
 ## A figure, from the file to the GPU
@@ -61,7 +62,7 @@ let hand = world.at(grip)                   // `grip` from m.find_node("Grip"), 
 
 ## Limits
 
-Every count is checked against the bytes that are there or against a limit before memory is taken: `ModelLimits`, `PictureOptions`, `SoundLimits`, `ObjLimits`, `ShaderLimits`. The defaults suit files you made yourself. **Lower them for files from strangers,** because a small file may ask for much:
+Every count is checked against the bytes that are there or against a limit before memory is taken: `ModelLimits`, `PictureOptions`, `SoundLimits`, `ObjLimits`, `ShaderLimits`, `FontLimits`. The defaults suit files you made yourself. **Lower them for files from strangers,** because a small file may ask for much:
 
 | A file of | takes | held by |
 |---|---|---|

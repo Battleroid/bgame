@@ -23,6 +23,7 @@ Read what covers the area you touch before you start. This file is only the inde
 | `docs/guide/core.md` | `pkg/bgame/src/number/`, `pkg/bgame/src/world/`: math, chance, noise, entities, particles, paths |
 | `docs/guide/shaders.md` | any shader, or how a backend finds its bindings |
 | `docs/guide/assets.md` | models, animation, pictures, sound, settings: anything in `pkg/bgame/src/assets/` |
+| `docs/guide/text.md` | letters: fonts, drawing them, what a browser's canvas does differently |
 | `docs/guide/build-and-test.md` | building, running, testing, tools and their versions |
 | `docs/guide/network.md` | `pkg/bgame/src/net/`, replays, or a game that several play |
 | `docs/guide/ci.md` | anything in `.github/`, a red check, tests for one system or a graphics card |

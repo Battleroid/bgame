@@ -1,0 +1,238 @@
+/// One glyph as a picture: each pixel is as gray as the part of it that the outline covers. Areas are worked out, not
+/// sampled, and the outline isn't moved to fit the pixels (no hinting).
+namespace bgame
+
+/// The pixels that the ink of a letter touches, in whole pixels from the pen's place on the baseline: `left` to the right of
+/// it, `top` below it, so `top` is mostly below 0. Without ink, as in a space, `width` and `height` are 0.
+@derive(Copy, Eq, Show)
+pub struct GlyphBox { pub left: i32, pub top: i32, pub width: u32, pub height: u32 }
+
+/// The room that `draw` needs for the letter.
+pub fn Typeface.cover(f: Typeface, letter: u32, size: f32) -> GlyphBox requires size > 0.0 && size <= 8192.0 {
+    glyph_box(outline_of(f, letter), placing(f, size, 0.0))
+}
+
+/// Writes the pixels of `cover` to `out`, 0 to 255, the top row first. Each row begins `stride` bytes behind the one before,
+/// and what lies between them stays as it is. Allocates nothing. Traps when `stride` is less than the width, or `out` ends
+/// before the last pixel.
+pub fn Typeface.draw(f: Typeface, letter: u32, size: f32, mut out: [u8], stride: u64) requires size > 0.0 && size <= 8192.0 {
+    draw_placed(f, letter, placing(f, size, 0.0), mut out, stride)
+}
+
+/// From font units to pixels. `shift` is how far the pen is from a whole pixel.
+@derive(Copy)
+priv struct Placing { size: f64, em: f64, shift: f64 }
+
+priv fn placing(f: Typeface, size: f32, shift: f64) -> Placing { Placing { size: size.to_f64(), em: f.metrics.units_per_em.to_f64(), shift } }
+
+/// Multiplied first, so that what is a whole number of pixels comes out as one.
+@inline
+priv fn Placing.px(p: Placing, units: f64) -> f64 { units * p.size / p.em }
+
+priv fn draw_placed(f: Typeface, letter: u32, place: Placing, mut out: [u8], stride: u64) {
+    let g = outline_of(f, letter)
+    draw_outline(f.points.view_of()[g.first.to_u64()..g.first.to_u64() + g.count.to_u64()], place, glyph_box(g, place), mut out, stride)
+}
+
+@derive(Copy)
+priv struct Spot2 { x: f64, y: f64 }
+
+/// Calls `each` with every line and curve, in font units. A line is a curve whose middle is halfway.
+@inline
+priv fn each_curve(points: [OutlinePoint], each: (Spot2, Spot2, Spot2) -> ()) {
+    let begin: u64 = 0
+    for i in 0..points.len() {
+        if !points[i].last { continue }
+        let contour = points[begin..i + 1]
+        begin = i + 1
+        let n = contour.len()
+        // A contour may begin with a point that isn't on it.
+        let at = if contour[0].on { spot(contour[0]) } else if contour[n - 1].on { spot(contour[n - 1]) } else { halfway(spot(contour[0]), spot(contour[n - 1])) }
+        for k in 0..n {
+            let (p, next) = (contour[k], contour[(k + 1) % n])
+            // A curve that begins here is seen at its middle, the next point.
+            if p.on && !next.on { continue }
+            let end = if next.on { spot(next) } else { halfway(spot(p), spot(next)) }
+            each(at, if p.on { halfway(at, end) } else { spot(p) }, end)
+            at = end
+        }
+    }
+}
+
+@inline
+priv fn spot(p: OutlinePoint) -> Spot2 { Spot2 { x: p.x.to_f64(), y: p.y.to_f64() } }
+@inline
+priv fn halfway(a: Spot2, b: Spot2) -> Spot2 { Spot2 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 } }
+
+/// Left, bottom, right and top of the ink in font units, curves followed to where they turn. `.None` without any.
+@derive(Copy, Eq, Show)
+priv struct InkBox { left: f64, bottom: f64, right: f64, top: f64 }
+
+priv fn ink_box(points: [OutlinePoint]) -> Option<InkBox> {
+    if points.is_empty() { return .None }
+    let b = InkBox { left: std.f64.INFINITY, bottom: std.f64.INFINITY, right: std.f64.NEG_INFINITY, top: std.f64.NEG_INFINITY }
+    each_curve(points) { a, m, c =>
+        let (x, y) = (turning(a.x, m.x, c.x), turning(a.y, m.y, c.y))
+        for v in [a.x, c.x, x] {
+            b.left = std.f64.min(b.left, v)
+            b.right = std.f64.max(b.right, v)
+        }
+        for v in [a.y, c.y, y] {
+            b.bottom = std.f64.min(b.bottom, v)
+            b.top = std.f64.max(b.top, v)
+        }
+    }
+    .Some(b)
+}
+
+/// The furthest that a curve gets in one direction before it comes back, or its beginning when it doesn't.
+priv fn turning(a: f64, m: f64, c: f64) -> f64 {
+    if (m >= a) == (m <= c) { return a }
+    let t = (a - m) / (a - 2.0 * m + c)
+    if !(t > 0.0 && t < 1.0) { return a }
+    (1.0 - t) * (1.0 - t) * a + 2.0 * (1.0 - t) * t * m + t * t * c
+}
+
+priv fn glyph_box(g: GlyphOutline, p: Placing) -> GlyphBox {
+    let none = GlyphBox { left: 0, top: 0, width: 0, height: 0 }
+    let .Some(b) = g.ink else { return none }
+    let (left, right) = (std.f64.floor(p.px(b.left) + p.shift), std.f64.ceil(p.px(b.right) + p.shift))
+    let (top, bottom) = (std.f64.floor(-p.px(b.top)), std.f64.ceil(-p.px(b.bottom)))
+    if right <= left || bottom <= top { return none }
+    GlyphBox { left: left.to_i32(), top: top.to_i32(), width: (right - left).to_u32(), height: (bottom - top).to_u32() }
+}
+
+/// How far, in pixels, a curve may lie beside the lines that stand for it. The area between is at most two thirds of that
+/// by the length, so no pixel gets off by a whole step of 255.
+priv const FLATNESS: f64 = 0.002
+
+/// How many pixels are worked on at once, on the stack: the length of `Cover.change`. Larger letters are drawn in
+/// pieces.
+priv const ROOM: u64 = 8192
+
+priv fn draw_outline(points: [OutlinePoint], p: Placing, b: GlyphBox, mut out: [u8], stride: u64) {
+    let (width, height) = (b.width.to_u64(), b.height.to_u64())
+    if width == 0 { return }
+    assert stride >= width && out.len() >= width && (out.len() - width) / stride >= height - 1
+    let c = Cover { width: std.num.min(width, ROOM - 2), height: 0, change: [0.0; 8192] }
+    let rows = std.num.min(ROOM / (c.width + 2), height)
+    let y: u64 = 0
+    while y < height {
+        c.height = std.num.min(rows, height - y)
+        let x: u64 = 0
+        while x < width {
+            c.width = std.num.min(ROOM - 2, width - x)
+            c.add_curves(points, p, p.shift - b.left.to_f64() - x.to_f64(), 0.0 - b.top.to_f64() - y.to_f64())
+            c.write(mut out, y * stride + x, stride)
+            x += c.width
+        }
+        y += c.height
+    }
+}
+
+/// `dx` and `dy` are where the pen is, from the corner of the piece.
+priv fn Cover.add_curves(mut c: Cover, points: [OutlinePoint], p: Placing, dx: f64, dy: f64) {
+    let tall = c.height.to_f64()
+    each_curve(points) { a, m, e =>
+        let (x0, y0) = (p.px(a.x) + dx, dy - p.px(a.y))
+        let (x1, y1) = (p.px(m.x) + dx, dy - p.px(m.y))
+        let (x2, y2) = (p.px(e.x) + dx, dy - p.px(e.y))
+        // A curve stays between its three points, so most miss the piece altogether when there are many pieces.
+        let above = y0 <= 0.0 && y1 <= 0.0 && y2 <= 0.0
+        let below = y0 >= tall && y1 >= tall && y2 >= tall
+        if above || below { return }
+        // A curve cut into n even parts is off by |x0 - 2 x1 + x2| / 4 / n^2 at most.
+        let bend = std.f64.hypot(x0 - 2.0 * x1 + x2, y0 - 2.0 * y1 + y2)
+        let parts = if bend < FLATNESS * 4.0 { 1.0 } else { std.f64.ceil(std.f64.sqrt(bend / (FLATNESS * 4.0))) }
+        let (x, y) = (x0, y0)
+        for i in 1..=parts.to_u32() {
+            let t = i.to_f64() / parts
+            let (nx, ny) = if i.to_f64() == parts { (x2, y2) } else { ((1.0 - t) * (1.0 - t) * x0 + 2.0 * (1.0 - t) * t * x1 + t * t * x2, (1.0 - t) * (1.0 - t) * y0 + 2.0 * (1.0 - t) * t * y1 + t * t * y2) }
+            c.add_side(x, y, nx, ny)
+            x = nx
+            y = ny
+        }
+    }
+}
+
+/// For each pixel, how much more of it is covered than of the one to its left. A row has two places more, for what ends at
+/// the right edge.
+priv struct Cover { width: u64, height: u64, change: [f32; 8192] }
+
+/// Any line. What lies left of the piece counts as if it were at its edge, since it covers the whole row, and what lies right
+/// of it doesn't count.
+priv fn Cover.add_side(mut c: Cover, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if std.f64.max(y0, y1) <= 0.0 || std.f64.min(y0, y1) >= c.height.to_f64() { return }
+    let wide = c.width.to_f64()
+    for edge in [0.0f64, wide] {
+        if (x0 < edge && x1 > edge) || (x0 > edge && x1 < edge) {
+            let y = y0 + (edge - x0) / (x1 - x0) * (y1 - y0)
+            c.add_side(x0, y0, edge, y)
+            c.add_side(edge, y, x1, y1)
+            return
+        }
+    }
+    c.add_line(std.num.clamp(x0, 0.0, wide), y0, std.num.clamp(x1, 0.0, wide), y1)
+}
+
+/// One side of the outline. To the right of it everything is covered once more, or once less if the line goes up. Where
+/// lines close up, that adds up to what is inside.
+priv fn Cover.add_line(mut c: Cover, x0: f64, y0: f64, x1: f64, y1: f64) {
+    if y0 == y1 { return }
+    let sign = if y0 < y1 { 1.0 } else { -1.0 }
+    let (ax, ay, bx, by) = if y0 < y1 { (x0, y0, x1, y1) } else { (x1, y1, x0, y0) }
+    let (low, high) = (std.f64.min(ax, bx), std.f64.max(ax, bx))
+    let slope = (bx - ax) / (by - ay)
+    let tall = c.height.to_f64()
+    let (top, bottom) = (std.num.clamp(ay, 0.0, tall), std.num.clamp(by, 0.0, tall))
+    // Where the line enters the piece.
+    let x = std.num.clamp(ax + (top - ay) * slope, low, high)
+    for row in top.to_u64()..std.f64.ceil(bottom).to_u64() {
+        let end = std.f64.min((row + 1).to_f64(), bottom)
+        let part = (end - std.f64.max(row.to_f64(), top)) * sign
+        let next = std.num.clamp(ax + (end - ay) * slope, low, high)
+        c.add_part(row * (c.width + 2), part, std.f64.min(x, next), std.f64.max(x, next))
+        x = next
+    }
+}
+
+/// A piece of a line within one row. `part` of the row's height is what it covers of each pixel right of it.
+@inline
+priv fn Cover.add_part(mut c: Cover, row: u64, part: f64, left: f64, right: f64) {
+    let (first, last) = (std.f64.floor(left), std.f64.ceil(right))
+    let at = row + first.to_u64()
+    if last <= first + 1.0 {
+        // Within one pixel: a trapezoid.
+        let beside = part * ((left + right) * 0.5 - first)
+        c.change[at] += (part - beside).to_f32()
+        c.change[at + 1] += beside.to_f32()
+        return
+    }
+    // Over several, evenly.
+    let each = part / (right - left)
+    let before: f64 = 0.0
+    for k in 0..(last - first).to_u64() {
+        let edge = first + (k + 1).to_f64()
+        // What passed further left covers this pixel whole, and what passes in it the part to its right.
+        let (enter, leave) = (std.f64.max(left, edge - 1.0), std.f64.min(right, edge))
+        let covered = each * (enter - left + (leave - enter) * (edge - (enter + leave) * 0.5))
+        c.change[at + k] += (covered - before).to_f32()
+        before = covered
+    }
+    c.change[at + (last - first).to_u64()] += (part - before).to_f32()
+}
+
+/// Writes the grays, and leaves everything at 0 for the next piece.
+priv fn Cover.write(mut c: Cover, mut out: [u8], at: u64, stride: u64) {
+    for y in 0..c.height {
+        let row = y * (c.width + 2)
+        let sum: f32 = 0.0
+        for x in 0..c.width {
+            sum += c.change[row + x]
+            c.change[row + x] = 0.0
+            out[at + y * stride + x] = (std.f32.min(std.f32.abs(sum), 1.0) * 255.0 + 0.5).to_u8()
+        }
+        c.change[row + c.width] = 0.0
+        c.change[row + c.width + 1] = 0.0
+    }
+}
