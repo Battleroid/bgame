@@ -49,6 +49,17 @@ priv fn send(mut s: State, list: bgame.CommandList, number: u64) needs { Vk } fa
     send_chunks(mut s, number)
 }
 
+/// Waits until the card has nothing to do, also when there is no memory for the wait at first. Gives whether that worked:
+/// if not, the card is lost, and then nothing of it runs any more.
+priv fn rest(d: Device) -> bool needs { Vk } {
+    for _ in 0u32..REST_TRIES {
+        let r = Vk.wait_idle(d.table, d.handle)
+        if r != VK_ERROR_OUT_OF_HOST_MEMORY && r != VK_ERROR_OUT_OF_DEVICE_MEMORY { return r == 0 }
+    }
+    false
+}
+priv const REST_TRIES: u32 = 1000
+
 /// Number of the last submission that is done.
 priv fn finished(s: State) -> u64 needs { Vk } fails { Refused } {
     let value: u64 = 0
@@ -67,7 +78,10 @@ priv fn completed_now(mut s: State) -> u64 needs { Vk } {
 priv fn wait_for(mut s: State, number: u64) needs { Vk } fails { bgame.GpuError } {
     if s.lost { fail .DeviceLost }
     let r = Vk.wait_semaphore(s.d.table, s.d.handle, s.timeline, number, std.u64.MAX)
-    if r != 0 { fail told(mut s, refused(.WaitSemaphores, r)) }
+    if r == 0 { return }
+    let e = told(mut s, refused(.WaitSemaphores, r))
+    // Whoever waits frees something next, so a wait that couldn't be had is made up for with a wait for everything.
+    if s.lost || !rest(s.d) { fail e }
 }
 
 // --- Barriers ---------------------------------------------------------------------------------
@@ -79,12 +93,13 @@ priv fn use_texture(mut s: State, texture: u32, part: Part, uses: u32, layout: u
     let image = s.texture_states[texture].image
     track_image(mut s.texture_states[texture].track, image, part, uses, layout, mut s.barrier)
 }
-priv fn use_group(mut s: State, group: u32) {
+/// `out_of`: what counts. A layout may have bindings that no shader of a pass can see, and those aren't touched.
+priv fn use_group(mut s: State, group: u32, out_of: u32) {
     for i in 0..s.groups[group].uses.len() {
         let u = s.groups[group].uses[i]
         match u {
-            .Buffer { buffer, uses } => use_buffer(mut s, buffer, uses)
-            .Texture { texture, part, uses, layout } => use_texture(mut s, texture, part, uses, layout)
+            .Buffer { buffer, uses } => if uses & out_of != 0 { use_buffer(mut s, buffer, uses & out_of) }
+            .Texture { texture, part, uses, layout } => if uses & out_of != 0 { use_texture(mut s, texture, part, uses & out_of, layout) }
         }
     }
 }
@@ -114,7 +129,7 @@ priv struct SetGroup { priv group: u32, priv at: u32, priv count: u32 }
 @derive(Copy)
 priv struct Bound {
     priv point: u32
-    priv pipeline: Option<PipelineState> = .None
+    priv pipeline: Option<PipelineFacts> = .None
     priv groups: [Option<SetGroup>; 4] = [Option<SetGroup>.None; 4]
     /// The driver doesn't know of it yet, or forgot it when the pipeline changed.
     priv stale: [bool; 4] = [false; 4]
@@ -139,8 +154,8 @@ priv fn record(mut s: State, c: CommandsHandle, list: bgame.CommandList) needs {
                 Vk.cmd_end_rendering(t, c)
                 end_stamp(mut s, c, stamps)
             }
-            .SetRenderPipeline(pipeline) => set_pipeline(t, c, mut bound, s.renders[pipeline.index()])
-            .SetComputePipeline(pipeline) => set_pipeline(t, c, mut bound, s.computes[pipeline.index()])
+            .SetRenderPipeline(pipeline) => set_pipeline(t, c, mut bound, facts_of(s.renders[pipeline.index()]))
+            .SetComputePipeline(pipeline) => set_pipeline(t, c, mut bound, facts_of(s.computes[pipeline.index()]))
             .SetBindGroup { index, group, at, count } => {
                 bound.groups[index] = .Some(SetGroup { group: group.index(), at, count })
                 bound.stale[index] = true
@@ -232,7 +247,7 @@ priv fn part_at(p: Spot) -> Part { Part { aspect: p.aspect, mip: p.mip, layer: p
 @inline
 priv fn set_viewport(t: Table, c: CommandsHandle, x: f32, y: f32, width: f32, height: f32) needs { Vk } { Vk.cmd_viewport(t, c, x, y + height, width, 0.0 - height) }
 
-priv fn set_pipeline(t: Table, c: CommandsHandle, mut b: Bound, p: Option<PipelineState>) needs { Vk } {
+priv fn set_pipeline(t: Table, c: CommandsHandle, mut b: Bound, p: Option<PipelineFacts>) needs { Vk } {
     b.pipeline = p
     // Its layout may be another one, and then what was set doesn't count any more.
     b.stale = [true; 4]
@@ -242,7 +257,7 @@ priv fn set_pipeline(t: Table, c: CommandsHandle, mut b: Bound, p: Option<Pipeli
 /// The groups that the pipeline has. Others may be set, and don't matter.
 priv fn use_groups(mut s: State, b: Bound) {
     let .Some(p) = b.pipeline else { return }
-    for i in 0..p.groups { if b.groups[i] is .Some(g) { use_group(mut s, g.group) } }
+    for i in 0..p.groups { if b.groups[i] is .Some(g) { use_group(mut s, g.group, COMPUTE_USES) } }
 }
 priv fn bind_groups(s: State, c: CommandsHandle, list: bgame.CommandList, mut b: Bound) needs { Vk } {
     let .Some(p) = b.pipeline else { return }
@@ -296,7 +311,7 @@ priv fn begin_render(mut s: State, c: CommandsHandle, list: bgame.CommandList, p
     for command in rest {
         match command {
             .EndRender => break
-            .SetBindGroup { group, .. } => use_group(mut s, group.index())
+            .SetBindGroup { group, .. } => use_group(mut s, group.index(), DRAW_USES)
             .SetVertexBuffer { slice, .. } => use_buffer(mut s, slice.buffer().index(), USE_VERTEX)
             .SetIndexBuffer { slice, .. } => use_buffer(mut s, slice.buffer().index(), USE_INDEX)
             .DrawIndirect(slice) | .DrawIndexedIndirect(slice) => use_buffer(mut s, slice.buffer().index(), USE_INDIRECT)
@@ -312,19 +327,23 @@ priv fn begin_render(mut s: State, c: CommandsHandle, list: bgame.CommandList, p
 
 // --- Time -------------------------------------------------------------------------------------
 
+/// The place `at` has a time from now on.
+priv fn write_stamp(mut s: State, id: u32, at: u32) -> Option<QueriesHandle> needs { Vk } {
+    let .Some(x) = std.mem.replace(mut s.stamps[id], .None) else { return .None }
+    let queries = x.queries
+    x.written[at] = true
+    free_stamps(s.d, std.mem.replace(mut s.stamps[id], .Some(move x)))
+    .Some(queries)
+}
 priv fn begin_stamp(mut s: State, c: CommandsHandle, w: Option<bgame.TimestampWrites>) needs { Vk } {
     let .Some(x) = w else { return }
-    let at = x.set.index()
-    let .Some(q) = s.stamps[at].queries else { return }
+    let .Some(q) = write_stamp(mut s, x.set.index(), x.begin) else { return }
     Vk.cmd_reset_query(s.d.table, c, q, x.begin)
     Vk.cmd_reset_query(s.d.table, c, q, x.end)
     Vk.cmd_timestamp(s.d.table, c, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, q, x.begin)
-    s.stamps[at].written[x.begin] = true
 }
 priv fn end_stamp(mut s: State, c: CommandsHandle, w: Option<bgame.TimestampWrites>) needs { Vk } {
     let .Some(x) = w else { return }
-    let at = x.set.index()
-    let .Some(q) = s.stamps[at].queries else { return }
+    let .Some(q) = write_stamp(mut s, x.set.index(), x.end) else { return }
     Vk.cmd_timestamp(s.d.table, c, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, q, x.end)
-    s.stamps[at].written[x.end] = true
 }

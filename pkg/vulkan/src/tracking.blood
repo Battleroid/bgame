@@ -1,4 +1,4 @@
-/// Who used a buffer or an image last and how, and which barrier the next use needs. Pure: `record.blood` hands the result
+/// Who used a buffer or an image last and how, and which barrier the next use needs. Pure: `submit.blood` hands the result
 /// to the driver.
 ///
 /// Memory barriers here are for all of the card's memory at once, since that is what drivers make of the finer ones. Only a
@@ -27,6 +27,10 @@ priv const USE_DEPTH_TEST: u32 = 0x4000
 priv const USE_HOST: u32 = 0x8000
 /// The screen shows it. A semaphore does the rest.
 priv const USE_PRESENT: u32 = 0x1_0000
+
+/// Of what is bound: what a dispatch can see, and what a draw can.
+priv const COMPUTE_USES: u32 = USE_UNIFORM_COMPUTE | USE_READ_COMPUTE | USE_STORAGE
+priv const DRAW_USES: u32 = USE_UNIFORM_VERTEX | USE_UNIFORM_FRAGMENT | USE_READ_VERTEX | USE_READ_FRAGMENT
 
 priv const WRITING_USES: u32 = USE_STORAGE | USE_COPY_TO | USE_COLOR | USE_DEPTH
 

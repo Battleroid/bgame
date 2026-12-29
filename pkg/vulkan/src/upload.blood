@@ -29,7 +29,7 @@ priv struct Stage { priv source: BufferHandle, priv offset: u64, priv mapped: Ma
 priv fn stage(mut s: State, size: u64) -> Stage needs { Vk } fails { Refused } {
     let room = s.filling.len() > 0 && s.filling[s.filling.len() - 1].size - round_up(s.filling[s.filling.len() - 1].used, STAGE_ALIGN) >= size
     if !room {
-        if size <= CHUNK_SIZE && s.resting.try_pop() is .Some(c) {
+        if take_rested(mut s, size) is .Some(c) {
             s.filling.push(move c)
         } else {
             let most = round_up(std.num.max<u64>(size, CHUNK_SIZE), STAGE_ALIGN)
@@ -43,15 +43,21 @@ priv fn stage(mut s: State, size: u64) -> Stage needs { Vk } fails { Refused } {
     Stage { source: s.filling[last].object.handle, offset, mapped, at: s.filling[last].object.room.at + offset }
 }
 
-priv fn close_chunk(mut s: State, move c: Chunk) needs { Vk } {
-    let Chunk { object, .. } = move c
-    free_buffer(s.d, mut s.heap, move object)
+/// The smallest free one with room for that.
+priv fn take_rested(mut s: State, size: u64) -> Option<Chunk> {
+    let best: Option<u64> = .None
+    for i in 0..s.resting.len() {
+        if s.resting[i].size < size { continue }
+        if best is .Some(b) && s.resting[b].size <= s.resting[i].size { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    (try s.resting.swap_remove(i)).ok()
 }
-/// Traps: all chunks were closed.
-priv fn no_chunk(move c: Chunk) {
-    let Chunk { object, size, .. } = move c
-    no_buffer(.Some(move object))
-    place_is_free(size == 0)
+
+priv fn close_chunk(d: Device, mut h: Heap, move c: Chunk) needs { Vk } {
+    let Chunk { object, .. } = move c
+    free_buffer(d, mut h, .Some(move object))
 }
 
 /// The submission `number` reads what was staged so far.
@@ -70,11 +76,13 @@ priv fn rest_chunks(mut s: State, done: u64) needs { Vk } {
             continue
         }
         let .Some(c) = (try s.flying.swap_remove(i)).ok() else { return }
-        if c.size == CHUNK_SIZE && s.resting.len() < MAX_RESTING {
+        let rested = c.size
+        for x in s.resting { rested += x.size }
+        if rested <= MAX_RESTING {
             c.used = 0
             s.resting.push(move c)
         } else {
-            close_chunk(mut s, move c)
+            close_chunk(s.d, mut s.heap, move c)
         }
     }
 }

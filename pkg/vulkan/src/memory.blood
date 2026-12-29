@@ -50,7 +50,7 @@ priv fn pick_type(types: AdapterMemory, allowed: u32, keep: Keep) -> Option<u32>
     let most: u32 = 0
     for i in 0..types.type_count {
         let flags = types.types[i].flags
-        // The first seven kinds of flags are for memory of its own sort, such as protected or lazily allocated.
+        // Any other flag makes it memory of its own sort, such as protected or lazily allocated.
         if allowed & (1u32 << i) == 0 || flags & must != must || flags & ~PLAIN_MEMORY != 0 { continue }
         let score = 1 + (if flags & good == good { 4u32 } else { 0 }) + (if flags & bad == 0 { 2u32 } else { 0 })
         if score > most {
@@ -112,18 +112,20 @@ priv fn add_block(d: Device, mut h: Heap, size: u64, kind: u32, images: bool, si
     at
 }
 
-/// A block that nothing uses then goes back to the driver, unless it is the only one of its kind.
+/// A block that nothing uses then stays for the next one. A second such block of its kind goes back to the driver.
 priv fn give_back(d: Device, mut h: Heap, move room: Room) needs { Vk } {
     let Room { block, at, size, .. } = move room
     return_hole(mut h.blocks[block].holes, at, size)
     let (kind, keep, images, single) = (h.blocks[block].kind, h.blocks[block].keep, h.blocks[block].images, h.blocks[block].single)
-    if h.blocks[block].holes.len() != 1 || h.blocks[block].holes[0].size != h.blocks[block].size { return }
+    if !is_empty(h.blocks[block]) { return }
     let another = false
     for i in 0..h.blocks.len() {
-        if i != block.to_u64() && h.blocks[i].memory is .Some(_) && h.blocks[i].kind == kind && h.blocks[i].keep == keep && h.blocks[i].images == images && !h.blocks[i].single { another = true }
+        if i != block.to_u64() && h.blocks[i].memory is .Some(_) && h.blocks[i].kind == kind && h.blocks[i].keep == keep && h.blocks[i].images == images && !h.blocks[i].single && is_empty(h.blocks[i]) { another = true }
     }
     if single || another { free_block(d, mut h.blocks[block]) }
 }
+
+priv fn is_empty(b: Block) -> bool { b.holes.len() == 1 && b.holes[0].size == b.size }
 
 priv fn free_block(d: Device, mut b: Block) needs { Vk } {
     if b.memory is .Some(m) { Vk.free(d.table, d.handle, m) }

@@ -4,13 +4,13 @@ namespace bgame_vulkan
 // --- Shaders ----------------------------------------------------------------------------------
 
 /// `code` is `None` where the shader came without SPIR-V. A pipeline that asks for that one fails.
-priv struct ShaderPart { priv name: str, priv function: Vec<u8>, priv code: Option<ShaderHandle> }
-priv struct ShaderState { priv parts: Vec<ShaderPart> = [] }
+priv linear struct ShaderPart { priv name: str, priv function: Vec<u8>, priv code: Option<ShaderHandle> }
+priv linear struct ShaderState { priv parts: Vec<ShaderPart> }
 
 priv const SPIRV_MAGIC: u32 = 0x0723_0203
 
 priv fn new_shader(mut s: State, id: u32, desc: bgame.ShaderDesc) needs { Vk } fails { bgame.GpuError } {
-    reach(mut s.shaders, id, { => ShaderState {} })
+    reach(mut s.shaders, id, { => ShaderState { parts: [] } })
     for i in 0..desc.entries.len() {
         let e = desc.entries[i]
         let function: Vec<u8> = []
@@ -41,8 +41,15 @@ priv fn words_of(bytes: [u8]) -> Vec<u32> {
 }
 
 priv fn drop_shader(mut s: State, id: u64) needs { Vk } {
-    for p in s.shaders[id].parts { if p.code is .Some(x) { Vk.destroy_shader(s.d.table, s.d.handle, x) } }
-    s.shaders[id].parts.clear()
+    while s.shaders[id].parts.try_pop() is .Some(p) { free_part(s.d, move p) }
+}
+priv fn free_part(d: Device, move p: ShaderPart) needs { Vk } {
+    let ShaderPart { code, .. } = move p
+    if code is .Some(x) { Vk.destroy_shader(d.table, d.handle, x) }
+}
+priv fn free_shader(d: Device, move x: ShaderState) needs { Vk } {
+    let ShaderState { parts } = move x
+    Vec.drain_with(move parts) { move p => free_part(d, move p) }
 }
 
 /// Its place in the shader, and its code.
@@ -68,7 +75,7 @@ priv const KINDS: [u32; 6] = [
 priv const POOL_KINDS: [u32; 6] = [512, 1024, 256, 512, 512, 256]
 priv const POOL_SETS: u32 = 256
 
-priv struct LayoutState { priv handle: Option<SetLayoutHandle> = .None, priv entries: Vec<bgame.LayoutEntry> = [], priv counts: [u32; 6] = [0; 6], priv dynamic: u32 = 0 }
+priv linear struct LayoutObject { priv handle: SetLayoutHandle, priv entries: Vec<bgame.LayoutEntry>, priv counts: [u32; 6], priv dynamic: u32 }
 
 priv fn new_layout(mut s: State, id: u32, entries: [bgame.LayoutEntry]) needs { Vk } fails { Refused } {
     let counts: [u32; 6] = [0; 6]
@@ -80,12 +87,14 @@ priv fn new_layout(mut s: State, id: u32, entries: [bgame.LayoutEntry]) needs { 
     let bindings = [SetBinding { binding: e.binding, kind: binding_number(e.kind), stages: stage_number(e.stages) } for e in entries]
     let r: i32 = 0
     let handle = made(.CreateDescriptorSetLayout, Vk.create_set_layout(s.d.table, s.d.handle, bindings, mut r), r)?
-    reach(mut s.layouts, id, { => LayoutState {} })
-    s.layouts[id] = LayoutState { handle: .Some(handle), entries: entries.to_vec(), counts, dynamic }
+    reach(mut s.layouts, id, { => .None })
+    free_layout(s.d, std.mem.replace(mut s.layouts[id], .Some(LayoutObject { handle, entries: entries.to_vec(), counts, dynamic })))
 }
-priv fn drop_layout(mut s: State, id: u64) needs { Vk } {
-    if s.layouts[id].handle is .Some(x) { Vk.destroy_set_layout(s.d.table, s.d.handle, x) }
-    s.layouts[id].handle = .None
+priv fn drop_layout(mut s: State, id: u64) needs { Vk } { free_layout(s.d, std.mem.replace(mut s.layouts[id], .None)) }
+priv fn free_layout(d: Device, move l: Option<LayoutObject>) needs { Vk } {
+    let .Some(x) = move l else { return }
+    let LayoutObject { handle, .. } = move x
+    Vk.destroy_set_layout(d.table, d.handle, handle)
 }
 
 // --- Bind groups ------------------------------------------------------------------------------
@@ -109,8 +118,7 @@ priv struct GroupState { priv handle: Option<SetHandle> = .None, priv pool: u64 
 
 priv fn new_group(mut s: State, id: u32, layout: u32, entries: [bgame.BindGroupEntry]) needs { Vk } fails { Refused } {
     reach(mut s.groups, id, { => GroupState {} })
-    let .Some(shape) = s.layouts[layout].handle else { fail refused(.AllocateDescriptorSets, VK_ERROR_INITIALIZATION_FAILED) }
-    let counts = s.layouts[layout].counts
+    let (shape, counts) = if s.layouts[layout] is .Some(l) { (l.handle, l.counts) } else { fail refused(.AllocateDescriptorSets, VK_ERROR_INITIALIZATION_FAILED) }
     let (pool, handle) = take_set(mut s, shape, counts)?
     s.groups[id].handle = .Some(handle)
     s.groups[id].pool = pool
@@ -127,7 +135,7 @@ priv fn fill_group(mut s: State, id: u32, layout: u32, set: SetHandle, entries: 
     let (t, h) = (s.d.table, s.d.handle)
     for i in 0..entries.len() {
         // Both are in the order of their numbers, and have the same ones.
-        let shape = s.layouts[layout].entries[i]
+        let shape = if s.layouts[layout] is .Some(l) { l.entries[i] } else { return }
         let kind = binding_number(shape.kind)
         match entries[i].resource {
             .Buffer(b) => {
@@ -144,7 +152,10 @@ priv fn fill_group(mut s: State, id: u32, layout: u32, set: SetHandle, entries: 
                 Vk.set_image(t, h, set, shape.binding, kind, .Some(view), state, .None)
                 s.groups[id].uses.push(.Texture { texture, part, uses: if stores { USE_STORAGE } else { read_uses(shape.stages) }, layout: state })
             }
-            .Sampler { id: sampler, .. } => Vk.set_image(t, h, set, shape.binding, kind, .None, VK_IMAGE_LAYOUT_UNDEFINED, s.samplers[sampler.index()])
+            .Sampler { id: sampler, .. } => {
+                let handle: Option<SamplerHandle> = if s.samplers[sampler.index()] is .Some(x) { .Some(x.handle) } else { .None }
+                Vk.set_image(t, h, set, shape.binding, kind, .None, VK_IMAGE_LAYOUT_UNDEFINED, handle)
+            }
         }
     }
 }
@@ -200,17 +211,22 @@ priv fn drop_group(mut s: State, id: u64) needs { Vk } fails { Refused } {
 
 // --- Pipelines --------------------------------------------------------------------------------
 
+priv linear struct PipelineObject { priv facts: PipelineFacts }
+/// What recording needs of one.
 @derive(Copy)
-priv struct PipelineState { priv handle: PipelineHandle, priv layout: PipelineLayoutHandle, priv groups: u32 }
+priv struct PipelineFacts { priv handle: PipelineHandle, priv layout: PipelineLayoutHandle, priv groups: u32 }
+
+priv fn facts_of(p: Option<PipelineObject>) -> Option<PipelineFacts> { if p is .Some(x) { .Some(x.facts) } else { .None } }
 
 /// The layout of a pipeline with these groups.
 priv fn pipeline_layout(mut s: State, groups: [bgame.BindGroupLayoutId]) -> PipelineLayoutHandle needs { Vk } fails { bgame.GpuError } {
     let dynamic: u32 = 0
     let sets: Vec<SetLayoutHandle> = []
     for g in groups {
-        let l = s.layouts[g.index()]
-        dynamic += l.dynamic
-        if l.handle is .Some(h) { sets.push(h) }
+        if s.layouts[g.index()] is .Some(l) {
+            dynamic += l.dynamic
+            sets.push(l.handle)
+        }
     }
     // The contract allows 16 for a pipeline, the specification promises 8, and some cards have 15.
     if dynamic > s.card.info.dynamic_uniforms {
@@ -252,7 +268,7 @@ priv fn new_render(mut s: State, id: u32, desc: bgame.RenderPipelineDesc) needs 
     let it = Vk.create_render_pipeline(s.d.table, s.d.handle, s.cache, layout, vertex, parts[at].function, fragment, parts[fragment_at].function, draw_state(desc), buffers, inputs, formats, blends, mut r)
     let .Some(handle) = it else { fail pipeline_error(mut s, .CreateGraphicsPipelines, layout, r) }
     reach(mut s.renders, id, { => .None })
-    s.renders[id] = .Some(PipelineState { handle, layout, groups: desc.groups.len().to_u32() })
+    free_pipeline(s.d, std.mem.replace(mut s.renders[id], .Some(PipelineObject { facts: PipelineFacts { handle, layout, groups: desc.groups.len().to_u32() } })))
 }
 
 priv fn new_compute(mut s: State, id: u32, desc: bgame.ComputePipelineDesc) needs { Vk } fails { bgame.GpuError } {
@@ -262,19 +278,14 @@ priv fn new_compute(mut s: State, id: u32, desc: bgame.ComputePipelineDesc) need
     let it = Vk.create_compute_pipeline(s.d.table, s.d.handle, s.cache, layout, code, s.shaders[desc.shader.index()].parts[at].function, mut r)
     let .Some(handle) = it else { fail pipeline_error(mut s, .CreateComputePipelines, layout, r) }
     reach(mut s.computes, id, { => .None })
-    s.computes[id] = .Some(PipelineState { handle, layout, groups: desc.groups.len().to_u32() })
+    free_pipeline(s.d, std.mem.replace(mut s.computes[id], .Some(PipelineObject { facts: PipelineFacts { handle, layout, groups: desc.groups.len().to_u32() } })))
 }
 
-priv fn free_pipeline(d: Device, p: Option<PipelineState>) needs { Vk } {
-    let .Some(x) = p else { return }
-    Vk.destroy_pipeline(d.table, d.handle, x.handle)
-    Vk.destroy_pipeline_layout(d.table, d.handle, x.layout)
+priv fn free_pipeline(d: Device, move p: Option<PipelineObject>) needs { Vk } {
+    let .Some(x) = move p else { return }
+    let PipelineObject { facts } = move x
+    Vk.destroy_pipeline(d.table, d.handle, facts.handle)
+    Vk.destroy_pipeline_layout(d.table, d.handle, facts.layout)
 }
-priv fn drop_render(mut s: State, id: u64) needs { Vk } {
-    free_pipeline(s.d, s.renders[id])
-    s.renders[id] = .None
-}
-priv fn drop_compute(mut s: State, id: u64) needs { Vk } {
-    free_pipeline(s.d, s.computes[id])
-    s.computes[id] = .None
-}
+priv fn drop_render(mut s: State, id: u64) needs { Vk } { free_pipeline(s.d, std.mem.replace(mut s.renders[id], .None)) }
+priv fn drop_compute(mut s: State, id: u64) needs { Vk } { free_pipeline(s.d, std.mem.replace(mut s.computes[id], .None)) }

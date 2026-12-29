@@ -1,7 +1,7 @@
 /// Everything the backend holds, and how it opens and closes.
 ///
 /// What owns something of the driver's is `linear` and lives in a list under the contract's `index()`; what `submit` needs
-/// at every command lies beside it as plain data, so that nothing has to be taken out and put back.
+/// at every command lies in it or beside it as plain data, so that nothing has to be taken out and put back.
 namespace bgame_vulkan
 
 priv linear struct State {
@@ -25,16 +25,16 @@ priv linear struct State {
     priv buffer_states: Vec<BufferState> = []
     priv textures: Vec<Option<TextureObject>> = []
     priv texture_states: Vec<TextureState> = []
-    priv samplers: Vec<Option<SamplerHandle>> = []
-    priv stamps: Vec<StampState> = []
+    priv samplers: Vec<Option<SamplerObject>> = []
+    priv stamps: Vec<Option<StampObject>> = []
 
     // pipelines.blood
     priv shaders: Vec<ShaderState> = []
-    priv layouts: Vec<LayoutState> = []
+    priv layouts: Vec<Option<LayoutObject>> = []
     priv set_pools: Vec<SetPool> = []
     priv groups: Vec<GroupState> = []
-    priv renders: Vec<Option<PipelineState>> = []
-    priv computes: Vec<Option<PipelineState>> = []
+    priv renders: Vec<Option<PipelineObject>> = []
+    priv computes: Vec<Option<PipelineObject>> = []
 
     // submit.blood
     /// The last submission, and the last that was found to be done.
@@ -55,7 +55,8 @@ priv linear struct State {
     priv screen: Screen
 }
 
-priv const MAX_RESTING: u64 = 8
+/// Bytes of staging memory that are kept for later uploads.
+priv const MAX_RESTING: u64 = 67_108_864
 
 priv fn open_state(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
     let window: Option<bgame.WindowId> = if w is .Some(x) { .Some(x.id()) } else { .None }
@@ -87,10 +88,13 @@ priv fn open_state(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mut
 }
 
 priv fn limits_of(c: Adapter) -> bgame.GpuLimits {
+    let size = c.info.image_size
+    for x in [c.info.frame_width, c.info.frame_height, c.info.view_width, c.info.view_height] { size = std.num.min<u32>(size, x) }
     let most = std.num.min<u64>(c.info.allocation, c.info.buffer_size)
     bgame.GpuLimits {
         api: .Vulkan
-        max_texture_size: c.info.image_size
+        // Any texture may be drawn to.
+        max_texture_size: size
         max_texture_layers: c.info.image_layers
         max_buffer_size: most
         max_storage_size: std.num.min<u64>(c.info.storage_range.to_u64(), most)
@@ -101,30 +105,29 @@ priv fn limits_of(c: Adapter) -> bgame.GpuLimits {
 /// Everything goes, also what nobody destroyed, once the card is done.
 priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
     let s = std.sync.Mutex.into_inner(move m)
-    // Its failure means that the device is gone, and then nothing uses anything any more.
-    let _ = Vk.wait_idle(s.d.table, s.d.handle)
+    // When this doesn't work the device is gone, and then nothing uses anything any more.
+    let _ = rest(s.d)
     close_screen(mut s)
-    for i in 0..s.renders.len() { drop_render(mut s, i) }
-    for i in 0..s.computes.len() { drop_compute(mut s, i) }
-    for i in 0..s.shaders.len() { drop_shader(mut s, i) }
-    for i in 0..s.layouts.len() { drop_layout(mut s, i) }
-    for i in 0..s.samplers.len() { drop_sampler(mut s, i) }
-    for i in 0..s.stamps.len() { drop_stamps(mut s, i) }
-    for i in 0..s.textures.len() { drop_texture(mut s, i) }
-    for i in 0..s.buffers.len() { drop_buffer(mut s, i) }
-    while s.set_pools.try_pop() is .Some(p) { close_set_pool(s.d, move p) }
-    while s.slots.try_pop() is .Some(x) { close_slot(s.d, move x) }
-    while s.filling.try_pop() is .Some(c) { close_chunk(mut s, move c) }
-    while s.flying.try_pop() is .Some(c) { close_chunk(mut s, move c) }
-    while s.resting.try_pop() is .Some(c) { close_chunk(mut s, move c) }
-    let State { up, d, cache, timeline, heap, buffers, textures, set_pools, slots, filling, flying, resting, .. } = move s
-    Vec.drain_with(move buffers) { move b => no_buffer(move b) }
-    Vec.drain_with(move textures) { move t => no_texture(move t) }
+    let State { up, d, cache, timeline, heap, buffers, textures, texture_states, samplers, stamps, shaders, layouts, set_pools, renders, computes, slots, filling, flying, resting, screen, .. } = move s
+    let Screen { images, drawn, ready, swapchain, .. } = move screen
+    Vec.drain_with(move images) { move t => free_state(d, move t) }
+    Vec.drain_with(move drawn) { move x => free_signal(d, move x) }
+    Vec.drain_with(move ready) { move x => free_ready(d, move x) }
+    free_swapchain(d, move swapchain)
+    Vec.drain_with(move renders) { move p => free_pipeline(d, move p) }
+    Vec.drain_with(move computes) { move p => free_pipeline(d, move p) }
+    Vec.drain_with(move shaders) { move x => free_shader(d, move x) }
     Vec.drain_with(move set_pools) { move p => close_set_pool(d, move p) }
+    Vec.drain_with(move layouts) { move l => free_layout(d, move l) }
+    Vec.drain_with(move samplers) { move x => free_sampler(d, move x) }
+    Vec.drain_with(move stamps) { move x => free_stamps(d, move x) }
     Vec.drain_with(move slots) { move x => close_slot(d, move x) }
-    Vec.drain_with(move filling) { move c => no_chunk(move c) }
-    Vec.drain_with(move flying) { move c => no_chunk(move c) }
-    Vec.drain_with(move resting) { move c => no_chunk(move c) }
+    Vec.drain_with(move texture_states) { move t => free_state(d, move t) }
+    Vec.drain_with(move textures) { move t => free_texture(d, mut heap, move t) }
+    Vec.drain_with(move buffers) { move b => free_buffer(d, mut heap, move b) }
+    Vec.drain_with(move filling) { move c => close_chunk(d, mut heap, move c) }
+    Vec.drain_with(move flying) { move c => close_chunk(d, mut heap, move c) }
+    Vec.drain_with(move resting) { move c => close_chunk(d, mut heap, move c) }
     heap_close(d, move heap)
     Vk.destroy_semaphore(d.table, d.handle, timeline)
     Vk.destroy_cache(d.table, d.handle, cache)
@@ -149,7 +152,7 @@ priv fn told(mut s: State, r: Refused) -> bgame.GpuError needs { Vk } {
 /// that is really gone this returns immediately.
 priv fn lose(mut s: State) needs { Vk } {
     s.lost = true
-    let _ = Vk.wait_idle(s.d.table, s.d.handle)
+    let _ = rest(s.d)
 }
 
 /// What went wrong last, and all that the validation layer said.

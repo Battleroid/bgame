@@ -35,8 +35,8 @@ typedef uint64_t U;
     X(DestroyCommandPool) X(FreeMemory) X(DestroySurfaceKHR) X(DestroySwapchainKHR) X(DestroyPipeline)
 #define ENDS(X) X(DestroyDevice) X(DestroyInstance)
 #define PIPELINES(X) X(CreateGraphicsPipelines) X(CreateComputePipelines)
-// Others that may fail: what they take, how it is handed on, which errors, and whether they are done all the same. A wait that
-// was left out would let the backend free what the card still uses, and a picture that is refused has been handed over.
+// Others that may fail: what they take, how it is handed on, which errors, and whether they are done all the same: a card that
+// says it is lost has stopped, which this one hasn't, and a picture that is refused has been handed over.
 #define OTHERS(X) \
     X(BindBufferMemory, (P a, P b, P c, U d), (a, b, c, d), MEMORY, 0) \
     X(BindImageMemory, (P a, P b, P c, U d), (a, b, c, d), MEMORY, 0) \
@@ -48,7 +48,7 @@ typedef uint64_t U;
     X(EndCommandBuffer, (P a), (a), MEMORY, 0) \
     X(QueueSubmit, (P a, uint32_t b, P c, P d), (a, b, c, d), MEMORY | DEVICE, 0) \
     X(DeviceWaitIdle, (P a), (a), MEMORY | DEVICE, 1) \
-    X(WaitSemaphores, (P a, P b, U c), (a, b, c), MEMORY | DEVICE, 1) \
+    X(WaitSemaphores, (P a, P b, U c), (a, b, c), MEMORY | DEVICE, 0) \
     X(GetSemaphoreCounterValue, (P a, P b, P c), (a, b, c), MEMORY | DEVICE, 1) \
     X(GetQueryPoolResults, (P a, P b, uint32_t c, uint32_t d, size_t e, P f, U g, uint32_t h), (a, b, c, d, e, f, g, h), MEMORY | DEVICE, 1) \
     X(EnumeratePhysicalDevices, (P a, P b, P c), (a, b, c), MEMORY, 0) \

@@ -86,6 +86,10 @@ pub struct AdapterInfo {
     pub api: u32 = 0
     pub kind: u32 = 0
     pub image_size: u32 = 0
+    pub frame_width: u32 = 0
+    pub frame_height: u32 = 0
+    pub view_width: u32 = 0
+    pub view_height: u32 = 0
     pub image_layers: u32 = 0
     pub uniform_range: u32 = 0
     pub storage_range: u32 = 0
@@ -96,7 +100,6 @@ pub struct AdapterInfo {
     pub outputs_combined: u32 = 0
     pub anisotropy: f32 = 0.0
     pub period: f32 = 0.0
-    pub granularity: u64 = 0
     pub allocation: u64 = 0
     pub buffer_size: u64 = 0
     pub name: [u8; 256] = [0; 256]

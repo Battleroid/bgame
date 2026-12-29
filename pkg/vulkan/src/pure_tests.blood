@@ -132,6 +132,14 @@ test "reading again needs no barrier, and only the first reader of a kind waits 
     assert b.before == USE_COPY_TO | USE_VERTEX | USE_INDEX && b.after == USE_STORAGE
 }
 
+test "a draw sees nothing that only a compute shader can, and the other way around" {
+    let (compute, both) = (bgame.ShaderStages.from_bits(bgame.STAGE_COMPUTE), bgame.ShaderStages.from_bits(bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT))
+    for kind in [bgame.BindingKind.Uniform(false), .ReadStorage, .Storage] { assert buffer_uses(bgame.LayoutEntry { binding: 0, stages: compute, kind }) & DRAW_USES == 0 }
+    assert read_uses(compute) & DRAW_USES == 0 && USE_STORAGE & DRAW_USES == 0
+    for kind in [bgame.BindingKind.Uniform(false), .ReadStorage] { assert buffer_uses(bgame.LayoutEntry { binding: 0, stages: both, kind }) & COMPUTE_USES == 0 }
+    assert read_uses(both) & COMPUTE_USES == 0
+}
+
 test "each use has a stage, and a write has an access that writes" {
     for i in 0u32..USE_MASKS.len().to_u32() {
         let (stages, accesses) = masks(1 << i)

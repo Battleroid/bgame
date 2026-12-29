@@ -15,15 +15,32 @@ priv struct Frame {
 }
 
 /// Tells that a picture is there. Used again when the submission that waited for it is done.
-@derive(Copy)
-priv struct Ready { priv semaphore: SemaphoreHandle, priv until: u64 = 0 }
+priv linear struct Ready { priv semaphore: SemaphoreHandle, priv until: u64 = 0 }
 
-priv struct Screen {
+/// Tells that a picture is drawn.
+priv linear struct Signal { priv semaphore: SemaphoreHandle }
+priv linear struct SwapchainObject { priv handle: SwapchainHandle }
+
+priv fn free_ready(d: Device, move x: Ready) needs { Vk } {
+    let Ready { semaphore, .. } = move x
+    Vk.destroy_semaphore(d.table, d.handle, semaphore)
+}
+priv fn free_signal(d: Device, move x: Signal) needs { Vk } {
+    let Signal { semaphore } = move x
+    Vk.destroy_semaphore(d.table, d.handle, semaphore)
+}
+priv fn free_swapchain(d: Device, move x: Option<SwapchainObject>) needs { Vk } {
+    let .Some(it) = move x else { return }
+    let SwapchainObject { handle } = move it
+    Vk.destroy_swapchain(d.table, d.handle, handle)
+}
+
+priv linear struct Screen {
     priv window: Option<bgame.WindowId>
     priv format: Option<bgame.TextureFormat>
     /// What `configure_surface` asked for.
     priv desc: Option<bgame.SurfaceDesc> = .None
-    priv swapchain: Option<SwapchainHandle> = .None
+    priv swapchain: Option<SwapchainObject> = .None
     priv size: bgame.SurfaceSize = bgame.SurfaceSize { width: 0, height: 0 }
     /// The swapchain can't be used any more, or there was no size to make one for.
     priv stale: bool = false
@@ -31,16 +48,16 @@ priv struct Screen {
     priv gone: bool = false
     priv images: Vec<TextureState> = []
     /// For each image: comes when it is drawn, and `present` waits for it.
-    priv drawn: Vec<SemaphoreHandle> = []
+    priv drawn: Vec<Signal> = []
     priv ready: Vec<Ready> = []
     priv frame: Option<Frame> = .None
 }
 
 priv fn screen_new(window: Option<bgame.WindowId>, format: Option<bgame.TextureFormat>) -> Screen { Screen { window, format } }
 
-/// How long `acquire` waits for a picture, in nanoseconds: long enough for any screen, and short enough that a window
-/// nobody can see doesn't hold the program for good.
-priv const ACQUIRE_TIMEOUT: u64 = 1_000_000_000
+/// How long `acquire` waits for a picture, in nanoseconds: a few pictures of the slowest screen, and no more, since
+/// some systems give none back while nobody can see the window.
+priv const ACQUIRE_TIMEOUT: u64 = 100_000_000
 
 /// What the window is drawn in: bytes that go to the screen as they are.
 priv fn pick_format(up: Instance, c: Adapter) -> Option<bgame.TextureFormat> needs { Vk } fails { bgame.GpuError } {
@@ -74,6 +91,8 @@ priv fn pick_size(c: SurfaceCaps, desc: bgame.SurfaceDesc) -> bgame.SurfaceSize 
     bgame.SurfaceSize { width: std.num.clamp<u32>(desc.width, c.min_width, c.max_width), height: std.num.clamp<u32>(desc.height, c.min_height, c.max_height) }
 }
 
+priv fn swapchain_of(s: State) -> Option<SwapchainHandle> { if s.screen.swapchain is .Some(x) { .Some(x.handle) } else { .None } }
+
 priv fn caps_of(s: State) -> SurfaceCaps needs { Vk } fails { Refused } {
     let .Some(surface) = s.up.surface else { fail refused(.GetPhysicalDeviceSurfaceCapabilitiesKHR, VK_ERROR_SURFACE_LOST_KHR) }
     let caps = SurfaceCaps {}
@@ -98,25 +117,16 @@ priv fn configure(mut s: State, desc: bgame.SurfaceDesc) needs { bgame.VkPlatfor
 
 /// Makes a new swapchain in place of the last. With a window that has no size there is none until it has one again.
 priv fn build(mut s: State, desc: bgame.SurfaceDesc) needs { Vk } fails { Refused } {
-    let (t, h) = (s.d.table, s.d.handle)
     rest_pictures(mut s)?
     s.screen.stale = true
     let caps = caps_of(s)?
     let size = pick_size(caps, desc)
-    let old = s.screen.swapchain
-    s.screen.swapchain = .None
-    if size.width == 0 || size.height == 0 {
-        if old is .Some(x) { Vk.destroy_swapchain(t, h, x) }
-        return
-    }
-    let made_one = try make_swapchain(s, caps, size, desc.present, old)
-    // The old one is retired whether that worked or not.
-    if old is .Some(x) { Vk.destroy_swapchain(t, h, x) }
-    let swapchain = match made_one {
-        .Ok(x) => x
-        .Err(r) => fail r
-    }
-    s.screen.swapchain = .Some(swapchain)
+    // The old one is retired whether a new one can be made or not.
+    let old = std.mem.replace(mut s.screen.swapchain, .None)
+    defer free_swapchain(s.d, move old)
+    if size.width == 0 || size.height == 0 { return }
+    let swapchain = make_swapchain(s, caps, size, desc.present, if old is .Some(x) { .Some(x.handle) } else { .None })?
+    free_swapchain(s.d, std.mem.replace(mut s.screen.swapchain, .Some(SwapchainObject { handle: swapchain })))
     s.screen.size = size
     take_images(mut s, swapchain)?
     s.screen.stale = false
@@ -145,9 +155,10 @@ priv fn take_images(mut s: State, swapchain: SwapchainHandle) needs { Vk } fails
         let state = TextureState { image, format, part: Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT }, track: image_track(1, 1) }
         let whole = state.part
         // Made here, so that no frame has to.
-        let _ = view_of(s.d, mut state, VK_IMAGE_VIEW_TYPE_2D, whole)?
+        let seen = try view_of(s.d, mut state, VK_IMAGE_VIEW_TYPE_2D, whole)
         s.screen.images.push(move state)
-        s.screen.drawn.push(made(.CreateSemaphore, Vk.create_semaphore(s.d.table, s.d.handle, VK_SEMAPHORE_TYPE_BINARY, mut r), r)?)
+        let _ = seen?
+        s.screen.drawn.push(Signal { semaphore: made(.CreateSemaphore, Vk.create_semaphore(s.d.table, s.d.handle, VK_SEMAPHORE_TYPE_BINARY, mut r), r)? })
     }
     check(.GetSwapchainImagesKHR, r)?
 }
@@ -158,22 +169,17 @@ priv fn rest_pictures(mut s: State) needs { Vk } fails { Refused } {
         // Nobody waited for it, and a semaphore that will still be signaled can't be used or freed.
         check(.QueueSubmit, Vk.queue_submit(s.d.table, s.queue, .None, .Some(s.screen.ready[at].semaphore), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, .None, 0))?
     }
+    if !rest(s.d) { fail refused(.DeviceWaitIdle, VK_ERROR_DEVICE_LOST) }
+    if s.screen.frame is .Some(f) && f.ready is .Some(at) { s.screen.ready[at].until = 0 }
     s.screen.frame = .None
-    check(.DeviceWaitIdle, Vk.wait_idle(s.d.table, s.d.handle))?
-    free_pictures(mut s)
-}
-priv fn free_pictures(mut s: State) needs { Vk } {
-    for i in 0..s.screen.images.len() { drop_views(s.d, mut s.screen.images[i]) }
-    for x in s.screen.drawn { Vk.destroy_semaphore(s.d.table, s.d.handle, x) }
-    s.screen.images.clear()
-    s.screen.drawn.clear()
+    while s.screen.images.try_pop() is .Some(t) { free_state(s.d, move t) }
+    while s.screen.drawn.try_pop() is .Some(x) { free_signal(s.d, move x) }
 }
 
 /// The system took the surface away. The window is still there, so it can have another one.
 priv fn new_surface(mut s: State) needs { bgame.VkPlatform, Vk } fails { Refused } {
     rest_pictures(mut s)?
-    if s.screen.swapchain is .Some(x) { Vk.destroy_swapchain(s.d.table, s.d.handle, x) }
-    s.screen.swapchain = .None
+    free_swapchain(s.d, std.mem.replace(mut s.screen.swapchain, .None))
     s.screen.stale = true
     if s.up.surface is .Some(x) { Vk.destroy_surface(s.up.table, s.up.handle, x) }
     s.up.surface = .None
@@ -183,7 +189,7 @@ priv fn new_surface(mut s: State) needs { bgame.VkPlatform, Vk } fails { Refused
     s.screen.gone = false
 }
 
-/// After the card is done.
+/// After the card is done: nothing is on its way to the screen or back.
 priv fn close_screen(mut s: State) needs { Vk } {
     // A picture that the program still has goes back first, for its views are in the list of textures.
     if s.screen.frame is .Some(f) && f.id is .Some(id) { swap_picture(mut s, id, f.image) }
@@ -191,11 +197,6 @@ priv fn close_screen(mut s: State) needs { Vk } {
     try { rest_pictures(mut s)? } catch { r => {
         let _ = told(mut s, r)
     } }
-    free_pictures(mut s)
-    for r in s.screen.ready { Vk.destroy_semaphore(s.d.table, s.d.handle, r.semaphore) }
-    s.screen.ready.clear()
-    if s.screen.swapchain is .Some(x) { Vk.destroy_swapchain(s.d.table, s.d.handle, x) }
-    s.screen.swapchain = .None
 }
 
 // --- Frames -----------------------------------------------------------------------------------
@@ -221,8 +222,8 @@ priv fn next_frame(mut s: State, id: u32) -> Option<bgame.SurfaceSize> needs { b
     for attempt in 0u32..2 {
         if s.screen.frame is .None {
             if !usable(mut s)? { return .None }
-            let .Some(swapchain) = s.screen.swapchain else { return .None }
-            let at = free_ready(mut s)?
+            let .Some(swapchain) = swapchain_of(s) else { return .None }
+            let at = next_ready(mut s)?
             let image: u32 = 0
             let r = Vk.acquire(s.d.table, s.d.handle, swapchain, ACQUIRE_TIMEOUT, s.screen.ready[at].semaphore, mut image)
             if r == VK_TIMEOUT || r == VK_NOT_READY { return .None }
@@ -247,7 +248,7 @@ priv fn next_frame(mut s: State, id: u32) -> Option<bgame.SurfaceSize> needs { b
 }
 
 /// A semaphore that nothing waits for or signals.
-priv fn free_ready(mut s: State) -> u32 needs { Vk } fails { Refused } {
+priv fn next_ready(mut s: State) -> u32 needs { Vk } fails { Refused } {
     let done = finished(s)?
     for i in 0..s.screen.ready.len() { if s.screen.ready[i].until <= done { return i.to_u32() } }
     let r: i32 = 0
@@ -287,8 +288,8 @@ priv fn give_frame_back(mut s: State, id: u32) {
 priv fn present_frame(mut s: State, id: u32) needs { Vk } fails { Refused } {
     give_frame_back(mut s, id)
     let .Some(f) = s.screen.frame else { return }
-    let .Some(swapchain) = s.screen.swapchain else { return }
-    let drawn = s.screen.drawn[f.image]
+    let .Some(swapchain) = swapchain_of(s) else { return }
+    let drawn = s.screen.drawn[f.image].semaphore
     s.screen.frame = .None
     // Until it went well: a picture that never reaches the screen is only got back with a new swapchain.
     s.screen.stale = true
