@@ -317,7 +317,11 @@ async function main() {
     for (const s of list.shaders) {
       const odd = Object.keys(s).find((k) => !['file', 'name', 'instead', 'entries', 'constants', 'keepLoopCounters', 'noContraction'].includes(k));
       if (!s.file || odd) throw new Trouble(`${p}: ${s.file ? `${s.file} has "${odd}", which means nothing` : 'a shader without "file"'}`);
-      for (const k of ['keepLoopCounters', 'noContraction']) if (![undefined, true, false].includes(s[k])) throw new Trouble(`${p}: "${k}" of ${s.file} must be true or false`);
+      if (![undefined, true, false].includes(s.keepLoopCounters)) throw new Trouble(`${p}: "keepLoopCounters" of ${s.file} must be true or false`);
+      const exact = s.noContraction;
+      if (![undefined, true, false].includes(exact) && !(Array.isArray(exact) && exact.length)) throw new Trouble(`${p}: "noContraction" of ${s.file} must be true, false or a list of formats`);
+      const unknown = Array.isArray(exact) ? exact.find((f) => !FORMATS.includes(f)) : undefined;
+      if (unknown !== undefined) throw new Trouble(`${p}: "noContraction" of ${s.file}: there is no format ${JSON.stringify(unknown)}, only ${FORMATS.join(', ')}`);
       wanted.push({ ...s, folders: [folder, ...(list.include ?? []).map((i) => resolve(folder, i)), ...o.include] });
     }
   }
@@ -331,7 +335,7 @@ async function main() {
   const tell = (row, r) => { report.push({ ...row, ok: r.ok, seconds: Number((r.seconds ?? 0).toFixed(2)), ...(!r.ok && { error: r.text }) }); };
 
   async function build(shader) {
-    const { name, folders, instead = {}, constants = [{}] } = shader, counted = o['keep-loop-counters'] || shader.keepLoopCounters, exact = !!shader.noContraction, strict = exact ? ['-Gis'] : [], own = join(scratch, name);
+    const { name, folders, instead = {}, constants = [{}] } = shader, counted = o['keep-loop-counters'] || shader.keepLoopCounters, exact = FORMATS.filter((f) => shader.noContraction === true || (shader.noContraction || []).includes(f)), own = join(scratch, name);
     mkdirSync(own);
     const took = new Set(), pieces = assemble(shader.file, folders, instead, took), code = pieces.map((p) => p.text).join(''), lines = linesOf(pieces), wgsl = `${name}.wgsl`;
     const idle = Object.keys(instead).find((k) => !took.has(k));
@@ -394,6 +398,7 @@ async function main() {
       const written = readFileSync(join(own, to), 'utf8'), { code: text, main } = hlsl(counted ? written : uncountedHlsl(written), map, e.stage, eleven);
       writeFileSync(join(own, to), text);
       const file = `${e.id}.${format}`, profile = `${PROFILES[e.stage]}_${eleven ? '5_0' : '6_0'}`;
+      const strict = exact.includes(format) ? ['-Gis'] : [];
       const c = await (eleven ? compiled(tools.fxc, ['-nologo', '-T', profile, '-E', main, ...strict, '-Qstrip_debug'], to, '-Fo', file, own) : compiled(tools.dxc, ['-HV', '2018', '-no-warnings', '-T', profile, '-E', main, ...strict, '-Qstrip_debug'], to, '-Fo', file, own));
       if (c.ok) { put(e, format, readFileSync(join(own, file))); if (o.keep) put(e, eleven ? 'dxbc.hlsl' : 'dxil.hlsl', text); }
       else c.text = `${c.text}\n(the HLSL: ${join(own, to)})`;
@@ -405,9 +410,9 @@ async function main() {
         let r = await naga(wgsl, from, ...e.args, ...safe, '--spirv-version', '1.3');
         if (r.ok && !counted) writeFileSync(join(own, from), uncountedSpirv(readFileSync(join(own, from))));
         // Before `spirv-opt`, so that it puts no steps together either, and behind it for what it made anew.
-        if (r.ok && exact) writeFileSync(join(own, from), exactSpirv(readFileSync(join(own, from))));
+        if (r.ok && exact.includes('spv')) writeFileSync(join(own, from), exactSpirv(readFileSync(join(own, from))));
         if (r.ok && passes) { r = await compiled(tools.opt, passes, from, '-o', to, own); if (!r.ok) r.text = `spirv-opt: ${r.text}\n(the SPIR-V it got: ${join(own, from)})`; }
-        if (r.ok) put(e, 'spv', exact ? exactSpirv(readFileSync(join(own, to))) : readFileSync(join(own, to)));
+        if (r.ok) put(e, 'spv', exact.includes('spv') ? exactSpirv(readFileSync(join(own, to))) : readFileSync(join(own, to)));
         return r;
       },
       dxil: (e) => direct(e, 'dxil'), dxbc: (e) => direct(e, 'dxbc'),
@@ -415,7 +420,7 @@ async function main() {
         const bent = e.seen.bindings.find((b) => b.glsl);
         if (bent) throw new Trouble(`${bent.name} would lie differently in memory: ${bent.glsl}. Leave out @align and @size and pad with members, and in uniforms write matrices with two rows as vectors`);
         const file = `${e.id}.${EXTENSIONS[e.stage]}`, r = await naga(deep ? 'glsl.wgsl' : wgsl, file, ...e.args.map((a, i) => (i === 1 && deep ? e.plain : a)), '--profile', 'core460', '--index-bounds-check-policy', 'Unchecked', '--image-load-bounds-check-policy', 'ReadZeroSkipWrite');
-        if (r.ok) { const text = glsl(shadowGlsl(plainGlsl(readFileSync(join(own, file), 'utf8'))), map, e.seen); put(e, 'glsl', exact ? exactGlsl(text) : text); }
+        if (r.ok) { const text = glsl(shadowGlsl(plainGlsl(readFileSync(join(own, file), 'utf8'))), map, e.seen); put(e, 'glsl', exact.includes('glsl') ? exactGlsl(text) : text); }
         return r;
       },
     };
@@ -427,7 +432,7 @@ async function main() {
     if (failed) return;
     const { bindings, glUnits } = map;
     writeFileSync(join(out, `${name}.json`), `${JSON.stringify({
-      version: 1, name, naga: NAGA, ...(formats.includes('spv') && { spirvOpt: optimizer }), ...(exact && { noContraction: true }),
+      version: 1, name, naga: NAGA, ...(formats.includes('spv') && { spirvOpt: optimizer }), ...(exact.length && { noContraction: exact.length === FORMATS.length || exact }),
       entries: entries.map(({ entry, id, stage, constants: given, seen, files }) => ({
         name: entry, id, stage, ...(Object.keys(given).length && { constants: given }), ...(seen.workgroup && { workgroup: seen.workgroup }), ...(seen.capabilities.length && { capabilities: seen.capabilities }), files: Object.fromEntries(formats.map((f) => [f, files[f]])),
         bindings: seen.bindings.map((b) => bindings.findIndex((x) => x.name === b.name && place(x) === place(b))), glUnits: glUnits.filter((u) => seen.pairs.some(({ texture: t, sampler: s }) => String(u.texture) === String([t.group, t.binding]) && String(u.sampler) === String(s ? [s.group, s.binding] : null))).map((u) => u.unit),

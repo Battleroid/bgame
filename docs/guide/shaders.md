@@ -57,7 +57,7 @@ It takes `.wgsl` files as they are, or a list:
 - **OpenGL texture units** stand for a texture with a sampler. `glUnits` lists them: `{ unit, texture: [g, b], sampler: [g, b] or null }`. Put the texture and its sampler object on that unit, or for `null` sampler object 0 and the texture's own compare mode off. One texture can be on two units.
 - **First vertex and instance:** D3D's own counts begin at 0 whatever the draw says. Where an entry point has `firstVertex` or `firstInstance`, set `{ u32 first_vertex, u32 first_instance }` before the draw.
 
-The JSON, `version` 1, begins with `name`, `naga` and, if there is SPIR-V, `spirvOpt`: the version of each, `null` with `--no-spirv-opt`. `noContraction` is there if it was asked for. Then:
+The JSON, `version` 1, begins with `name`, `naga` and, if there is SPIR-V, `spirvOpt`: the version of each, `null` with `--no-spirv-opt`. `noContraction` is there if it was asked for, `true` or the formats. Then:
 
 | Field | What |
 |---|---|
@@ -148,7 +148,7 @@ Core GLSL has no `textureLod` for lists and cubes of depths. For `textureSampleC
 
 ## Every step rounded
 
-A driver may work out `a * b + c` in one step that rounds once, which is called contraction. It is faster and closer to the truth, but the last bit is another. `"noContraction": true` for a shader of a list forbids it:
+A driver may work out `a * b + c` in one step that rounds once, which is called contraction. It is faster and closer to the truth, but the last bit is another. `"noContraction": true` for a shader of a list forbids it, and `["spv", "dxil"]` only in these formats, for where the others cost too much:
 
 | Format | How |
 |---|---|
@@ -164,7 +164,7 @@ A driver may work out `a * b + c` in one step that rounds once, which is called 
 
 - `sin`, `cos`, `exp`, `pow` and the like aren't the same on every card, whatever is said about them. On one RTX 4090 all four backends give the same 1024 numbers. WARP shares the products and sums with them, but 63 of the sines and 99 of the hashes.
 - Division and `sqrt` may be off by a little, and what `mix`, `dot`, `length` and products of matrices are made of is the driver's choice. `fma` may be one step or two.
-- In GLSL, `(a * b + c).x`, a part taken straight from what was worked out, loses `precise` in `glslangValidator`. NVIDIA's compiler and Mesa keep it. A `let` in between keeps it everywhere.
+- Subgroup operations are refused in GLSL with the option, with the line named, as is all else that `exact.mjs` doesn't know.
 
 **What browsers do,** by Dawn's source at `d988a1d`: on D3D12 and D3D11, so on Windows, every shader is compiled with `D3DCOMPILE_IEEE_STRICTNESS` (`/Gis`) unless a toggle or the page says otherwise. On Vulkan it writes no `NoContraction`, and Metal gets "relaxed" math, so there the driver may contract. To look like Chrome on Windows a shader needs the option, on Vulkan and OpenGL as well.
 

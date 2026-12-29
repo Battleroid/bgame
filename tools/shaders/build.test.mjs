@@ -480,6 +480,15 @@ function stepsOf(bytes) {
   return { marked, steps };
 }
 
+/** The steps in the GLSL of an entry point, as Khronos' own compiler understands them. */
+function khronos(folder, id, stage) {
+  const to = join(folder, `s.${id}.glsl.tmp`);
+  execFileSync(spirvTool('glslangValidator'), ['-G', '--auto-map-locations', '-S', stage, '-o', to, join(folder, `s.${id}.glsl`)], { stdio: 'pipe' });
+  const seen = stepsOf(readFileSync(to));
+  rmSync(to);
+  return seen;
+}
+
 test('noContraction reaches every step in every format, and nothing else changes', () => {
   const on = works(listed(STEPS, { noContraction: true })), off = works(listed(STEPS, { noContraction: false })), plain = works(one(STEPS));
   for (const f of readdirSync(plain.out)) assert.ok(readFileSync(join(plain.out, f)).equals(readFileSync(join(off.out, f))), f);
@@ -497,10 +506,7 @@ test('noContraction reaches every step in every format, and nothing else changes
       assert.equal(on.text(`s.${id}.${format}.hlsl`), off.text(`s.${id}.${format}.hlsl`));
     }
     // As Khronos' own compiler understands the GLSL, no step is left that a driver may put together with another.
-    const from = join(on.out, `s.${id}.glsl`), to = join(on.out, `s.${id}.glsl.tmp`), stage = { go: 'comp', place: 'vert', paint: 'frag' }[id];
-    execFileSync(spirvTool('glslangValidator'), ['-G', '--auto-map-locations', '-S', stage, '-o', to, from], { stdio: 'pipe' });
-    const seen = stepsOf(readFileSync(to));
-    rmSync(to);
+    const seen = khronos(on.out, id, { go: 'comp', place: 'vert', paint: 'frag' }[id]);
     assert.ok(seen.steps.length >= 4, id);
     assert.deepEqual(seen.steps.filter((x) => !seen.marked.includes(x)), [], id);
     // Mesa 26 forgets `precise` at a block's member, so no step may stand in what goes there.
@@ -526,10 +532,72 @@ test('noContraction reaches every step in every format, and nothing else changes
   assert.doesNotMatch(glsl, /precise readonly|readonly precise|readonly buffer \w+ \{ precise/);
 });
 
+test('noContraction writes GLSL that every compiler takes', () => {
+  const HEAD = `@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@group(0) @binding(1) var<storage, read> i: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> a: array<atomic<u32>>;
+@group(0) @binding(3) var t: texture_2d<f32>;
+@group(0) @binding(4) var s: sampler;
+@group(0) @binding(5) var pic: texture_storage_2d<rgba8unorm, write>;
+struct Held { n: f32, v: array<f32> }
+var<private> n: i32 = 1;
+@group(0) @binding(9) var<storage, read_write> held: Held;
+struct packed_one { a: f32, b: f32 }
+fn atomic_mix(a: f32, b: vec2u) -> f32 { return a * 2.0 + f32(b.x); }
+`;
+  const inside = {
+    // naga numbers the second of a name, too.
+    names: 'var c = v.x; { let bgame_exact = v.x; c += bgame_exact; } let bgame_exact = v.y * w.x; if (id.z > 3u) { o[u32(v.x * w.z + w.y)] = 1.0; o[u32(v.x * w.z + w.w)] = bgame_exact + c; }',
+    whole: 'o[min(bitcast<u32>(v.x * w.x + w.y), 63u)] = 1.0; atomicStore(&a[id.x], max(bitcast<u32>(v.x * w.x + w.y), 5u));',
+    vectors: 'o[bitcast<vec2u>(v.xy * 2.0 + w.xy).y & 63u] = 1.0; o[(bitcast<vec4u>(v * w + v) & vec4u(7u))[id.x]] = 2.0;',
+    widths: 'let f = frexp(v.x * w.x + w.y); let g = frexp(v.xy * w.xy + w.zw); o[id.x] = f.fract + g.fract.y;',
+    alike: 'var p = array<packed_one, 2>(packed_one(v.x * w.x + w.y, 1.0), packed_one(v.y, 2.0)); o[id.x] = p[id.y & 1u].a + atomic_mix(v.x, bitcast<vec2u>(v.xy * w.xy + w.zw));',
+    chosen: 'switch u32(v.x * w.x + w.y) { default: { switch i32(id.x) { case 1: { o[id.x] = 1.0; } default: { o[id.x] = 2.0; } } } case 1u, 2u: { o[id.x] = 3.0; } }',
+    parts: 'let m = mat4x3f(v.xyz, w.xyz, v.yzw, w.yzw); o[id.x] = (v * w + v).y + (v * 2.0 + w)[id.y & 3u] + (m * (v * w + 1.0)).z + normalize(v.xyz * 2.0 + 1.0).x;',
+    held: 'n = i32(held.v[0] * 2.0 + 1.0) + 1; held.v[id.x] = f32(n);',
+    sizes: 'for (var level = 1; level < 4; level++) { o[id.x] = f32(textureDimensions(t, level - 1).x) * v.x + 1.0; }',
+    places: 'textureStore(pic, bitcast<vec2i>(v.xy), v); textureStore(pic, bitcast<vec2i>(v.xy * w.xy + v.zw), v);',
+  };
+  const code = `${HEAD}${Object.entries(inside).map(([n, x]) => `@compute @workgroup_size(1) fn in_${n}(@builtin(global_invocation_id) id: vec3u) { let v = i[id.x]; let w = i[id.y]; ${x} }`).join('\n')}
+struct Deep { @location(0) c: vec4f, @builtin(frag_depth) d: f32 }
+@fragment @early_depth_test(greater_equal) fn deep(@builtin(position) p: vec4f) -> Deep { return Deep(p * 0.1 + 0.2, p.x * 0.1 + 0.2); }
+@group(0) @binding(6) var ds: texture_depth_2d_array;
+@group(0) @binding(7) var dc: texture_depth_cube;
+@group(0) @binding(8) var sc: sampler_comparison;
+@fragment fn shaded(@location(0) p: vec2f) -> @location(0) vec4f { return vec4f(textureSampleCompareLevel(ds, sc, p * 2.0 + 1.0, i32(p.x * 3.0 + 0.5), p.y * 0.5 + 0.1), textureSampleCompareLevel(dc, sc, vec3f(p * 2.0 + 1.0, 1.0), p.y * 0.5 + 0.1), 0.0, 1.0); }
+@fragment fn offset(@location(0) p: vec2f) -> @location(0) vec4f { return textureSample(t, s, p * 2.0 + 1.0, vec2i(1, -1)); }
+@vertex fn same(@location(0) p: vec4f) -> @invariant @builtin(position) vec4f { return p * 2.0 + 1.0; }`;
+  const on = works(listed(code, { noContraction: ['glsl'] }, '--formats', 'glsl'));
+  for (const id of [...Object.keys(inside).map((n) => `in_${n}`), 'deep', 'offset', 'shaded', 'same']) {
+    const seen = khronos(on.out, id, id.startsWith('in_') ? 'comp' : id === 'same' ? 'vert' : 'frag');
+    assert.deepEqual(seen.steps.filter((x) => !seen.marked.includes(x)), [], id);
+  }
+  const names = on.text('s.in_names.glsl').match(/ (\w+) = (?=.*;$)/gm).map((x) => x.trim()).filter((x) => x.startsWith('bgame_exact'));
+  assert.equal(new Set(names).size, names.length);
+});
+
+test('noContraction for some formats leaves the others alone', () => {
+  const formats = ['spv', 'dxil', 'dxbc', 'glsl'], of = (x) => { const r = works(listed(STEPS, { noContraction: x })); return { r, files: Object.fromEntries(formats.map((f) => [f, readdirSync(r.out).filter((n) => n.endsWith(`.${f}`)).map((n) => readFileSync(join(r.out, n)).toString('hex'))])) }; };
+  const on = of(true), off = of(false), built = formats.filter((f) => on.files[f].length);
+  assert.ok(built.includes('spv') && built.includes('glsl'));
+  for (const some of [['spv', 'dxil'], ['glsl'], ['dxbc']]) {
+    const { r, files } = of(some);
+    assert.deepEqual(r.map('s').noContraction, some);
+    for (const f of built) {
+      assert.deepEqual(files[f], (some.includes(f) ? on : off).files[f], `${some}: ${f}`);
+      assert.notDeepEqual(on.files[f], off.files[f], f);
+    }
+  }
+  assert.equal(of(['glsl', 'dxbc', 'dxil', 'spv']).r.map('s').noContraction, true);
+});
+
 test('what noContraction can not do is refused', () => {
-  fails(listed(STEPS, { noContraction: 'yes' }), /"noContraction" of s\.wgsl must be true or false/);
+  fails(listed(STEPS, { noContraction: ['spv', 'spirv'] }), /"noContraction" of s\.wgsl: there is no format "spirv", only spv, dxil, dxbc, glsl/);
+  fails(listed(STEPS, { noContraction: [] }), /"noContraction" of s\.wgsl must be true, false or a list of formats/);
+  fails(listed(STEPS, { noContraction: 'yes' }), /"noContraction" of s\.wgsl must be true, false or a list of formats/);
   for (const line of ['unheard.of = a * b + c;', 'a * b + c;', 'while(a * b + c < 1.0) {']) assert.throws(() => exactGlsl(`#version 460 core\nvoid main() {\n    ${line}\n}\n`), OddStep, line);
   assert.throws(() => exactGlsl('#version 460 core\nunheard {\n'), OddStep);
+  assert.throws(() => exactGlsl('#version 460 core\nvoid main() {\n    float a = unheard(b * c + d);\n}\n'), /does not know: unheard\(/);
 });
 
 test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says', async () => {
