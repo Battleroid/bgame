@@ -1,0 +1,102 @@
+/// Rays that the card's own units follow. A `RayMesh` is built from triangles in buffers, a `RayScene` from places where
+/// such meshes stand, and a compute shader asks the scene what a ray hits. Only where `GpuLimits.rays` says so.
+///
+///     e.refit_ray_mesh(body.id(), RayTriangles { corners, corner_count, indices: .Some(indices), triangles })
+///     e.build_ray_scene(world.id())
+///
+/// Both APIs have the same rules, and those that `Rule` can name are checked for both. docs/guide/gpu.md has the rest.
+namespace bgame
+
+/// Triangles of one mesh. Both APIs promise so many.
+pub const MAX_RAY_TRIANGLES: u32 = 0x1FFF_FFFF
+/// Instances of one scene.
+pub const MAX_RAY_INSTANCES: u32 = 0x00FF_FFFF
+/// `RayInstance.number` is smaller than this.
+pub const MAX_RAY_NUMBER: u32 = 0x0100_0000
+/// Bytes of one instance on the card: `RayInstance.put`.
+pub const RAY_INSTANCE_SIZE: u64 = 64
+
+/// What a build is good at.
+@derive(Copy, Eq, Show)
+pub enum RayBuild {
+    /// Rays are fast in it. For what stands still.
+    FastToTrace
+    /// To build and to refit it is fast. For what moves.
+    FastToBuild
+}
+
+/// The most that is ever built into a mesh. All the memory for it is taken when it is created.
+@derive(Copy, Eq, Show)
+pub struct RayMeshDesc {
+    pub corners: u32
+    pub triangles: u32
+    /// The format of `RayTriangles.indices`. `.None`: it has none.
+    pub indices: Option<IndexFormat> = .Some(.U32)
+    /// It can be refitted.
+    pub moves: bool = false
+    pub made: RayBuild = .FastToTrace
+}
+
+pub fn RayMeshDesc.validate(d: RayMeshDesc) fails { GpuError } {
+    if d.corners == 0 || d.triangles == 0 { fail misuse(.Empty) }
+    if d.triangles > MAX_RAY_TRIANGLES { fail misuse(.TooMany) }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RaySceneDesc {
+    /// The most it ever has.
+    pub instances: u32
+    pub made: RayBuild = .FastToBuild
+}
+
+pub fn RaySceneDesc.validate(d: RaySceneDesc) fails { GpuError } {
+    if d.instances == 0 { fail misuse(.Empty) }
+    if d.instances > MAX_RAY_INSTANCES { fail misuse(.TooMany) }
+}
+
+/// What a mesh is built from, in buffers with `BUF_RAYS`. A triangle is three indices in a row, or three corners in a
+/// row when there are none.
+@derive(Copy, Eq, Show)
+pub struct RayTriangles {
+    /// Begins with the first corner: three `f32` at the start of each `stride`.
+    pub corners: BufferSlice
+    /// Bytes from one corner to the next, a multiple of 4.
+    pub stride: u32 = 12
+    pub corner_count: u32
+    /// Each is smaller than `corner_count`. Only `Gpu.Sim` checks that.
+    pub indices: Option<BufferSlice> = .None
+    pub triangles: u32
+}
+
+/// Where a mesh stands in a scene.
+@derive(Copy, Eq)
+pub struct RayInstance {
+    pub mesh: RayMeshId
+    /// From the mesh to the scene. It may turn, stretch and mirror, but not squash it flat. The last row is 0 0 0 1.
+    pub place: Mat4
+    /// For the shader: `instance_custom_data`. Less than `MAX_RAY_NUMBER`.
+    pub number: u32 = 0
+    /// A ray sees it when its own mask has one of these bits, too. 0: none does.
+    pub mask: u8 = 0xFF
+}
+
+/// Writes it as Vulkan and D3D12 want it, `RAY_INSTANCE_SIZE` bytes at `at`. For backends: only they know `address`,
+/// where the mesh is on the card. It has no flags.
+pub fn RayInstance.put(i: RayInstance, mut out: [u8], at: u64, address: u64) requires at <= out.len() && RAY_INSTANCE_SIZE <= out.len() - at {
+    let m = i.place.m
+    put_f32s(mut out, at, [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]])
+    put_u32s(mut out, at + 48, [i.number | i.mask.to_u32() << 24, 0, (address & 0xFFFF_FFFF).to_u32(), (address >> 32).to_u32()])
+}
+
+/// All of its numbers are some, it moves points and nothing else, and it can be undone.
+priv fn is_ray_place(p: Mat4) -> bool {
+    for n in p.m { if !std.f32.is_finite(n) { return false } }
+    if p.m[3] != 0.0 || p.m[7] != 0.0 || p.m[11] != 0.0 || p.m[15] != 1.0 { return false }
+    let (ax, ay, az) = (p.m[0].to_f64(), p.m[1].to_f64(), p.m[2].to_f64())
+    let (bx, by, bz) = (p.m[4].to_f64(), p.m[5].to_f64(), p.m[6].to_f64())
+    let (cx, cy, cz) = (p.m[8].to_f64(), p.m[9].to_f64(), p.m[10].to_f64())
+    let size = ax * (by * cz - bz * cy) - bx * (ay * cz - az * cy) + cx * (ay * bz - az * by)
+    // The same with nothing taken away. A flat one that was multiplied together keeps some rounding of it: `Mat4.inverse`.
+    let most = ax.abs() * (by.abs() * cz.abs() + bz.abs() * cy.abs()) + bx.abs() * (ay.abs() * cz.abs() + az.abs() * cy.abs()) + cx.abs() * (ay.abs() * bz.abs() + az.abs() * by.abs())
+    size.abs() > 2.0e-7 * most
+}

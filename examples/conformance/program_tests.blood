@@ -10,6 +10,7 @@ test "the arguments say which backend, which cases, and where things are" {
     let .Some(folder) = o.save else { assert false; return }
     assert folder == "here"
     assert asked(["list"])?.listing
+    assert !o.need_rays && asked(["d3d12", "--need-rays", "rays"])?.need_rays
 }
 
 test "what nobody understands is said, not left out" {

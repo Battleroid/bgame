@@ -221,6 +221,7 @@ priv fn create_group(mut c: Card, id: bgame.BindGroupId, entries: [bgame.BindGro
             .Buffer(s) => .Buffer { name: buffer_name(c, s.buffer()), offset: s.offset(), size: s.size(), memory: held_buffer(c, s.buffer()).memory }
             .Texture(v) => .Texture(view_name(mut c, v)?)
             .Sampler { id: which, .. } => .Sampler(sampler_name(c, which))
+            .RayScene(_) => fail .Unsupported
         }
         c.groups[id.index()].push(held)
     }

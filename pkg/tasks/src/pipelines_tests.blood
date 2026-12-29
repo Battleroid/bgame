@@ -31,7 +31,7 @@ priv fn work_shader() -> bgame.Shader needs { bgame.Gpu } {
 }
 
 test "threads take each pipeline once, and between can use the card" {
-    provide { std.tasks.PoolTasks, bgame.GpuDriver.Sim, Noted, bgame.Gpu.Hosted } {
+    provide { std.tasks.PoolTasks, bgame.SimLimits.All, bgame.GpuDriver.Sim, Noted, bgame.Gpu.Hosted } {
         let s = work_shader()
         defer bgame.Gpu.destroy_shader(move s)
         let none: Vec<bgame.BindGroupLayoutId> = []
@@ -60,7 +60,7 @@ test "threads take each pipeline once, and between can use the card" {
 }
 
 test "threads begin no more once one is turned down or the game has enough" {
-    provide { std.tasks.PoolTasks, bgame.GpuDriver.Sim, Noted, bgame.Gpu.Hosted } {
+    provide { std.tasks.PoolTasks, bgame.SimLimits.All, bgame.GpuDriver.Sim, Noted, bgame.Gpu.Hosted } {
         let s = work_shader()
         defer bgame.Gpu.destroy_shader(move s)
         let none: Vec<bgame.BindGroupLayoutId> = []

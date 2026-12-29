@@ -105,6 +105,13 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver,
         read_times(from, frequency, first, mut out)
     }
 
+    // `limits().rays` is `false`, so none of these comes.
+    fn create_ray_mesh(id: bgame.RayMeshId, desc: bgame.RayMeshDesc) fails { bgame.GpuError } { fail .Unsupported }
+    fn destroy_ray_mesh(id: bgame.RayMeshId) {}
+    fn create_ray_scene(id: bgame.RaySceneId, desc: bgame.RaySceneDesc) fails { bgame.GpuError } { fail .Unsupported }
+    fn destroy_ray_scene(id: bgame.RaySceneId) {}
+    fn write_ray_scene(id: bgame.RaySceneId, instances: [bgame.RayInstance]) fails { bgame.GpuError } { fail .Unsupported }
+
     fn submit(list: bgame.CommandList, fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => submit(mut c, list, fence.number())? } }
     fn completed() -> u64 { st.with { mut c => done_now(mut c) } }
     fn wait(fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => wait_for(mut c, fence.number())? } }

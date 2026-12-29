@@ -1,6 +1,6 @@
 /// Every backend against the same cases: docs/guide/conformance.md.
 ///
-///     conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]
+///     conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER] [--need-rays]
 ///     conformance list
 namespace conformance
 
@@ -17,7 +17,7 @@ priv const BACKENDS: [(str, Backend, bgame.GpuApi); 5] = [
     ("vulkan", .Vulkan, .Vulkan)
 ]
 
-priv const USAGE: str = "conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
+priv const USAGE: str = "conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER] [--need-rays]\nconformance list\n"
 
 priv struct Order {
     priv backend: Backend = .Sim
@@ -26,6 +26,8 @@ priv struct Order {
     priv software: bool = false
     /// The API's own checks: D3D's debug layer, Khronos' validation, OpenGL's debug context. What they say is a failure.
     priv debug: bool = false
+    /// The cases for rays may not be left out: for a card that is known to have units for them.
+    priv need_rays: bool = false
     priv listing: bool = false
     priv picked: Vec<str> = []
     priv shaders: str = "build/shaders/conformance"
@@ -58,6 +60,10 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
             if i + 1 >= args.len() || args[i + 1].starts_with("-") { fail Unclear { words: "$a wants a folder." } }
             if a == "--save" { o.save = .Some(args[i + 1].clone()) } else { o.shaders = args[i + 1].clone() }
             continue(i + 2)
+        }
+        if a == "--need-rays" {
+            o.need_rays = true
+            continue(i + 1)
         }
         if a.starts_with("-") { fail Unclear { words: "What is $a?" } }
         if a == "software" { o.software = true } else if a == "debug" { o.debug = true } else { o.picked.push(a) }
@@ -143,6 +149,7 @@ priv fn ready(o: Order) -> Run needs { std.sys.Fs } fails { Unreadable, bgame.Sh
         api: o.api
         trial: Trial { modules, draws: !(o.api is .Simulated), faults: [], compared: 0 }
         picked: o.picked.clone()
+        need_rays: o.need_rays
         listing: o.listing
         save: o.save.clone()
         known: []

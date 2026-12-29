@@ -190,6 +190,7 @@ priv fn read_limits(a: Com<Adapter>) -> bgame.GpuLimits needs { D3d11 } fails { 
         // 2^27 words for one view.
         max_storage_size: std.num.min<u64>(most, 512 * 1024 * 1024)
         timestamps: true
+        rays: false
     }
 }
 

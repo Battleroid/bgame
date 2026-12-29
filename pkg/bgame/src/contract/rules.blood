@@ -44,6 +44,7 @@ priv fn check_binding(s: HostState, kind: BindingKind, r: Binding) fails { GpuEr
             if v.of.format != format { fail misuse(.WrongFormat) }
             if v.part.dimension != dimension || v.part.mips != 1 { fail misuse(.LayoutMismatch) }
         }
+        (.RayScene, .RayScene(id)) => known(s, s.ray_scenes, id.raw)?
         (.Sampler(want), .Sampler { id, kind: is }) => {
             known(s, s.samplers, id.raw)?
             if is != want && !(want is .Filtering && is is .NonFiltering) { fail misuse(.LayoutMismatch) }
@@ -66,6 +67,7 @@ priv fn new_group(mut s: HostState, layout: BindGroupLayoutId, entries: [BindGro
             info.room[info.dynamic] = b.desc.size - b.offset - b.size
             info.dynamic += 1
         }
+        if want.kind is .RayScene { info.rays = true }
     }
     let id = BindGroupId { raw: slots_add(mut s.groups, s.scope) }
     let at = id.raw.index
@@ -99,7 +101,7 @@ priv fn check_groups(s: HostState, groups: [BindGroupLayoutId]) fails { GpuError
     for g in groups { for e in s.layout_records[g.raw.index] { if e.kind is .Uniform(true) { dynamic += 1 } } }
     if dynamic > MAX_PIPELINE_DYNAMIC { fail misuse(.TooMany) }
     for stage in [STAGE_VERTEX, STAGE_FRAGMENT, STAGE_COMPUTE] {
-        let (uniforms, buffers, images, textures, samplers, written) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
+        let (uniforms, buffers, images, textures, samplers, scenes, written) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
         for g in groups {
             for e in s.layout_records[g.raw.index] {
                 if !e.stages.has(stage) { continue }
@@ -110,11 +112,12 @@ priv fn check_groups(s: HostState, groups: [BindGroupLayoutId]) fails { GpuError
                     .StorageTexture { .. } => images += 1
                     .Texture { .. } => textures += 1
                     .Sampler(_) => samplers += 1
+                    .RayScene => scenes += 1
                 }
             }
         }
         if uniforms > MAX_STAGE_UNIFORMS || buffers > MAX_STAGE_STORAGE_BUFFERS || images > MAX_STAGE_STORAGE_TEXTURES
-            || written > MAX_STAGE_WRITES || textures > MAX_STAGE_TEXTURES || samplers > MAX_STAGE_SAMPLERS { fail misuse(.TooMany) }
+            || written > MAX_STAGE_WRITES || textures > MAX_STAGE_TEXTURES || samplers > MAX_STAGE_SAMPLERS || scenes > MAX_STAGE_RAY_SCENES { fail misuse(.TooMany) }
     }
 }
 
@@ -226,6 +229,8 @@ priv fn settle(mut s: HostState, keep: bool) {
     settle_slots(mut s.renders, keep)
     settle_slots(mut s.computes, keep)
     settle_slots(mut s.timestamps, keep)
+    settle_slots(mut s.ray_meshes, keep)
+    settle_slots(mut s.ray_scenes, keep)
 }
 
 priv fn settle_slots(mut s: Slots, keep: bool) {
@@ -305,6 +310,10 @@ priv fn check_command(mut s: HostState, mut w: ListWalk, list: CommandList, c: G
             w.groups[index] = .Some(group)
             w.fits = false
             w.fresh = true
+            if s.group_records[group.raw.index].info.rays {
+                let rule = scenes_rule(mut s, group, now)
+                if rule is .Some(_) { return rule }
+            }
             if w.pass is .Some(p) && reads_target(s, list, p, group) { return .Some(.ReadWriteConflict) }
             offsets_rule(s.group_records[group.raw.index].info, list.offsets(at, count))
         }
@@ -359,6 +368,9 @@ priv fn check_command(mut s: HostState, mut w: ListWalk, list: CommandList, c: G
             if !in_texture(f, at, layout.width(), layout.height()) { return .Some(.OutOfBounds) }
             .None
         }
+        .BuildRayMesh { mesh, from } => mesh_rule(mut s, mesh, from, false, now)
+        .RefitRayMesh { mesh, from } => mesh_rule(mut s, mesh, from, true, now)
+        .BuildRayScene { scene } => scene_rule(mut s, scene, now)
         .EndRender | .EndCompute | .SetViewport { .. } | .SetScissor { .. } => .None
     }
 }
@@ -469,6 +481,7 @@ priv fn uses_group(mut s: HostState, group: BindGroupId, now: u64) -> bool {
             .Buffer(b) => uses(mut s.buffers, b.buffer.raw, now)
             .Texture(v) => uses(mut s.textures, v.texture.raw, now)
             .Sampler { id, .. } => uses(mut s.samplers, id.raw, now)
+            .RayScene(id) => uses(mut s.ray_scenes, id.raw, now)
         }
         ok = ok && there
     }

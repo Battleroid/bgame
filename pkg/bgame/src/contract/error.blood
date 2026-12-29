@@ -79,6 +79,12 @@ pub enum Rule {
     /// Indirect arguments with a first vertex, base vertex or first instance other than 0, or an index
     /// buffer that isn't set from its start.
     IndirectBase
+    /// A scene for rays that is bound or a mesh that it names was never built, or a mesh is refitted that never was.
+    NotBuilt
+    /// A mesh was built or refitted after the scene for rays that names it: build the scene again.
+    RaySceneBehind
+    /// `RayInstance.place` isn't one: something in it is no number, its last row isn't 0 0 0 1, or it squashes the mesh flat.
+    NoPlace
 }
 
 @inline
