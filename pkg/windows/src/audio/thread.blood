@@ -60,37 +60,71 @@ priv fn link_name(k: Link) -> Option<Vec<u16>> {
     if box == 0 { .None } else { std.hot.try_box_into_inner<Vec<u16>>(box) }
 }
 
+/// Which device the game plays on, for the microphone's thread, which takes its echo out. Neither thread waits for the
+/// other: `turn` is odd while `units` are written, and another one after that.
+priv struct Speaker { turn: std.sync.Atomic<u64>, units: Vec<std.sync.Atomic<u32>> }
+priv const SPEAKER_UNITS: u64 = 128
+priv fn speaker_cells() -> Speaker { Speaker { turn: std.sync.Atomic.new(0u64), units: Vec.zeroed_atomic_u32(SPEAKER_UNITS) } }
+priv fn speaker_new() -> std.sync.Shared<Speaker> { std.sync.Shared.new(speaker_cells()) }
+/// `name` is empty when nothing is played. Only the sound thread calls it.
+priv fn speaker_set(s: Speaker, name: [u16]) {
+    let turn = s.turn.load(.Relaxed)
+    // Also an order for the writes after it, which a store with `Release` isn't.
+    let _ = s.turn.swap(turn + 1, .SeqCst)
+    for i in 0..SPEAKER_UNITS { s.units[i].store(if i < name.len() { name[i].to_u32() } else { 0 }, .Release) }
+    s.turn.store(turn + 2, .Release)
+}
+/// The name with a 0 at its end, or empty, if it is another than at the turn `seen`. While it is being written there is
+/// none yet.
+priv fn speaker_since(s: Speaker, mut seen: u64) -> Option<Vec<u16>> {
+    let turn = s.turn.load(.Acquire)
+    if turn == seen || turn % 2 == 1 { return .None }
+    let name: Vec<u16> = []
+    for i in 0..SPEAKER_UNITS {
+        let unit = s.units[i].load(.Acquire).to_u16()
+        if unit == 0 { break }
+        name.push(unit)
+    }
+    if name.len() > 0 { name.push(0) }
+    if s.turn.load(.Relaxed) != turn { return .None }
+    seen = turn
+    .Some(name)
+}
+
 /// All that the thread owns, handed over in a box when it starts.
-priv linear struct Job { tap: bgame.AudioTap, link: std.sync.Shared<Link>, bells: Bells, opened: Event, shape: Shape }
+priv linear struct Job { speaker: std.sync.Shared<Speaker>, tap: bgame.AudioTap, link: std.sync.Shared<Link>, bells: Bells, opened: Event, shape: Shape }
 
 /// For a thread that never was.
 priv fn job_drop(move job: Job) {
-    let Job { tap, link, .. } = move job
+    let Job { tap, link, speaker, .. } = move job
     tap.close()
+    std.sync.Shared.release(move speaker)
     std.sync.Shared.release(move link)
 }
 
 /// Plays until the game closes the stream. When it comes back nothing holds the tap any more.
 priv fn sound(move job: Job) needs { Endpoint } {
-    let Job { tap, link, bells, opened, shape } = move job
-    link.with { k => sound_in(mut tap, k, bells, opened, shape) }
+    let Job { tap, link, speaker, bells, opened, shape } = move job
+    link.with { k => speaker.with { s => sound_in(mut tap, k, s, bells, opened, shape) } }
     tap.close()
+    std.sync.Shared.release(move speaker)
     std.sync.Shared.release(move link)
 }
 
 priv linear struct Session { watch: Watch, line: Line }
 
 /// Watches first and looks second, so that no change can fall between the two.
-priv fn connect(k: Link, name: [u16], bells: Bells, shape: Shape) -> Session needs { Endpoint } fails { Fault } {
+priv fn connect(k: Link, speaker: Speaker, name: [u16], bells: Bells, shape: Shape) -> Session needs { Endpoint } fails { Fault } {
     let watch = Endpoint.watch(bells)?
     let line = try { Endpoint.open(watch, name, shape, bells)? } catch { e => {
         Endpoint.unwatch(move watch)
         fail e
     } }
-    connected(k, line)
+    connected(k, speaker, line)
     Session { watch, line }
 }
-priv fn connected(k: Link, l: Line) {
+priv fn connected(k: Link, speaker: Speaker, l: Line) needs { Endpoint } {
+    speaker_set(speaker, Endpoint.name(l))
     k.frames.store(l.frames, .Relaxed)
     let _ = k.opened.fetch_add(1, .Relaxed)
 }
@@ -101,19 +135,20 @@ priv fn disconnect(move s: Session) needs { Endpoint } {
 }
 
 /// `opened` rings once, when there is a device or the reason why not: `Link.opened` is 0 then.
-priv fn sound_in(mut tap: bgame.AudioTap, k: Link, bells: Bells, opened: Event, shape: Shape) needs { Endpoint } {
+priv fn sound_in(mut tap: bgame.AudioTap, k: Link, speaker: Speaker, bells: Bells, opened: Event, shape: Shape) needs { Endpoint } {
     let entered = try { Endpoint.enter()? } catch { e => {
         link_note(k, e)
         Endpoint.tell(opened)
         return
     } }
     defer Endpoint.leave(entered)
+    defer speaker_set(speaker, [])
     match entered {
         .First(_) => k.first.store(true, .Relaxed)
         .Usual(code) => link_note(k, Fault { call: .JoinThreadClass, code })
     }
     let name = link_name(k) ?? []
-    let first = try { connect(k, name, bells, shape)? } catch { e => {
+    let first = try { connect(k, speaker, name, bells, shape)? } catch { e => {
         link_note(k, e)
         Endpoint.tell(opened)
         return
@@ -134,7 +169,7 @@ priv fn sound_in(mut tap: bgame.AudioTap, k: Link, bells: Bells, opened: Event, 
             }
         }
         // The second time it rests first, or it would open such a device again and again.
-        let .Some(next) = find_again(k, mut name, bells, shape, useless > 1) else { return }
+        let .Some(next) = find_again(k, speaker, mut name, bells, shape, useless > 1) else { return }
         continue(move next)
     }
 }
@@ -144,7 +179,7 @@ priv fn sound_in(mut tap: bgame.AudioTap, k: Link, bells: Bells, opened: Event, 
 priv const LOOK_AGAIN_MS: u32 = 500
 
 /// Waits for a device; with `rest` before it looks for the first time. `None` when the game closed the stream meanwhile.
-priv fn find_again(k: Link, mut name: Vec<u16>, bells: Bells, shape: Shape, rest: bool) -> Option<Session> needs { Endpoint } {
+priv fn find_again(k: Link, speaker: Speaker, mut name: Vec<u16>, bells: Bells, shape: Shape, rest: bool) -> Option<Session> needs { Endpoint } {
     let resting = rest
     loop {
         if k.want.load(.Acquire) == CLOSED { return .None }
@@ -155,7 +190,7 @@ priv fn find_again(k: Link, mut name: Vec<u16>, bells: Bells, shape: Shape, rest
                 if resting { resting = false } else {
                     match move (try Endpoint.open(watch, name, shape, bells)) {
                         .Ok(line) => {
-                            connected(k, line)
+                            connected(k, speaker, line)
                             return .Some(Session { watch, line })
                         }
                         .Err(e) => link_note(k, e)

@@ -197,6 +197,7 @@ priv layer Script(move cues: Vec<Cue>, usual: u64, link: view std.sync.Shared<Li
         let Line { .. } = move l
         st.with { mut d => d.lines -= 1 }
     }
+    fn name(l: Line) -> Vec<u16> { [l.id.raw.to_u16(), 0] }
     fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault } {
         st.with { mut d =>
             break_at(mut d, .FindDevice)?
@@ -258,7 +259,7 @@ priv fn perform(move cues: Vec<Cue>, usual: u64) -> Played fails { bgame.AudioEr
         let link = link_new()
         let e = Event { raw: 1 }
         let played = provide { Script(move cues, usual, link, move feed) } {
-            link.with { k => sound_in(mut tap, k, Bells { asked: e, changed: e, ready: e }, e, Shape { rate: 48_000, channels: 2 }) }
+            link.with { k => sound_in(mut tap, k, speaker_cells(), Bells { asked: e, changed: e, ready: e }, e, Shape { rate: 48_000, channels: 2 }) }
             let (opened, gaps, fault) = link.with { k => (k.opened.load(.Relaxed), k.gaps.load(.Relaxed), link_fault(k)) }
             Played { put: Stage.all(), told: Stage.told(), clean: Stage.is_clean(), opened, gaps, fault }
         }
@@ -321,7 +322,7 @@ test "a start that fails halfway cleans up" {
             provide { Script([.Breaks(fault)], 1, link, move feed) } {
                 // Reads the cue; the script has ended then.
                 assert Endpoint.wait(bells, 0) is .Asked
-                link.with { k => sound_in(mut tap, k, bells, e, Shape { rate: 48_000, channels: 2 }) }
+                link.with { k => sound_in(mut tap, k, speaker_cells(), bells, e, Shape { rate: 48_000, channels: 2 }) }
                 assert Stage.is_clean() && Stage.told() == 1
             }
             let (opened, why) = link.with { k => (k.opened.load(.Relaxed), link_fault(k)) }
@@ -439,7 +440,7 @@ test "a second of sound, a pause and a change of nothing allocate nothing" {
         provide { Script(move cues, 1, link, move feed) } {
             link.with { k => {
                 let name: Vec<u16> = []
-                match move (try connect(k, name, bells, Shape { rate: 48_000, channels: 2 })) {
+                match move (try connect(k, speaker_cells(), name, bells, Shape { rate: 48_000, channels: 2 })) {
                     .Ok(s) => {
                         assert serve_free(mut tap, k, s, mut name, bells)
                         disconnect(move s)

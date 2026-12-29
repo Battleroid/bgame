@@ -48,6 +48,8 @@ priv service Endpoint {
     /// Opens the device called `name`, or the default one for an empty name. Stopped, with nothing in it.
     fn open(w: Watch, name: [u16], shape: Shape, bells: Bells) -> Line fails { Fault }
     fn close(move l: Line)
+    /// The ID of its device, with a 0 at its end.
+    fn name(l: Line) -> Vec<u16>
     /// Whether `open` would take another device than the one `l` is on.
     fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault }
     fn start(l: Line) fails { Fault }
@@ -98,36 +100,74 @@ priv fn device_text(d: Device) -> DeviceText needs { Wasapi } fails { Fault } {
     made(.GetDeviceId, id, hr)?
 }
 
+priv fn text_of(t: DeviceText) -> Vec<u16> needs { Wasapi } {
+    // An ID has 55 units, a name of a device at most some hundred.
+    let out: Vec<u16> = Vec.filled(512, 0u16)
+    Wasapi.text(t, mut out)
+    let n: u64 = 0
+    while out[n] != 0 { n += 1 }
+    out[0..n + 1].to_vec()
+}
+
+/// Asks that this stream keeps its level while somebody listens to a microphone. Windows would turn it down as if it were
+/// another program's, by 80% unless the person chose otherwise.
+priv fn keep_level(client: Client) needs { Wasapi } {
+    let hr: u32 = 0
+    let .Some(s) = Wasapi.session_new(client, mut hr) else { return }
+    defer Wasapi.session_free(s)
+    let .Some(s2) = Wasapi.session2(s, mut hr) else { return }
+    // Without it there is still sound, only quieter during a call.
+    let _ = Wasapi.session_own_level(s2, 1)
+    Wasapi.session2_free(s2)
+}
+
+// What every sound thread needs, whether it plays or listens.
+priv fn thread_enter() -> Entered needs { Wasapi, bgame_windows.thread.Threads } fails { Fault } {
+    check(.EnterCom, Wasapi.com_enter())?
+    if bgame_windows.thread.Threads.enter_class() is .Some(class) { .First { class } } else { .Usual { code: bgame_windows.thread.Threads.why() } }
+}
+priv fn thread_leave(e: Entered) needs { Wasapi, bgame_windows.thread.Threads } {
+    // The thread ends after this, and its class with it, whatever Windows answers.
+    if e is .First(class) { let _ = bgame_windows.thread.Threads.leave_class(class) }
+    Wasapi.com_leave()
+}
+priv fn devices_watch(bells: Bells) -> Watch needs { Wasapi } fails { Fault } {
+    let hr: u32 = 0
+    let all = Wasapi.enumerator_new(mut hr)
+    let all = made(.MakeEnumerator, all, hr)?
+    errdefer Wasapi.enumerator_free(all)
+    let .Some(listener) = Wasapi.listener_new() else { fail Fault { call: .Listen, code: 0x8007_000E } }
+    errdefer Wasapi.listener_free(listener)
+    Wasapi.listener_set(listener, bells.changed)
+    check(.Listen, Wasapi.listen(all, listener))?
+    Watch { all, listener }
+}
+priv fn devices_unwatch(move w: Watch) needs { Wasapi } {
+    let Watch { all, listener } = move w
+    // If Windows won't let go of it, it may still call it, and 16 bytes are better lost than used after they are freed.
+    if Wasapi.unlisten(all, listener) < FAILED { Wasapi.listener_free(listener) }
+    Wasapi.enumerator_free(all)
+}
+priv fn bells_wait(bells: Bells, ms: u32) -> Bell needs { Wasapi } {
+    match Wasapi.wait_three(bells.asked, bells.changed, bells.ready, ms) {
+        0 => .Asked
+        1 => .Changed
+        2 => .Ready
+        n => {
+            // Anything else is an event that isn't open, and `Driver` keeps them open longer than this thread.
+            assert n == 258
+            .Quiet
+        }
+    }
+}
+
 priv layer OnWindows: Endpoint needs { Wasapi, bgame_windows.thread.Threads } {
-    fn enter() -> Entered fails { Fault } {
-        check(.EnterCom, Wasapi.com_enter())?
-        if bgame_windows.thread.Threads.enter_class() is .Some(class) { .First { class } } else { .Usual { code: bgame_windows.thread.Threads.why() } }
-    }
-    fn leave(e: Entered) {
-        // The thread ends after this, and its class with it, whatever Windows answers.
-        if e is .First(class) { let _ = bgame_windows.thread.Threads.leave_class(class) }
-        Wasapi.com_leave()
-    }
+    fn enter() -> Entered fails { Fault } { thread_enter()? }
+    fn leave(e: Entered) { thread_leave(e) }
     fn tell(e: Event) { ring(e) }
 
-    fn watch(bells: Bells) -> Watch fails { Fault } {
-        let hr: u32 = 0
-        let all = Wasapi.enumerator_new(mut hr)
-        let all = made(.MakeEnumerator, all, hr)?
-        errdefer Wasapi.enumerator_free(all)
-        let .Some(listener) = Wasapi.listener_new() else { fail Fault { call: .Listen, code: 0x8007_000E } }
-        errdefer Wasapi.listener_free(listener)
-        Wasapi.listener_set(listener, bells.changed)
-        check(.Listen, Wasapi.listen(all, listener))?
-        Watch { all, listener }
-    }
-    fn unwatch(move w: Watch) {
-        let Watch { all, listener } = move w
-        // If Windows won't let go of it, it may still call it, and 16 bytes are better lost than used after they are freed.
-        if Wasapi.unlisten(all, listener) < FAILED { Wasapi.listener_free(listener) }
-        Wasapi.enumerator_free(all)
-    }
-
+    fn watch(bells: Bells) -> Watch fails { Fault } { devices_watch(bells)? }
+    fn unwatch(move w: Watch) { devices_unwatch(move w) }
     fn open(w: Watch, name: [u16], shape: Shape, bells: Bells) -> Line fails { Fault } {
         let d = device(w, name)?
         defer Wasapi.device_free(d)
@@ -149,6 +189,7 @@ priv layer OnWindows: Endpoint needs { Wasapi, bgame_windows.thread.Threads } {
         errdefer Wasapi.clock_free(clock)
         let clock_rate: u64 = 0
         check(.GetClock, Wasapi.clock_rate(clock, mut clock_rate))?
+        keep_level(client)
         Line { id, client, render, clock, clock_rate, frames }
     }
     fn close(move l: Line) {
@@ -160,6 +201,7 @@ priv layer OnWindows: Endpoint needs { Wasapi, bgame_windows.thread.Threads } {
         Wasapi.id_free(id)
     }
 
+    fn name(l: Line) -> Vec<u16> { text_of(l.id) }
     fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault } {
         let d = device(w, name)?
         defer Wasapi.device_free(d)
@@ -188,18 +230,7 @@ priv layer OnWindows: Endpoint needs { Wasapi, bgame_windows.thread.Threads } {
         at.to_f64() / l.clock_rate.to_f64()
     }
 
-    fn wait(bells: Bells, ms: u32) -> Bell {
-        match Wasapi.wait_three(bells.asked, bells.changed, bells.ready, ms) {
-            0 => .Asked
-            1 => .Changed
-            2 => .Ready
-            n => {
-                // Anything else is an event that isn't open, and `Driver` keeps them open longer than this thread.
-                assert n == 258
-                .Quiet
-            }
-        }
-    }
+    fn wait(bells: Bells, ms: u32) -> Bell { bells_wait(bells, ms) }
 }
 
 /// Where Windows starts the sound thread, with the box that holds its `Job`.

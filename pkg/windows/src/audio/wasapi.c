@@ -5,6 +5,7 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 #include <process.h>
 #include <stdint.h>
 
@@ -14,6 +15,8 @@ static const GUID I_ENUMERATOR = {0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xDE,
 static const GUID I_CLIENT = {0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}};
 static const GUID I_RENDER = {0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}};
 static const GUID I_CLOCK = {0xCD63314F, 0x3FBA, 0x4A1B, {0x81, 0x2C, 0xEF, 0x96, 0x35, 0x87, 0x28, 0xE7}};
+static const GUID I_SESSION = {0xF4B1A599, 0x7266, 0x4319, {0xA8, 0xCA, 0xE7, 0x0A, 0xCB, 0x11, 0xE8, 0xCD}};
+static const GUID I_SESSION2 = {0xBFB7FF88, 0x7239, 0x4FC9, {0x8F, 0xA2, 0x07, 0xC9, 0x50, 0xBE, 0x9C, 0x6D}};
 static const GUID FLOAT_SAMPLES = {0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
 
 // --- Threads and events
@@ -87,3 +90,8 @@ HRESULT bgame_wasapi_render_give(IAudioRenderClient* r, uint32_t frames) { retur
 void* bgame_wasapi_clock_new(IAudioClient* c, HRESULT* hr) { void* p = NULL; *hr = IAudioClient_GetService(c, &I_CLOCK, &p); return p; }
 HRESULT bgame_wasapi_clock_rate(IAudioClock* c, uint64_t* rate) { return IAudioClock_GetFrequency(c, rate); }
 HRESULT bgame_wasapi_clock_at(IAudioClock* c, uint64_t* at) { return IAudioClock_GetPosition(c, at, NULL); }
+
+// Windows turns other sound down while somebody listens to a microphone for a call. This says whether ours is left alone.
+void* bgame_wasapi_session_new(IAudioClient* c, HRESULT* hr) { void* p = NULL; *hr = IAudioClient_GetService(c, &I_SESSION, &p); return p; }
+void* bgame_wasapi_session2(IAudioSessionControl* s, HRESULT* hr) { void* p = NULL; *hr = IAudioSessionControl_QueryInterface(s, &I_SESSION2, &p); return p; }
+HRESULT bgame_wasapi_session_own_level(IAudioSessionControl2* s, int32_t on) { return IAudioSessionControl2_SetDuckingPreference(s, on); }

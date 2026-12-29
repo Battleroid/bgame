@@ -1,0 +1,53 @@
+/// The calls for the microphone, one for one: `mic.c` has the other side. As in `wasapi.blood`, nothing here is safe to
+/// call in any order; that is what `OnMic` is for.
+namespace bgame_windows.audio
+
+@repr(transparent) @derive(Copy) pub struct Mics { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Properties { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Client2 { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Capturer { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Taken { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Echo { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Effects { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct EffectList { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Noticer { priv raw: u64 }
+
+/// What Windows has for microphones. A program's `main` provides it under `Microphone`.
+pub extern service Capture {
+    priv fn usual(e: Enumerator, mut hr: u32) -> Option<Device> = "bgame_wasapi_mic_default"
+    priv fn all(e: Enumerator, mut hr: u32) -> Option<Mics> = "bgame_wasapi_mic_all"
+    priv fn all_free(m: Mics) = "bgame_wasapi_release"
+    priv fn count(m: Mics, mut n: u32) -> u32 = "bgame_wasapi_mic_count"
+    priv fn item(m: Mics, i: u32, mut hr: u32) -> Option<Device> = "bgame_wasapi_mic_item"
+    priv fn properties(d: Device, mut hr: u32) -> Option<Properties> = "bgame_wasapi_mic_properties"
+    priv fn properties_free(p: Properties) = "bgame_wasapi_release"
+    priv fn name(p: Properties, mut hr: u32) -> Option<DeviceText> = "bgame_wasapi_mic_name"
+
+    priv fn thread_new(job: u64) -> Option<Thread> = "bgame_wasapi_mic_thread_new"
+    priv fn client2(c: Client, mut hr: u32) -> Option<Client2> = "bgame_wasapi_client2"
+    priv fn client2_free(c: Client2) = "bgame_wasapi_release"
+    priv fn category(c: Client2, category: u32) -> u32 = "bgame_wasapi_client_category"
+    priv fn capturer(c: Client, mut hr: u32) -> Option<Capturer> = "bgame_wasapi_capture_new"
+    priv fn capturer_free(c: Capturer) = "bgame_wasapi_release"
+    priv fn next(c: Capturer, mut frames: u32) -> u32 = "bgame_wasapi_capture_next"
+    priv fn take(c: Capturer, mut frames: u32, mut flags: u32, mut at: u64, mut hr: u32) -> Option<Taken> = "bgame_wasapi_capture_take"
+    priv fn read(from: Taken, first: u32, mut out: [f32]) = "bgame_wasapi_capture_read"
+    priv fn give(c: Capturer, frames: u32) -> u32 = "bgame_wasapi_capture_give"
+
+    priv fn echo(c: Client, mut hr: u32) -> Option<Echo> = "bgame_wasapi_echo_new"
+    priv fn echo_free(e: Echo) = "bgame_wasapi_release"
+    priv fn echo_of(e: Echo, @ptr id: [u16]) -> u32 = "bgame_wasapi_echo_of"
+    priv fn echo_of_any(e: Echo) -> u32 = "bgame_wasapi_echo_of_any"
+
+    priv fn effects(c: Client, mut hr: u32) -> Option<Effects> = "bgame_wasapi_effects_new"
+    priv fn effects_free(e: Effects) = "bgame_wasapi_release"
+    priv fn effects_all(e: Effects, mut count: u32, mut hr: u32) -> Option<EffectList> = "bgame_wasapi_effects_all"
+    priv fn effects_all_free(l: EffectList) = "bgame_wasapi_effects_free"
+    priv fn effects_at(l: EffectList, i: u32, @ptr mut out: [u32]) = "bgame_wasapi_effects_at"
+    priv fn effects_set(e: Effects, @ptr id: [u32], on: i32) -> u32 = "bgame_wasapi_effects_set"
+    priv fn noticer_new() -> Option<Noticer> = "bgame_wasapi_noticer_new"
+    priv fn noticer_set(n: Noticer, changed: Event) = "bgame_wasapi_noticer_set"
+    priv fn noticer_free(n: Noticer) = "bgame_wasapi_noticer_free"
+    priv fn notice(e: Effects, n: Noticer) -> u32 = "bgame_wasapi_notice"
+    priv fn unnotice(e: Effects, n: Noticer) -> u32 = "bgame_wasapi_unnotice"
+}

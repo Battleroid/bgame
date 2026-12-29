@@ -1,0 +1,10 @@
+/// Shows how loud it is at a microphone, plays that back after a second, and measures how late it comes. Windows only.
+Package {
+    name: "mic"
+    entry: "mic.main"
+    caps: [.Clock, .Env, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
+    ]
+}

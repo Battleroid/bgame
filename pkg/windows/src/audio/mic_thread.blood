@@ -1,0 +1,284 @@
+/// The microphone's thread: takes what Windows heard and gives it to the game, and finds the microphone again when it goes.
+/// Windows starts it, for the same reason as the sound thread. It sleeps while the stream is stopped, with no microphone
+/// open.
+namespace bgame_windows.audio
+
+/// What the game wants, in `MicLink.want`. `CLOSED` is that of a stream that plays.
+priv const STOPPED: u32 = 0
+priv const HEARING: u32 = 1
+
+/// What the game's side and the microphone's thread know of each other.
+priv struct MicLink {
+    want: std.sync.Atomic<u32>
+    /// Whether the last `start` found a microphone. Read after `answered` has rung.
+    began: std.sync.Atomic<bool>
+    /// The last thing that went wrong, by `fault_pack`
+    fault: std.sync.Atomic<u64>
+    opened: std.sync.Atomic<u32>
+    first: std.sync.Atomic<bool>
+    reference: std.sync.Atomic<bool>
+    frames: std.sync.Atomic<u32>
+    blocks: std.sync.Atomic<u64>
+    lost: std.sync.Atomic<u64>
+    late_us: std.sync.Atomic<u32>
+    longest_us: std.sync.Atomic<u32>
+    allocs: std.sync.Atomic<u64>
+}
+priv fn mic_link() -> MicLink {
+    MicLink {
+        want: std.sync.Atomic.new(STOPPED), began: std.sync.Atomic.new(false), fault: std.sync.Atomic.new(0u64), opened: std.sync.Atomic.new(0u32)
+        first: std.sync.Atomic.new(false), reference: std.sync.Atomic.new(false), frames: std.sync.Atomic.new(0u32), blocks: std.sync.Atomic.new(0u64)
+        lost: std.sync.Atomic.new(0u64), late_us: std.sync.Atomic.new(0u32), longest_us: std.sync.Atomic.new(0u32), allocs: std.sync.Atomic.new(0u64)
+    }
+}
+priv fn mic_note(k: MicLink, f: Fault) { k.fault.store(fault_pack(f), .Release) }
+priv fn mic_fault(k: MicLink) -> Option<Fault> { fault_unpack(k.fault.load(.Acquire)) }
+
+priv fn is_blocked(f: Fault) -> bool { f.code == 0x8007_0005 }
+priv fn mic_error(f: Fault) -> bgame.MicError {
+    if is_blocked(f) { .Blocked } else if is_no_device(f) { .NoDevice } else if f.code == 0x8889_000A { .Busy } else { .Refused }
+}
+priv fn mic_loss(f: Fault) -> bgame.MicLoss { if is_blocked(f) { .Blocked } else if is_no_device(f) { .Unplugged } else { .Failed } }
+
+/// All that the thread owns, handed over in a box when it starts.
+priv linear struct MicJob {
+    feed: bgame.MicFeed
+    link: std.sync.Shared<MicLink>
+    speaker: std.sync.Shared<Speaker>
+    bells: Bells
+    answered: Event
+    /// UTF-16 with a 0 at its end, or empty for the default one
+    name: Vec<u16>
+    wish: Wish
+}
+priv fn mic_job_drop(move job: MicJob) {
+    let MicJob { feed, link, speaker, .. } = move job
+    feed.close()
+    std.sync.Shared.release(move link)
+    std.sync.Shared.release(move speaker)
+}
+
+/// Until the game closes the stream. When it comes back nothing holds the feed any more.
+priv fn mic_sound(move job: MicJob) needs { Listening } {
+    let MicJob { feed, link, speaker, bells, answered, name, wish } = move job
+    link.with { k => speaker.with { s => mic_in(mut feed, k, s, name, wish, bells, answered) } }
+    feed.close()
+    std.sync.Shared.release(move link)
+    std.sync.Shared.release(move speaker)
+}
+
+/// `answered` rings once for each `HEARING`, when there is a microphone or a reason why not, and once for each `STOPPED`,
+/// when it is let go.
+priv fn mic_in(mut feed: bgame.MicFeed, k: MicLink, speaker: Speaker, name: [u16], wish: Wish, bells: Bells, answered: Event) needs { Listening } {
+    let entered = try { Listening.enter()? } catch { e => {
+        // Every start fails then, for this reason.
+        mic_deaf(k, e, bells, answered)
+        return
+    } }
+    defer Listening.leave(entered)
+    match entered {
+        .First(_) => k.first.store(true, .Relaxed)
+        .Usual(code) => mic_note(k, Fault { call: .JoinThreadClass, code })
+    }
+    loop {
+        match k.want.load(.Acquire) {
+            CLOSED => return
+            HEARING => {
+                match move (try mic_connect(mut feed, k, speaker, name, wish, bells)) {
+                    .Ok(first) => {
+                        k.began.store(true, .Relaxed)
+                        Listening.tell(answered)
+                        mic_listen(mut feed, k, speaker, name, wish, bells, move first)
+                        if k.want.load(.Acquire) == CLOSED { return }
+                        Listening.tell(answered)
+                    }
+                    .Err(e) => mic_no(k, e, answered)
+                }
+            }
+            _ => { let _ = Listening.wait(bells, FOR_EVER) }
+        }
+    }
+}
+/// A start that found nothing. The game's side is still waiting, so nobody else changes what is wanted.
+priv fn mic_no(k: MicLink, why: Fault, answered: Event) needs { Listening } {
+    mic_note(k, why)
+    k.began.store(false, .Relaxed)
+    k.want.store(STOPPED, .Relaxed)
+    Listening.tell(answered)
+}
+priv fn mic_deaf(k: MicLink, why: Fault, bells: Bells, answered: Event) needs { Listening } {
+    loop {
+        match k.want.load(.Acquire) {
+            CLOSED => return
+            HEARING => mic_no(k, why, answered)
+            _ => { let _ = Listening.wait(bells, FOR_EVER) }
+        }
+    }
+}
+
+priv linear struct MicSession { watch: Watch, ear: Ear, seen: u64 }
+
+/// Opens a microphone and tells the game of it.
+priv fn mic_connect(mut feed: bgame.MicFeed, k: MicLink, speaker: Speaker, name: [u16], wish: Wish, bells: Bells) -> MicSession needs { Listening } fails { Fault } {
+    // Watches first and looks second, so that no change can fall between the two.
+    let watch = Listening.watch(bells)?
+    let ear = try { Listening.open(watch, name, wish, bells)? } catch { e => {
+        Listening.unwatch(move watch)
+        fail e
+    } }
+    k.frames.store(ear.frames, .Relaxed)
+    let _ = k.opened.fetch_add(1, .Relaxed)
+    // No turn has this number, so the first look always finds the device that plays.
+    let s = MicSession { watch, ear, seen: std.u64.MAX }
+    mic_echo(k, speaker, mut s)
+    // Without it there is still sound, and `effects` says what is on.
+    match try Listening.wish(s.ear, wish) { .Ok(_) => {}, .Err(e) => mic_note(k, e) }
+    feed.tell(.Hearing(bgame.MicId.from_text(units_text(Listening.name(s.ear)))))
+    mic_effects(mut feed, k, s.ear)
+    s
+}
+priv fn mic_disconnect(move s: MicSession) needs { Listening } {
+    let MicSession { watch, ear, .. } = move s
+    Listening.close(move ear)
+    Listening.unwatch(move watch)
+}
+/// Text of Windows, without the 0 at its end.
+priv fn units_text(units: [u16]) -> str { std.utf16.utf16_to_utf8_lossy(units[0..units.len().saturating_sub(1)]) }
+
+/// Takes out what the game plays now, if that has changed. Without it there is still sound.
+priv fn mic_echo(k: MicLink, speaker: Speaker, mut s: MicSession) needs { Listening } {
+    let .Some(name) = speaker_since(speaker, mut s.seen) else { return }
+    match try Listening.echo_of(s.ear, name) {
+        .Ok(chosen) => k.reference.store(chosen && name.len() > 0, .Relaxed)
+        .Err(e) => {
+            k.reference.store(false, .Relaxed)
+            mic_note(k, e)
+        }
+    }
+}
+priv fn mic_effects(mut feed: bgame.MicFeed, k: MicLink, e: Ear) needs { Listening } {
+    match try Listening.effects(e) {
+        .Ok(x) => feed.tell_effects(x)
+        .Err(f) => {
+            mic_note(k, f)
+            feed.tell_effects(bgame.MicEffects {})
+        }
+    }
+}
+
+/// Listens until the game wants something else, on this microphone and those after it.
+priv fn mic_listen(mut feed: bgame.MicFeed, k: MicLink, speaker: Speaker, name: [u16], wish: Wish, bells: Bells, move first: MicSession) needs { Listening } {
+    // Microphones in a row that opened and then failed before they gave a block.
+    let useless: u32 = 0
+    loop (s: MicSession = move first) {
+        let blocks = k.blocks.load(.Relaxed)
+        let end = try mic_serve(mut feed, k, speaker, mut s, name, bells)
+        mic_disconnect(move s)
+        match end {
+            .Ok(.Closed) => return
+            .Ok(.Moved) => useless = 0
+            .Err(e) => {
+                mic_note(k, e)
+                feed.tell(.Lost(mic_loss(e)))
+                useless = if k.blocks.load(.Relaxed) == blocks { std.num.min(useless + 1, 2) } else { 0 }
+            }
+        }
+        let .Some(next) = mic_again(mut feed, k, speaker, name, wish, bells, useless > 1) else { return }
+        continue(move next)
+    }
+}
+
+/// Waits for a microphone; with `rest` before it looks for the first time. `None` when the game wants none any more.
+priv fn mic_again(mut feed: bgame.MicFeed, k: MicLink, speaker: Speaker, name: [u16], wish: Wish, bells: Bells, rest: bool) -> Option<MicSession> needs { Listening } {
+    let resting = rest
+    loop {
+        if k.want.load(.Acquire) != HEARING { return .None }
+        if resting { resting = false } else {
+            match move (try mic_connect(mut feed, k, speaker, name, wish, bells)) {
+                .Ok(s) => return .Some(move s)
+                .Err(e) => {
+                    mic_note(k, e)
+                    feed.tell(.Lost(mic_loss(e)))
+                }
+            }
+        }
+        // Windows says when a microphone comes, but not when its sound service is back or a person allows it again.
+        match move (try Listening.watch(bells)) {
+            .Ok(watch) => {
+                let _ = Listening.wait(bells, LOOK_AGAIN_MS)
+                Listening.unwatch(move watch)
+            }
+            .Err(_) => { let _ = Listening.wait(bells, LOOK_AGAIN_MS) }
+        }
+    }
+}
+
+/// Listens on one microphone until the game or Windows wants something else. From a block to the next it takes no lock and
+/// allocates nothing; only when a device changes, or the one that the game plays on.
+priv fn mic_serve(mut feed: bgame.MicFeed, k: MicLink, speaker: Speaker, mut s: MicSession, name: [u16], bells: Bells) -> End needs { Listening } fails { Fault } {
+    let block: [f32; 1024] = [0.0; 1024]
+    // When the next sample should have been heard, by those before.
+    let due: Option<u64> = .None
+    let last = std.perf.now_ns()
+    loop {
+        if k.want.load(.Acquire) != HEARING { return .Closed }
+        match Listening.wait(bells, STALLED_MS) {
+            .Asked => continue
+            .Changed => {
+                mic_effects(mut feed, k, s.ear)
+                match try Listening.is_other(s.watch, name, s.ear) {
+                    .Ok(true) => return .Moved
+                    .Ok(false) => {}
+                    // Windows doesn't know right now.
+                    .Err(e) => mic_note(k, e)
+                }
+            }
+            .Ready => {}
+            .Quiet => fail Fault { call: .Stalled, code: 0 }
+        }
+        // Also after a change: one that was pulled out may never ring again, and says so when it is asked.
+        let allocs = std.perf.heap_allocs()
+        // One bell may ring for nothing, and one for several.
+        let had = false
+        while Listening.take(s.ear)? is .Some(p) {
+            had = true
+            due = .Some(mic_packet(mut feed, k, p, due, mut block))
+            Listening.give(s.ear, p)?
+        }
+        if !had { continue }
+        let now = std.perf.now_ns()
+        k.longest_us.store(std.num.max(k.longest_us.load(.Relaxed), micros(now.saturating_sub(last))), .Relaxed)
+        last = now
+        let _ = k.blocks.fetch_add(1, .Relaxed)
+        let _ = k.allocs.fetch_add(std.perf.heap_allocs() - allocs, .Relaxed)
+        mic_echo(k, speaker, mut s)
+    }
+}
+
+priv const NS: u64 = 1_000_000_000
+/// A packet that begins so much later than the one before it ended follows a loss. Windows has a flag for that, but one
+/// device set it on the packet before the hole, and on some without any. The times of that one vary by 0.9 ms.
+priv const JUMP: u64 = 1_500_000
+/// And one that begins later than this follows a sleep of the computer, or a clock that was set anew: nothing was lost.
+priv const SLEPT: u64 = 10 * NS
+
+/// Hands one packet to the game and says when the next is due.
+priv fn mic_packet(mut feed: bgame.MicFeed, k: MicLink, p: Packet, due: Option<u64>, mut block: [f32]) -> u64 needs { Listening } {
+    let rate = bgame.MIC_RATE.to_u64()
+    let length = p.frames.to_u64() * NS / rate
+    let now = std.perf.now_ns()
+    // Without a time from Windows it follows on, or ended just now.
+    let at = p.at ?? due ?? now.saturating_sub(length)
+    let jump = if due is .Some(d) { at.saturating_sub(d) } else { 0 }
+    let missed: u64 = if jump > JUMP && jump < SLEPT { (jump * rate + NS / 2) / NS } else { 0 }
+    let _ = k.lost.fetch_add(missed, .Relaxed)
+    k.late_us.store(micros(now.saturating_sub(at)), .Relaxed)
+    loop (first: u64 = 0) {
+        let count = std.num.min(p.frames.to_u64() - first, block.len())
+        if count == 0 { break }
+        if p.silent { for i in 0..count { block[i] = 0.0 } } else { Listening.read(p, first.to_u32(), mut block[0..count]) }
+        feed.hear(block[0..count], std.time.Instant { ns: at + first * NS / rate }, if first == 0 { missed } else { 0 })
+        continue(first + count)
+    }
+    at + length
+}

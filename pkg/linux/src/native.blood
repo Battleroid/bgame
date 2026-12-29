@@ -30,6 +30,10 @@ priv struct ComposeState { priv raw: u64 }
 @repr(transparent) @derive(Copy)
 priv struct Pcm { priv raw: u64 }
 @repr(transparent) @derive(Copy)
+priv struct Hints { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Hint { priv raw: u64 }
+@repr(transparent) @derive(Copy)
 priv struct FolderHandle { priv raw: u64 }
 
 /// libxcb and libxkbcommon.
@@ -89,6 +93,15 @@ pub shareable extern service Alsa {
     priv fn recover(a: AlsaLib, p: Pcm, error: i32) -> i32 = "bgame_alsa_recover"
     priv fn room(a: AlsaLib, p: Pcm) -> i64 = "bgame_alsa_room"
     priv fn write(a: AlsaLib, p: Pcm, @ptr samples: [f32], frames: u64) -> i64 = "bgame_alsa_write"
+    priv fn listen(a: AlsaLib, @ptr device: [u8], mut error: i32) -> Option<Pcm> = "bgame_alsa_listen"
+    priv fn start(a: AlsaLib, p: Pcm) -> i32 = "bgame_alsa_start"
+    priv fn there(a: AlsaLib, p: Pcm, mut ready: i64, mut delay: i64) -> i32 = "bgame_alsa_there"
+    priv fn read(a: AlsaLib, p: Pcm, @ptr mut samples: [f32], frames: u64) -> i64 = "bgame_alsa_read"
+    priv fn hints(a: AlsaLib, mut error: i32) -> Option<Hints> = "bgame_alsa_hints"
+    priv fn hint(h: Hints, i: u32) -> Option<Hint> = "bgame_alsa_hint"
+    priv fn hint_text(a: AlsaLib, h: Hint, which: std.ffi.CStr) -> Option<std.ffi.CStr> = "bgame_alsa_hint_text"
+    priv fn hint_text_free(t: std.ffi.CStr) = "bgame_alsa_hint_text_free"
+    priv fn hints_free(a: AlsaLib, h: Hints) = "bgame_alsa_hints_free"
     priv fn words(a: AlsaLib, error: i32) -> Option<std.ffi.CStr> = "bgame_alsa_words"
 }
 

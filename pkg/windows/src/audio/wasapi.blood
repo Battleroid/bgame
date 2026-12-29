@@ -13,6 +13,8 @@ namespace bgame_windows.audio
 @repr(transparent) @derive(Copy) pub struct Render { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Clock { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Room { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Session1 { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Session2 { priv raw: u64 }
 
 /// Windows itself. A program's `main` provides it under `Driver`. It isn't `shareable`, so Blood lets only one thread of
 /// the game at a time reach the driver, and `Driver` counts on that: `open` looks and acts in two steps.
@@ -43,10 +45,17 @@ pub extern service Wasapi {
     fn device_free(d: Device) = "bgame_wasapi_release"
     fn device_id(d: Device, mut hr: u32) -> Option<DeviceText> = "bgame_wasapi_device_id"
     fn id_compare(a: DeviceText, b: DeviceText) -> i32 = "bgame_wasapi_id_compare"
+    /// Up to `out`, always with a 0 at its end.
+    fn text(t: DeviceText, mut out: [u16]) = "bgame_wasapi_text"
     fn id_free(t: DeviceText) = "bgame_wasapi_id_free"
 
     fn client_new(d: Device, mut hr: u32) -> Option<Client> = "bgame_wasapi_client_new"
     fn client_free(c: Client) = "bgame_wasapi_release"
+    fn session_new(c: Client, mut hr: u32) -> Option<Session1> = "bgame_wasapi_session_new"
+    fn session2(s: Session1, mut hr: u32) -> Option<Session2> = "bgame_wasapi_session2"
+    fn session_free(s: Session1) = "bgame_wasapi_release"
+    fn session2_free(s: Session2) = "bgame_wasapi_release"
+    fn session_own_level(s: Session2, on: i32) -> u32 = "bgame_wasapi_session_own_level"
     fn client_init(c: Client, rate: u32, channels: u32, speakers: u32) -> u32 = "bgame_wasapi_client_init"
     fn client_event(c: Client, ready: Event) -> u32 = "bgame_wasapi_client_event"
     fn client_size(c: Client, mut frames: u32) -> u32 = "bgame_wasapi_client_size"
