@@ -3,9 +3,10 @@
 Package {
     name: "conformance"
     entry: "conformance.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_linux", caps: [.Scheduler], allow_ffi: true }
         Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }
         Dep { name: "bgame_windows", caps: [], allow_ffi: true }
         Dep { name: "gpu", source: .Blood, caps: [] }

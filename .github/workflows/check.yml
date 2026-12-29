@@ -28,7 +28,8 @@ jobs:
       - uses: ./.github/actions/blood
       - run: '"$BLOOD" check'
       - run: '"$BLOOD" lint'
-      - run: '"$BLOOD" test --skip-tag gpu'
+      # What these tags need, a screen, a sound card or a quiet computer, drawing.yml has, except for the last.
+      - run: '"$BLOOD" test --skip-tag gpu --skip-tag desktop --skip-tag sound --skip-tag measure'
       - run: node pkg/bgame/src/contract/refused/check.mjs # what must not compile
       - run: node tools/bank-check.mjs
   windows:

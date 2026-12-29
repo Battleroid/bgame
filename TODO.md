@@ -11,3 +11,7 @@ Work nobody has finished and no session owns. One bullet each: `**<prefix>: <tit
 - **test: what must not compile.** Several misuses were tried by hand, such as a forged entity and an unfinished walk of a page. `pkg/bgame/src/contract/refused/check.mjs` does it for the contracts; give it programs for the rest.
 - **test: D3D12 and D3D11 under the debug layer.** Neither has run under it: it wants "Graphics Tools", an optional part of Windows. Both take `Options { debug: true }`; start with the tests named `debug`.
 - **test: what only a person can try.** Sound: unplug the device, change the default, Bluetooth. Window: pads, a second monitor with another scale, AltGr, a held cursor with Alt+Tab. `docs/guide/windows.md` and `windows-audio.md` say how.
+- **test: gamepads on Linux with a real one.** Only made-up events have tested `pkg/linux/src/pads/`. Start `look window 60` in `pkg/linux/examples/look` with a pad plugged in, press everything, and look at what X and Y say.
+- **test: bgame_linux on a real Linux desktop.** Sound at a real card or sound server, and the captured mouse under a window manager. `look tour` and `look tone 2`.
+- **feat: input methods on Linux,** for Chinese, Japanese and Korean. `docs/guide/linux.md` says what text does today.
+- **fix: a buffer that a shader only measures is 0 long in NVIDIA's OpenGL.** `tools/shaders` could add a read to such a shader; `compute.lengths` in `examples/conformance` shows it.

@@ -14,7 +14,7 @@ const NETWORK = /could not resolve host|couldn't resolve|connection (reset|refus
 const STEPS = [
   { name: 'blood pkg update', args: ['pkg', 'update'] },
   { name: 'blood check', args: ['--no-color', 'check'] },
-  { name: 'blood test --skip-tag gpu', args: ['--no-color', 'test', '--skip-tag', 'gpu'] },
+  { name: 'blood test without what needs a card, a screen or speakers', args: ['--no-color', 'test', ...['gpu', 'desktop', 'sound', 'measure'].flatMap((tag) => ['--skip-tag', tag])] },
   { name: 'node tools/bank-check.mjs --newest', script: ['tools/bank-check.mjs', '--newest'] },
 ];
 

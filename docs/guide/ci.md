@@ -3,7 +3,7 @@
 | Workflow | When | What |
 |---|---|---|
 | `check.yml` | pull requests, `master` | **has to be green before a merge;** the coordinator sees to that, GitHub doesn't enforce it. Linux: check, lint, test, the programs that must not compile, `bank-check`. Windows: check, lint, test, build of `triangle.main` |
-| `drawing.yml` | pull requests, `master` | proves that the graphics APIs work without a card. A track that draws adds its program after the proof |
+| `drawing.yml` | pull requests, `master` | proves that the graphics APIs work without a card, then runs `examples/conformance` on each, Vulkan's validation layers, and `pkg/linux/proof`. What a case drew wrong is an artifact of the run |
 | `newest.yml` | daily at 14:23 UTC, or by hand | check, test and `bank-check` with the newest Blood, unless that is the pinned one |
 
 ## Rules
@@ -12,7 +12,7 @@
 - **Actions are pinned by commit,** with the version behind it. Prefer a few lines of our own to a new action.
 - **`.github/actions/blood` brings the compiler:** the release in `tools/blood-version`, compared with its `SHA256SUMS.txt` and with `pinned-sha256.txt` on every run, also when it comes from the cache. Moving the pin needs the new version's two lines in there. It sets `BLOOD` and `BLOOD_PKG_CACHE` and fetches what `package.lock` names.
 - **`blood lint` ends with 1 on a warning,** not on advice. So a warning blocks a merge.
-- **A test for one system** has `@target(os: "windows")`. A test that needs a graphics card or its driver has `@tag("gpu")`: CI leaves those out of `blood test` with `--skip-tag gpu`, and you run them.
+- **A test for one system** has `@target(os: "windows")`. A test that needs a graphics card or its driver has `@tag("gpu")`: CI leaves those out of `blood test` with `--skip-tag gpu`, and you run them. On Linux `desktop`, `sound` and `measure` are left out as well; `drawing.yml` runs the first two on a screen and a sound card that exist only in memory.
 - What a workflow does beyond one command is a script, so that it can be tried before a push.
 
 ## The same here

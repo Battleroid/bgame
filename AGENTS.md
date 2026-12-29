@@ -18,7 +18,8 @@ Read what covers the area you touch before you start. This file is only the inde
 | `docs/guide/conformance.md` | proving a graphics backend, or a case that every backend has to pass |
 | `docs/guide/windows.md` | the window, input and clock on Windows |
 | `docs/guide/windows-audio.md` | sound on Windows |
-| `docs/guide/d3d12.md`, `d3d11.md`, `opengl.md` | that backend, or its API behaving oddly |
+| `docs/guide/linux.md` | `pkg/linux/`: X11, gamepads, ALSA, the clock, and proving them without a screen or a card |
+| `docs/guide/vulkan.md`, `d3d12.md`, `d3d11.md`, `opengl.md` | that backend, or its API behaving oddly |
 | `docs/guide/core.md` | `pkg/bgame/src/number/`, `pkg/bgame/src/world/`: math, chance, noise, entities, particles, paths |
 | `docs/guide/shaders.md` | any shader, or how a backend finds its bindings |
 | `docs/guide/assets.md` | models, animation, pictures, sound, settings: anything in `pkg/bgame/src/assets/` |

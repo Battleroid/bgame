@@ -82,6 +82,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             // Elsewhere nothing behind these questions is left to link.
             .Vulkan => if std.os.target() is .Windows {
                 provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+            } else if std.os.target() is .Linux {
+                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d11 => if std.os.target() is .Windows {
                 provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }

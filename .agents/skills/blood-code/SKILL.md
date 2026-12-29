@@ -44,3 +44,4 @@ Add one line for each thing that cost you more than a few minutes: what you saw,
 - `no method` on a type of your own: a `priv fn Type.name` is only seen in its own file. Between files, use a free `priv fn`.
 - `@std.Json(raw)` wants a `str` with a default, not an `Option`.
 - Several `blood test --fuzz` at once wait for each other: give each its own `--db FOLDER`.
+- Only the body of `main` or of a test may `provide` a service that calls C. A helper has to have it in `needs`.
