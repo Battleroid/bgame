@@ -30,6 +30,9 @@ priv fn compute_shape(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError }
     defer bgame.Gpu.destroy_compute_pipeline(move number)
     let add_up = compute(s, "add_up", [l.id()])?
     defer bgame.Gpu.destroy_compute_pipeline(move add_up)
+    count_shape(mut t, l, number.id(), add_up.id())?
+}
+priv fn count_shape(mut t: Trial, l: bgame.BindGroupLayout, number: bgame.ComputePipelineId, add_up: bgame.ComputePipelineId) needs { bgame.Gpu } fails { bgame.GpuError } {
     // 12 by 4 by 2 invocations, 16 bytes each.
     let all = buffer(1536, STORED)?
     defer bgame.Gpu.destroy_buffer(move all)
@@ -39,9 +42,9 @@ priv fn compute_shape(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError }
     defer bgame.Gpu.destroy_bind_group(move g)
     let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
     c.set_bind_group(0, g.id(), [])
-    c.set_pipeline(number.id())
+    c.set_pipeline(number)
     c.dispatch(3, 2, 2)
-    c.set_pipeline(add_up.id())
+    c.set_pipeline(add_up)
     c.dispatch(3, 1, 1)
     // None at all.
     c.dispatch(0, 5, 5)

@@ -6,7 +6,7 @@
 /// It draws no triangles and runs no shaders.
 namespace bgame
 
-pub bundle Gpu.Sim = { GpuDriver.Sim, Gpu.Hosted }
+pub bundle Gpu.Sim = { GpuDriver.Sim, PipelineMaker.Idle, Gpu.Hosted }
 
 /// What a test sees of the simulated card, and what it can do to it.
 pub service GpuTape {
@@ -143,6 +143,34 @@ priv fn sim_turn(mut c: SimCard, kind: GpuCallKind) fails { GpuError } {
         c.words = "simulated: $error"
         fail error
     }
+}
+
+// --- Pipelines -------------------------------------------------------------------------------
+
+/// What a draw with it needs.
+priv fn sim_shape(mut c: SimCard, id: RenderPipelineId, desc: RenderPipelineDesc) {
+    let i = render_info(desc)
+    // One that failed left its place out.
+    while c.pipelines.len() < id.raw.index.to_u64() { c.pipelines.push(SimPipeline { needs: [VertexNeed {}; 8], count: 0 }) }
+    put_at(mut c.pipelines, id.raw.index, SimPipeline { needs: i.buffers, count: i.buffer_count })
+}
+priv fn sim_render(mut c: SimCard, id: RenderPipelineId) fails { GpuError } {
+    sim_turn(mut c, .CreateRenderPipeline)?
+    c.live.render_pipelines += 1
+    c.calls.push(.CreateRenderPipeline(id))
+}
+priv fn sim_compute(mut c: SimCard, id: ComputePipelineId) fails { GpuError } {
+    sim_turn(mut c, .CreateComputePipeline)?
+    c.live.compute_pipelines += 1
+    c.calls.push(.CreateComputePipeline(id))
+}
+priv fn sim_drop_render(mut c: SimCard, id: RenderPipelineId) {
+    c.live.render_pipelines -= 1
+    c.calls.push(.DestroyRenderPipeline(id))
+}
+priv fn sim_drop_compute(mut c: SimCard, id: ComputePipelineId) {
+    c.live.compute_pipelines -= 1
+    c.calls.push(.DestroyComputePipeline(id))
 }
 
 // --- Memory ----------------------------------------------------------------------------------
@@ -468,24 +496,25 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
 
     fn create_render_pipeline(id: RenderPipelineId, desc: RenderPipelineDesc) fails { GpuError } {
         st.with { mut c =>
-            sim_turn(mut c, .CreateRenderPipeline)?
-            let i = render_info(desc)
-            put_at(mut c.pipelines, id.raw.index, SimPipeline { needs: i.buffers, count: i.buffer_count })
-            c.live.render_pipelines += 1
-            c.calls.push(.CreateRenderPipeline(id))
+            sim_shape(mut c, id, desc)
+            sim_render(mut c, id)?
         }
     }
-    fn destroy_render_pipeline(id: RenderPipelineId) { st.with { mut c => c.live.render_pipelines -= 1; c.calls.push(.DestroyRenderPipeline(id)) } }
+    fn destroy_render_pipeline(id: RenderPipelineId) { st.with { mut c => sim_drop_render(mut c, id) } }
     fn render_pipeline_ready(id: RenderPipelineId) -> bool { true }
     fn create_compute_pipeline(id: ComputePipelineId, desc: ComputePipelineDesc) fails { GpuError } {
-        st.with { mut c =>
-            sim_turn(mut c, .CreateComputePipeline)?
-            c.live.compute_pipelines += 1
-            c.calls.push(.CreateComputePipeline(id))
-        }
+        st.with { mut c => sim_compute(mut c, id)? }
     }
-    fn destroy_compute_pipeline(id: ComputePipelineId) { st.with { mut c => c.live.compute_pipelines -= 1; c.calls.push(.DestroyComputePipeline(id)) } }
+    fn destroy_compute_pipeline(id: ComputePipelineId) { st.with { mut c => sim_drop_compute(mut c, id) } }
     fn compute_pipeline_ready(id: ComputePipelineId) -> bool { true }
+    /// One after another in `finish_pipeline`, so that a test gets the same calls each time: `between` comes after each but
+    /// the last.
+    fn plan_pipeline(job: PipelineJob) { if job is .Render { id, desc } { st.with { mut c => sim_shape(mut c, id, desc) } } }
+    fn finish_pipeline(name: PipelineName, alone: bool) -> PipelineStep fails { GpuError } {
+        st.with { mut c => match name { .Render(id) => sim_render(mut c, id)?, .Compute(id) => sim_compute(mut c, id)? } }
+        .Made
+    }
+    fn forget_pipeline(name: PipelineName) {}
 
     fn create_timestamps(id: TimestampSetId, count: u32) fails { GpuError } {
         st.with { mut c =>

@@ -3,7 +3,7 @@
 ///     provide { gl.Gl } {
 ///         let w = bgame.Window.open(bgame.WindowDesc { title: "Works" })?
 ///         defer bgame.Window.close(move w)
-///         provide { gl.Driver(.Some(w), gl.Options {}), bgame.Gpu.Hosted } { game(w)? }
+///         provide { bgame.PipelineMaker.Idle, gl.Driver(.Some(w), gl.Options {}), bgame.Gpu.Hosted } { game(w)? }
 ///     }
 ///
 /// Without a window it draws offscreen. docs/guide/gpu.md says what each call becomes, docs/guide/opengl.md what is
@@ -67,6 +67,13 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver,
             compute_ready(mut c, id, false)?
         }
     }
+    fn plan_pipeline(job: bgame.PipelineJob) fails { bgame.GpuError } { st.with { mut c => match job { .Render { id, desc } => create_render(mut c, id, desc)?, .Compute { id, desc } => create_compute(mut c, id, desc)? } } }
+    fn finish_pipeline(name: bgame.PipelineName, alone: bool) -> bgame.PipelineStep fails { bgame.GpuError } {
+        let went = st.with { mut c => try finish_pipeline(mut c, name) }
+        if went is .Err(_) { forget_pipeline(st, name) }
+        went?
+    }
+    fn forget_pipeline(name: bgame.PipelineName) { forget_pipeline(st, name) }
 
     fn create_timestamps(id: bgame.TimestampSetId, count: u32) fails { bgame.GpuError } { st.with { mut c => create_stamps(mut c, id, count)? } }
     fn destroy_timestamps(id: bgame.TimestampSetId) { st.with { mut c => destroy_stamps(mut c, id) } }

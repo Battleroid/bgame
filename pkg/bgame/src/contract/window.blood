@@ -5,7 +5,7 @@
 ///
 ///     let w = Window.open(WindowDesc { title: "Works" })?
 ///     defer Window.close(move w)
-///     provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game(w)? }
+///     provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game(w)? }
 ///
 /// So the window outlives the backend, which may take seconds to end while the computer is busy. A game that ends calls
 /// `Window.hide` first.

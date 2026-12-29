@@ -1,0 +1,116 @@
+/// Many pipelines made beside each other, for a start with nothing in the driver's cache.
+/// This is what no thread is needed for; `bgame_tasks.create_pipelines` does the rest, and is what a game calls.
+namespace bgame
+
+/// What `Gpu.end_pipelines` gives. Each list gives its pipelines in the order that they were asked for in, by
+/// `next_render` and `next_compute`. `GpuBag.keep_pipelines` puts them all into a bag.
+///
+/// Inside, the first is the last, where it can be taken without moving the others.
+pub linear struct Pipelines { priv renders: Vec<RenderPipeline>, priv computes: Vec<ComputePipeline> }
+
+/// The first that nobody took yet. Traps when there is none.
+pub fn Pipelines.next_render(mut p: Pipelines) -> RenderPipeline { match move p.renders.try_pop() { .Some(x) => x, .None => none_left<RenderPipeline>(false) } }
+pub fn Pipelines.next_compute(mut p: Pipelines) -> ComputePipeline { match move p.computes.try_pop() { .Some(x) => x, .None => none_left<ComputePipeline>(false) } }
+priv fn none_left<T: ?Discard>(more: bool) -> T requires more { none_left<T>(more) }
+
+/// Destroys what nobody took.
+pub fn Pipelines.free(move p: Pipelines) needs { Gpu } {
+    let Pipelines { renders, computes } = move p
+    (move renders).drain_with { move x => Gpu.destroy_render_pipeline(move x) }
+    (move computes).drain_with { move x => Gpu.destroy_compute_pipeline(move x) }
+}
+
+/// Why there are none. `at` counts in the list that it was asked for in.
+@derive(Copy, Eq, Show)
+pub enum PipelinesError {
+    Render { at: u32, error: GpuError }
+    Compute { at: u32, error: GpuError }
+    /// Nothing that one of them is to blame for, such as what the game failed with in between.
+    Card { error: GpuError }
+    /// The game wanted no more: `PipelineBatch.stop`, or an end before all were made.
+    Stopped
+}
+
+/// `None`: nothing went wrong, the game wanted it so.
+pub fn PipelinesError.cause(e: PipelinesError) -> Option<GpuError> {
+    match e {
+        .Render { error, .. } | .Compute { error, .. } | .Card { error } => .Some(error)
+        .Stopped => .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PipelineName { Render(RenderPipelineId), Compute(ComputePipelineId) }
+
+/// One that `GpuDriver` is to make.
+@derive(Copy)
+pub enum PipelineJob { Render { id: RenderPipelineId, desc: RenderPipelineDesc }, Compute { id: ComputePipelineId, desc: ComputePipelineDesc } }
+
+pub fn PipelineJob.name(j: PipelineJob) -> PipelineName { match j { .Render { id, .. } => .Render(id), .Compute { id, .. } => .Compute(id) } }
+
+/// How far one is that `GpuDriver.plan_pipeline` took.
+@derive(Copy, Eq, Show)
+pub enum PipelineStep {
+    /// Somebody still works on it.
+    Waiting
+    /// It was made by somebody else, or in no time.
+    Ready
+    /// This call made it or a part of it, which took its time: the game wants to do something now.
+    Made
+}
+
+/// The part of a backend that takes long and can run on any thread, beside every other call to the card. It is a layer of
+/// its own, for Blood lets no thread near one that borrows a window, as a backend's `Driver` does.
+pub shareable service PipelineMaker {
+    /// Makes what `GpuDriver.plan_pipeline` prepared, and keeps it for `finish_pipeline`. `false`: the driver turned it down.
+    fn make(name: PipelineName) -> bool
+}
+
+/// For a backend whose driver has threads of its own, or that makes them one after another in `finish_pipeline`.
+pub layer PipelineMaker.Idle: PipelineMaker { fn make(name: PipelineName) -> bool { true } }
+
+/// Pipelines on their way. `bgame_tasks.create_pipelines` drives one with threads. A program that has none does it so, and gets
+/// them one after another:
+///
+///     let batch = Gpu.begin_pipelines(renders, computes)?
+///     while Gpu.look_pipelines(mut batch, true) { .. }     // a picture, an answer to the window
+///     let made = Gpu.end_pipelines(move batch)?
+pub linear struct PipelineBatch {
+    priv renders: Vec<RenderPipelineId>
+    priv computes: Vec<ComputePipelineId>
+    /// How many the driver has prepared, which are the first ones.
+    priv planned: u64 = 0
+    /// Only those before it count still. It is the first that failed, or the number of all.
+    priv until: u64
+    priv left: Vec<PipelineLeft>
+    priv done: u64 = 0
+    priv why: Option<PipelinesError> = .None
+}
+
+/// What the driver has of one.
+@derive(Copy, Eq)
+priv enum PipelineLeft { Nothing, Plan, Pipeline }
+
+/// How many are ready.
+pub fn PipelineBatch.made(b: PipelineBatch) -> u64 { b.done }
+/// What `PipelineMaker.make` can make, in the order of the lists.
+pub fn PipelineBatch.names(b: PipelineBatch) -> Vec<PipelineName> { [batch_name(b, i) for i in 0..b.planned] }
+/// Nothing is waited for any more, and `Gpu.end_pipelines` fails with `why`.
+pub fn PipelineBatch.stop(mut b: PipelineBatch, why: PipelinesError) {
+    b.until = 0
+    b.why = .Some(why)
+}
+
+priv fn batch_name(b: PipelineBatch, i: u64) -> PipelineName { if i < b.renders.len() { .Render(b.renders[i]) } else { .Compute(b.computes[i - b.renders.len()]) } }
+/// Whether one that counts still isn't made.
+priv fn batch_waits(b: PipelineBatch) -> bool {
+    for i in 0..b.until { if b.left[i] == .Plan { return true } }
+    false
+}
+/// Those before it may fail, too, and then that is what is told.
+priv fn batch_failed(mut b: PipelineBatch, i: u64, error: GpuError) {
+    let n = b.renders.len()
+    b.left[i] = .Nothing
+    b.until = if error is .DeviceLost { 0 } else { i }
+    b.why = .Some(if i < n { .Render { at: i.to_u32(), error } } else { .Compute { at: (i - n).to_u32(), error } })
+}

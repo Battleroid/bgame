@@ -133,6 +133,19 @@ All numbers here: RTX 4090, driver 610.88, SPIRV-Tools 2026.5, 1920 by 1080, the
 - **`merge-return` is for fragment shaders alone.** Here it changes less than 3 %, one way or the other.
 - **Vertex shaders stay as naga writes them, but for the counters.** No gain was seen, and two that compute the same place, one of them for the depth alone, keep doing it in the same way.
 
+## Shadow maps in OpenGL
+
+Core GLSL has no `textureLod` for lists and cubes of depths. For `textureSampleCompareLevel` naga writes `textureGrad` with gradients of 0, which is slow on NVIDIA, or demands `GL_EXT_texture_shadow_lod` if there is a list of cubes. The tool puts these calls behind macros (`tools/shaders/shadow.mjs`): with `#ifdef GL_EXT_texture_shadow_lod` the driver's compiler takes `textureLod` where it can, and naga's call elsewhere. Nothing is chosen at run time.
+
+| 32 looks at a list of 4 maps, us | naga's call | with the extension |
+|---|---|---|
+| `paint_shadow`, fragment | 207 | 55 |
+| `fill_shadow`, compute | 228 | 55 |
+
+- The pictures are the same, and so are 4096 looks at each kind (one map, list, cube, list of cubes, with and without an offset) either way on an RTX 4090 and on Mesa 23.2. Both have the extension. AMD's and Intel's drivers weren't tried.
+- **A list of cubes without the extension** is looked at with `texture`, which in a fragment shader chooses the mip itself. That only matters if it has several.
+- A driver without the extension warns about it in the shader's log. That is no error.
+
 ## Measure it
 
 **Before a shader that matters is shipped, measure it both ways.** The program takes any two builds of `speed.wgsl` and one of the four backends, and is the pattern for others:

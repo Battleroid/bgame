@@ -3,7 +3,7 @@
 `pkg/vulkan/` is `GpuDriver` over Vulkan 1.2 or newer, the same code on Windows and Linux. What differs between them comes from `bgame.VkPlatform`.
 
 ```blood
-provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? } }
+provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? } }
 ```
 
 `.None` draws offscreen. `Options { renderer: .Software }` takes a driver that needs no card, `debug: true` switches the validation layer on. `cards()` lists what is there and the first thing that each lacks.
@@ -30,7 +30,7 @@ provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(.Some(w), bgame_vulk
 - **Barriers:** every use of a buffer or a mip is one bit of a set (`USE_*`). All that a command needs goes into one barrier for all memory; only a change of layout names its image.
 - **Memory that was used before:** a new buffer or image begins with a barrier behind what the card last did in its block. Seeing on the timeline that a submission is done proves that it ended, which is enough after a read, but it makes nobody see its writes, and those are left to a barrier (Memory Aliasing and Semaphore Signaling in the specification).
 - **`submit` that fails is `DeviceLost`.** The backend then waits for the card, so that everything can be freed at once.
-- **Pipelines are ready when they are made.** `*_pipeline_ready` is always `true`: a Blood task can't outlive the call that began it.
+- **Pipelines are ready when they are made.** `*_pipeline_ready` is always `true`: a Blood task can't outlive the call that began it. Many at once are made by the game's threads ([gpu.md](gpu.md)): `Driver` leaves plans at `Desk`, which `Compiler` gives, and threads take them there. All use one `VkPipelineCache`, which Vulkan lets them.
 - **A swapchain that is out of date** is made again by the backend when the window kept its size. When it didn't, `acquire` gives `None` until `configure_surface`. A lost surface is asked for again from `VkPlatform`.
 - **The next picture is fetched by `present` and `configure_surface`,** which wait up to 100 ms for it. `acquire` asks once more without waiting, and gives `None` when there is none, as the contract wants it (`gpu.md`). It also asks for the window's size each time, 3 us on Windows with NVIDIA's driver, since the picture may be older than a change of that.
 - **A picture that is given back** stays for the next `acquire`, since Vulkan can't take one back.
@@ -52,6 +52,30 @@ blood build bgame_vulkan_tests.screen.main -o build/screen.exe
 - **`debug`** needs the validation layer (`vulkan-validationlayers` on Ubuntu) and fails `Unsupported` without it. When that found an error, the program traps as the driver closes; a warning or a note is only printed. `vulkan`, `screen` and `conformance vulkan` take the word `debug`.
 - **Barriers** are looked at only with `VK_LAYER_VALIDATE_SYNC=1` in the environment, and what shaders do to storage only with `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` as well: without that a missing barrier before a dispatch goes unnoticed. Layers before 1.3.296, Ubuntu 24.04's among them, don't follow a timeline semaphore in this check and call a hazard what the program waited for. They take `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`.
 - **llvmpipe passes all of conformance. SwiftShader fails two cases of the conformance program,** and not because of this backend: `depth.bias` (it takes the step of a float at each pixel's depth, not at the triangle's largest) and `load.views` (`textureLoad` from a view that begins at mip 1 reads one mip further).
+
+## How long the start takes
+
+`examples/vulkan/src/start.blood` tells it for each backend. Milliseconds, RTX 4090, driver 610.88, Windows 11, the middle of 9 runs that weren't the first:
+
+| | opening the card | `configure_surface` with `.Vsync` | both |
+|---|---|---|---|
+| Vulkan | 165 | 160 | 325 |
+| D3D12 | 189 | 3 | 192 |
+
+All but about a millisecond is inside four calls of the driver, timed one by one in a changed copy of the backend: `vkCreateInstance` 125 to 155, the formats of the surface 3, `vkCreateDevice` 35 to 40, `vkCreateSwapchainKHR` 160 to 200. The first `acquire` finds its picture there already. Leaving out what can be left out, the question for the loader's version, changed nothing that could be measured, for `vkCreateInstance` then does that work itself.
+
+- **The swapchain is slow because NVIDIA's driver shows `FIFO` pictures through D3D12:** within that call it loads `d3d12.dll` and its own D3D driver and opens a device there, what D3D12 pays when the card is opened. `IMMEDIATE` and `MAILBOX` don't go that way and take 10 ms. The number of images, their usage, the size, a hidden window and exclusive full screen left alone make no difference.
+- **Each later one with `.Vsync` takes 25 ms,** so call `configure_surface` once when the size has settled, not at every event.
+- **Not done:** a D3D12 device that another thread opens beside `vkCreateInstance` brings the swapchain down to 37 ms and the whole start from 339 to 234 (a C program without bgame, the middle of 5). That leans on the insides of one driver, and every game would hold a second device.
+- **What a game can do:** begin to read files and unpack them on other threads before it opens the card. Calls of `Gpu` stay on one thread (`gpu.md`).
+
+```powershell
+blood build bgame_vulkan_tests.start.main -o build/start.exe
+```
+
+```powershell
+build/start.exe vulkan
+```
 
 ## `discard` in a shader that writes depth
 

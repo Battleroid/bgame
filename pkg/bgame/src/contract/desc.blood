@@ -356,6 +356,7 @@ pub struct DepthState {
 }
 
 /// Vertex and fragment shader come from one module: OpenGL numbers what they bind together.
+@derive(Copy)
 pub struct RenderPipelineDesc {
     pub shader: ShaderId
     pub vertex: view str

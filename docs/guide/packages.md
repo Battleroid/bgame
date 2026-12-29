@@ -3,6 +3,7 @@
 | Package | Folder | What |
 |---|---|---|
 | `bgame` | `pkg/bgame/` | the core: contracts, math, chance, netcode, entities. Pure |
+| `bgame_tasks` | `pkg/tasks/` | what needs threads, for the core may not even mention `std.tasks.Tasks`: many pipelines at once |
 | `bgame_vulkan` | `pkg/vulkan/` | Vulkan, for Windows and Linux |
 | `bgame_windows` | `pkg/windows/` | window, input, clock, sound, D3D12, D3D11, OpenGL: each a folder in `src/` and a namespace of its own |
 | `bgame_linux` | `pkg/linux/` | X11, ALSA, and the surface for Vulkan |
@@ -37,7 +38,7 @@ pub linear struct Device { priv t: Table }                // has to be closed, o
 
 `@repr(C)` structs go over as pointers and `[T]` as pointer and length. A struct that points to others is put together in C, on the stack.
 
-A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game() } }`.
+A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game() } }`.
 
 ## A new package
 

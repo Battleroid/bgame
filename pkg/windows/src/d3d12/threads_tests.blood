@@ -1,0 +1,43 @@
+/// Many pipelines by real threads, and a driver that turns some down on them.
+namespace bgame_windows.d3d12
+
+priv fn verify_threads() needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks } {
+    let head: Vec<u8> = b"DXBC"
+    for i in 4..40u64 { head.push(i.to_u8()) }
+    let broken = must(try bgame.Gpu.create_shader(bgame.ShaderDesc { entries: [bgame.ShaderEntry { name: "torn", stage: .Vertex, dxil: head }] }))
+    defer bgame.Gpu.destroy_shader(move broken)
+    let count = shader_count()
+    defer bgame.Gpu.destroy_shader(move count)
+    let (none, targets) = (Vec<bgame.BindGroupLayoutId>.new(), [bgame.ColorTarget { format: .R32Uint }])
+    let good = bgame.RenderPipelineDesc { shader: count.id(), vertex: "number", fragment: .Some("tell"), groups: none, targets }
+    let torn = bgame.RenderPipelineDesc { shader: broken.id(), vertex: "torn", groups: none, depth: .Some(bgame.DepthState {}) }
+    // Those behind the first are turned down sooner than good ones ahead of it are made.
+    for at in [0u64, 1, 7, 12, 23] {
+        for _ in 0..10u32 {
+            let list = [if i == at || i > at && i % 3 == 0 { torn } else { good } for i in 0..24u64]
+            match move try bgame_tasks.create_pipelines(list, [], { _ => .Ok(true) }) {
+                .Ok(p) => {
+                    p.free()
+                    never<()>("the driver took what is torn")
+                }
+                .Err(e) => assert e == .Render { at: at.to_u32(), error: .PipelineRefused }
+            }
+            assert bgame.Gpu.message().starts_with("CreateGraphicsPipelineState failed with 0x")
+        }
+    }
+    let list = [good for _ in 0..24u32]
+    match move try bgame_tasks.create_pipelines(list, [], { _ => .Ok(true) }) { .Ok(p) => p.free(), .Err(e) => never<()>("$e") }
+}
+
+@target(os: "windows")
+test "warp: threads" {
+    provide { std.tasks.PoolTasks, Dx12 } {
+        let before = holders()?
+        provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_threads() }
+        // Nothing of those holds the card.
+        assert holders()? == before
+    }
+}
+@target(os: "windows")
+@tag("gpu")
+test "card: threads" { provide { std.tasks.PoolTasks, Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_threads() } } }

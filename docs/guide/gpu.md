@@ -4,14 +4,14 @@
 
 | To do this | Read |
 |---|---|
-| use it | `gpu.blood`, `desc.blood`, `encoder.blood`, `frames.blood`, `bag.blood`, `pass_times.blood` |
+| use it | `gpu.blood`, `pipelines.blood`, `desc.blood`, `encoder.blood`, `frames.blood`, `bag.blood`, `pass_times.blood` |
 | write a backend | the second half of `gpu.blood`, `commands.blood`, `shader.blood`, and the tables here |
 | change a rule | `encoder.blood` for what a call shows by itself, `rules.blood` for the rest, `error.blood` for its name |
 
 ```blood
 let w = Window.open(WindowDesc { title: "Works" })?
 defer Window.close(move w)
-provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } {              // the card
+provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } {    // the card
     defer Window.hide(w)    // its driver may take seconds to end
     game(w)?
 }
@@ -101,6 +101,35 @@ There is no frame graph that runs passes: the order of a renderer's passes is co
 
 **Left out, since nothing needs it yet:** MSAA, stencil, 3D and cube textures, compressed formats, occlusion queries, render bundles, `layout: "auto"`, pipeline constants (each set is a shader of its own).
 
+## Many pipelines at the first start
+
+`bgame_tasks.create_pipelines(renders, computes, between)`, in `pkg/tasks/`, makes them beside each other and calls `between` meanwhile, where the game draws and answers its window. All or none: `PipelinesError` says which was the first that couldn't be made.
+
+```blood
+provide { std.tasks.PoolTasks, bgame_vulkan.Vk } {
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), bgame.Gpu.Hosted } { game(w)? }
+}
+// needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks }
+let (draws, works) = bag.keep_pipelines(bgame_tasks.create_pipelines(renders, computes, { done => try loading_picture(done) })?)
+```
+
+- **`PipelineMaker` comes from the backend:** `Compiler` ahead of `Driver` for Vulkan and D3D12, `bgame.PipelineMaker.Idle` for D3D11 and OpenGL. `Gpu.Sim` has it. Vulkan's and D3D12's `Driver` always need their `Compiler`, also in a program that makes its pipelines one by one.
+- **`between` has to wait by itself,** by `present` or `Clock.wait_until`. It gets how many are made, and gives `false` to stop.
+- **The longest first:** they decide when all are done, and numbers are taken in the order of the lists.
+- **Each part of a description in a list needs a name,** an empty `groups` too: the list borrows it.
+- **Without threads** the same goes one after another, with `Gpu.begin_pipelines`, `look_pipelines` and `end_pipelines`. They are in the core, and the threads are not, for the core has no capability.
+
+A start with nothing in the driver's cache, 31 pipelines, two of them about ten times as long as the others: `node examples/start/cold.mjs`. RTX 4090, driver 610.88, the middle of 3 rounds, with a picture offscreen every 4 ms.
+
+| | one after another, ms | at once, ms | longest without a picture, ms | pictures | first use of all, ms |
+|---|---|---|---|---|---|
+| vulkan | 1497 | 447 | 7 | 107 | 0 |
+| d3d12 | 1216 | 392 | 4 | 95 | 2 |
+| d3d11 | 8 | 9 | 9 | 0 | 236 |
+| opengl | 2700 | 1506 | 328 | 30 | 1 |
+
+The last column is a picture that uses all of them for the first time.
+
 ## Each call on each API
 
 What to use, not how to write it. "Staging" is memory of the backend's own that both sides see, used again when its fence is done.
@@ -125,6 +154,9 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `create_render_pipeline` | `vkCreateGraphicsPipelines`, dynamic rendering or a render pass | root signature, `CreateGraphicsPipelineState` | input layout, shaders, blend, depth and raster state | program, vertex array, saved state |
 | `create_compute_pipeline` | `vkCreateComputePipelines` | `CreateComputePipelineState` | `CreateComputeShader` | program |
 | `*_pipeline_ready` | made in the call, so `true`: a Blood task can't outlive it | the same | the same | `GL_COMPLETION_STATUS_KHR`, or `true` |
+| `plan_pipeline`, for many | all but the call to the driver | the same | the whole pipeline | compile and link, without waiting |
+| `PipelineMaker.make` | `vkCreate*Pipelines` | root signature, `Create*PipelineState` | nothing: `PipelineMaker.Idle` | the same |
+| `finish_pipeline` | take what a thread made | the same | `Ready` | `GL_COMPLETION_STATUS_KHR`, then `GL_LINK_STATUS` |
 | `create_timestamps` | `VkQueryPool` | query heap and readback buffer | a `TIMESTAMP` query each, and `TIMESTAMP_DISJOINT` | `glCreateQueries(GL_TIMESTAMP)` |
 | `read_timestamps` | results times `timestampPeriod` | divided by the queue's frequency | divided by the disjoint query's frequency | nanoseconds already |
 
@@ -169,6 +201,8 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 - A `Texture` binding with `UnfilterableFloat` can hold a depth texture. Reading depth as a plain float and comparing with it are two bindings or, in OpenGL, two units.
 - `ShaderDesc.entries` may lack your format for an entry point nobody uses. Fail `MissingBlob` when a pipeline asks for it, not before.
 - A pipeline that shares a format with an earlier one is made anew. Keep a cache on disk outside, if at all: the core has no files.
+- `plan_pipeline` may not keep the descriptions: copy what `make` needs. The shader and layouts stay until it is finished or forgotten, whatever the game destroys.
+- No layer may start threads beside or below a `Driver` that borrows the window: Blood refuses the program (`worker_violation`), and only in `blood build`, not in `blood check`. So what threads call is a layer without parameters, `Compiler`, with its state behind a `Mutex`.
 - What the constants of `desc.blood` promise, check once when the layer opens, and fail `NoDevice` when the card has less. OpenGL promises no storage buffers in vertex shaders, for one.
 
 **Vulkan**
