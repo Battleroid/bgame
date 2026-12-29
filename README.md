@@ -32,6 +32,13 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     triangulation) + `std.sys.Fs` loaders; defensive `.None` on malformed input.
   - `frame.blood` — declarative frame graph: passes name their read/write render targets, and
     `compile` topologically orders them (refusing cycles). Render-to-texture execution is next.
+- **M9 (game-facing)** — deterministic primitives the games need:
+  - `noise.blood` — value noise (`Noise.at`/`fbm`/`ridge`/`solid`/`smooth`) ported from
+    roundup2/abyssal's `core/noise`, so one seed gives one world.
+  - `sdf.blood` — signed-distance functions (`sd_sphere`/`box`/`capsule`/`plane`) + sphere-tracing
+    ray march + closest-point, the geometry core abyssal's `World.distance`/`ray` use.
+  - `math.blood` — `Place` (hierarchical transform: `within`/`place_point`/`place_dir`) for model
+    placement, alongside `Vec3`/`Quat`/`Mat4`.
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
