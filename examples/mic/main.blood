@@ -13,7 +13,7 @@ mic calls MIC               how long a game is held up by each call, twenty time
 mic round MIC SPEAKER       plays clicks on that device and listens for them: the whole way there and back. For a cable, or a
                             pair of virtual devices such as Steam's
 mic echo MIC SPEAKER        plays quiet tones there for 20 seconds, and says how loud and how late the microphone hears them:
-                            as they are, without their echo, and with all that Windows can do. In a room, with a loudspeaker
+                            as they are, as a call without noise, and as a call without echo. In a room, with a loudspeaker
 MIC is an ID, or `default`, and so is SPEAKER for `echo`. Only the commands that take one open a microphone.
 """
 
@@ -42,7 +42,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
 }
 
 @derive(Copy, Eq, Show)
-pub enum MicTrouble { Usage, Mic(bgame.MicError), Sound(bgame.AudioError), NothingHeard }
+pub enum MicTrouble { Usage, Mic(bgame.MicError), Sound(bgame.AudioError), NothingHeard, NoDelay }
 
 priv fn run(args: Vec<str>)
     needs { bgame.Mic, bgame.Audio, bgame.Clock, bgame.ThreadPlaces, bgame_windows.audio.WasapiMic, bgame_windows.audio.WasapiSound, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { MicTrouble }
@@ -381,7 +381,8 @@ priv fn power_at(xs: [f32], hz: f64) -> f64 {
     let n = xs.len().to_f64()
     2.0 * (re * re + im * im) / (n * n)
 }
-priv fn db(power: f64) -> i32 { (10.0 * std.f64.log10(std.num.max(power, 0.000_000_000_1))).to_i32_sat() }
+/// Down to -160, where plain zeros are.
+priv fn db(power: f64) -> i32 { (10.0 * std.f64.log10(std.num.max(power, 0.000_000_000_000_000_1))).to_i32_sat() }
 
 priv fn echo(desc: bgame.MicDesc, speaker: str) needs { bgame.Mic, bgame.Audio, bgame.Clock, bgame_windows.audio.WasapiMic, bgame_windows.audio.WasapiSound, std.sys.Stdio, std.sys.Clock } fails { MicTrouble } {
     if speaker != "default" { bgame_windows.audio.WasapiSound.choose(.Some(speaker.clone())) }
@@ -392,7 +393,8 @@ priv fn echo(desc: bgame.MicDesc, speaker: str) needs { bgame.Mic, bgame.Audio, 
     // The first time finds it out, for where the echo is gone nobody could.
     let lag: Option<u64> = .None
     let as_it_is = bgame.MicDesc { echo: false, noise: false, gain: false, ..desc.clone() }
-    for (what, d) in [("as it is", as_it_is.clone()), ("without echo", bgame.MicDesc { echo: true, ..as_it_is.clone() }), ("with everything", desc.clone())] {
+    // Noise by itself, for Windows may take a tone for that, too.
+    for (what, d) in [("as it is", as_it_is.clone()), ("without noise", bgame.MicDesc { noise: true, ..as_it_is.clone() }), ("without echo", bgame.MicDesc { echo: true, ..as_it_is.clone() })] {
         echo_of(what, d, mut feed, mut lag)?
     }
 }
@@ -430,42 +432,48 @@ priv fn echo_of(what: str, desc: bgame.MicDesc, mut feed: bgame.AudioFeed, mut l
     }
     say("$what; done to the sound: ${bgame.Mic.effects(mic)}")
     while bgame.Mic.poll(mic) is .Some(e) { say("    $e") }
-    if bursts.len() < 12 || windows.is_empty() { fail .NothingHeard }
+    // The system never said how late it is.
+    if bursts.len() < 12 { fail .NoDelay }
+    if windows.is_empty() { fail .NothingHeard }
     // Early and late, for an echo takes a moment to be learned.
     let n = bursts.len()
+    let begins = bursts[0].heard.saturating_sub(20_000_000)
     let lags: Vec<u64> = []
+    let sooner: u64 = 0
     for b in bursts {
-        let before = mean(windows, b.tone, 0, bursts[0].heard.saturating_sub(20_000_000))
+        let before = mean(windows, b.tone, 0, begins) ?? 0.0
         let loudest: f64 = 0.0
         for w in windows { if w.at >= b.heard && w.at < b.heard + 280_000_000 { loudest = std.num.max(loudest, w.power[b.tone]) } }
         // Where nothing at all is left, anything is ten times as much.
-        if loudest < std.num.max(before, FAINT) * 10.0 { continue }
+        let least = std.num.max(before, FAINT) * 10.0
+        if loudest < least { continue }
         for w in windows {
             // A little before, too: the delay is off by up to a block.
-            if w.at + 20_000_000 >= b.heard && w.power[b.tone] > loudest / 4.0 {
+            if w.at + 20_000_000 >= b.heard && w.power[b.tone] >= std.num.max(loudest / 4.0, least) {
+                if w.at < b.heard { sooner += 1 }
                 lags.push(w.at.saturating_sub(b.heard))
                 break
             }
         }
     }
     let found = lags.len()
-    let spread_of = spread(mut lags)
+    say("    $found of $n stood out, $sooner of them sooner than the feed's delay says; later than that by, in ms: ${spread(mut lags)}")
+    say("    $missed samples missed; ${silent * 10} ms of nothing at the start. ${bgame.Mic.message()}")
     if lag is .None && found * 2 > n { lag = .Some(lags[found / 2]) }
-    let shift = lag ?? 0
-    let (early, end, quiet): (f64, f64, f64) = (0.0, 0.0, 0.0)
-    for i in 0..n {
-        let b = bursts[i]
-        quiet += mean(windows, b.tone, 0, bursts[0].heard.saturating_sub(20_000_000)) / n.to_f64()
-        let level = mean(windows, b.tone, b.heard + shift + 20_000_000, b.heard + shift + 80_000_000)
-        if i < 5 { early += level / 5.0 }
-        if i >= n - 5 { end += level / 5.0 }
-    }
-    say("    the tones in dB: the first five ${db(early)}, the last five ${db(end)}, before them ${db(quiet)}")
-    say("    $found of $n stood out, later than the feed's delay says by, in ms: $spread_of; $missed samples missed; ${silent * 10} ms of nothing at the start. ${bgame.Mic.message()}")
+    if lag is .Some(shift) {
+        // A tone that fell into a hole says nothing.
+        let levels: Vec<f64> = []
+        for b in bursts { if mean(windows, b.tone, b.heard + shift + 20_000_000, b.heard + shift + 80_000_000) is .Some(x) { levels.push(x) } }
+        let quiet: f64 = 0.0
+        for t in 0..3u64 { quiet += (mean(windows, t, 0, begins) ?? 0.0) / 3.0 }
+        let m = levels.len()
+        if m < 10 { fail .NothingHeard }
+        say("    $m tones in dB: the first five ${db(average(levels[0..5]))}, the last five ${db(average(levels[m - 5..m]))}, before them ${db(quiet)}")
+    } else { say("    too few to say when to measure the others, so there are no levels") }
     if bgame_windows.audio.WasapiMic.report() is .Some(r) { say("    $r") }
 }
-/// The power of one tone between two times.
-priv fn mean(windows: [Window], tone: u64, from: u64, to: u64) -> f64 {
+/// The power of one tone between two times, or `None` when nothing came from the microphone then.
+priv fn mean(windows: [Window], tone: u64, from: u64, to: u64) -> Option<f64> {
     let (sum, n): (f64, f64) = (0.0, 0.0)
     for w in windows {
         if w.at >= from && w.at < to {
@@ -473,5 +481,10 @@ priv fn mean(windows: [Window], tone: u64, from: u64, to: u64) -> f64 {
             n += 1.0
         }
     }
-    sum / std.num.max(n, 1.0)
+    if n > 0.0 { .Some(sum / n) } else { .None }
+}
+priv fn average(xs: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for x in xs { sum += x }
+    sum / std.num.max(xs.len(), 1).to_f64()
 }

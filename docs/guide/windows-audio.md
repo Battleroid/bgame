@@ -145,13 +145,13 @@ That one hands over up to three blocks at once and loses 1 to 25% of what it hea
 **What else the USB microphone showed:**
 
 - **From `start` until it hears take 50 to 90 ms,** and with echo, noise or gain wished for, Windows then gives 40 ms of plain zeros. A game where one holds a key to talk loses the first word unless it listens before.
-- **Samples may be missing at the start.** 4 of 18 runs lacked 164 to 547. The only one looked at more closely had a hole of 11 ms straight after its first block, and nothing was lost after that.
+- **Samples may be missing at the start.** 4 of 22 runs lacked 164 to 547. The only one looked at more closely had a hole of 11 ms straight after its first block, and nothing was lost after that.
 - **Windows' times of the blocks** vary by 0.6 ms, well below the 1.5 that count as a loss.
-- **The echo goes away.** Quiet tones from the loudspeaker (`mic echo ID default`) came in at -71 to -76 dB, and with `echo` at less than -100, from the first tone on. Not tried: loud sound, and a person who speaks at the same time.
-- **A wish isn't an order.** `noise` stayed on when nothing was wished for, and with `echo` alone `noise` and `gain` were on, too. Windows reported no failure, and `Mic.effects` told the truth each time.
-- From the time that `AudioFeed.delay` gives for a tone until the microphone's time for it were 41 to 43 ms in half of the cases: what loudspeaker, air and microphone take, and neither side of Windows knows of.
+- **Of quiet tones from the loudspeaker nothing is left in a call** (`mic echo ID default`). In two runs they came in at -71 to -76 dB as they are, and not at all with `echo`, from the first tone on. That may be the work of the noise removal as well: this microphone has `echo`, `noise` and `gain` all on as soon as one of them is wished for, so they can't be tried one by one. In a third run even as they are only 4 of 17 stood out. Not tried: speech from the loudspeaker, loud sound, and a person who speaks at the same time.
+- **A wish isn't an order.** Wishing for `noise` or `echo` alone turned on all three, and `noise` stayed on when nothing was wished for. Windows reported no failure, and `Mic.effects` is where a game sees it.
+- In those two runs a tone reached the microphone 41 to 43 ms after the time that `AudioFeed.delay` gives, in half of the cases: what loudspeaker, air and microphone take, and neither side of Windows knows of.
 
-How long a game is held up by each call, twenty times with that microphone (`mic calls ID`), in milliseconds:
+How long a game is held up by each call, twenty times with Steam's virtual microphone (`mic calls ID`), in milliseconds:
 
 | | Half | Longest |
 |---|---|---|
