@@ -6,7 +6,7 @@ namespace triangle
 @derive(Copy, Eq)
 pub struct ClearColor { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0, pub a: f32 = 1.0 }
 
-/// The GPU capability. The dispatcher (`engine.blood`) provides one backend layer.
+/// What `main` picks one backend for.
 service Gpu {
     /// Clear the whole back buffer.
     fn clear(color: ClearColor)

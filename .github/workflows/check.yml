@@ -29,6 +29,7 @@ jobs:
       - run: '"$BLOOD" check'
       - run: '"$BLOOD" lint'
       - run: '"$BLOOD" test --skip-tag gpu'
+      - run: node src/contract/refused/check.mjs # what must not compile
       - run: node tools/bank-check.mjs
   windows:
     name: Windows

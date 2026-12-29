@@ -15,6 +15,8 @@
 - A program without an `entry` fails the check; the site drops it from its list.
 - It looks at the last commit. The site shows the newest version tag as long as that works, so a broken `master` only shows with the next tag. `--github` does as the site does.
 
+**Packages that need each other:** `bgame_windows` depends on `bgame` in the same repository. Blood refuses such a dependency from a `file://` address, so the script sets `BLOOD_PKG_ALLOW_LOCAL=1`, except with `--github`. Run that one after a push that adds or moves a package.
+
 **A capability that a package uses but doesn't declare:** the site grants it and says "Works". So does the script, with a line that says so. Declare it.
 
 The site also checks in a sandbox without a network and a home folder; the script only sets `BLOOD_OFFLINE`. And it reads a `package.blood` in the usual shape, one field after the other with its value on the same line.

@@ -14,6 +14,7 @@ Read what covers the area you touch before you start. This file is only the inde
 | `docs/contracts.md` | always: units, conventions between packages, who owns which folder |
 | `docs/guide/packages.md` | anything in a `package.blood`, native code, or a new package |
 | `docs/guide/bank.md` | the label on Blood Bank, or a failing `bank-check` |
+| `docs/guide/gpu.md` | the graphics contract: using it, or writing a backend |
 | `docs/guide/core.md` | `src/number/`, `src/world/`: math, chance, noise, entities, particles, paths |
 | `docs/guide/shaders.md` | any shader, or how a backend finds its bindings |
 | `docs/guide/assets.md` | models, animation, pictures, sound, settings: anything in `src/assets/` |
@@ -30,6 +31,7 @@ The real skills are in `.agents/skills/<name>/SKILL.md`: plain Markdown that nam
 | Skill | Use it for |
 |---|---|
 | `blood-code` | any `.blood` file, or a problem building |
+| `gpu-backend` | a layer for `GpuDriver`: Vulkan, D3D12, D3D11, OpenGL |
 
 ## Rules
 

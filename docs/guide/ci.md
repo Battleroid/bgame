@@ -2,7 +2,7 @@
 
 | Workflow | When | What |
 |---|---|---|
-| `check.yml` | pull requests, `master` | **has to be green before a merge;** the coordinator sees to that, GitHub doesn't enforce it. Linux: check, lint, test, `bank-check`. Windows: check, lint, test, build of `triangle.main` |
+| `check.yml` | pull requests, `master` | **has to be green before a merge;** the coordinator sees to that, GitHub doesn't enforce it. Linux: check, lint, test, the programs that must not compile, `bank-check`. Windows: check, lint, test, build of `triangle.main` |
 | `drawing.yml` | pull requests, `master` | proves that the graphics APIs work without a card. A track that draws adds its program after the proof |
 | `newest.yml` | daily at 14:23 UTC, or by hand | check, test and `bank-check` with the newest Blood, unless that is the pinned one |
 

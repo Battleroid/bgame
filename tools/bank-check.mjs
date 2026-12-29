@@ -150,7 +150,7 @@ async function patiently(once) {
 async function attempt(p, ref, at, extra = { caps: [], grants: {} }, round = 0) {
   const work = await mkdtemp(join(at.base, `${p.name}-`)), project = join(work, 'probe');
   for (const d of ['home', 'tmp']) await mkdir(join(work, d));
-  const env = { HOME: join(work, 'home'), TMPDIR: join(work, 'tmp'), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8', BLOOD_TOOLCHAIN: 'local', BLOOD_TOOLCHAIN_AUTO: '0', BLOOD_PKG_CACHE: join(work, 'cache'), GIT_TERMINAL_PROMPT: '0',
+  const env = { HOME: join(work, 'home'), TMPDIR: join(work, 'tmp'), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8', BLOOD_TOOLCHAIN: 'local', BLOOD_TOOLCHAIN_AUTO: '0', ...(has('--github') ? {} : { BLOOD_PKG_ALLOW_LOCAL: '1' }), BLOOD_PKG_CACHE: join(work, 'cache'), GIT_TERMINAL_PROMPT: '0',
     GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'safe.directory', GIT_CONFIG_VALUE_0: '*' };
   const run = (cwd, a, seconds, more) => new Promise((done) => execFile(at.blood, a, { cwd, env: { ...env, ...more }, maxBuffer: 64 << 20, timeout: seconds * 1000, killSignal: 'SIGKILL' },
     (error, out, err) => done({ ok: !error, late: !!error?.killed, out, err, json: parse(out) })));
