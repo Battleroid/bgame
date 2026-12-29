@@ -109,13 +109,14 @@ test "a ray meets a box where following its distance does" (seed: u64) {
         let b = some_box(mut r, 6.0)
         let ray = Ray { from: golden_point(mut r, 12.0), dir: golden_point(mut r, 1.0).unit() }
         let met = march(ray.from, ray.dir, 40.0, { p => sd_box(p, b.center(), b.half()) })
-        match (ray.meets_box(b, 40.0), met) {
-            (.Some(t), .Some(hit)) => { assert std.f32.abs(t - hit.t) < 0.2 }
-            // Following a distance may touch a box that the ray passes within a millimeter, or miss a grazed corner.
-            (.None, .Some(hit)) => { assert std.f32.abs(sd_box(hit.at, b.center(), b.half())) < 0.0011 }
-            (.Some(t), .None) => { assert std.f32.abs(sd_box(ray.at(t), b.center(), b.half())) < 0.0011 }
-            (.None, .None) => {}
+        let same = match (ray.meets_box(b, 40.0), met) {
+            (.Some(t), .Some(hit)) => std.f32.abs(t - hit.t) < 0.2
+            // Following a distance may touch a box that the ray passes within a millimeter.
+            (.None, .Some(hit)) => std.f32.abs(sd_box(hit.at, b.center(), b.half())) < 0.0011
+            (.Some(_), .None) => false
+            (.None, .None) => true
         }
+        assert same
     }
 }
 

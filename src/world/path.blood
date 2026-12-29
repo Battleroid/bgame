@@ -35,7 +35,7 @@ pub fn NavGrid.set_blocked(mut g: NavGrid, c: Cell, blocked: bool) requires g.ho
 }
 
 /// Steps from `a` to `b` if nothing were in the way: never more than there really are.
-priv fn NavGrid.steps_between(g: NavGrid, a: u32, b: u32) -> u32 {
+priv fn steps_between(g: NavGrid, a: u32, b: u32) -> u32 {
     apart(a % g.width, b % g.width) + apart(a / g.width, b / g.width)
 }
 
@@ -115,7 +115,10 @@ priv fn PathFinder.begin(mut f: PathFinder, cells: u64) {
         f.search = 0
     }
     f.search += 1
-    while f.visits.len() < cells { f.visits.push(Visit {}) }
+    if f.visits.len() < cells {
+        f.visits.reserve(cells - f.visits.len())
+        while f.visits.len() < cells { f.visits.push(Visit {}) }
+    }
 }
 
 /// Notes a way to `cell` through `from`, if it is free and no way as short is known.
@@ -127,7 +130,7 @@ priv fn PathFinder.reach(mut f: PathFinder, g: NavGrid, cell: u32, from: u32, st
     } else if known.closed || known.steps <= steps {
         return
     }
-    let cost = steps + g.steps_between(cell, goal)
+    let cost = steps + steps_between(g, cell, goal)
     // The entries it already has got better as well.
     let old = known.entry
     while old != NONE {

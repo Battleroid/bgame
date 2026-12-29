@@ -59,7 +59,7 @@ priv fn side(x: f32, y: f32, z: f32, offset: f32) -> Plane {
 }
 
 /// What a camera can see: the inner side of six planes, in the order left, right, two for top and bottom, near, far.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Frustum { pub planes: [Plane; 6] }
 
 /// From a matrix that takes the world to clip space with depth 0 to 1.

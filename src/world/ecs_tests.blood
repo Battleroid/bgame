@@ -1,0 +1,163 @@
+namespace bgame
+
+test "a freed slot is used again by an entity that is another one" {
+    let w = World.new()
+    let a = w.spawn()
+    let b = w.spawn()
+    assert w.is_alive(a) && w.is_alive(b) && w.len() == 2
+    assert w.despawn(a)
+    assert !w.is_alive(a) && !w.despawn(a)
+    let c = w.spawn()
+    assert c.idx == a.idx && c != a
+    assert w.is_alive(c) && !w.is_alive(a) && w.len() == 2
+}
+
+test "a slot without generations left is never used again" {
+    let w = World.new()
+    let a = w.spawn()
+    // As after two billion entities in this slot.
+    w.gen[0] = std.u32.MAX - 2
+    let old = Entity { idx: a.idx, gen: std.u32.MAX - 2 }
+    assert w.despawn(old)
+    let last = w.spawn()
+    assert last.idx == a.idx && last.gen == std.u32.MAX
+    assert w.despawn(last) && !w.is_alive(last) && !w.despawn(last)
+    let next = w.spawn()
+    assert next.idx != a.idx && w.is_alive(next)
+    assert !w.is_alive(a) && !w.is_alive(old) && !w.is_alive(last)
+}
+
+test "nobody reads what a dead entity carried in the same slot" {
+    let w = World.new()
+    let hp = Column.new<u32>()
+    let a = w.spawn()
+    hp.insert(a, 7)
+    w.despawn(a)
+    let b = w.spawn()
+    assert b.idx == a.idx
+    assert hp.get(b).is_none() && !hp.contains(b) && !hp.set(b, 1) && hp.remove(b).is_none()
+    assert hp.insert(b, 9)
+    assert hp.get(b) == .Some(9) && hp.get(a).is_none() && hp.len() == 1
+    // And a dead one can't take the place back.
+    assert !hp.insert(a, 3) && !hp.set(a, 3) && hp.remove(a).is_none()
+    assert hp.get(b) == .Some(9)
+}
+
+test "a component comes, changes and goes" {
+    let w = World.new()
+    let at = Column.new<Vec3>()
+    let a = w.spawn()
+    let b = w.spawn()
+    let c = w.spawn()
+    assert at.insert(a, vec3(1.0, 0.0, 0.0)) && at.insert(b, vec3(2.0, 0.0, 0.0)) && at.insert(c, vec3(3.0, 0.0, 0.0))
+    assert !at.insert(a, Vec3 {})
+    assert at.set(b, vec3(20.0, 0.0, 0.0))
+    assert at.remove(a) == .Some(vec3(1.0, 0.0, 0.0)) && at.remove(a).is_none()
+    // The last one moved into the gap.
+    assert at.entities()[0] == c && at.values()[0].x == 3.0
+    assert at.get(c) == .Some(vec3(3.0, 0.0, 0.0)) && at.get(b) == .Some(vec3(20.0, 0.0, 0.0)) && at.get(a).is_none()
+}
+
+test "removing while going through all of them visits each once" (seed: u64) {
+    let r = Rng.new(seed)
+    let w = World.new()
+    let n = Column.new<u32>()
+    for i in 0u32..200 { n.insert(w.spawn(), i) }
+    let sum: u32 = 0
+    let gone: u32 = 0
+    n.retain { _, x =>
+        sum += x
+        x += 1000
+        let stays = r.chance(0.5)
+        if !stays { gone += 1 }
+        stays
+    }
+    assert sum == 19900 && n.len() == 200 - gone.to_u64()
+    for x in n.values() { assert x >= 1000 }
+    n.retain { _, _ => false }
+    assert n.len() == 0
+    n.retain { _, _ => true }
+}
+
+test "sweeping leaves only the living" {
+    let w = World.new()
+    let n = Column.new<u32>()
+    let all = [w.spawn() for _ in 0u32..10]
+    for e in all { n.insert(e, 1) }
+    for i in 0u64..5 { w.despawn(all[i * 2]) }
+    n.sweep(w)
+    assert n.len() == 5
+    for e in n.entities() { assert w.is_alive(e) }
+}
+
+/// What a world with one column has to be like: everyone who ever lived, whether still, and what they carry.
+@derive(Copy)
+priv struct Known { e: Entity, lives: bool, has: Option<u32> }
+
+test "a world and its column do what a plain list does" (seed: u64, mut t: std.Tape) {
+    let w = World.new()
+    let col = Column.new<u32>()
+    let all: Vec<Known> = []
+    for step in 0u32..300 {
+        let action = t.pick(7)
+        if action <= 1 || all.is_empty() {
+            all.push(Known { e: w.spawn(), lives: true, has: .None })
+            continue
+        }
+        let i = t.pick(all.len())
+        let e = all[i].e
+        let has = all[i].has
+        let lives = all[i].lives
+        if action == 2 {
+            assert w.despawn(e) == lives
+            all[i].lives = false
+        } else if action == 3 && lives {
+            assert col.insert(e, step) == has.is_none()
+            if has.is_none() {
+                // Whoever was there before is replaced.
+                for k in mut all { if k.e.idx == e.idx { k.has = .None } }
+                all[i].has = .Some(step)
+            }
+        } else if action == 4 {
+            assert col.remove(e) == has
+            all[i].has = .None
+        } else if action == 5 {
+            assert col.set(e, step) == has.is_some()
+            if has.is_some() { all[i].has = .Some(step) }
+        } else if action == 6 && t.pick(10) == 0 {
+            col.sweep(w)
+            for k in mut all { if !k.lives { k.has = .None } }
+        }
+        let living: u64 = 0
+        let carried: u64 = 0
+        for k in all {
+            assert w.is_alive(k.e) == k.lives && col.get(k.e) == k.has
+            if k.lives { living += 1 }
+            if k.has.is_some() { carried += 1 }
+        }
+        assert w.len() == living && col.len() == carried
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_step_allocates_nothing(mut w: World, mut at: Column<Vec3>, mut hp: Column<u32>, mut r: Rng) {
+    for _ in 0u32..100 {
+        let e = w.spawn()
+        assert at.insert(e, vec3(1.0, 2.0, 3.0)) && hp.insert(e, r.below(30))
+    }
+    at.each { _, p => p = p.add(vec3(DT, 0.0, 0.0)) }
+    hp.retain { e, x =>
+        if x == 0 { w.despawn(e) } else { x -= 1 }
+        w.is_alive(e)
+    }
+    at.sweep(w)
+}
+
+test "a step of a world with room allocates nothing" {
+    let r = Rng.new(4)
+    let w = World.with_capacity(4000)
+    let at = Column.with_capacity<Vec3>(4000)
+    let hp = Column.with_capacity<u32>(4000)
+    for _ in 0u32..200 { check_step_allocates_nothing(mut w, mut at, mut hp, mut r) }
+    assert w.len() > 1000 && w.len() == at.len() && at.len() == hp.len()
+}

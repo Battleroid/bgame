@@ -60,3 +60,18 @@ pub fn bench_columns_4096(mut b: std.perf.Bencher) -> u64 {
     }
     at.values()[9].x.to_bits().to_u64()
 }
+
+/// The usual step: 1000 wait, none is due.
+pub fn bench_scheduler_quiet(mut b: std.perf.Bencher) -> u64 {
+    let s = Scheduler.new<u32>()
+    let fired: Vec<u32> = []
+    for i in 0u32..1000 { s.schedule(Tick { n: std.u64.MAX }, i) }
+    let tick: u64 = 0
+    let k: u64 = 0
+    while b.step() {
+        s.due(Tick { n: tick }, mut fired)
+        k = k.wrapping_add(fired.len())
+        tick += 1
+    }
+    k
+}
