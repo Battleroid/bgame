@@ -1,0 +1,288 @@
+/// D3D12 and DXGI as Blood sees them: who owns what, the structures both sides know, and one call for each function of
+/// `d3d12.c`. What makes something gives `.None` when it failed, and the reason in `hr`.
+namespace bgame_windows.d3d12
+
+/// A COM object that somebody has to release: `free`.
+@repr(transparent) pub linear struct Own<T> { priv raw: u64 }
+/// The same object, seen by somebody who doesn't own it. A table keeps both side by side, and nobody uses this one
+/// after the owner is gone: `Gpu.Hosted` sees to that.
+@repr(transparent) @derive(Copy, Eq) pub struct Ref<T> { priv raw: u64 }
+/// Any object at all, for its end.
+@repr(transparent) @derive(Copy) pub struct Com { priv raw: u64 }
+
+@derive(Copy, Eq) pub struct DebugLayer {}
+@derive(Copy, Eq) pub struct Notes {}
+@derive(Copy, Eq) pub struct Factory {}
+@derive(Copy, Eq) pub struct Adapter {}
+@derive(Copy, Eq) pub struct Device {}
+/// The same with a later interface.
+@derive(Copy, Eq) pub struct Device5 {}
+@derive(Copy, Eq) pub struct Queue {}
+@derive(Copy, Eq) pub struct Timeline {}
+@derive(Copy, Eq) pub struct Allocator {}
+@derive(Copy, Eq) pub struct Commands {}
+/// A buffer or a texture.
+@derive(Copy, Eq) pub struct Memory {}
+@derive(Copy, Eq) pub struct Heap {}
+@derive(Copy, Eq) pub struct LayoutBytes {}
+/// A root signature.
+@derive(Copy, Eq) pub struct RootLayout {}
+@derive(Copy, Eq) pub struct Program {}
+@derive(Copy, Eq) pub struct Indirect {}
+@derive(Copy, Eq) pub struct Times {}
+@derive(Copy, Eq) pub struct FirstChain {}
+@derive(Copy, Eq) pub struct Chain {}
+
+/// What a chain lets somebody wait for.
+@repr(transparent) pub linear struct Turn { priv raw: u64 }
+
+/// Memory of the card that the program sees, too.
+@repr(transparent) @derive(Copy, Eq) pub struct Mapped { priv raw: u64 }
+/// Where something is for the card.
+@repr(transparent) @derive(Copy, Eq) pub struct Address { priv raw: u64 = 0 }
+/// A descriptor, for the program and for the card.
+@repr(transparent) @derive(Copy, Eq) pub struct CpuPlace { priv raw: u64 }
+@repr(transparent) @derive(Copy, Eq) pub struct CardPlace { priv raw: u64 }
+
+@inline
+priv fn lend<T>(o: Own<T>) -> Ref<T> { Ref { raw: o.raw } }
+
+priv fn free<T>(move o: Own<T>) needs { Dx12 } {
+    let Own { raw } = move o
+    let _ = Dx12.release(Com { raw })
+}
+
+priv fn free_if<T>(move o: Option<Own<T>>) needs { Dx12 } {
+    if move o is .Some(it) { free(move it) }
+}
+
+// --- Structures ------------------------------------------------------------------------------
+
+/// `D3D12_RESOURCE_BARRIER`, as a transition or, with `kind` 2, for writes that have to be over.
+@repr(C) @derive(Copy)
+pub struct Barrier {
+    priv kind: u32
+    priv flags: u32 = 0
+    priv memory: Ref<Memory>
+    priv part: u32 = 0
+    priv before: u32 = 0
+    priv after: u32 = 0
+    priv unused: u32 = 0
+}
+
+/// One root parameter: for a table `count` ranges from `first` on, for constants `count` words.
+@repr(C) @derive(Copy)
+pub struct Parameter {
+    priv kind: u32
+    priv shader_register: u32 = 0
+    priv space: u32 = 0
+    priv count: u32 = 0
+    priv first: u32 = 0
+}
+
+/// `D3D12_DESCRIPTOR_RANGE`
+@repr(C) @derive(Copy, Eq)
+pub struct Range {
+    priv kind: u32
+    priv count: u32
+    priv shader_register: u32
+    priv space: u32
+    priv at: u32
+}
+
+/// One vertex attribute.
+@repr(C) @derive(Copy)
+pub struct Element {
+    priv location: u32
+    priv format: u32
+    priv slot: u32
+    priv offset: u32
+    priv per_instance: u32
+}
+
+/// `D3D12_RENDER_TARGET_BLEND_DESC`
+@repr(C) @derive(Copy)
+pub struct TargetState {
+    priv blend: u32 = 0
+    priv logic: u32 = 0
+    priv src: u32 = 2
+    priv dst: u32 = 1
+    priv op: u32 = 1
+    priv src_alpha: u32 = 2
+    priv dst_alpha: u32 = 1
+    priv op_alpha: u32 = 1
+    priv logic_op: u32 = 4
+    priv write: u8 = 0
+}
+
+/// What a drawing pipeline has besides its shaders, its layout and its attributes.
+@repr(C) @derive(Copy)
+pub struct Drawing {
+    priv targets: [TargetState; 8] = [TargetState {}; 8]
+    priv formats: [u32; 8] = [0; 8]
+    priv target_count: u32 = 0
+    priv depth_format: u32 = 0
+    priv depth_test: u32 = 0
+    priv depth_write: u32 = 0
+    priv depth_compare: u32 = 8
+    priv cull: u32 = 1
+    priv front_ccw: u32 = 0
+    priv bias: i32 = 0
+    priv bias_slope: f32 = 0.0
+    priv topology: u32 = 3
+}
+
+/// `D3D12_SAMPLER_DESC`
+@repr(C) @derive(Copy, Eq)
+pub struct SamplerState {
+    priv filter: u32
+    priv u: u32
+    priv v: u32
+    priv w: u32 = 3
+    priv bias: f32 = 0.0
+    priv anisotropy: u32
+    priv compare: u32
+    priv border: [f32; 4] = [0.0; 4]
+    priv lod_min: f32
+    priv lod_max: f32
+}
+
+// --- Numbers of d3d12.h ----------------------------------------------------------------------
+
+priv const HEAP_DEFAULT: u32 = 1
+priv const HEAP_UPLOAD: u32 = 2
+priv const HEAP_READBACK: u32 = 3
+
+priv const ALLOW_TARGET: u32 = 0x1
+priv const ALLOW_DEPTH: u32 = 0x2
+priv const ALLOW_WRITES: u32 = 0x4
+priv const DENY_SHADERS: u32 = 0x8
+
+priv const VIEWS: u32 = 0
+priv const SAMPLERS: u32 = 1
+priv const TARGETS: u32 = 2
+priv const DEPTHS: u32 = 3
+
+/// States of a resource. A picture of the window is shown in the first.
+priv const IS_COMMON: u32 = 0
+priv const IS_CONSTANTS: u32 = 0x1
+priv const IS_INDEX: u32 = 0x2
+priv const IS_TARGET: u32 = 0x4
+priv const IS_WRITTEN: u32 = 0x8
+priv const IS_DEPTH: u32 = 0x10
+priv const IS_DEPTH_READ: u32 = 0x20
+/// By any shader.
+priv const IS_READ: u32 = 0xC0
+priv const IS_ARGUMENT: u32 = 0x200
+priv const IS_COPY_DST: u32 = 0x400
+priv const IS_COPY_SRC: u32 = 0x800
+/// What an upload heap is in for good.
+priv const IS_GENERIC_READ: u32 = 0xAC3
+
+priv const WHOLE: u32 = std.u32.MAX
+
+pub extern service Dx12 {
+    fn release(it: Com) -> u32 = "bgame_d3d12_release"
+    fn put(to: Mapped, at: u64, from: [u8]) = "bgame_d3d12_put"
+    fn take(from: Mapped, at: u64, mut out: [u8]) = "bgame_d3d12_take"
+
+    fn debug(mut hr: i32) -> Option<Own<DebugLayer>> = "bgame_d3d12_debug"
+    fn debug_on(debug: Own<DebugLayer>) = "bgame_d3d12_debug_on"
+    fn factory(flags: u32, mut hr: i32) -> Option<Own<Factory>> = "bgame_d3d12_factory"
+    fn card(factory: Own<Factory>, place: u32, mut hr: i32) -> Option<Own<Adapter>> = "bgame_d3d12_card"
+    fn warp(factory: Own<Factory>, mut hr: i32) -> Option<Own<Adapter>> = "bgame_d3d12_warp"
+    fn about(adapter: Own<Adapter>, mut flags: u32, mut memory: u64, mut shared: u64) -> i32 = "bgame_d3d12_about"
+    fn can_tear(factory: Own<Factory>) -> u32 = "bgame_d3d12_can_tear"
+    fn device(adapter: Own<Adapter>, mut hr: i32) -> Option<Own<Device>> = "bgame_d3d12_device"
+    fn shader_model(device: Own<Device>) -> u32 = "bgame_d3d12_shader_model"
+    fn removed(device: Own<Device>) -> i32 = "bgame_d3d12_removed"
+
+    fn notes(device: Own<Device>, mut hr: i32) -> Option<Own<Notes>> = "bgame_d3d12_notes"
+    fn notes_leave_out(notes: Own<Notes>, ids: [i32]) -> i32 = "bgame_d3d12_notes_leave_out"
+    fn notes_count(notes: Own<Notes>) -> u64 = "bgame_d3d12_notes_count"
+    fn note(notes: Own<Notes>, place: u64, mut out: [u8]) -> u64 = "bgame_d3d12_note"
+    fn notes_clear(notes: Own<Notes>) = "bgame_d3d12_notes_clear"
+
+    fn queue(device: Own<Device>, mut hr: i32) -> Option<Own<Queue>> = "bgame_d3d12_queue"
+    fn frequency(queue: Own<Queue>, mut ticks: u64) -> i32 = "bgame_d3d12_frequency"
+    fn execute(queue: Own<Queue>, list: Own<Commands>) = "bgame_d3d12_execute"
+    fn signal(queue: Own<Queue>, timeline: Own<Timeline>, value: u64) -> i32 = "bgame_d3d12_signal"
+    fn fence(device: Own<Device>, mut hr: i32) -> Option<Own<Timeline>> = "bgame_d3d12_fence"
+    fn fence_value(timeline: Own<Timeline>) -> u64 = "bgame_d3d12_fence_value"
+    fn fence_wait(timeline: Own<Timeline>, value: u64) -> i32 = "bgame_d3d12_fence_wait"
+    fn allocator(device: Own<Device>, mut hr: i32) -> Option<Own<Allocator>> = "bgame_d3d12_allocator"
+    fn allocator_reset(allocator: Ref<Allocator>) -> i32 = "bgame_d3d12_allocator_reset"
+    fn list(device: Own<Device>, allocator: Ref<Allocator>, mut hr: i32) -> Option<Own<Commands>> = "bgame_d3d12_list"
+    fn list_reset(list: Own<Commands>, allocator: Ref<Allocator>) -> i32 = "bgame_d3d12_list_reset"
+    fn list_close(list: Own<Commands>) -> i32 = "bgame_d3d12_list_close"
+
+    fn buffer(device: Own<Device>, heap: u32, size: u64, flags: u32, state: u32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_buffer"
+    fn texture(device: Own<Device>, width: u32, height: u32, layers: u32, mips: u32, format: u32, flags: u32, clear_format: u32, clear_depth: f32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_texture"
+    fn address(buffer: Own<Memory>) -> Address = "bgame_d3d12_address"
+    fn map(buffer: Own<Memory>, reads: u32, mut hr: i32) -> Option<Mapped> = "bgame_d3d12_map"
+
+    fn heap(device: Own<Device>, kind: u32, count: u32, visible: u32, mut hr: i32) -> Option<Own<Heap>> = "bgame_d3d12_heap"
+    fn heap_cpu(heap: Own<Heap>) -> CpuPlace = "bgame_d3d12_heap_cpu"
+    fn heap_gpu(heap: Own<Heap>) -> CardPlace = "bgame_d3d12_heap_gpu"
+    fn heap_step(device: Own<Device>, kind: u32) -> u32 = "bgame_d3d12_heap_step"
+    fn copy_descriptors(device: Own<Device>, count: u32, to: CpuPlace, from: CpuPlace, kind: u32) = "bgame_d3d12_copy_descriptors"
+    fn view_constants(device: Own<Device>, address: Address, size: u32, at: CpuPlace) = "bgame_d3d12_view_constants"
+    fn view_read(device: Own<Device>, buffer: Ref<Memory>, first: u64, count: u32, at: CpuPlace) = "bgame_d3d12_view_read"
+    fn view_write(device: Own<Device>, buffer: Ref<Memory>, first: u64, count: u32, at: CpuPlace) = "bgame_d3d12_view_write"
+    fn view_flat(device: Own<Device>, texture: Ref<Memory>, format: u32, mip: u32, mips: u32, at: CpuPlace) = "bgame_d3d12_view_flat"
+    fn view_layers(device: Own<Device>, texture: Ref<Memory>, format: u32, mip: u32, mips: u32, layer: u32, layers: u32, at: CpuPlace) = "bgame_d3d12_view_layers"
+    fn view_store_flat(device: Own<Device>, texture: Ref<Memory>, format: u32, mip: u32, at: CpuPlace) = "bgame_d3d12_view_store_flat"
+    fn view_store_layers(device: Own<Device>, texture: Ref<Memory>, format: u32, mip: u32, layer: u32, layers: u32, at: CpuPlace) = "bgame_d3d12_view_store_layers"
+    fn view_color(device: Own<Device>, texture: Ref<Memory>, format: u32, mip: u32, layer: u32, at: CpuPlace) = "bgame_d3d12_view_color"
+    fn view_depth(device: Own<Device>, texture: Ref<Memory>, mip: u32, layer: u32, flags: u32, at: CpuPlace) = "bgame_d3d12_view_depth"
+    fn view_sampler(device: Own<Device>, desc: SamplerState, at: CpuPlace) = "bgame_d3d12_view_sampler"
+
+    fn layout_bytes(list: [Parameter], ranges: [Range], flags: u32, mut hr: i32) -> Option<Own<LayoutBytes>> = "bgame_d3d12_layout_bytes"
+    fn layout(device: Own<Device>, bytes: Own<LayoutBytes>, mut hr: i32) -> Option<Own<RootLayout>> = "bgame_d3d12_layout"
+    fn drawing(device: Own<Device>, layout: Own<RootLayout>, vertex: [u8], fragment: [u8], elements: [Element], state: Drawing, mut hr: i32) -> Option<Own<Program>> = "bgame_d3d12_drawing"
+    fn computing(device: Own<Device>, layout: Own<RootLayout>, code: [u8], mut hr: i32) -> Option<Own<Program>> = "bgame_d3d12_computing"
+    fn indirect(device: Own<Device>, kind: u32, size: u32, mut hr: i32) -> Option<Own<Indirect>> = "bgame_d3d12_indirect"
+    fn times(device: Own<Device>, count: u32, mut hr: i32) -> Option<Own<Times>> = "bgame_d3d12_times"
+
+    fn barriers(list: Own<Commands>, all: [Barrier]) = "bgame_d3d12_barriers"
+    fn set_heaps(list: Own<Commands>, views: Own<Heap>, samplers: Own<Heap>) = "bgame_d3d12_set_heaps"
+    fn copy_buffer(list: Own<Commands>, to: Ref<Memory>, to_at: u64, from: Ref<Memory>, from_at: u64, size: u64) = "bgame_d3d12_copy_buffer"
+    fn copy_texture(list: Own<Commands>, to: Ref<Memory>, to_part: u32, to_x: u32, to_y: u32, from: Ref<Memory>, from_part: u32, x: u32, y: u32, width: u32, height: u32) = "bgame_d3d12_copy_texture"
+    fn copy_rows_in(list: Own<Commands>, to: Ref<Memory>, to_part: u32, x: u32, y: u32, from: Ref<Memory>, at: u64, pitch: u32, format: u32, width: u32, height: u32) = "bgame_d3d12_copy_rows_in"
+    fn copy_rows_out(list: Own<Commands>, to: Ref<Memory>, at: u64, pitch: u32, format: u32, from: Ref<Memory>, from_part: u32, x: u32, y: u32, width: u32, height: u32) = "bgame_d3d12_copy_rows_out"
+    fn set_targets(list: Own<Commands>, count: u32, colors: CpuPlace, depth: Option<CpuPlace>) = "bgame_d3d12_set_targets"
+    fn clear_color(list: Own<Commands>, view: CpuPlace, r: f32, g: f32, b: f32, a: f32) = "bgame_d3d12_clear_color"
+    fn clear_depth(list: Own<Commands>, view: CpuPlace, depth: f32) = "bgame_d3d12_clear_depth"
+    fn discard(list: Own<Commands>, texture: Ref<Memory>, part: u32) = "bgame_d3d12_discard"
+    fn set_viewport(list: Own<Commands>, x: f32, y: f32, width: f32, height: f32) = "bgame_d3d12_set_viewport"
+    fn set_scissor(list: Own<Commands>, x: u32, y: u32, width: u32, height: u32) = "bgame_d3d12_set_scissor"
+    fn set_pipeline(list: Own<Commands>, pipeline: Ref<Program>) = "bgame_d3d12_set_pipeline"
+    fn set_topology(list: Own<Commands>, topology: u32) = "bgame_d3d12_set_topology"
+    fn set_vertices(list: Own<Commands>, slot: u32, address: Address, size: u32, stride: u32) = "bgame_d3d12_set_vertices"
+    fn set_indices(list: Own<Commands>, address: Address, size: u32, format: u32) = "bgame_d3d12_set_indices"
+    fn draw_layout(list: Own<Commands>, layout: Ref<RootLayout>) = "bgame_d3d12_draw_layout"
+    fn draw_table(list: Own<Commands>, place: u32, at: CardPlace) = "bgame_d3d12_draw_table"
+    fn draw_constants(list: Own<Commands>, place: u32, address: Address) = "bgame_d3d12_draw_constants"
+    fn draw_first(list: Own<Commands>, place: u32, vertex: u32, instance: u32) = "bgame_d3d12_draw_first"
+    fn draw(list: Own<Commands>, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) = "bgame_d3d12_draw"
+    fn draw_indexed(list: Own<Commands>, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) = "bgame_d3d12_draw_indexed"
+    fn compute_layout(list: Own<Commands>, layout: Ref<RootLayout>) = "bgame_d3d12_compute_layout"
+    fn compute_table(list: Own<Commands>, place: u32, at: CardPlace) = "bgame_d3d12_compute_table"
+    fn compute_constants(list: Own<Commands>, place: u32, address: Address) = "bgame_d3d12_compute_constants"
+    fn dispatch(list: Own<Commands>, x: u32, y: u32, z: u32) = "bgame_d3d12_dispatch"
+    fn run_indirect(list: Own<Commands>, what: Own<Indirect>, arguments: Ref<Memory>, at: u64) = "bgame_d3d12_run_indirect"
+    fn stamp(list: Own<Commands>, times: Ref<Times>, place: u32) = "bgame_d3d12_stamp"
+    fn stamps_out(list: Own<Commands>, times: Ref<Times>, first: u32, count: u32, to: Ref<Memory>, at: u64) = "bgame_d3d12_stamps_out"
+
+    fn chain(factory: Own<Factory>, queue: Own<Queue>, window: bgame.Win32Window, width: u32, height: u32, format: u32, count: u32, flags: u32, mut hr: i32) -> Option<Own<FirstChain>> = "bgame_d3d12_chain"
+    fn chain3(chain: Own<FirstChain>, mut hr: i32) -> Option<Own<Chain>> = "bgame_d3d12_chain3"
+    fn leave_keys(factory: Own<Factory>, window: bgame.Win32Window) -> i32 = "bgame_d3d12_leave_keys"
+    fn chain_ahead(chain: Own<Chain>, pictures: u32) -> i32 = "bgame_d3d12_chain_ahead"
+    fn chain_turn(chain: Own<Chain>) -> Option<Turn> = "bgame_d3d12_chain_turn"
+    fn turn_wait(turn: Turn, milliseconds: u32) -> u32 = "bgame_d3d12_turn_wait"
+    fn turn_end(turn: Com) = "bgame_d3d12_turn_end"
+    fn chain_resize(chain: Own<Chain>, count: u32, width: u32, height: u32, format: u32, flags: u32) -> i32 = "bgame_d3d12_chain_resize"
+    fn chain_place(chain: Own<Chain>) -> u32 = "bgame_d3d12_chain_place"
+    fn chain_picture(chain: Own<Chain>, place: u32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_chain_picture"
+    fn present(chain: Own<Chain>, interval: u32, flags: u32) -> i32 = "bgame_d3d12_present"
+}

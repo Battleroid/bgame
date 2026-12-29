@@ -102,7 +102,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `create_bind_group` | `vkAllocateDescriptorSets`, update | descriptors in a heap | a list of views | a list of names |
 | `create_render_pipeline` | `vkCreateGraphicsPipelines`, dynamic rendering or a render pass | root signature, `CreateGraphicsPipelineState` | input layout, shaders, blend, depth and raster state | program, vertex array, saved state |
 | `create_compute_pipeline` | `vkCreateComputePipelines` | `CreateComputePipelineState` | `CreateComputeShader` | program |
-| `*_pipeline_ready` | made on a thread of the backend | the same | the same | `GL_COMPLETION_STATUS_KHR`, or `true` |
+| `*_pipeline_ready` | made on a thread of the backend | made in the call, so `true` | the same | `GL_COMPLETION_STATUS_KHR`, or `true` |
 | `create_timestamps` | `VkQueryPool` | query heap and readback buffer | a `TIMESTAMP` query each, and `TIMESTAMP_DISJOINT` | `glCreateQueries(GL_TIMESTAMP)` |
 | `read_timestamps` | results times `timestampPeriod` | divided by the queue's frequency | divided by the disjoint query's frequency | nanoseconds already |
 
@@ -128,7 +128,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 
 | `GpuDriver` | Vulkan | D3D12 | D3D11 | OpenGL |
 |---|---|---|---|---|
-| `submit` | `vkQueueSubmit`, timeline semaphore = `fence.number()` | `ExecuteCommandLists`, `Signal(fence.number())` | play it, then an `EVENT` query | play it, then `glFenceSync`, `glFlush` |
+| `submit` | `vkQueueSubmit`, timeline semaphore = `fence.number()` | `ExecuteCommandLists`, `Signal(fence.number())` | play it, then `EnqueueSetEvent`, so that waiting sleeps | play it, then `glFenceSync`, `glFlush` |
 | `completed` | `vkGetSemaphoreCounterValue` | `GetCompletedValue` | `GetData` of the oldest queries | `glClientWaitSync` with 0 |
 | `wait` | `vkWaitSemaphores` | `SetEventOnCompletion` | `GetData` until it is there | `glClientWaitSync` |
 | `configure_surface` | `vkCreateSwapchainKHR` | flip swap chain, `ResizeBuffers` when the card is done | the same | a texture of that size |
@@ -212,6 +212,5 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 ## Not yet tried on a card
 
 The contract was checked against the four APIs on paper. `examples/conformance` should look at these first:
-- OpenGL: that `Ccw` is `GL_CCW` under `glClipControl` with `GL_UPPER_LEFT`, as the specification says, and reading a depth texture that is attached with depth writes off.
 - D3D11: raw views on a buffer that is also a vertex or index buffer, a part of a constant buffer copied over, and one layer of an array read as `Texture2D`, all with the debug layer on.
 - Depth bias on all four with the same picture.

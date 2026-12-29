@@ -1,0 +1,9 @@
+namespace bgame_windows.gl
+
+@target(os: "windows") @tag("gpu")
+test "it opens here, again and again" {
+    provide { Gl } {
+        for _ in 0..5u32 { assert dbg(why_not(loud()) ?? "") == "" }
+        assert why_not(Options {}) == .None
+    }
+}

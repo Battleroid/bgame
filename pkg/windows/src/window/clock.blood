@@ -3,8 +3,9 @@ namespace bgame_windows.window
 
 priv const SECOND: u64 = 1_000_000_000
 
-/// So long before its time a wait stops sleeping and looks at the clock instead.
-priv const AWAKE: u64 = 1_000_000
+/// So long before its time a wait stops sleeping and looks at the clock instead: 99 of 100 sleeps end less than
+/// 1.2 ms late (`docs/guide/windows.md`).
+priv const AWAKE: u64 = 1_500_000
 
 /// Ticks as nanoseconds. A second at a time, so that nothing overflows, and to the last tick.
 priv fn nanos(ticks: u64, rate: u64) -> u64 requires rate > 0 { ticks / rate * SECOND + ticks % rate * SECOND / rate }

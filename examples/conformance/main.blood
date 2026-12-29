@@ -6,11 +6,14 @@ namespace conformance
 
 /// Those that this program was built with.
 @derive(Copy, Eq)
-priv enum Backend { Sim }
+priv enum Backend { Sim, D3d11, D3d12, OpenGl }
 
 /// What it is called on the command line.
-priv const BACKENDS: [(str, Backend, bgame.GpuApi); 1] = [
+priv const BACKENDS: [(str, Backend, bgame.GpuApi); 4] = [
     ("sim", .Sim, .Simulated)
+    ("d3d11", .D3d11, .D3d11)
+    ("d3d12", .D3d12, .D3d12)
+    ("opengl", .OpenGl, .OpenGl)
 ]
 
 priv const USAGE: str = "conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
@@ -73,6 +76,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let r = ready(o)?
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
+            // Elsewhere nothing behind these questions is left to link.
+            .D3d11 => if std.os.target() is .Windows {
+                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+            } else { fail bgame.GpuError.NoDevice }
+            .D3d12 => if std.os.target() is .Windows {
+                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Offscreen(bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+            } else { fail bgame.GpuError.NoDevice }
+            .OpenGl => if std.os.target() is .Windows {
+                provide { bgame_windows.gl.Gl, bgame_windows.window.Win } {
+                    let how = bgame_windows.gl.Options { library: other_opengl(o.software) }
+                    if bgame_windows.gl.why_not(how) is .Some(why) { std.sys.Stdio.eprintln(why) }
+                    provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, how), bgame.Gpu.Hosted } { all_cases(mut r)? }
+                }
+            } else { fail bgame.GpuError.NoDevice }
         }
         result(r)?
     } catch {
@@ -93,6 +110,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             1
         }
     }
+}
+
+/// Mesa's `opengl32.dll`, by its whole path in `BGAME_OPENGL`. Without that name nothing opens, so that no card passes for it.
+priv fn other_opengl(software: bool) -> Option<str> needs { std.sys.Env } {
+    if software { .Some(std.sys.Env.var("BGAME_OPENGL") ?? "BGAME_OPENGL names no library") } else { .None }
 }
 
 /// With the shaders that the backend takes.

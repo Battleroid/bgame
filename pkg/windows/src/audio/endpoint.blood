@@ -1,0 +1,211 @@
+/// The device, as the sound thread sees it. The loop in `thread.blood` needs only this service, so tests give it a
+/// device that comes and goes when they say so.
+namespace bgame_windows.audio
+
+/// What wakes the sound thread. The lowest one goes first when several are there.
+@derive(Copy, Eq, Show)
+priv enum Bell {
+    /// The game wants something else than before: `Link.want`
+    Asked
+    /// A device came or went, or another is the default one
+    Changed
+    /// The device has room for more
+    Ready
+    /// None of these for as long as we wait
+    Quiet
+}
+
+/// The events behind `Bell`. `Driver` makes them and closes them after the thread has ended.
+@derive(Copy)
+priv struct Bells { asked: Event, changed: Event, ready: Event }
+
+/// Which place among the threads Windows gave this one.
+@derive(Copy)
+priv enum Entered {
+    /// The multimedia class "Pro Audio", before nearly all others
+    First { class: Class }
+    /// That of any other thread: the service for multimedia classes said no
+    Usual { code: u32 }
+}
+
+@derive(Copy)
+priv struct Shape { rate: u32, channels: u32 }
+
+/// Looks out for devices that come and go. Belongs to the thread that made it.
+priv linear struct Watch { all: Enumerator, listener: Listener }
+
+/// A stream that is open on a device. Belongs to the thread that made it.
+priv linear struct Line { id: DeviceText, client: Client, render: Render, clock: Clock, clock_rate: u64, frames: u32 }
+
+priv service Endpoint {
+    /// First on the sound thread.
+    fn enter() -> Entered fails { Fault }
+    /// Last on the sound thread, only after `enter`.
+    fn leave(e: Entered)
+    fn tell(e: Event)
+    fn watch(bells: Bells) -> Watch fails { Fault }
+    fn unwatch(move w: Watch)
+    /// Opens the device called `name`, or the default one for an empty name. Stopped, with nothing in it.
+    fn open(w: Watch, name: [u16], shape: Shape, bells: Bells) -> Line fails { Fault }
+    fn close(move l: Line)
+    /// Whether `open` would take another device than the one `l` is on.
+    fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault }
+    fn start(l: Line) fails { Fault }
+    fn stop(l: Line) fails { Fault }
+    /// Frames that wait in the device's own buffer.
+    fn waiting(l: Line) -> u32 fails { Fault }
+    /// Behind what waits there already. There has to be room.
+    fn put(l: Line, frames: u32, samples: [f32]) fails { Fault }
+    /// Seconds of the stream that have been heard.
+    fn heard(l: Line) -> f64 fails { Fault }
+    fn wait(bells: Bells, ms: u32) -> Bell
+}
+
+/// Which speaker each channel is for, as Windows numbers them. The order of the channels is that of the bits.
+priv fn speakers(channels: u32) -> u32 {
+    match channels {
+        1 => 0x4          // center: Windows plays it on both sides
+        2 => 0x3          // left, right
+        3 => 0x7          // and center
+        4 => 0x33         // left, right, both behind
+        5 => 0x37         // and center
+        6 => 0x3F         // 5.1
+        7 => 0x13F        // 6.1
+        _ => 0x63F        // 7.1
+    }
+}
+
+/// Windows' answer to a call of COM: the top bit says that it failed.
+priv const FAILED: u32 = 0x8000_0000
+priv fn check(call: Call, hr: u32) fails { Fault } { if hr >= FAILED { fail Fault { call, code: hr } } }
+/// What C made, or why it didn't.
+priv fn made<T>(call: Call, move x: Option<T>, hr: u32) -> T fails { Fault } {
+    let .Some(it) = x else { fail Fault { call, code: hr } }
+    it
+}
+
+/// It only fails for an event that isn't open, and then somebody would wait for ever.
+priv fn ring(e: Event) needs { Wasapi } { assert Wasapi.event_set(e) != 0 }
+
+priv fn device(w: Watch, name: [u16]) -> Device needs { Wasapi } fails { Fault } {
+    let hr: u32 = 0
+    let found = if name.len() == 0 { Wasapi.device_default(w.all, mut hr) } else { Wasapi.device_named(w.all, name, mut hr) }
+    made(.FindDevice, found, hr)?
+}
+priv fn device_text(d: Device) -> DeviceText needs { Wasapi } fails { Fault } {
+    let hr: u32 = 0
+    let id = Wasapi.device_id(d, mut hr)
+    made(.GetDeviceId, id, hr)?
+}
+
+priv layer OnWindows: Endpoint needs { Wasapi } {
+    fn enter() -> Entered fails { Fault } {
+        check(.EnterCom, Wasapi.com_enter())?
+        if Wasapi.class_enter() is .Some(class) { .First { class } } else { .Usual { code: Wasapi.last_error() } }
+    }
+    fn leave(e: Entered) {
+        // The thread ends after this, and its class with it, whatever Windows answers.
+        if e is .First(class) { let _ = Wasapi.class_leave(class) }
+        Wasapi.com_leave()
+    }
+    fn tell(e: Event) { ring(e) }
+
+    fn watch(bells: Bells) -> Watch fails { Fault } {
+        let hr: u32 = 0
+        let all = Wasapi.enumerator_new(mut hr)
+        let all = made(.MakeEnumerator, all, hr)?
+        errdefer Wasapi.enumerator_free(all)
+        let .Some(listener) = Wasapi.listener_new() else { fail Fault { call: .Listen, code: 0x8007_000E } }
+        errdefer Wasapi.listener_free(listener)
+        Wasapi.listener_set(listener, bells.changed)
+        check(.Listen, Wasapi.listen(all, listener))?
+        Watch { all, listener }
+    }
+    fn unwatch(move w: Watch) {
+        let Watch { all, listener } = move w
+        // If Windows won't let go of it, it may still call it, and 16 bytes are better lost than used after they are freed.
+        if Wasapi.unlisten(all, listener) < FAILED { Wasapi.listener_free(listener) }
+        Wasapi.enumerator_free(all)
+    }
+
+    fn open(w: Watch, name: [u16], shape: Shape, bells: Bells) -> Line fails { Fault } {
+        let d = device(w, name)?
+        defer Wasapi.device_free(d)
+        let id = device_text(d)?
+        errdefer Wasapi.id_free(id)
+        let hr: u32 = 0
+        let client = Wasapi.client_new(d, mut hr)
+        let client = made(.Activate, client, hr)?
+        errdefer Wasapi.client_free(client)
+        check(.Initialize, Wasapi.client_init(client, shape.rate, shape.channels, speakers(shape.channels)))?
+        check(.SetEventHandle, Wasapi.client_event(client, bells.ready))?
+        let frames: u32 = 0
+        check(.GetBufferSize, Wasapi.client_size(client, mut frames))?
+        let render = Wasapi.render_new(client, mut hr)
+        let render = made(.GetRenderer, render, hr)?
+        errdefer Wasapi.render_free(render)
+        let clock = Wasapi.clock_new(client, mut hr)
+        let clock = made(.GetClock, clock, hr)?
+        errdefer Wasapi.clock_free(clock)
+        let clock_rate: u64 = 0
+        check(.GetClock, Wasapi.clock_rate(clock, mut clock_rate))?
+        Line { id, client, render, clock, clock_rate, frames }
+    }
+    fn close(move l: Line) {
+        let Line { id, client, render, clock, .. } = move l
+        Wasapi.clock_free(clock)
+        Wasapi.render_free(render)
+        // The last one ends the stream, whether it plays or not.
+        Wasapi.client_free(client)
+        Wasapi.id_free(id)
+    }
+
+    fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault } {
+        let d = device(w, name)?
+        defer Wasapi.device_free(d)
+        let id = device_text(d)?
+        defer Wasapi.id_free(id)
+        Wasapi.id_compare(id, l.id) != 0
+    }
+
+    fn start(l: Line) fails { Fault } { check(.Start, Wasapi.client_start(l.client))? }
+    fn stop(l: Line) fails { Fault } { check(.Stop, Wasapi.client_stop(l.client))? }
+    fn waiting(l: Line) -> u32 fails { Fault } {
+        let frames: u32 = 0
+        check(.GetPadding, Wasapi.client_waiting(l.client, mut frames))?
+        frames
+    }
+    fn put(l: Line, frames: u32, samples: [f32]) fails { Fault } {
+        let hr: u32 = 0
+        let room = Wasapi.render_take(l.render, frames, mut hr)
+        let room = made(.GetBuffer, room, hr)?
+        Wasapi.render_fill(room, samples)
+        check(.ReleaseBuffer, Wasapi.render_give(l.render, frames))?
+    }
+    fn heard(l: Line) -> f64 fails { Fault } {
+        let at: u64 = 0
+        check(.GetPosition, Wasapi.clock_at(l.clock, mut at))?
+        at.to_f64() / l.clock_rate.to_f64()
+    }
+
+    fn wait(bells: Bells, ms: u32) -> Bell {
+        match Wasapi.wait_three(bells.asked, bells.changed, bells.ready, ms) {
+            0 => .Asked
+            1 => .Changed
+            2 => .Ready
+            n => {
+                // Anything else is an event that isn't open, and `Driver` keeps them open longer than this thread.
+                assert n == 258
+                .Quiet
+            }
+        }
+    }
+}
+
+/// Where Windows starts the sound thread, with the box that holds its `Job`.
+@c_fn("bgame_wasapi_thread")
+pub fn thread(raw: u64) -> u32 needs { Wasapi } {
+    let .Some(job) = std.hot.try_box_into_inner<Job>(raw) else { return 1 }
+    provide { OnWindows } { sound(move job) }
+    0
+}

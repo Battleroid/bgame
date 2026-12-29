@@ -1,0 +1,196 @@
+/// Shaders, layouts and pipelines: what a draw needs, and which slot each binding goes to.
+///
+/// Pipelines are made at once, not on a thread of ours: D3D11 takes finished code, and its drivers compile in the
+/// background by themselves. So they are always ready.
+namespace bgame_windows.d3d11
+
+/// Slots that a stage has. `tools/shaders` turns down shaders that need more.
+priv const CONSTANT_SLOTS: u32 = 14
+priv const READ_SLOTS: u32 = 128
+priv const SAMPLER_SLOTS: u32 = 16
+priv const WRITE_SLOTS: u32 = 8
+
+priv struct EntryCopy {
+    priv name: str
+    priv stage: bgame.ShaderStage
+    priv reads_first: bool
+    priv uses: Vec<u32>
+    priv code: Vec<u8>
+}
+priv struct ShaderCopy { priv entries: Vec<EntryCopy> = [], priv slots: Vec<bgame.BindingSlot> = [] }
+
+priv fn create_shader(mut c: Card, index: u32, desc: bgame.ShaderDesc) {
+    let s = ShaderCopy { slots: desc.slots.to_vec() }
+    for e in desc.entries {
+        s.entries.push(EntryCopy { name: e.name.to_owned(), stage: e.stage, reads_first: e.reads_first, uses: e.uses.to_vec(), code: e.dxbc.to_vec() })
+    }
+    reach(mut c.shaders, index) { => ShaderCopy {} }
+    c.shaders[index] = move s
+}
+priv fn destroy_shader(mut c: Card, index: u32) { c.shaders[index] = ShaderCopy {} }
+
+priv fn create_layout(mut c: Card, index: u32, entries: [bgame.LayoutEntry]) {
+    reach(mut c.layouts, index) { => [] }
+    c.layouts[index] = entries.to_vec()
+}
+priv fn destroy_layout(mut c: Card, index: u32) { c.layouts[index].clear() }
+
+@derive(Copy, Eq)
+priv enum SlotKind { Constant, Read, Write, Sampler }
+
+/// Item `item` of group `group` goes to slot `at`.
+@derive(Copy)
+priv struct Bind { priv group: u32, priv item: u32, priv at: u32, priv kind: SlotKind }
+
+priv linear struct RenderObj {
+    priv vertex: Option<Own<VertexShader>> = .None
+    /// Without one only the depth is drawn.
+    priv fragment: Option<Own<PixelShader>> = .None
+    /// `None`: it takes nothing from vertex buffers.
+    priv inputs: Option<Own<InputLayout>> = .None
+    priv blend: Option<Own<BlendState>> = .None
+    priv depth: Option<Own<DepthState>> = .None
+    priv raster: Option<Own<RasterState>> = .None
+    priv topology: u32 = 0
+    priv strides: [u32; 8] = [0; 8]
+    priv buffer_count: u32 = 0
+    priv reads_first: bool = false
+    priv vertex_binds: Vec<Bind> = []
+    priv fragment_binds: Vec<Bind> = []
+}
+
+priv linear struct ComputeObj { priv shader: Option<Own<ComputeShader>> = .None, priv binds: Vec<Bind> = [] }
+
+priv fn drop_render(move p: RenderObj) needs { D3d11 } {
+    let RenderObj { vertex, fragment, inputs, blend, depth, raster, .. } = move p
+    drop_some(move vertex)
+    drop_some(move fragment)
+    drop_some(move inputs)
+    drop_some(move blend)
+    drop_some(move depth)
+    drop_some(move raster)
+}
+priv fn drop_compute(move p: ComputeObj) needs { D3d11 } {
+    let ComputeObj { shader, .. } = move p
+    drop_some(move shader)
+}
+
+/// The place of an entry point that has code for D3D11.
+priv fn entry_of(mut c: Card, shader: u32, name: str, stage: bgame.ShaderStage) -> u32 fails { bgame.GpuError } {
+    for i in 0..c.shaders[shader].entries.len() {
+        let e = c.shaders[shader].entries[i]
+        if e.name != name || e.stage != stage { continue }
+        if e.code.is_empty() {
+            c.words = "$name has no code for D3D11"
+            fail .MissingBlob(i.to_u32())
+        }
+        return i.to_u32()
+    }
+    c.words = "the shader has no $name"
+    fail .PipelineRefused
+}
+
+/// Where each binding that the entry point uses is found in the groups, and its slot.
+priv fn binds_of(mut c: Card, shader: u32, entry: u32, groups: [bgame.BindGroupLayoutId]) -> Vec<Bind> fails { bgame.GpuError } {
+    let out: Vec<Bind> = []
+    let s = c.shaders[shader]
+    for u in s.entries[entry].uses {
+        let slot = s.slots[u]
+        let (kind, most) = match slot.kind {
+            .Uniform(_) => (SlotKind.Constant, bgame.FIRST_REGISTER_D3D11)
+            .ReadStorage | .Texture { .. } => (SlotKind.Read, READ_SLOTS)
+            .Storage | .StorageTexture { .. } => (SlotKind.Write, WRITE_SLOTS)
+            .Sampler(_) => (SlotKind.Sampler, SAMPLER_SLOTS)
+        }
+        if slot.d3d11_register >= most {
+            c.words = "binding ${slot.binding} of group ${slot.group} is in register ${slot.d3d11_register}, and D3D11 has $most of that kind"
+            fail .Unsupported
+        }
+        let .Some(item) = c.layouts[groups[slot.group].index()].find_index({ e => e.binding == slot.binding }) else {
+            c.words = "no group has binding ${slot.binding} of group ${slot.group}"
+            fail .PipelineRefused
+        }
+        out.push(Bind { group: slot.group, item: item.to_u32(), at: slot.d3d11_register, kind })
+    }
+    out
+}
+
+priv fn create_render(mut c: Card, index: u32, desc: bgame.RenderPipelineDesc) needs { D3d11 } fails { bgame.GpuError } {
+    let p = RenderObj {}
+    errdefer drop_render(move p)
+    let d = c.device.it
+    let shader = desc.shader.index()
+    let hr: i32 = 0
+
+    let at = entry_of(mut c, shader, desc.vertex, .Vertex)?
+    p.vertex_binds = binds_of(mut c, shader, at, desc.groups)?
+    p.reads_first = c.shaders[shader].entries[at].reads_first
+    let vertex = D3d11.create_vertex_shader(d, c.shaders[shader].entries[at].code, mut hr)
+    drop_some(std.mem.replace(mut p.vertex, .Some(made(mut c, "CreateVertexShader", vertex, hr, .ShaderRefused(at))?)))
+    let inputs: Vec<VertexInput> = []
+    for i in 0..desc.buffers.len() {
+        let b = desc.buffers[i]
+        p.strides[i] = b.stride
+        let each: u32 = if b.step is .Instance { 1 } else { 0 }
+        for a in b.attributes {
+            inputs.push(VertexInput { location: a.location, format: vertex_format(a.format), slot: i.to_u32(), offset: a.offset, per_instance: each, step: each })
+        }
+    }
+    p.buffer_count = desc.buffers.len().to_u32()
+    if !inputs.is_empty() {
+        let got = D3d11.create_input_layout(d, inputs, c.shaders[shader].entries[at].code, mut hr)
+        drop_some(std.mem.replace(mut p.inputs, .Some(made(mut c, "CreateInputLayout", got, hr, .PipelineRefused)?)))
+    }
+    if desc.fragment is .Some(name) {
+        let at = entry_of(mut c, shader, name, .Fragment)?
+        p.fragment_binds = binds_of(mut c, shader, at, desc.groups)?
+        let fragment = D3d11.create_pixel_shader(d, c.shaders[shader].entries[at].code, mut hr)
+        drop_some(std.mem.replace(mut p.fragment, .Some(made(mut c, "CreatePixelShader", fragment, hr, .ShaderRefused(at))?)))
+    }
+
+    let targets: [TargetBlend; 8] = [TargetBlend {}; 8]
+    for i in 0..desc.targets.len() { targets[i] = target_blend(desc.targets[i]) }
+    let blend = D3d11.create_blend(d, targets, mut hr)
+    drop_some(std.mem.replace(mut p.blend, .Some(made(mut c, "CreateBlendState", blend, hr, .PipelineRefused)?)))
+    // Without depth, it is neither looked at nor written.
+    let z = desc.depth ?? bgame.DepthState { write: false, compare: .Always }
+    let on: u32 = if desc.depth is .Some(_) { 1 } else { 0 }
+    let depth = D3d11.create_depth_state(d, on, if z.write { 1 } else { 0 }, compare_number(z.compare), mut hr)
+    drop_some(std.mem.replace(mut p.depth, .Some(made(mut c, "CreateDepthStencilState", depth, hr, .PipelineRefused)?)))
+    let cull: u32 = match desc.cull { .None => 1, .Front => 2, .Back => 3 }
+    let raster = D3d11.create_raster(d, cull, if desc.front is .Ccw { 1 } else { 0 }, z.bias, z.bias_slope, mut hr)
+    drop_some(std.mem.replace(mut p.raster, .Some(made(mut c, "CreateRasterizerState", raster, hr, .PipelineRefused)?)))
+    p.topology = match desc.topology { .LineList => 2, .TriangleList => 4, .TriangleStrip => 5 }
+
+    reach(mut c.renders, index) { => RenderObj {} }
+    drop_render(std.mem.replace(mut c.renders[index], move p))
+}
+
+priv fn target_blend(t: bgame.ColorTarget) -> TargetBlend {
+    let .Some(b) = t.blend else { return TargetBlend { write: t.write.to_u8() } }
+    TargetBlend {
+        on: 1
+        src: factor_number(b.color.src, false)
+        dst: factor_number(b.color.dst, false)
+        op: blend_number(b.color.op)
+        src_alpha: factor_number(b.alpha.src, true)
+        dst_alpha: factor_number(b.alpha.dst, true)
+        op_alpha: blend_number(b.alpha.op)
+        write: t.write.to_u8()
+    }
+}
+
+priv fn destroy_render(mut c: Card, index: u32) needs { D3d11 } { drop_render(std.mem.replace(mut c.renders[index], RenderObj {})) }
+
+priv fn create_compute(mut c: Card, index: u32, desc: bgame.ComputePipelineDesc) needs { D3d11 } fails { bgame.GpuError } {
+    let shader = desc.shader.index()
+    let at = entry_of(mut c, shader, desc.entry, .Compute)?
+    let binds = binds_of(mut c, shader, at, desc.groups)?
+    let hr: i32 = 0
+    let got = D3d11.create_compute_shader(c.device.it, c.shaders[shader].entries[at].code, mut hr)
+    let it = made(mut c, "CreateComputeShader", got, hr, .ShaderRefused(at))?
+    reach(mut c.computes, index) { => ComputeObj {} }
+    drop_compute(std.mem.replace(mut c.computes[index], ComputeObj { shader: .Some(it), binds }))
+}
+
+priv fn destroy_compute(mut c: Card, index: u32) needs { D3d11 } { drop_compute(std.mem.replace(mut c.computes[index], ComputeObj {})) }

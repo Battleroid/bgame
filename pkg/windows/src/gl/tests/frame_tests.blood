@@ -1,0 +1,187 @@
+namespace bgame_windows.gl
+
+/// Everything that a frame of a game does.
+priv linear struct Scene {
+    priv numbers: bgame.Buffer
+    priv uniforms: bgame.Buffer
+    priv corners: bgame.Buffer
+    priv work: bgame.Shader
+    priv paint: bgame.Shader
+    priv work_layout: bgame.BindGroupLayout
+    priv paint_layout: bgame.BindGroupLayout
+    priv work_group: bgame.BindGroup
+    priv paint_group: bgame.BindGroup
+    priv run: bgame.ComputePipeline
+    priv draw: bgame.RenderPipeline
+    priv picture: bgame.Texture
+    priv depth: bgame.Texture
+    priv back: Vec<bgame.Buffer>
+    priv times: Vec<bgame.TimestampSet>
+}
+
+priv const SCENE_WORK: str = """
+    #version 460 core
+    layout(local_size_x = 1) in;
+    layout(std140, binding = 0) uniform Now { uvec4 now; };
+    layout(std430, binding = 0) buffer To { uint to[]; };
+    void main() { to[gl_GlobalInvocationID.x] = now.x + gl_GlobalInvocationID.x; }
+    """
+/// Storage and a uniform in both stages.
+priv const SCENE_STAND: str = """
+    #version 460 core
+    layout(std140, binding = 0) uniform Now { uvec4 now; };
+    layout(std430, binding = 0) readonly buffer From { uint from[]; };
+    layout(location = 0) in vec2 at;
+    layout(location = 1) in float deep;
+    void main() { gl_Position = vec4(at, deep, from[1] == now.x + 1u ? 1.0 : 0.0); }
+    """
+priv const SCENE_PAINT: str = """
+    #version 460 core
+    layout(std140, binding = 0) uniform Now { uvec4 now; };
+    layout(std430, binding = 0) readonly buffer From { uint from[]; };
+    layout(location = 0) out vec4 color;
+    void main() { color = vec4(float(from[2]) / 255.0, float(now.x) / 255.0, 0.0, 1.0); }
+    """
+
+priv fn scene() -> Scene needs { bgame.Gpu } {
+    let numbers = buffer(64, bgame.BUF_STORAGE)
+    let uniforms = buffer(512, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    let corners = buffer_f32([-1.0, 1.0, 0.5, 3.0, 1.0, 0.5, -1.0, -3.0, 0.5], bgame.BUF_VERTEX)
+    let work = computing(SCENE_WORK, [slot(0, 0, .Uniform(false), 0), slot(0, 1, .Storage, 0)], [])
+    let paint = drawing(SCENE_STAND, SCENE_PAINT, [slot(0, 0, .Uniform(false), 0), slot(0, 1, .ReadStorage, 0)], [], [bgame.ShaderLocation { location: 0 }, bgame.ShaderLocation { location: 1 }], ONE_OUTPUT)
+    let work_layout = layout([entry(0, COMPUTING, .Uniform(true)), entry(1, COMPUTING, .Storage)])
+    let paint_layout = layout([entry(0, DRAWING, .Uniform(true)), entry(1, DRAWING, .ReadStorage)])
+    let now = must(try uniforms.slice(0, 16)).bound()
+    let work_group = must(try bgame.Gpu.create_bind_group(work_layout, [bgame.bind(0, now), bgame.bind(1, numbers.whole().bound())]))
+    let paint_group = must(try bgame.Gpu.create_bind_group(paint_layout, [bgame.bind(0, now), bgame.bind(1, numbers.whole().bound())]))
+    let run = runs(work, [work_layout.id()])
+    let draw = plain(paint, bgame.RenderPipelineDesc {
+        shader: paint.id()
+        vertex: ""
+        groups: [paint_layout.id()]
+        targets: RGBA8
+        depth: .Some(bgame.DepthState { compare: .Less })
+        buffers: [bgame.VertexLayout { stride: 12, attributes: [bgame.VertexAttribute { location: 0, format: .Float32x2, offset: 0 }, bgame.VertexAttribute { location: 1, format: .Float32, offset: 8 }] }]
+    })
+    let back: Vec<bgame.Buffer> = Vec.new_linear()
+    let times: Vec<bgame.TimestampSet> = Vec.new_linear()
+    for _ in 0..3u32 {
+        back.push(readable(512))
+        times.push(must(try bgame.Gpu.create_timestamps(4)))
+    }
+    Scene { numbers, uniforms, corners, work, paint, work_layout, paint_layout, work_group, paint_group, run, draw, picture: picture(16, 16, .Rgba8Unorm), depth: depth_picture(16, 16), back, times }
+}
+priv fn scene_free(move s: Scene) needs { bgame.Gpu } {
+    let Scene { numbers, uniforms, corners, work, paint, work_layout, paint_layout, work_group, paint_group, run, draw, picture, depth, back, times } = move s
+    back.drain_with { move b => bgame.Gpu.destroy_buffer(move b) }
+    times.drain_with { move t => bgame.Gpu.destroy_timestamps(move t) }
+    bgame.Gpu.destroy_texture(move picture)
+    bgame.Gpu.destroy_texture(move depth)
+    bgame.Gpu.destroy_render_pipeline(move draw)
+    bgame.Gpu.destroy_compute_pipeline(move run)
+    bgame.Gpu.destroy_bind_group(move work_group)
+    bgame.Gpu.destroy_bind_group(move paint_group)
+    bgame.Gpu.destroy_bind_group_layout(move work_layout)
+    bgame.Gpu.destroy_bind_group_layout(move paint_layout)
+    bgame.Gpu.destroy_shader(move work)
+    bgame.Gpu.destroy_shader(move paint)
+    bgame.Gpu.destroy_buffer(move numbers)
+    bgame.Gpu.destroy_buffer(move uniforms)
+    bgame.Gpu.destroy_buffer(move corners)
+}
+
+/// Number `n`. Looks at what frame `n - 3` drew and when.
+priv fn scene_frame(s: Scene, mut frames: bgame.Frames, n: u32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let i = frames.begin()?
+    if n >= 3 {
+        let out: [u8; 4] = [0; 4]
+        bgame.Gpu.read_buffer(s.back[i], 256 + 20, mut out)?
+        assert out == [n.to_u8() - 1, n.to_u8() - 3, 0, 255]
+        let times: [u64; 4] = [0; 4]
+        bgame.Gpu.read_timestamps(s.times[i], 0, mut times)?
+        assert times[0] > 0 && times[0] <= times[1] && times[1] <= times[2] && times[2] <= times[3]
+    }
+    let now: [u8; 16] = [n.to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    bgame.Gpu.write_buffer(s.uniforms, 256, now)?
+    let first = s.times[i].writes(0, 1)?
+    let second = s.times[i].writes(2, 3)?
+    let rows = bgame.TextureFormat.Rgba8Unorm.copy_rows(16, 2)?
+    let to = s.back[i].slice(0, rows.total_bytes())?
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_compute(bgame.ComputePassDesc { timestamps: .Some(first) })
+    p.set_pipeline(s.run.id())
+    p.set_bind_group(0, s.work_group.id(), [256])
+    p.dispatch(4, 1, 1)
+    let e = p.end()
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(s.picture, BLACK)], depth: .Some(bgame.DepthAttachment { view: s.depth.view(), store: .Discard }), timestamps: .Some(second) })
+    p.set_pipeline(s.draw.id())
+    p.set_bind_group(0, s.paint_group.id(), [256])
+    p.set_vertex_buffer(0, s.corners.whole())
+    p.draw(3, 1, 0, 0)
+    let e = p.end()
+    e.copy_texture_to_buffer(s.picture.id(), bgame.TextureOrigin { y: 3 }, to, rows)
+    frames.end(bgame.Gpu.submit(move e)?)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lean_scene_frame(s: Scene, mut frames: bgame.Frames, n: u32) needs { bgame.Gpu } fails { bgame.GpuError } { scene_frame(s, mut frames, n)? }
+
+@target(os: "windows") @tag("gpu")
+test "three frames in flight see their own numbers, and once warm they allocate nothing" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, Options { library: loud().library }), bgame.Gpu.Hosted } {
+            let s = scene()
+            defer scene_free(move s)
+            let frames = bgame.Frames.new(3)
+            for n in 0..6u32 { must(try scene_frame(s, mut frames, n)) }
+            for n in 6..200u32 { must(try lean_scene_frame(s, mut frames, n)) }
+        }
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let s = scene()
+            let frames = bgame.Frames.new(3)
+            for n in 0..20u32 { must(try scene_frame(s, mut frames, n)) }
+            scene_free(move s)
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "a copy out of a texture leaves alone what is before it, after it and between its rows" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let marks = buffer_u32(Vec.filled(384, 0xAAAA_AAAAu32), bgame.BUF_COPY_SRC)
+            defer bgame.Gpu.destroy_buffer(move marks)
+            let back = readable(1536)
+            defer bgame.Gpu.destroy_buffer(move back)
+            let t = picture(8, 8, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            let rows = must(try bgame.TextureFormat.Rgba8Unorm.copy_rows(3, 2))
+            let e = bgame.Gpu.begin_encoder()
+            e.copy_buffer(marks.whole(), back.whole())
+            e.copy_texture_to_buffer(t.id(), bgame.TextureOrigin { x: 5, y: 6 }, must(try back.slice(512, 1024)), rows)
+            done(move e)
+            let out = Vec.zeroed_u8(1536)
+            must(try bgame.Gpu.read_buffer(back, 0, mut out))
+            for i in 0..1536u64 {
+                let copied = i >= 512 && i < 524 || i >= 768 && i < 780
+                assert out[i] == (if copied { 0 } else { 0xAA })
+            }
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "samplers of every kind are made" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            for d in [
+                bgame.SamplerDesc { address_u: .Repeat, address_v: .MirrorRepeat, mag: .Linear, min: .Linear, mip: .Linear, anisotropy: 16 }
+                bgame.SamplerDesc { mag: .Linear, min: .Nearest, mip: .Linear, lod_min: 1.0, lod_max: 2.5 }
+                bgame.SamplerDesc { mag: .Linear, min: .Linear, compare: .Some(.LessEqual) }
+            ] { bgame.Gpu.destroy_sampler(must(try bgame.Gpu.create_sampler(d))) }
+            expect_silence()
+        }
+    }
+}

@@ -1,0 +1,108 @@
+/// What this layer owns: each kind of driver object is a `linear` type of its own, made and freed here and nowhere else,
+/// and kept in a `Slab` under the number that `Gpu.Hosted` gave it.
+namespace bgame_windows.gl
+
+priv linear struct GlBuffer { priv name: u32 }
+priv linear struct GlTexture { priv name: u32 }
+priv linear struct GlSampler { priv name: u32 }
+priv linear struct GlFramebuffer { priv name: u32 }
+priv linear struct GlShader { priv name: u32 }
+priv linear struct GlProgram { priv name: u32 }
+priv linear struct GlVertexArray { priv name: u32 }
+priv linear struct GlQuery { priv name: u32 }
+priv linear struct GlFence { priv sync: Sync }
+
+priv fn new_buffer(t: Table) -> GlBuffer needs { Gl } { GlBuffer { name: Gl.create_buffer(t) } }
+priv fn free_buffer(t: Table, move b: GlBuffer) needs { Gl } {
+    let GlBuffer { name } = move b
+    Gl.delete_buffer(t, name)
+}
+
+priv fn new_texture(t: Table, target: u32) -> GlTexture needs { Gl } { GlTexture { name: Gl.create_texture(t, target) } }
+/// Only a name so far: `Gl.texture_view` makes a texture of it.
+priv fn new_texture_name(t: Table) -> GlTexture needs { Gl } { GlTexture { name: Gl.reserve_texture(t) } }
+priv fn free_texture(t: Table, move x: GlTexture) needs { Gl } {
+    let GlTexture { name } = move x
+    Gl.delete_texture(t, name)
+}
+
+priv fn new_sampler(t: Table) -> GlSampler needs { Gl } { GlSampler { name: Gl.create_sampler(t) } }
+priv fn free_sampler(t: Table, move x: GlSampler) needs { Gl } {
+    let GlSampler { name } = move x
+    Gl.delete_sampler(t, name)
+}
+
+priv fn new_framebuffer(t: Table) -> GlFramebuffer needs { Gl } { GlFramebuffer { name: Gl.create_framebuffer(t) } }
+priv fn free_framebuffer(t: Table, move x: GlFramebuffer) needs { Gl } {
+    let GlFramebuffer { name } = move x
+    Gl.delete_framebuffer(t, name)
+}
+
+priv fn new_shader(t: Table, stage: u32) -> GlShader needs { Gl } { GlShader { name: Gl.create_shader(t, stage) } }
+/// Programs that it is attached to keep it until they let go.
+priv fn free_shader(t: Table, move x: GlShader) needs { Gl } {
+    let GlShader { name } = move x
+    Gl.delete_shader(t, name)
+}
+
+priv fn new_program(t: Table) -> GlProgram needs { Gl } { GlProgram { name: Gl.create_program(t) } }
+priv fn free_program(t: Table, move x: GlProgram) needs { Gl } {
+    let GlProgram { name } = move x
+    Gl.delete_program(t, name)
+}
+
+priv fn new_vertex_array(t: Table) -> GlVertexArray needs { Gl } { GlVertexArray { name: Gl.create_vertex_array(t) } }
+priv fn free_vertex_array(t: Table, move x: GlVertexArray) needs { Gl } {
+    let GlVertexArray { name } = move x
+    Gl.delete_vertex_array(t, name)
+}
+
+priv fn new_query(t: Table) -> GlQuery needs { Gl } { GlQuery { name: Gl.create_time_query(t) } }
+priv fn free_query(t: Table, move x: GlQuery) needs { Gl } {
+    let GlQuery { name } = move x
+    Gl.delete_query(t, name)
+}
+
+priv fn free_fence(t: Table, move x: GlFence) needs { Gl } {
+    let GlFence { sync } = move x
+    Gl.delete_fence(t, sync)
+}
+
+// --- Where they are kept ---------------------------------------------------------------------
+
+/// Things by number. They lie side by side, so each can be changed where it is, and `place` says where that is. Numbers are
+/// small and used again, so it grows to the most there ever were at once.
+priv linear struct Slab<T> { priv items: Vec<T>, priv owners: Vec<u32>, priv place: Vec<u32> }
+
+priv const GONE: u32 = std.u32.MAX
+
+priv fn slab_new<T: ?Discard>() -> Slab<T> { Slab { items: Vec.new_linear<T>(), owners: [], place: [] } }
+
+/// Nothing has the number: `Gpu.Hosted` gives one away again only after `destroy_*`.
+priv fn slab_put<T: ?Discard>(mut s: Slab<T>, index: u32, move value: T) {
+    while s.place.len() <= index.to_u64() { s.place.push(GONE) }
+    assert s.place[index] == GONE
+    s.place[index] = s.items.len().to_u32()
+    s.owners.push(index)
+    s.items.push(move value)
+}
+
+/// Where it is in `items`. Traps when it isn't there.
+@inline
+priv fn slab_at<T: ?Discard>(s: Slab<T>, index: u32) -> u64 {
+    let at = s.place[index]
+    assert at != GONE
+    at.to_u64()
+}
+
+/// The last one moves to the place that gets free.
+priv fn slab_take<T: ?Discard>(mut s: Slab<T>, index: u32) -> Option<T> {
+    if index.to_u64() >= s.place.len() || s.place[index] == GONE { return .None }
+    let at = s.place[index].to_u64()
+    s.place[index] = GONE
+    let last = s.owners[s.owners.len() - 1]
+    s.owners[at] = last
+    s.owners.truncate(s.owners.len() - 1)
+    if last != index { s.place[last] = at.to_u32() }
+    (try s.items.swap_remove(at)).ok()
+}

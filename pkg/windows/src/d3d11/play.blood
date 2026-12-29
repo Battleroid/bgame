@@ -1,0 +1,408 @@
+/// Plays a list. D3D11 has one context that does everything in order, so there is nothing to record.
+///
+/// **Who is bound where** is noted in `Bound`, for two reasons. A group can only be bound once the pipeline is known,
+/// for its shader has the slots. And D3D11 lets nothing be read and written at once: what comes second pushes the
+/// first out of its slot, without an error. So each pass begins and ends with nothing bound, and a dispatch empties
+/// the slots that change before it binds what is written.
+namespace bgame_windows.d3d11
+
+priv const UNSET: u32 = std.u32.MAX
+
+/// Slots from `from` to `to` that D3D doesn't know of yet.
+@derive(Copy)
+priv struct Fresh { priv from: u32 = std.u32.MAX, priv to: u32 = 0 }
+
+@inline
+priv fn freshen(mut f: Fresh, at: u32) {
+    f.from = std.num.min<u32>(f.from, at)
+    f.to = std.num.max<u32>(f.to, at + 1)
+}
+
+/// The slots of one stage, as they are once what is fresh was sent.
+@derive(Copy)
+priv struct Slots {
+    priv constants: [Com<Buffer>; 14] = [Com<Buffer> { raw: 0 }; 14]
+    /// In constants of 16 bytes.
+    priv first: [u32; 14] = [0; 14]
+    priv count: [u32; 14] = [0; 14]
+    priv views: [Com<ReadView>; 128] = [Com<ReadView> { raw: 0 }; 128]
+    priv samplers: [Com<Sampler>; 16] = [Com<Sampler> { raw: 0 }; 16]
+    priv fresh_constants: Fresh = Fresh {}
+    priv fresh_views: Fresh = Fresh {}
+    priv fresh_samplers: Fresh = Fresh {}
+}
+
+@derive(Copy)
+priv struct BufferSet { priv buffer: u32 = UNSET, priv offset: u32 = 0 }
+
+@derive(Copy)
+priv struct GroupSet { priv group: u32 = UNSET, priv offsets: [u32; 4] = [0; 4], priv fresh: bool = false }
+
+/// What the list has set in this pass, and what D3D knows of it.
+@derive(Copy)
+priv struct Bound {
+    priv vertex: Slots = Slots {}
+    priv fragment: Slots = Slots {}
+    priv compute: Slots = Slots {}
+    priv writes: [Com<WriteView>; 8] = [Com<WriteView> { raw: 0 }; 8]
+    /// Behind the last slot of `compute.views` that has something.
+    priv views_end: u32 = 0
+    priv groups: [GroupSet; 4] = [GroupSet {}; 4]
+    priv pipeline: u32 = UNSET
+    priv fresh_pipeline: bool = false
+    priv vertex_buffers: [BufferSet; 8] = [BufferSet {}; 8]
+    priv fresh_buffers: bool = false
+}
+
+@derive(Copy)
+priv enum Stage { Vertex, Fragment, Compute }
+
+// --- Submitting ------------------------------------------------------------------------------
+
+/// Until `begin_stamps` nothing has been done, and it can fail as it is. After that it can't be taken back.
+priv fn submit(mut c: Card, list: bgame.CommandList, number: u64) needs { D3d11 } fails { bgame.GpuError } {
+    c.submitted = number
+    still_there(mut c)?
+    let event = next_event(mut c)?
+    try { make_views(mut c, list)? } catch { e => {
+        c.idle_events.push(event)
+        fail e
+    } }
+    begin_stamps(mut c, list)?
+    let played = try play(mut c, list)
+    if played is .Err(_) { fail .DeviceLost }
+    for i in 0..c.open_stamps.len() {
+        let at = c.open_stamps[i]
+        D3d11.end_query(c.context.it, held(c.stamps[at].clock))
+        c.stamps[at].open = false
+        c.stamps[at].waits = true
+    }
+    c.open_stamps.clear()
+
+    let hr = D3d11.enqueue_event(c.dxgi.it, c.events[event].it)
+    D3d11.flush(c.context.it)
+    if is_bad(hr) {
+        let _ = blame(mut c, "EnqueueSetEvent", hr, .DeviceLost)
+        fail .DeviceLost
+    }
+    c.flying.push_back((number, event))
+    still_there(mut c)?
+    if hear(mut c) { fail .DeviceLost }
+}
+
+/// Makes the views that the passes draw to, where there are none yet.
+priv fn make_views(mut c: Card, list: bgame.CommandList) needs { D3d11 } fails { bgame.GpuError } {
+    for command in list.commands() {
+        let .BeginRender(pass) = command else { continue }
+        for t in list.colors(pass) { let _ = color_view(mut c, t.view)? }
+        if list.pass(pass).depth is .Some(z) { let _ = pass_depth(mut c, z)? }
+    }
+}
+
+@inline
+priv fn pass_depth(mut c: Card, z: bgame.DepthAttachment) -> Com<DepthView> needs { D3d11 } fails { bgame.GpuError } {
+    let p = z.view.part()
+    depth_view(mut c, z.view.texture().index(), p.base_mip, p.base_layer, z.read_only)?
+}
+
+/// Starts the clock's question for every set that the list writes to.
+priv fn begin_stamps(mut c: Card, list: bgame.CommandList) needs { D3d11 } fails { bgame.GpuError } {
+    for command in list.commands() {
+        let stamps = match command {
+            .BeginRender(pass) => list.pass(pass).timestamps
+            .BeginCompute(t) => t
+            _ => Option<bgame.TimestampWrites>.None
+        }
+        let .Some(t) = stamps else { continue }
+        let at = t.set.index()
+        if c.stamps[at].open { continue }
+        settle_stamps(mut c, at)?
+        D3d11.begin_query(c.context.it, held(c.stamps[at].clock))
+        c.stamps[at].open = true
+        c.open_stamps.push(at)
+    }
+}
+
+priv fn stamp(mut c: Card, set: bgame.TimestampSetId, at: u32) needs { D3d11 } {
+    D3d11.end_query(c.context.it, c.stamps[set.index()].queries[at].it)
+    c.stamps[set.index()].coming[at] = true
+}
+
+// --- Commands --------------------------------------------------------------------------------
+
+priv fn play(mut c: Card, list: bgame.CommandList) needs { D3d11 } fails { bgame.GpuError } {
+    let cx = c.context.it
+    // Of the pass that is open.
+    let pass: u32 = 0
+    let stamps: Option<bgame.TimestampWrites> = .None
+    for command in list.commands() {
+        match command {
+            .BeginRender(p) => {
+                pass = p
+                stamps = list.pass(p).timestamps
+                if stamps is .Some(t) { stamp(mut c, t.set, t.begin) }
+                begin_render(mut c, list, p)?
+            }
+            .EndRender => {
+                discard(mut c, list, pass)?
+                D3d11.clear_state(cx)
+                if stamps is .Some(t) { stamp(mut c, t.set, t.end) }
+            }
+            .SetRenderPipeline(p) => {
+                c.bound.pipeline = p.index()
+                c.bound.fresh_pipeline = true
+            }
+            .SetVertexBuffer { slot, slice } => {
+                c.bound.vertex_buffers[slot] = BufferSet { buffer: slice.buffer().index(), offset: slice.offset().to_u32() }
+                c.bound.fresh_buffers = true
+            }
+            .SetIndexBuffer { slice, format } => {
+                let f = match format { .U16 => FORMAT_R16_UINT, .U32 => FORMAT_R32_UINT }
+                D3d11.set_index_buffer(cx, held(c.buffers[slice.buffer().index()].it), f, slice.offset().to_u32())
+            }
+            .SetViewport { x, y, width, height } => D3d11.set_viewport(cx, x, y, width, height)
+            .SetScissor { x, y, width, height } => D3d11.set_scissor(cx, x, y, width, height)
+            .Draw { vertices, instances, first_vertex, first_instance } => {
+                ready_to_draw(mut c, first_vertex, first_instance)
+                D3d11.draw(cx, vertices, instances, first_vertex, first_instance)
+            }
+            .DrawIndexed { indices, instances, first_index, base_vertex, first_instance } => {
+                // What a shader counts as its vertex is the index with the base on top.
+                ready_to_draw(mut c, base_vertex.to_u32(), first_instance)
+                D3d11.draw_indexed(cx, indices, instances, first_index, base_vertex, first_instance)
+            }
+            .DrawIndirect(slice) => {
+                ready_to_draw(mut c, 0, 0)
+                D3d11.draw_indirect(cx, held(c.buffers[slice.buffer().index()].it), slice.offset().to_u32())
+            }
+            .DrawIndexedIndirect(slice) => {
+                ready_to_draw(mut c, 0, 0)
+                D3d11.draw_indexed_indirect(cx, held(c.buffers[slice.buffer().index()].it), slice.offset().to_u32())
+            }
+            .SetBindGroup { index, group, at, count } => {
+                let set = GroupSet { group: group.index(), fresh: true }
+                let offsets = list.offsets(at, count)
+                for i in 0..offsets.len() { set.offsets[i] = offsets[i] }
+                c.bound.groups[index] = set
+            }
+            .BeginCompute(t) => {
+                c.bound = Bound {}
+                stamps = t
+                if stamps is .Some(t) { stamp(mut c, t.set, t.begin) }
+            }
+            .EndCompute => {
+                D3d11.clear_state(cx)
+                if stamps is .Some(t) { stamp(mut c, t.set, t.end) }
+            }
+            .SetComputePipeline(p) => {
+                c.bound.pipeline = p.index()
+                c.bound.fresh_pipeline = true
+            }
+            .Dispatch { x, y, z } => {
+                ready_to_dispatch(mut c)
+                D3d11.dispatch(cx, x, y, z)
+            }
+            .DispatchIndirect(slice) => {
+                ready_to_dispatch(mut c)
+                D3d11.dispatch_indirect(cx, held(c.buffers[slice.buffer().index()].it), slice.offset().to_u32())
+            }
+            .ClearBuffer(slice) => {
+                let at = slice.buffer().index()
+                // Behind a uniform buffer's last constant there is room to its end.
+                let size = if c.buffers[at].uniform { up(slice.size(), 16) } else { slice.size() }
+                clear_bytes(c, held(c.buffers[at].it), slice.offset(), size)
+            }
+            .CopyBuffer { from, to } => copy_buffer(mut c, from, to)?
+            .CopyTexture { from, from_at, to, to_at, width, height } => {
+                let (f, t) = (from.index(), to.index())
+                let from_sub = from_at.mip + from_at.layer * c.textures[f].desc.mips
+                let to_sub = to_at.mip + to_at.layer * c.textures[t].desc.mips
+                D3d11.copy_pixels(cx, memory(held(c.textures[t].it)), to_sub, to_at.x, to_at.y, memory(held(c.textures[f].it)), from_sub, from_at.x, from_at.y, width, height)
+            }
+            .CopyTextureToBuffer { from, at, to, layout } => copy_texture_to_buffer(mut c, from, at, to, layout)?
+        }
+    }
+}
+
+priv fn begin_render(mut c: Card, list: bgame.CommandList, pass: u32) needs { D3d11 } fails { bgame.GpuError } {
+    c.bound = Bound {}
+    let cx = c.context.it
+    let info = list.pass(pass)
+    let colors = list.colors(pass)
+    let views: [Com<ColorView>; 8] = [Com<ColorView> { raw: 0 }; 8]
+    for i in 0..colors.len() { views[i] = color_view(mut c, colors[i].view)? }
+    let depth: Option<Com<DepthView>> = if info.depth is .Some(z) { .Some(pass_depth(mut c, z)?) } else { .None }
+    D3d11.set_targets(cx, views[0..colors.len()], depth)
+    for i in 0..colors.len() {
+        if colors[i].load is .Clear(k) { D3d11.clear_color(cx, views[i], k.r, k.g, k.b, k.a) }
+    }
+    if info.depth is .Some(z) && z.load is .Clear(d) && depth is .Some(view) { D3d11.clear_depth(cx, view, d) }
+    D3d11.set_viewport(cx, 0.0, 0.0, info.width.to_f32(), info.height.to_f32())
+    D3d11.set_scissor(cx, 0, 0, info.width, info.height)
+}
+
+priv fn discard(mut c: Card, list: bgame.CommandList, pass: u32) needs { D3d11 } fails { bgame.GpuError } {
+    for t in list.colors(pass) { if t.store is .Discard { D3d11.discard_color(c.context.it, color_view(mut c, t.view)?) } }
+    if list.pass(pass).depth is .Some(z) && z.store is .Discard { D3d11.discard_depth(c.context.it, pass_depth(mut c, z)?) }
+}
+
+// --- Binding ---------------------------------------------------------------------------------
+
+/// Puts the uniform buffer or the sampler of `b` in its slot, or what is read. What is written goes elsewhere.
+priv fn lay(mut s: Slots, b: Bind, set: GroupSet, groups: [GroupObj], buffers: [BufferObj], samplers: [Option<Own<Sampler>>]) {
+    match groups[set.group].items[b.item] {
+        .Uniform { buffer, first, count, turn } => {
+            let it = held(buffers[buffer].it)
+            let from = if turn == NOT_DYNAMIC { first } else { first + set.offsets[turn] / 16 }
+            if s.constants[b.at] == it && s.first[b.at] == from && s.count[b.at] == count { return }
+            s.constants[b.at] = it
+            s.first[b.at] = from
+            s.count[b.at] = count
+            freshen(mut s.fresh_constants, b.at)
+        }
+        .Read(view) => {
+            if s.views[b.at] == view.it { return }
+            s.views[b.at] = view.it
+            freshen(mut s.fresh_views, b.at)
+        }
+        .Sampler(index) => {
+            let it = held(samplers[index])
+            if s.samplers[b.at] == it { return }
+            s.samplers[b.at] = it
+            freshen(mut s.fresh_samplers, b.at)
+        }
+        .Write(_) => {}
+    }
+}
+
+priv fn send_views(cx: Com<Context>, mut s: Slots, stage: Stage) needs { D3d11 } {
+    let f = s.fresh_views
+    if f.from >= f.to { return }
+    match stage {
+        .Vertex => D3d11.vertex_views(cx, f.from, f.to, s.views)
+        .Fragment => D3d11.pixel_views(cx, f.from, f.to, s.views)
+        .Compute => D3d11.compute_views(cx, f.from, f.to, s.views)
+    }
+    s.fresh_views = Fresh {}
+}
+
+priv fn send(cx: Com<Context>, mut s: Slots, stage: Stage) needs { D3d11 } {
+    send_views(cx, mut s, stage)
+    let k = s.fresh_constants
+    if k.from < k.to {
+        match stage {
+            .Vertex => D3d11.vertex_constants(cx, k.from, k.to, s.constants, s.first, s.count)
+            .Fragment => D3d11.pixel_constants(cx, k.from, k.to, s.constants, s.first, s.count)
+            .Compute => D3d11.compute_constants(cx, k.from, k.to, s.constants, s.first, s.count)
+        }
+        s.fresh_constants = Fresh {}
+    }
+    let m = s.fresh_samplers
+    if m.from < m.to {
+        match stage {
+            .Vertex => D3d11.vertex_samplers(cx, m.from, m.to, s.samplers)
+            .Fragment => D3d11.pixel_samplers(cx, m.from, m.to, s.samplers)
+            .Compute => D3d11.compute_samplers(cx, m.from, m.to, s.samplers)
+        }
+        s.fresh_samplers = Fresh {}
+    }
+}
+
+/// Binds all that the draw needs and D3D doesn't have yet.
+priv fn ready_to_draw(mut c: Card, first_vertex: u32, first_instance: u32) needs { D3d11 } {
+    let cx = c.context.it
+    let p = c.bound.pipeline
+    let whole = c.bound.fresh_pipeline
+    if whole { set_render(c, p) }
+    if whole || c.bound.fresh_buffers {
+        for slot in 0..c.renders[p].buffer_count {
+            let set = c.bound.vertex_buffers[slot]
+            D3d11.set_vertex_buffer(cx, slot, held(c.buffers[set.buffer].it), c.renders[p].strides[slot], set.offset)
+        }
+        c.bound.fresh_buffers = false
+    }
+    for b in c.renders[p].vertex_binds {
+        let set = c.bound.groups[b.group]
+        if whole || set.fresh { lay(mut c.bound.vertex, b, set, c.groups, c.buffers, c.samplers) }
+    }
+    for b in c.renders[p].fragment_binds {
+        let set = c.bound.groups[b.group]
+        if whole || set.fresh { lay(mut c.bound.fragment, b, set, c.groups, c.buffers, c.samplers) }
+    }
+    // A group that this pipeline doesn't have is looked at again with the next one.
+    for i in 0..4u32 { c.bound.groups[i].fresh = false }
+    c.bound.fresh_pipeline = false
+    if c.renders[p].reads_first {
+        let numbers = FirstNumbers { vertex: first_vertex, instance: first_instance }
+        if c.first_now != numbers {
+            let bytes: [u8; 256] = [0; 256]
+            bgame.put_u32s(mut bytes, 0, [first_vertex, first_instance])
+            D3d11.update_all(cx, memory(c.first.it), bytes)
+            c.first_now = numbers
+        }
+        let at = bgame.FIRST_REGISTER_D3D11
+        if c.bound.vertex.constants[at] != c.first.it {
+            c.bound.vertex.constants[at] = c.first.it
+            c.bound.vertex.count[at] = 16
+            freshen(mut c.bound.vertex.fresh_constants, at)
+        }
+    }
+    send(cx, mut c.bound.vertex, .Vertex)
+    send(cx, mut c.bound.fragment, .Fragment)
+}
+
+priv fn set_render(c: Card, p: u32) needs { D3d11 } {
+    let cx = c.context.it
+    D3d11.set_vertex_shader(cx, held(c.renders[p].vertex))
+    D3d11.set_pixel_shader(cx, if c.renders[p].fragment is .Some(s) { .Some(s.it) } else { .None })
+    D3d11.set_input_layout(cx, if c.renders[p].inputs is .Some(l) { .Some(l.it) } else { .None })
+    D3d11.set_topology(cx, c.renders[p].topology)
+    D3d11.set_blend(cx, held(c.renders[p].blend))
+    D3d11.set_depth_state(cx, held(c.renders[p].depth))
+    D3d11.set_raster(cx, held(c.renders[p].raster))
+}
+
+/// The same for a dispatch. What it reads and writes is laid out anew each time something was set, so that no slot
+/// keeps a buffer that is written now.
+priv fn ready_to_dispatch(mut c: Card) needs { D3d11 } {
+    let cx = c.context.it
+    let p = c.bound.pipeline
+    let whole = c.bound.fresh_pipeline
+    if whole { D3d11.set_compute_shader(cx, held(c.computes[p].shader)) }
+    let changed = whole
+    for i in 0..4u32 { changed = changed || c.bound.groups[i].fresh }
+    if !changed { return }
+
+    let reads = Slots {}
+    let writes: [Com<WriteView>; 8] = [Com<WriteView> { raw: 0 }; 8]
+    for b in c.computes[p].binds {
+        let set = c.bound.groups[b.group]
+        if b.kind is .Read { lay(mut reads, b, set, c.groups, c.buffers, c.samplers) }
+        else if b.kind is .Write { if c.groups[set.group].items[b.item] is .Write(view) { writes[b.at] = view.it } }
+        else if whole || set.fresh { lay(mut c.bound.compute, b, set, c.groups, c.buffers, c.samplers) }
+    }
+    for i in 0..4u32 { c.bound.groups[i].fresh = false }
+    c.bound.fresh_pipeline = false
+
+    let end = std.num.max<u32>(c.bound.views_end, reads.fresh_views.to)
+    let other = Fresh {}
+    for i in 0..WRITE_SLOTS { if writes[i] != c.bound.writes[i] { freshen(mut other, i) } }
+    if other.from < other.to {
+        // First out with what goes, then in with what is written, then with what is read.
+        for i in 0..end {
+            if c.bound.compute.views[i] == reads.views[i] || c.bound.compute.views[i] == nothing() { continue }
+            c.bound.compute.views[i] = nothing()
+            freshen(mut c.bound.compute.fresh_views, i)
+        }
+        send_views(cx, mut c.bound.compute, .Compute)
+        D3d11.compute_writes(cx, other.from, other.to, writes)
+        c.bound.writes = writes
+    }
+    for i in 0..end {
+        if c.bound.compute.views[i] == reads.views[i] { continue }
+        c.bound.compute.views[i] = reads.views[i]
+        freshen(mut c.bound.compute.fresh_views, i)
+    }
+    c.bound.views_end = reads.fresh_views.to
+    send(cx, mut c.bound.compute, .Compute)
+}
