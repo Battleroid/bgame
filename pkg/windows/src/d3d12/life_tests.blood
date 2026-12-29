@@ -45,8 +45,8 @@ priv fn take_away(software: bool) needs { Dx12, Harm } fails { bgame.GpuError } 
     free(move later)
 }
 
-/// `busy`: while it still works. WARP then goes on writing to memory that is freed, for its threads don't stop as a card
-/// does, so only a card is asked that.
+/// `busy`: while it still works. Only a card is asked that, for WARP can't: `RemoveDevice` puts all its fences at the end,
+/// which says that nothing runs any more, and its threads go on with the list. What is released then is still in use.
 priv fn verify_loss(software: bool, busy: bool) needs { bgame.Gpu, Dx12, Harm } {
     let size: u64 = 100_000_000
     let b = buffer(size, bgame.BUF_COPY_DST | bgame.BUF_COPY_SRC)
@@ -110,32 +110,47 @@ test "life: a list that never ran" {
     }
 }
 
-/// Without "Graphics Tools" it can't be switched on, and says so. With it nothing may be wrong.
-@target(os: "windows")
-test "life: debug layer" {
-    provide { Dx12 } {
-        let hr = NOT_FAILED
-        let there = Dx12.debug(mut hr)
-        let installed = there is .Some(_)
-        free_if(move there)
-        let ran = try {
-            provide { NoWindow, Driver(.None, Options { debug: true, ..ON_WARP }), bgame.Gpu.Hosted } {
-                verify_paint()
-                verify_mesh()
-                verify_look()
-                verify_work()
-                verify_store()
-                verify_buffers()
-                verify_times()
-                verify_warm()
-                let found = Complaints.taken()
-                assert found == []
-            }
-            true
-        } catch { bgame.GpuError.Unsupported => false, _ => ? }
-        assert ran == installed
-    }
+priv fn has_debug_layer() -> bool needs { Dx12 } {
+    let hr = NOT_FAILED
+    let layer = Dx12.debug(mut hr)
+    let there = layer is .Some(_)
+    free_if(move layer)
+    there
 }
+
+/// Without "Graphics Tools" it can't be switched on, and says so. With it nothing may be wrong.
+priv fn verify_debug(o: Options) needs { Dx12 } fails { bgame.GpuError } {
+    let ran = try {
+        provide { NoWindow, Driver(.None, Options { debug: true, ..o }), bgame.Gpu.Hosted } {
+            verify_paint()
+            verify_mesh()
+            verify_count()
+            verify_look()
+            verify_work()
+            verify_store()
+            verify_blend()
+            verify_formats()
+            verify_buffers()
+            verify_times()
+            verify_many_groups()
+            verify_largest()
+            verify_warm()
+            let found = Complaints.taken()
+            assert found == []
+            // It does listen: these are wrong on purpose.
+            verify_refusals()
+            let found = Complaints.taken()
+            assert found.len() > 0
+        }
+        true
+    } catch { bgame.GpuError.Unsupported => false, _ => ? }
+    assert ran == has_debug_layer()
+}
+@target(os: "windows")
+test "life: debug layer" { provide { Dx12 } { verify_debug(ON_WARP)? } }
+@target(os: "windows")
+@tag("gpu")
+test "life: debug layer on the card" { provide { Dx12 } { verify_debug(ON_CARD)? } }
 
 test "life: structures are as large as D3D12's" {
     assert std.mem.size_of<Barrier>() == 32 && std.mem.size_of<Range>() == 20 && std.mem.size_of<TargetState>() == 40
