@@ -34,6 +34,9 @@ test "what is on the clipboard comes from outside" {
         WindowTape.set_clipboard(std.bytes.of_str("a\r\nb\rc\n\r\n\0d"))
         Clipboard.get()?
         assert clipboard_frame(w) == .Some(.Text("a\nb\rc\n\n"))
+        WindowTape.set_clipboard(std.bytes.of_str("a\r\r\nb"))
+        Clipboard.get()?
+        assert clipboard_frame(w) == .Some(.Text("a\nb"))
         // Half a character, and one that is written in too many bytes.
         let broken: [Vec<u8>; 3] = [[0xC3], [0x61, 0xC0, 0x80], [0xED, 0xA0, 0x80]]
         for raw in broken {

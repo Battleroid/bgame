@@ -149,6 +149,7 @@ priv struct Desk {
     priv board_until: u64 = 0
     priv board_late: bool = false
     priv board_failed: Option<bgame.ClipboardError> = .None
+    priv saying: Saying = Saying {}
 }
 
 /// Notes a failure, and says whether there was none.
@@ -381,10 +382,13 @@ priv fn desk_new() -> std.sync.Mutex<Desk> needs { Win } { std.sync.Mutex.new(De
 
 /// A window that is still open is shut. `Window.Hosted` leaves none: its handle is `linear`, too.
 priv fn desk_end(move st: std.sync.Mutex<Desk>) needs { Win } {
-    let Desk { live, r, vulkan, board, .. } = std.sync.Mutex.into_inner(move st)
+    let Desk { live, r, vulkan, board, saying, .. } = std.sync.Mutex.into_inner(move st)
     match move board { .Some(b) => board_shut(move b), .None => {} }
     match move live {
-        .Some(v) => shut(move v, mut r)
+        .Some(v) => {
+            say_shut(v.w, mut saying)
+            shut(move v, mut r)
+        }
         .None => {}
     }
     if vulkan is .Some(file) { Win.vk_close(file) }
@@ -407,12 +411,16 @@ priv fn desk_close(mut d: Desk, id: bgame.WindowId) needs { Win } {
     assert v.id == id
     d.board_failed = .None
     match move std.mem.take(mut d.board) { .Some(b) => board_shut(move b), .None => {} }
+    say_shut(v.w, mut d.saying)
     shut(move v, mut d.r)
 }
 
 priv fn desk_poll(mut d: Desk, id: bgame.WindowId) -> Option<bgame.WindowEvent> needs { Win } {
     if d.r.events.pop_front() is .Some(e) { return .Some(e) }
-    if d.live is .Some(v) && v.id == id { take_in(v, mut d.kept, mut d.r, mut d.fault) }
+    if d.live is .Some(v) && v.id == id {
+        take_in(v, mut d.kept, mut d.r, mut d.fault)
+        say_go_on(v.w, mut d.saying)
+    }
     d.r.events.pop_front()
 }
 
@@ -462,6 +470,11 @@ priv fn desk_hide(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } {
 priv fn desk_shape(d: Desk, id: bgame.WindowId, shape: bgame.CursorShape) needs { Win } {
     let n = match shape { .Arrow => 0u32, .Hand => 1, .Text => 2 }
     if d.live is .Some(v) && v.id == id { assert Win.shape(v.w, n) }
+}
+
+/// The next `poll` says it, or a later one while the last is still being said.
+priv fn desk_say(mut d: Desk, id: bgame.WindowId, sentence: str) {
+    if d.live is .Some(v) && v.id == id { d.saying.next = .Some(sentence.clone()) }
 }
 
 priv fn desk_native(d: Desk, id: bgame.WindowId) -> Option<bgame.Win32Window> needs { Win } {

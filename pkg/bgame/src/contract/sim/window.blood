@@ -19,6 +19,8 @@ pub service WindowTape {
     fn is_hidden() -> bool
     fn title() -> str
     fn cursor() -> CursorShape
+    /// All that was said to a screen reader since the window opened.
+    fn said() -> Vec<str>
     /// What the clipboard holds, as bytes, for other programs may leave anything there.
     fn clipboard() -> Vec<u8>
     fn set_clipboard(raw: [u8])
@@ -47,6 +49,7 @@ priv struct SimDesk {
     priv held: Vec<InputEvent> = []
     priv surfaces: u32 = 0
     priv cursor: CursorShape = .Arrow
+    priv said: Vec<str> = []
     priv clipboard: Vec<u8> = []
     priv clipboard_fault: Option<ClipboardError> = .None
     /// The answer, which `poll` brings: a game that wants it in the same moment doesn't get it here either.
@@ -175,6 +178,7 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
             d.hidden = desc.hidden
             d.size = (0, 0)
             d.cursor = .Arrow
+            d.said.clear()
             d.clipboard_coming = .None
             d.clipboard_there = .None
             d.held.clear()
@@ -215,6 +219,7 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
     fn clipboard_put(id: WindowId, text: str) { st.with { mut d => desk_clipboard(mut d, .Some(std.bytes.of_str(text).clone())) } }
     fn clipboard_get(id: WindowId) { st.with { mut d => desk_clipboard(mut d, .None) } }
     fn clipboard_next(id: WindowId) -> Option<ClipboardDone> { st.with { mut d => std.mem.replace(mut d.clipboard_there, .None) } }
+    fn say(id: WindowId, sentence: str) fails { ReaderError } { st.with { mut d => d.said.push(sentence.clone()) } }
 
     // --- InputEvents ---
     fn next() -> Option<InputEvent> { st.with { mut d => first(mut d.input) } }
@@ -242,6 +247,7 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
     fn is_open() -> bool { st.with { mut d => d.open is .Some(_) } }
     fn is_hidden() -> bool { st.with { mut d => d.hidden } }
     fn cursor() -> CursorShape { st.with { mut d => d.cursor } }
+    fn said() -> Vec<str> { st.with { mut d => d.said.clone() } }
     fn clipboard() -> Vec<u8> { st.with { mut d => d.clipboard.clone() } }
     fn set_clipboard(raw: [u8]) { st.with { mut d => d.clipboard = raw.to_vec() } }
     fn fail_clipboard(error: ClipboardError) { st.with { mut d => d.clipboard_fault = .Some(error) } }

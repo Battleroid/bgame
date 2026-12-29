@@ -41,7 +41,8 @@ pub service Clipboard {
     /// is closed, unless the desktop keeps it.
     fn put(text: str) fails { ClipboardError }
     fn get() fails { ClipboardError }
-    /// Ask in each frame, after `Window.poll`, which brings the answer. It comes after two seconds at the latest.
+    /// Ask in each frame, after `Window.poll`, which brings the answer. It comes within two seconds of a
+    /// game that polls.
     fn next() -> Option<ClipboardAnswer>
 }
 
@@ -62,7 +63,7 @@ priv fn clipboard_text(raw: [u8]) -> str fails { ClipboardError } {
     let out = Vec.with_capacity<u8>(std.num.min<u64>(raw.len(), CLIPBOARD_BYTES))
     for i in 0..raw.len() {
         if raw[i] == 0 { break }
-        if raw[i] == '\r' && i + 1 < raw.len() && raw[i + 1] == '\n' { continue }
+        if raw[i] == '\n' { while out.len() > 0 && out[out.len() - 1] == '\r' { out.truncate(out.len() - 1) } }
         if out.len() == CLIPBOARD_BYTES { fail .TooLong }
         out.push(raw[i])
     }

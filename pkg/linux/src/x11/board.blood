@@ -32,6 +32,8 @@ priv struct Board {
     /// The time in the question, by which its answer is known.
     priv asked: u32 = 0
     priv pieces: bool = false
+    /// Which property the other program writes.
+    priv turn: u64 = 0
     priv got: Vec<u8> = []
     priv done: Option<bgame.ClipboardDone> = .None
 }
@@ -41,6 +43,11 @@ priv fn board_ends(mut f: Front, move done: bgame.ClipboardDone) {
     f.board.done = .Some(move done)
 }
 
+priv fn board_place(f: Front) -> u32 { f.atoms.paste[f.board.turn] }
+
+/// It took too long. Not when only the server's own word is missing: that comes, and by then the clipboard is ours.
+priv fn board_late(mut f: Front) { if f.board.step != .Owned { board_ends(mut f, .Failed(.Busy)) } }
+
 /// `put`: `None` to get what is there.
 priv fn board_begin(mut f: Front, move put: Option<Vec<u8>>, mut out: Outbox) {
     f.board.done = .None
@@ -49,30 +56,31 @@ priv fn board_begin(mut f: Front, move put: Option<Vec<u8>>, mut out: Outbox) {
         f.board.next = text.clone()
         f.board.step = .TimeToOwn
     }
-    put_stamp(mut out, f.window, f.atoms.stamp)
+    put_stamp(mut out, f.window, f.atoms.board_now)
 }
 
 /// A property of the window changed: `new`, or taken away.
 priv fn board_property(mut f: Front, name: u32, time: u32, new: bool, mut out: Outbox) {
     let a = f.atoms
-    if name == a.stamp && f.board.step == .TimeToOwn {
+    if name == a.board_now && f.board.step == .TimeToOwn {
         f.board.step = .Owned
         f.board.asked = time
         put_own(mut out, f.window, a.clipboard, time)
-    } else if name == a.stamp && f.board.step == .TimeToAsk {
+    } else if name == a.board_now && f.board.step == .TimeToAsk {
         f.board.step = .Handed
         f.board.asked = time
         f.board.pieces = false
+        f.board.turn = (f.board.turn + 1) % 4
         f.board.got.clear()
-        put_convert(mut out, f.window, a.clipboard, a.utf8, a.paste, time)
-    } else if name == a.paste && new && f.board.step == .Piece {
+        put_convert(mut out, f.window, a.clipboard, a.utf8, board_place(f), time)
+    } else if name == board_place(f) && new && f.board.step == .Piece {
         board_take(mut f, mut out)
     }
 }
 
 priv fn board_take(mut f: Front, mut out: Outbox) {
     f.board.step = .Taken
-    put_take_property(mut out, f.window, f.atoms.paste, (BOARD_BYTES / 4).to_u32() + 1, .Some(.Pasted))
+    put_take_property(mut out, f.window, board_place(f), (BOARD_BYTES / 4).to_u32() + 1, .Some(.Pasted))
 }
 
 /// The server's word whose the clipboard is. Whoever took it before this made a `SELECTION_CLEAR` that came before, too.

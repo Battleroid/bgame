@@ -27,6 +27,7 @@ pub layer Driver: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, bg
     fn clipboard_put(id: bgame.WindowId, text: str) { st.with { mut d => desk_board(mut d, id, .Some(text.clone())) } }
     fn clipboard_get(id: bgame.WindowId) { st.with { mut d => desk_board(mut d, id, .None) } }
     fn clipboard_next(id: bgame.WindowId) -> Option<bgame.ClipboardDone> { st.with { mut d => desk_board_next(mut d) } }
+    fn say(id: bgame.WindowId, sentence: str) fails { bgame.ReaderError } { st.with { mut d => desk_say(mut d, id, sentence) } }
 
     // --- InputEvents ---
     fn next() -> Option<bgame.InputEvent> { st.with { mut d => d.r.inputs.pop_front() } }

@@ -21,7 +21,7 @@ priv struct BoardSlot {
 }
 
 /// All that the thread owns. `put`: `None` to get what is there.
-priv linear struct BoardJob { slot: std.sync.Shared<BoardSlot>, w: Native, desktop: Option<DesktopHandle>, put: Option<str> }
+priv linear struct BoardJob { slot: std.sync.Shared<BoardSlot>, window: bgame.Win32Window, desktop: Option<DesktopHandle>, put: Option<str> }
 priv fn board_job_drop(move job: BoardJob) {
     let BoardJob { slot, .. } = move job
     board_slot_drop(move slot)
@@ -37,10 +37,10 @@ priv fn board_slot_drop(move slot: std.sync.Shared<BoardSlot>) {
 // --- The thread --------------------------------------------------------------------------------
 
 priv fn board_run(move job: BoardJob) needs { Win } {
-    let BoardJob { slot, w, desktop, put } = move job
+    let BoardJob { slot, window, desktop, put } = move job
     // Its clipboard is the one of the program's window station, and that goes by the desktop.
     if desktop is .Some(d) { let _ = Win.desktop_use(d) }
-    let done = slot.with { s => if put is .Some(text) { board_put(w, s, text) } else { board_get(w, s) } }
+    let done = slot.with { s => if put is .Some(text) { board_put(window, s, text) } else { board_get(window, s) } }
     slot.with { s =>
         s.done.with { mut d => d = .Some(done.clone()) }
         s.there.store(true, .Release)
@@ -49,25 +49,27 @@ priv fn board_run(move job: BoardJob) needs { Win } {
 }
 
 /// Whether it could be opened. Then it has to be closed again.
-priv fn board_opened(w: Native, s: BoardSlot) -> bool needs { Win } {
+priv fn board_opened(window: bgame.Win32Window, s: BoardSlot) -> bool needs { Win } {
     let until = Win.milliseconds() + BOARD_TRIES_MS
     let timer = Win.timer()
     defer { if timer is .Some(t) { Win.timer_close(t) } }
     loop {
-        if Win.board_open(w) == 0 { return true }
-        if Win.milliseconds() >= until || s.over.load(.Acquire) { return false }
+        // Also before the first time: the window may be gone since the thread was started.
+        if s.over.load(.Acquire) { return false }
+        if Win.board_open(window) == 0 { return true }
+        if Win.milliseconds() >= until { return false }
         let .Some(t) = timer else { return false }
         if !Win.timer_wait(t, BOARD_PAUSE) { return false }
     }
 }
 
-priv fn board_put(w: Native, s: BoardSlot, text: str) -> bgame.ClipboardDone needs { Win } {
+priv fn board_put(window: bgame.Win32Window, s: BoardSlot, text: str) -> bgame.ClipboardDone needs { Win } {
     let wide = board_wide(text)
     let .Some(m) = Win.memory(wide.len() * 2) else { return .Failed(.Refused) }
     let mine = true
     defer { if mine { Win.memory_free(m) } }
     if Win.memory_write(m, wide) != wide.len() { return .Failed(.Refused) }
-    if !board_opened(w, s) { return .Failed(.Busy) }
+    if !board_opened(window, s) { return .Failed(.Busy) }
     defer { let _ = Win.board_close() }
     if Win.board_empty() != 0 || Win.board_set(m) != 0 { return .Failed(.Refused) }
     // The clipboard frees it from here on.
@@ -75,9 +77,9 @@ priv fn board_put(w: Native, s: BoardSlot, text: str) -> bgame.ClipboardDone nee
     .Put
 }
 
-priv fn board_get(w: Native, s: BoardSlot) -> bgame.ClipboardDone needs { Win } {
+priv fn board_get(window: bgame.Win32Window, s: BoardSlot) -> bgame.ClipboardDone needs { Win } {
     if !Win.board_has_text() { return .Got([]) }
-    if !board_opened(w, s) { return .Failed(.Busy) }
+    if !board_opened(window, s) { return .Failed(.Busy) }
     defer { let _ = Win.board_close() }
     // Somebody may have put something else there meanwhile.
     if !Win.board_has_text() { return .Got([]) }
@@ -134,7 +136,7 @@ priv linear struct Board { slot: std.sync.Shared<BoardSlot>, thread: Handle }
 priv fn board_start(w: Native, move put: Option<str>) -> Option<Board> needs { Win } {
     let slot = std.sync.Shared.new(BoardSlot { done: std.sync.Mutex.new(Option<bgame.ClipboardDone>.None), there: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false) })
     let error: u32 = 0
-    if thread_start(.Board(BoardJob { slot: slot.share(), w, desktop: Win.desktop(), put: move put }), mut error) is .Some(thread) {
+    if thread_start(.Board(BoardJob { slot: slot.share(), window: Win.native(w), desktop: Win.desktop(), put: move put }), mut error) is .Some(thread) {
         return .Some(Board { slot, thread })
     }
     board_slot_drop(move slot)

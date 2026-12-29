@@ -129,7 +129,7 @@ pub extern service Win {
     /// How the cursor looks over the window from now on: 0 an arrow, 1 a hand, 2 for text. Posts `TURN`, too.
     priv fn shape(w: Native, shape: u32) -> bool = "bgame_win_shape"
     /// Only one program at a time may have the clipboard open. The others get an error at once.
-    priv fn board_open(w: Native) -> u32 = "bgame_win_board_open"
+    priv fn board_open(w: bgame.Win32Window) -> u32 = "bgame_win_board_open"
     priv fn board_close() -> bool = "bgame_win_board_close"
     /// Waits up to 5 seconds for a program that hangs, if what is there came from it.
     priv fn board_empty() -> u32 = "bgame_win_board_empty"
@@ -144,6 +144,13 @@ pub extern service Win {
     /// There has to be room for all of it. 0: the memory can't be reached.
     priv fn memory_write(m: Memory, from: [u16]) -> u64 = "bgame_win_memory_write"
     priv fn memory_read(m: Memory, mut to: [u16]) -> u64 = "bgame_win_memory_read"
+    /// Whether some program listens to what others say. It may say yes without one.
+    priv fn say_heard() -> bool = "bgame_win_say_heard"
+    /// These two answer an `HRESULT`, and wait for whoever listens. What still holds the window's object lets go of it.
+    priv fn say(window: bgame.Win32Window, @ptr text: [u16]) -> i32 = "bgame_win_say"
+    priv fn say_end() -> i32 = "bgame_win_say_end"
+    /// The object belongs to no window any more.
+    priv fn say_nobody() = "bgame_win_say_nobody"
     priv fn cursor(mut p: Point) -> u32 = "bgame_win_cursor"
     priv fn clip(mut r: Rect) -> u32 = "bgame_win_clip"
     priv fn metric(which: i32) -> i32 = "bgame_win_metric"

@@ -1,0 +1,58 @@
+/// Sentences for a screen reader. The call waits for every program that listens, and one of them may hang. So each sentence
+/// has a thread, one at a time, and while it runs only the latest of the others is kept.
+namespace bgame_windows.window
+
+/// So long the end of a window waits for programs that listen, twice at most, in milliseconds.
+priv const SAY_END_MS: u32 = 100
+
+/// All that the thread owns. `None`: programs that still hold on to the window's object have to let go of it.
+priv linear struct SayJob { window: bgame.Win32Window, sentence: Option<str> }
+priv fn say_job_drop(move job: SayJob) { let SayJob { .. } = move job }
+
+priv fn say_run(move job: SayJob) needs { Win } {
+    let SayJob { window, sentence } = move job
+    // Nobody can be told that it failed, for only the reader's user would notice.
+    if sentence is .Some(s) {
+        if Win.say_heard() { let _ = Win.say(window, wide_text(s)) }
+    } else {
+        let _ = Win.say_end()
+    }
+}
+
+/// `next` waits until the thread is done.
+priv struct Saying { priv thread: Option<Handle> = .None, priv next: Option<str> = .None, priv said: bool = false }
+
+priv fn say_start(w: Native, mut s: Saying, move sentence: Option<str>) needs { Win } {
+    let error: u32 = 0
+    s.thread = thread_start(.Say(SayJob { window: Win.native(w), sentence: move sentence }), mut error)
+}
+
+/// Whether the last thread is done, after `ms` at most.
+priv fn say_done(mut s: Saying, ms: u32) -> bool needs { Win } {
+    if s.thread is .Some(t) {
+        if Win.wait(t, ms) == STILL_CLOSED { return false }
+        assert Win.handle_close(t)
+        s.thread = .None
+    }
+    true
+}
+
+/// Once in each `poll`. It only asks Windows for something while a sentence waits.
+priv fn say_go_on(w: Native, mut s: Saying) needs { Win } {
+    if s.next is .None || !say_done(mut s, 0) { return }
+    let next = std.mem.replace(mut s.next, .None)
+    s.said = true
+    say_start(w, mut s, move next)
+}
+
+/// Nothing is said for this window any more. A thread that a program holds up is left behind: it owns all it uses.
+priv fn say_shut(w: Native, mut s: Saying) needs { Win } {
+    s.next = .None
+    if s.said && say_done(mut s, SAY_END_MS) {
+        say_start(w, mut s, .None)
+        let _ = say_done(mut s, SAY_END_MS)
+    }
+    if s.thread is .Some(t) { assert Win.handle_close(t) }
+    if s.said { Win.say_nobody() }
+    s = Saying {}
+}

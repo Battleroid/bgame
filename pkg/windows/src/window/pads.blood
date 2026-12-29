@@ -152,8 +152,8 @@ priv layer PadsOnWindows(over: Handle, timer: Option<TimerHandle>): PadPort need
 }
 
 /// What a thread is started for.
-priv linear enum Errand { Pads(PadJob), Board(BoardJob) }
-priv fn errand_drop(move e: Errand) { match move e { .Pads(job) => job_drop(move job), .Board(job) => board_job_drop(move job) } }
+priv linear enum Errand { Pads(PadJob), Board(BoardJob), Say(SayJob) }
+priv fn errand_drop(move e: Errand) { match move e { .Pads(job) => job_drop(move job), .Board(job) => board_job_drop(move job), .Say(job) => say_job_drop(move job) } }
 
 /// `None`, and the error.
 priv fn thread_start(move e: Errand, mut error: u32) -> Option<Handle> needs { Win } {
@@ -172,13 +172,14 @@ priv fn thread_start(move e: Errand, mut error: u32) -> Option<Handle> needs { W
     .None
 }
 
-/// Where Windows starts a thread, with the box that holds its `Errand`. One callback for both, because every game that
+/// Where Windows starts a thread, with the box that holds its `Errand`. One callback for all, because every game that
 /// downloads the package has to allow each by its name.
 @c_fn("bgame_win_pads_thread")
 pub fn pads_thread(raw: u64) -> u32 needs { Win } {
     match move std.hot.try_box_into_inner<Errand>(raw) {
         .Some(.Pads(job)) => pads_run(move job)
         .Some(.Board(job)) => board_run(move job)
+        .Some(.Say(job)) => say_run(move job)
         .None => return 1
     }
     0

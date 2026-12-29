@@ -8,18 +8,18 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 }
 ```
 
-`Window.Hosted` gives `bgame.Clipboard`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
+`Window.Hosted` gives `bgame.Clipboard` and `bgame.ScreenReader`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
 
 A game that downloads the package also allows its two callbacks, the starts of the threads for sound and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
 
 | File | What |
 |---|---|
-| `window.c`, `vulkan.c`, `clock.c` | one function for each call, and what only C can be: the window's procedure and its thread |
+| `window.c`, `vulkan.c`, `clock.c`, `say.c` | one function for each call, and what only C can be: the window's procedure and its thread, and the object for screen readers |
 | `native.blood` | the same calls as Blood sees them |
 | `read.blood`, `keys.blood`, `text.blood` | messages to events. Pure, so tested without a window |
 | `desk.blood`, `layers.blood` | what is asked of Windows and when, and the layer |
 | `pads.blood` | the thread for gamepads, and the ring to `poll` |
-| `board.blood` | the clipboard, and the thread that waits for it |
+| `board.blood`, `say.blood` | the clipboard and sentences for a screen reader, with the threads that wait for other programs |
 | `clock.blood` | `Time` |
 
 `pkg/windows/src/thread/` holds the places for a game's threads, for the loop (below) and for sound (`windows-audio.md`).
@@ -102,7 +102,7 @@ Other ways to tell the window's thread, on a hidden desktop, in milliseconds:
 
 - **`set_cursor`** writes the shape down and sets the same event as `hide`. The window's thread changes the cursor at once if it lies over the inside of the window, and answers `WM_SETCURSOR` with the shape from then on, or with none while it is captured. Tried on the real screen: arrow, hand and text within 20 ms without the mouse moving, none while captured, and the last shape afterwards.
 - **Each `Clipboard.put` or `get` starts a thread,** for Windows may wait without an end. `GetClipboardData` waits for a program that only promised its text (8 s for one that took 8 s), and `EmptyClipboard` 5 s for one that hangs. The thread tries to open the clipboard for 500 ms. After 1.5 s the program hears `Busy`, and until that thread is done, so does every further call: a second one could overtake it. A late `put` may still arrive.
-- The thread starts in the same callback as the one for pads, so that a game has none more to allow.
+- The thread starts in the same callback as the one for pads, and so does the one for a sentence, so that a game has none more to allow.
 - A line ends with `\r\n` on the clipboard of Windows. Half a character makes it `NotText`.
 
 200 calls in turn, in microseconds, in four runs, two of them beside 48 programs that count:
@@ -112,6 +112,17 @@ Other ways to tell the window's thread, on a hidden desktop, in milliseconds:
 | `put` and `get` themselves | 48 to 63 | 263 to 898 | 326 to 2088 |
 
 The answer was there after 1.6 ms in the middle of three runs, asked for each millisecond, and after 38 ms in the fourth; 420 ms at worst.
+
+## Screen readers
+
+`ScreenReader.say` raises `UiaRaiseNotificationEvent` with `NotificationProcessing_MostRecent`.
+
+- **The object in `say.c` has to be our own.** With the one that `UiaHostProviderFromHwnd` has for a window the call answers `S_OK`, and nobody hears it. `WM_GETOBJECT` needs no answer for this.
+- The object is static and never freed, for a program that listens may hold on to it. When the window closes, `UiaDisconnectProvider` makes them let go, and what they still hold answers `UIA_E_ELEMENTNOTAVAILABLE`. A second window is heard all the same.
+- **Each sentence has a thread,** one at a time, begun by `poll`. The call takes 0.25 to 3.7 ms with one program that listens. While it lasts, only the latest sentence is kept. A program that hangs keeps `close` for 0.2 s at most, and no frame.
+- `UiaClientsAreListening` said yes in every call here, also when no such program was started. So a thread per sentence is what it costs without a reader, too.
+
+**Heard by a small program, never by a real reader.** `proof/hear.c` in `pkg/windows/` listens and writes what it hears; it can also keep the elements (`keep`) or never come back (`hang`). Tried with `examples/window --say` and with two windows after each other in one program: all three ways every window was heard, closed after 3 to 42 ms, and `poll` took 0.23 ms at worst.
 
 ## What Windows does and nobody expects
 

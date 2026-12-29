@@ -11,8 +11,9 @@ priv linear struct Desk {
     priv no_cursor: u32
     /// A hand and a bar, once they were asked for.
     priv shapes: Option<(u32, u32)>
-    /// Until when the clipboard may take.
-    priv board_until: u64
+    /// How long the clipboard may still take, and when that was last looked at.
+    priv board_left: u64
+    priv board_seen: u64
     /// The one size it has when it doesn't fill the screen, if the person can't change it.
     priv fixed: Option<(u32, u32)>
     /// Whether the window manager can do fullscreen. Without one the window does it itself.
@@ -81,7 +82,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
         link_flush(link)
     }
     Desk {
-        id, front: move front, out: move out, text: move text, pads: pads_open(at.pads), no_cursor, shapes: .None, board_until: 0
+        id, front: move front, out: move out, text: move text, pads: pads_open(at.pads), no_cursor, shapes: .None, board_left: 0, board_seen: 0
         fixed: if desc.resizable { .None } else { .Some(wanted) }, can_fill
         before: if fills { .Some((0, 0, wanted.0, wanted.1)) } else { .None }
         link: move link, asked_until: Kernel.now() + FILL_NS
@@ -103,8 +104,8 @@ priv fn find_xinput(mut link: Link, mut out: Outbox) -> u8 needs { X11 } fails {
 }
 
 priv fn find_atoms(mut link: Link, mut out: Outbox) -> Atoms needs { X11 } fails { Trouble } {
-    let found: [u32; 17] = [0; 17]
-    for i in 0..17u64 {
+    let found: [u32; 21] = [0; 21]
+    for i in 0..21u64 {
         put_ask_atom(mut out, ATOM_NAMES[i])
         if !link_wait(mut link, mut out) { fail refused("the X server refused a name") }
         found[i] = u32_at(link_said(link), 8)
@@ -194,7 +195,13 @@ priv fn desk_pump(mut d: Desk) needs { X11, Kernel } {
         front_back(mut d.front, mut d.out)
         link_send(mut d.link, mut d.out)
     }
-    if d.front.board.step != .Nothing && Kernel.now() >= d.board_until { board_ends(mut d.front, .Failed(.Busy)) }
+    if d.front.board.step != .Nothing {
+        // A game that didn't poll for a while didn't give anybody the time to answer.
+        let now = Kernel.now()
+        d.board_left -= std.num.min<u64>(d.board_left, std.num.min<u64>(now - d.board_seen, BOARD_GAP_NS))
+        d.board_seen = now
+        if d.board_left == 0 { board_late(mut d.front) }
+    }
     if d.front.asked && Kernel.now() >= d.asked_until { front_answered(mut d.front) }
     if d.front.refilled {
         d.front.refilled = false
@@ -203,7 +210,10 @@ priv fn desk_pump(mut d: Desk) needs { X11, Kernel } {
             link_send(mut d.link, mut d.out)
         }
     }
-    if link_broken(d.link) { front_end(mut d.front, mut d.out) }
+    if link_broken(d.link) {
+        front_end(mut d.front, mut d.out)
+        if d.front.board.step != .Nothing { board_ends(mut d.front, .Failed(.Refused)) }
+    }
     pads_pump(mut d.pads, mut d.front)
     link_flush(d.link)
 }
@@ -292,11 +302,14 @@ priv fn desk_hide(mut d: Desk, on: bool) needs { X11, Kernel } {
 
 /// How long another program may take to hand over the clipboard.
 const BOARD_NS: u64 = 1_500_000_000
+/// So much of the time between two polls counts at most.
+const BOARD_GAP_NS: u64 = 100_000_000
 
 /// Begins to put `put` there, or to get what is there.
 priv fn desk_board(mut d: Desk, move put: Option<Vec<u8>>) needs { X11, Kernel } {
     board_begin(mut d.front, move put, mut d.out)
-    d.board_until = Kernel.now() + BOARD_NS
+    d.board_left = BOARD_NS
+    d.board_seen = Kernel.now()
     desk_send(mut d)
 }
 

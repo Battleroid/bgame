@@ -330,7 +330,7 @@ bool bgame_win_turn(Window* w, uint32_t shown, uint32_t ended) {
 bool bgame_win_shape(Window* w, uint32_t shape) { __atomic_store_n(&w->shape, shape, __ATOMIC_RELEASE); return SetEvent(w->turn); }
 
 // The clipboard, from a thread that may wait.
-uint32_t bgame_win_board_open(Window* w) { return failed(OpenClipboard(w->hwnd)); }
+uint32_t bgame_win_board_open(HWND h) { return failed(OpenClipboard(h)); }
 bool bgame_win_board_close(void) { return CloseClipboard(); }
 uint32_t bgame_win_board_empty(void) { return failed(EmptyClipboard()); }
 bool bgame_win_board_has_text(void) { return IsClipboardFormatAvailable(CF_UNICODETEXT); }

@@ -46,6 +46,10 @@ Package {
             "bgame_win_memory_size",
             "bgame_win_memory_write",
             "bgame_win_memory_read",
+            "bgame_win_say_heard",
+            "bgame_win_say",
+            "bgame_win_say_end",
+            "bgame_win_say_nobody",
             "bgame_win_station",
             "bgame_win_station_new",
             "bgame_win_station_use",
@@ -349,6 +353,7 @@ Package {
                 "src/window/window.c",
                 "src/window/vulkan.c",
                 "src/window/clock.c",
+                "src/window/say.c",
 
                 // thread
                 "src/thread/thread.c",
@@ -371,6 +376,8 @@ Package {
                 "user32",
                 "gdi32",
                 "xinput",
+                "uiautomationcore",
+                "oleaut32",
 
                 // audio
                 "ole32",

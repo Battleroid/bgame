@@ -1,16 +1,16 @@
-/// The clipboard between the window and another program, which the test plays: first as bytes, then on a real server, whose
-/// clipboard is nobody's.
+/// The clipboard between the window and another program, which the test plays: first as bytes, then on a real server. That
+/// one runs only where `prove.sh` says that the server is its own, for it replaces what the clipboard holds.
 namespace bgame_linux
 
 priv fn board_front() -> Front {
     let f = focused()
-    f.atoms = Atoms { stamp: 106, clipboard: 201, targets: 202, timestamp: 203, incr: 204, paste: 205, utf8: 206 }
+    f.atoms = Atoms { stamp: 106, clipboard: 201, targets: 202, timestamp: 203, incr: 204, utf8: 206, board_now: 107, paste: [208, 205, 209, 210] }
     f
 }
 priv fn put_text_there(mut f: Front, text: str, time: u32) {
     let out = Outbox {}
     board_begin(mut f, .Some(std.bytes.of_str(text).clone()), mut out)
-    let asks = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, time]))
+    let asks = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 107, time]))
     assert_board(asks.bytes[0] == 22 && u32_at(asks.bytes, 12) == time)
     front_answer(mut f, .Owner, plain(1, 0, [0, 7]))
 }
@@ -54,7 +54,7 @@ test "somebody else was faster" {
     let f = board_front()
     let out = Outbox {}
     board_begin(mut f, .Some([65]), mut out)
-    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 5000]))
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 107, 5000]))
     front_answer(mut f, .Owner, plain(1, 0, [0, 8]))
     assert f.board.done == .Some(.Failed(.Refused)) && f.board.own is .None
 }
@@ -63,7 +63,7 @@ test "text comes whole, in pieces, or not at all" {
     let f = board_front()
     let out = Outbox {}
     board_begin(mut f, .None, mut out)
-    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 5000]))
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 107, 5000]))
     // The answer to an older question doesn't count.
     let _ = takes(mut f, plain(SELECTION_NOTIFY, 0, [4000, 7, 201, 206, 0]))
     assert f.board.step == .Handed
@@ -77,13 +77,34 @@ test "text comes whole, in pieces, or not at all" {
     }
     assert f.board.done == .Some(.Got([97, 98, 99]))
     // Nobody has any, and there is more than there may be.
-    for (there, after, want) in [(0u32, 0u32, bgame.ClipboardDone.Got([])), (205, 4, .Failed(.TooLong))] {
+    for (there, after, want) in [(0u32, 0u32, bgame.ClipboardDone.Got([])), (210, 4, .Failed(.TooLong))] {
         board_begin(mut f, .None, mut out)
-        let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 6000]))
+        let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 107, 6000]))
         let _ = takes(mut f, plain(SELECTION_NOTIFY, 0, [6000, 7, 201, 206, there]))
         front_answer(mut f, .Pasted, property(206, after, [65]))
         assert f.board.done == .Some(want.clone())
     }
+}
+
+test "time runs out: a word of the server still counts, one of another program doesn't" {
+    let f = board_front()
+    let out = Outbox {}
+    board_begin(mut f, .Some([65]), mut out)
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 107, 5000]))
+    board_late(mut f)
+    assert f.board.done is .None
+    front_answer(mut f, .Owner, plain(1, 0, [0, 7]))
+    assert f.board.done == .Some(.Put) && f.board.own == .Some([65])
+    // In the middle of a text in pieces. What comes of it later goes to another place than the next.
+    board_begin(mut f, .None, mut out)
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 107, 6000]))
+    let _ = takes(mut f, plain(SELECTION_NOTIFY, 0, [6000, 7, 201, 206, 205]))
+    front_answer(mut f, .Pasted, property(204, 0, [1, 0, 0, 0]))
+    board_late(mut f)
+    assert f.board.done == .Some(.Failed(.Busy))
+    board_begin(mut f, .None, mut out)
+    let asks = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 107, 7000]))
+    assert u32_at(asks.bytes, 16) == 209
 }
 
 /// Polls until the clipboard has answered, for three seconds at most.
@@ -111,6 +132,10 @@ priv fn hand_event(mut h: Hand, w: bgame.OpenWindow, kind: u8) -> Vec<u8> needs 
 @target(os: "linux") @tag("desktop")
 test "text goes to another program and comes from it" {
     provide { System, Desktop, bgame.Window.Hosted } {
+        if Kernel.variable(c"BGAME_OWN_SERVER") is .None {
+            dbg("this may be somebody's clipboard: not tried")
+            return
+        }
         let h = hand_open()?
         defer hand_close(move h)
         let w = bgame.Window.open(small("a"))?

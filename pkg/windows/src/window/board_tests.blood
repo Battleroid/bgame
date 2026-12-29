@@ -77,6 +77,29 @@ test "text goes to the clipboard and comes back" {
     }
 }
 
+@target(os: "windows")
+test "a sentence is said, and a window that closes meanwhile isn't held up" {
+    provide { Win } {
+        let room = room_new()?
+        defer room_end(move room)
+        for _ in 0..3 {
+            let st = desk_new()
+            defer desk_end(move st)
+            let id = some_id()
+            st.with { mut d =>
+                desk_open(mut d, id, small(), .Behind)?
+                for s in ["one", "two", "three"] { desk_say(mut d, id, s) }
+                assert d.saying.next == .Some("three")
+                while desk_poll(mut d, id) is .Some(_) {}
+                assert d.saying.next is .None && d.saying.said
+                desk_say(mut d, id, "four")
+                desk_close(mut d, id)
+                assert d.saying.next is .None && !d.saying.said && d.saying.thread is .None
+            }
+        }
+    }
+}
+
 test "UTF-16 as it comes becomes UTF-8, or something that isn't text" {
     let good = board_wide("aé\n窓😀")
     assert good == [97u16, 0xE9, 13, 10, 0x7A93, 0xD83D, 0xDE00, 0]

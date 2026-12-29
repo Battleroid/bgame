@@ -132,11 +132,13 @@ pub service WindowDriver {
     /// Over the inside of the window, and at once if the cursor is there. Waits for nobody.
     fn set_cursor(id: WindowId, shape: CursorShape)
     /// Begins to put text without a 0 there, whose lines end with `\n`, or to get what is there. Never waits. Only one of them at
-    /// a time, until `clipboard_next` said how it went, which is within two seconds.
+    /// a time, until `clipboard_next` said how it went, which is within two seconds of polling.
     fn clipboard_put(id: WindowId, text: str)
     /// Text of more than twice `CLIPBOARD_BYTES` need not be read to its end: that is `TooLong`.
     fn clipboard_get(id: WindowId)
     fn clipboard_next(id: WindowId) -> Option<ClipboardDone>
+    /// Hands `SENTENCE_BYTES` at most to a screen reader, if one listens. Never waits. The latest counts.
+    fn say(id: WindowId, sentence: str) fails { ReaderError }
 }
 
 priv struct WindowHost { priv scope: u64, priv slots: Slots = Slots {}, priv open: Option<WindowId> = .None, priv state: WindowState = WindowState {}, priv clipboard: ClipboardWait = .Nothing }
@@ -169,7 +171,7 @@ priv fn clipboard_begin(st: std.sync.Mutex<WindowHost>, what: ClipboardWait) -> 
     }
 }
 
-pub layer Window.Hosted: Window, Clipboard needs { WindowDriver } {
+pub layer Window.Hosted: Window, Clipboard, ScreenReader needs { WindowDriver } {
     let st: std.sync.Mutex<WindowHost> = window_host()
 
     fn open(desc: WindowDesc) -> OpenWindow fails { WindowError } {
@@ -270,5 +272,11 @@ pub layer Window.Hosted: Window, Clipboard needs { WindowDriver } {
             }
             .None => .None
         }
+    }
+
+    // --- ScreenReader ---
+    fn say(sentence: str) fails { ReaderError } {
+        let .Some(id) = st.with { mut h => h.open } else { fail .NoWindow }
+        WindowDriver.say(id, sentence_cut(sentence))?
     }
 }
