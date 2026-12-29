@@ -4,12 +4,12 @@ namespace bgame
 /// Written by `tools/shaders/build.mjs`: a vertex, a fragment and a compute shader with something of every kind.
 priv const LIT: str = r#"{"version":1,"name":"lit","naga":"31.0.1","entries":[{"name":"place","id":"place.TWICE1","stage":"vertex","constants":{"TWICE":true},"files":{"spv":"lit.place.TWICE1.spv","dxil":"lit.place.TWICE1.dxil","dxbc":"lit.place.TWICE1.dxbc","glsl":"lit.place.TWICE1.glsl"},"bindings":[0],"glUnits":[],"inputs":[{"location":0,"name":"at","type":"vec3<f32>"},{"location":2,"name":"joints","type":"vec4<u32>"}],"firstVertex":false,"firstInstance":true},{"name":"paint","id":"paint.TWICE1","stage":"fragment","constants":{"TWICE":true},"files":{"spv":"lit.paint.TWICE1.spv","dxil":"lit.paint.TWICE1.dxil","dxbc":"lit.paint.TWICE1.dxbc","glsl":"lit.paint.TWICE1.glsl"},"bindings":[1,2,3,4],"glUnits":[0,1,2],"outputs":[{"location":0,"type":"vec4<f32>"}]},{"name":"step","id":"step.TWICE1","stage":"compute","constants":{"TWICE":true},"workgroup":[8,4,1],"files":{"spv":"lit.step.TWICE1.spv","dxil":"lit.step.TWICE1.dxil","dxbc":"lit.step.TWICE1.dxbc","glsl":"lit.step.TWICE1.glsl"},"bindings":[5,6,7],"glUnits":[]}],"bindings":[{"group":0,"binding":0,"name":"look","kind":"uniform","size":16,"stages":["vertex"],"vulkan":{"set":0,"binding":0},"d3d12":{"register":"b","index":0,"space":0},"d3d11":{"register":"b","slot":0},"gl":{"uniform":0}},{"group":1,"binding":4,"name":"shadows","kind":"texture","dimension":"2d-array","sample":"depth","filtered":true,"stages":["fragment"],"vulkan":{"set":1,"binding":4},"d3d12":{"register":"t","index":4,"space":1},"d3d11":{"register":"t","slot":0},"gl":{"units":[0,1]}},{"group":1,"binding":5,"name":"less","kind":"sampler","comparison":true,"stages":["fragment"],"vulkan":{"set":1,"binding":5},"d3d12":{"register":"s","index":5,"space":1},"d3d11":{"register":"s","slot":0},"gl":{"units":[1]}},{"group":1,"binding":6,"name":"picture","kind":"texture","dimension":"2d","sample":"float","filtered":true,"stages":["fragment"],"vulkan":{"set":1,"binding":6},"d3d12":{"register":"t","index":6,"space":1},"d3d11":{"register":"t","slot":1},"gl":{"units":[2]}},{"group":1,"binding":7,"name":"smooth_","kind":"sampler","comparison":false,"stages":["fragment"],"vulkan":{"set":1,"binding":7},"d3d12":{"register":"s","index":7,"space":1},"d3d11":{"register":"s","slot":1},"gl":{"units":[2]}},{"group":2,"binding":0,"name":"from_","kind":"storage","access":"read","size":16,"stride":16,"stages":["compute"],"vulkan":{"set":2,"binding":0},"d3d12":{"register":"t","index":0,"space":2},"d3d11":{"register":"t","slot":2},"gl":{"storage":0}},{"group":2,"binding":1,"name":"to","kind":"storage","access":"read_write","size":16,"stride":16,"stages":["compute"],"vulkan":{"set":2,"binding":1},"d3d12":{"register":"u","index":1,"space":2},"d3d11":{"register":"u","slot":0},"gl":{"storage":1}},{"group":2,"binding":2,"name":"image","kind":"storageTexture","access":"write","dimension":"2d","format":"rgba16float","stages":["compute"],"vulkan":{"set":2,"binding":2},"d3d12":{"register":"u","index":2,"space":2},"d3d11":{"register":"u","slot":1},"gl":{"image":0}}],"glUnits":[{"unit":0,"texture":[1,4],"sampler":null},{"unit":1,"texture":[1,4],"sampler":[1,5]},{"unit":2,"texture":[1,6],"sampler":[1,7]}]}"#
 
-priv const API_FILES: [(GpuApi, str, str); 5] = [
-    (.Vulkan, "lit.place.TWICE1.spv", "\u{3}\u{2}#\u{7}----------------")
-    (.Simulated, "lit.place.TWICE1.spv", "\u{3}\u{2}#\u{7}----------------")
-    (.D3d12, "lit.place.TWICE1.dxil", "DXBC----")
-    (.D3d11, "lit.place.TWICE1.dxbc", "DXBC----")
-    (.OpenGl, "lit.place.TWICE1.glsl", "#version 460 core")
+priv const API_FILES: [(GpuApi, str, ShaderCode); 5] = [
+    (.Vulkan, "lit.place.TWICE1.spv", .Spirv)
+    (.Simulated, "lit.place.TWICE1.spv", .Spirv)
+    (.D3d12, "lit.place.TWICE1.dxil", .Dxil)
+    (.D3d11, "lit.place.TWICE1.dxbc", .Dxbc)
+    (.OpenGl, "lit.place.TWICE1.glsl", .Glsl)
 ]
 
 priv fn lit(json: str) -> ShaderMap fails { ShaderFileError } { ShaderMap.from_json("lit.json", json, .Vulkan, ShaderLimits {})? }
@@ -20,23 +20,49 @@ priv fn lit_with(from: str, to: str) -> str {
     LIT.replace(from, to)
 }
 
-priv fn code_like(text: str, many: u64) -> Vec<Vec<u8>> { [std.bytes.of_str(text) for _ in 0..many] }
+/// Begins like code of that kind, and has nothing in it.
+priv fn code_like(code: ShaderCode) -> Vec<u8> {
+    match code {
+        .Spirv => std.bytes.of_str("\u{3}\u{2}#\u{7}----------------")
+        .Dxil => container(["SFI0", "DXIL"])
+        .Dxbc => container(["RDEF", "SHEX", "STAT"])
+        .Glsl => std.bytes.of_str("#version 460 core")
+    }
+}
+
+/// D3D's container, with 4 bytes in each part.
+priv fn container(parts: [str]) -> Vec<u8> {
+    let out: Vec<u8> = b"DXBC----------------"
+    let begin = 32 + parts.len() * 4
+    out.push_u32_le(1)
+    out.push_u32_le((begin + parts.len() * 12).to_u32())
+    out.push_u32_le(parts.len().to_u32())
+    for i in 0..parts.len() { out.push_u32_le((begin + i * 12).to_u32()) }
+    for p in parts {
+        out.push_str(p)
+        out.push_u32_le(4)
+        out.push_u32_le(0)
+    }
+    out
+}
+
+priv fn codes_like(code: ShaderCode, many: u64) -> Vec<Vec<u8>> { [code_like(code) for _ in 0..many] }
 
 test "every backend is told its own files, and gets their code" {
-    for (api, first, begin) in API_FILES {
+    for (api, first, code) in API_FILES {
         let map = ShaderMap.from_json("lit.json", LIT, api, ShaderLimits {})?
         assert map.files().len() == 3 && map.files()[0] == first
-        let m = map.with_code(code_like(begin, 3))?
+        let m = map.with_code(codes_like(code, 3))?
         assert m.count() == 3
         let e = m.entry(2)
         let all = [e.spirv.len(), e.dxil.len(), e.dxbc.len(), e.glsl.len()]
         let mine: u64 = match api { .Vulkan | .Simulated => 0, .D3d12 => 1, .D3d11 => 2, .OpenGl => 3 }
-        for i in 0..4u64 { assert all[i] == (if i == mine { begin.len() } else { 0 }) }
+        for i in 0..4u64 { assert all[i] == (if i == mine { code_like(code).len() } else { 0 }) }
     }
 }
 
 test "all that the JSON says about a shader arrives" {
-    let m = lit(LIT)?.with_code(code_like(API_FILES[0].2, 3))?
+    let m = lit(LIT)?.with_code(codes_like(.Spirv, 3))?
     let (v, f, c) = (m.entry(0), m.entry(1), m.entry(2))
     assert v.name == "place.TWICE1" && v.spirv_name == "place" && v.stage is .Vertex && v.reads_first
     assert v.inputs == [ShaderLocation { location: 0 }, ShaderLocation { location: 2, uint: true }][..] && v.outputs.is_empty()
@@ -59,7 +85,7 @@ test "all that the JSON says about a shader arrives" {
 
 test "the simulated card takes the shader, and makes a pipeline that fits it" {
     provide { Gpu.Sim } {
-        let m = lit(LIT)?.with_code(code_like(API_FILES[0].2, 3))?
+        let m = lit(LIT)?.with_code(codes_like(.Spirv, 3))?
         let s = must(try m.create())
         defer Gpu.destroy_shader(move s)
         // A second one, as after the card was lost.
@@ -108,43 +134,66 @@ test "what the contract doesn't have is refused, with the place it is at" {
     assert (try lit(lit_with("\"workgroup\"", "\"capabilities\":[\"Int8\"],\"workgroup\""))).is_ok()
 }
 
-test "what the tool never writes is refused" {
-    for (from, to) in [
-        ("\"id\":\"paint.TWICE1\"", "\"id\":\"place.TWICE1\"")
-        ("\"name\":\"place\"", "\"name\":\"\"")
-        ("\"name\":\"place\"", "\"name\":\"pl\\u0000ace\"")
-        ("[8,4,1]", "[8,4]")
-        ("[8,4,1]", "[8,0,1]")
-        ("\"workgroup\":[8,4,1],", "")
-        ("\"stage\":\"compute\"", "\"stage\":\"fragment\"")
-        ("\"stage\":\"vertex\"", "\"stage\":\"fragment\"")
-        ("\"location\":2", "\"location\":0")
-        ("\"bindings\":[5,6,7]", "\"bindings\":[5,6,8]")
-        ("\"bindings\":[5,6,7]", "\"bindings\":[5,6,5]")
-        ("\"glUnits\":[0,1,2]", "\"glUnits\":[0,1,3]")
-        ("\"bindings\":[1,2,3,4]", "\"bindings\":[1,2,3]")
-        ("\"unit\":1,\"texture\":[1,4]", "\"unit\":1,\"texture\":[1]")
-        ("\"unit\":1,\"texture\":[1,4]", "\"unit\":1,\"texture\":[1,5]")
-        ("\"sampler\":[1,5]", "\"sampler\":[1,4]")
-        ("\"sampler\":[1,5]", "\"sampler\":[]")
-        ("\"access\":\"read\"", "\"access\":\"\"")
-        ("\"register\":\"b\",\"slot\"", "\"register\":\"t\",\"slot\"")
-        ("\"gl\":{\"uniform\":0}", "\"gl\":{\"storage\":0}")
-        ("\"size\":16,\"stages\":[\"vertex\"]", "\"stages\":[]")
-        ("lit.place.TWICE1.spv", "../place.spv")
-        ("lit.place.TWICE1.spv", "C:place.spv")
-        ("lit.place.TWICE1.spv", "..\\\\place.spv")
-        ("lit.place.TWICE1.spv", "place.exe")
+test "what the tool never writes is refused, for the right reason" {
+    for (from, to, why) in [
+        ("\"id\":\"paint.TWICE1\"", "\"id\":\"place.TWICE1\"", "another id for each entry point")
+        ("\"name\":\"place\"", "\"name\":\"\"", "a name and an id for each entry point")
+        ("\"name\":\"place\"", "\"name\":\"pl\\u0000ace\"", "a name and an id for each entry point")
+        ("[8,4,1]", "[8,4]", "three sizes of the workgroup, none of them 0")
+        ("[8,4,1]", "[8,0,1]", "three sizes of the workgroup, none of them 0")
+        ("\"workgroup\":[8,4,1],", "", "the workgroup of a compute shader")
+        ("\"stage\":\"compute\"", "\"stage\":\"fragment\"", "a workgroup only for a compute shader")
+        ("\"stage\":\"vertex\"", "\"stage\":\"fragment\"", "inputs only for a vertex shader")
+        ("\"stage\":\"fragment\"", "\"stage\":\"vertex\"", "outputs only for a fragment shader")
+        ("\"location\":2", "\"location\":0", "@location(0) once")
+        ("\"bindings\":[5,6,7]", "\"bindings\":[5,6,8]", "a binding that the shader has, and not number 8")
+        ("\"bindings\":[5,6,7]", "\"bindings\":[5,6,5]", "@group(2) @binding(0) once")
+        ("\"glUnits\":[0,1,2]", "\"glUnits\":[0,1,3]", "a unit that the shader has, and not 3")
+        ("\"glUnits\":[0,1,2]", "\"glUnits\":[0,1,1]", "unit 1 once")
+        ("\"bindings\":[1,2,3,4]", "\"bindings\":[1,2,3]", "unit 2 only where its texture and sampler are used")
+        ("{\"unit\":1,", "{\"unit\":0,", "unit 0 once in glUnits")
+        ("\"unit\":1,\"texture\":[1,4]", "\"unit\":1,\"texture\":[1]", "a texture of the shader for unit 1")
+        ("\"unit\":1,\"texture\":[1,4]", "\"unit\":1,\"texture\":[1,5]", "a texture of the shader for unit 1")
+        ("\"sampler\":[1,5]", "\"sampler\":[1,4]", "a sampler of the shader for unit 1")
+        ("\"sampler\":[1,5]", "\"sampler\":[]", "a sampler of the shader for unit 1")
+        ("\"access\":\"read\"", "\"access\":\"\"", "access read or read_write")
+        ("\"register\":\"b\",\"slot\"", "\"register\":\"t\",\"slot\"", "registers of the letter b")
+        ("\"register\":\"b\",\"index\":0,\"space\":0", "\"register\":\"b\",\"index\":0,\"space\":15", "b0 of space 15 left to the first vertex")
+        ("\"gl\":{\"uniform\":0}", "\"gl\":{\"storage\":0}", "gl.uniform")
+        ("\"size\":16,\"stages\":[\"vertex\"]", "\"stages\":[]", "the size of the buffer")
+        ("\"index\":7,\"space\":1", "\"index\":5,\"space\":1", "a D3D12 register of its own, not that of @group(1) @binding(5)")
+        ("\"register\":\"s\",\"slot\":1", "\"register\":\"s\",\"slot\":0", "a D3D11 register of its own, not that of @group(1) @binding(5)")
+        // A texture and a buffer that is read are both t.
+        ("\"register\":\"t\",\"slot\":2", "\"register\":\"t\",\"slot\":1", "a D3D11 register of its own, not that of @group(1) @binding(6)")
+        // One buffer that is read and one that is written have different registers, but not different points.
+        ("\"gl\":{\"storage\":1}", "\"gl\":{\"storage\":0}", "an OpenGL point of its own, not that of @group(2) @binding(0)")
+        ("lit.place.TWICE1.spv", "../place.spv", "the name of a .spv file beside the JSON")
+        ("lit.place.TWICE1.spv", "C:place.spv", "the name of a .spv file beside the JSON")
+        ("lit.place.TWICE1.spv", "..\\\\place.spv", "the name of a .spv file beside the JSON")
+        ("lit.place.TWICE1.spv", "place.exe", "the name of a .spv file beside the JSON")
     ] {
-        assert (try lit(lit_with(from, to))) is .Err(ShaderFileError { fault: .Invalid { .. }, .. })
+        assert (try lit(lit_with(from, to))) is .Err(ShaderFileError { fault: .Invalid { expected }, .. }) && expected == why
     }
+}
+
+test "two entry points may have different things at one group and binding" {
+    // The compute shader's first buffer moves to where the vertex shader has its uniform, and its second to the first texture.
+    let json = lit_with("\"group\":2,\"binding\":0", "\"group\":0,\"binding\":0").replace("\"register\":\"t\",\"index\":0,\"space\":2", "\"register\":\"t\",\"index\":0,\"space\":0")
+    assert lit(json)?.with_code(codes_like(.Spirv, 3))?.count() == 3
+    // Of one kind, they share the register and the point.
+    let shared = "{\"group\":0,\"binding\":0,\"kind\":\"uniform\",\"size\":32,\"d3d12\":{\"register\":\"b\",\"index\":0,\"space\":0},\"d3d11\":{\"register\":\"b\",\"slot\":0},\"gl\":{\"uniform\":0}}"
+    let both = lit_with("],\"glUnits\":[{", ",$shared],\"glUnits\":[{").replace("\"bindings\":[5,6,7]", "\"bindings\":[5,6,7,8]")
+    let m = lit(both)?.with_code(codes_like(.Spirv, 3))?
+    assert m.slots()[8].d3d11_register == m.slots()[0].d3d11_register && m.slots()[8].min_size == 32
+    // Anywhere else they may not.
+    assert (try lit(both.replace("{\"group\":0,\"binding\":0,\"kind\":\"uniform\",\"size\":32", "{\"group\":0,\"binding\":1,\"kind\":\"uniform\",\"size\":32"))) is .Err(ShaderFileError { fault: .Invalid { .. }, .. })
 }
 
 test "a JSON of another kind, version or size is refused" {
     assert (try lit("{}")) is .Err(ShaderFileError { fault: .Json { .. }, .. })
     // What a later version looks like, nobody knows.
     assert (try lit("{\"version\":2,\"entries\":{}}")) is .Err(ShaderFileError { fault: .Version { found: 2 }, .. })
-    assert (try lit("{\"version\":1,\"entries\":[],\"bindings\":[],\"glUnits\":[]}")) is .Err(ShaderFileError { fault: .Invalid { .. }, .. })
+    assert (try lit("{\"version\":1,\"entries\":[],\"bindings\":[],\"glUnits\":[]}")) is .Err(e) && e.fault == .Invalid { expected: "an entry point" }
     assert (try ShaderMap.from_json("a", LIT, .Vulkan, ShaderLimits { json_bytes: 100 })) is .Err(ShaderFileError { fault: .TooMuch { limit: 100 }, .. })
     assert (try ShaderMap.from_json("a", LIT, .Vulkan, ShaderLimits { parts: 7 })) is .Err(ShaderFileError { fault: .TooMuch { limit: 7 }, .. })
     assert (try ShaderMap.from_json("a", LIT, .Vulkan, ShaderLimits { parts: 8 })).is_ok()
@@ -155,14 +204,51 @@ test "code that is missing or something else is named" {
     assert (try lit(left_out)) is .Err(e) && e == ShaderFileError { file: "lit.json", entry: "paint.TWICE1", fault: .NotBuilt { code: .Spirv } }
     // The others don't miss it.
     assert (try ShaderMap.from_json("lit.json", left_out, .D3d12, ShaderLimits {})).is_ok()
-    for (api, first, begin) in API_FILES {
-        for wrong in ["", "MZ", "\u{3}\u{2}#\u{7}-----------------"] {
+    for (api, first, code) in API_FILES {
+        let spirv = code_like(.Spirv)
+        spirv.push(0)
+        let wrongs: Vec<Vec<u8>> = [[], b"MZ", spirv, b"DXBC", container([]), container(["RDEF"])]
+        for other in [ShaderCode.Spirv, .Dxil, .Dxbc, .Glsl] { if other != code { wrongs.push(code_like(other)) } }
+        for wrong in wrongs {
             let map = ShaderMap.from_json("lit.json", LIT, api, ShaderLimits {})?
-            let codes = code_like(begin, 3)
-            codes[1] = std.bytes.of_str(wrong)
-            assert (try map.with_code(move codes)) is .Err(e) && e == ShaderFileError { file: first.replace("place", "paint"), entry: "paint.TWICE1", fault: .NotCode { expected: shader_code(api) } }
+            let codes = codes_like(code, 3)
+            codes[1] = wrong.clone()
+            assert (try map.with_code(move codes)) is .Err(e) && e == ShaderFileError { file: first.replace("place", "paint"), entry: "paint.TWICE1", fault: .NotCode { expected: code } }
         }
     }
+}
+
+test "a container that is cut off or points outside of itself is no code" {
+    let good = container(["RDEF", "SHEX"])
+    assert is_code(good, .Dxbc) && is_code(container(["SHDR"]), .Dxbc) && !is_code(good, .Dxil)
+    for n in 0..good.len() { assert !is_code(good[..n], .Dxbc) }
+    // How many parts, where the second begins, and how long it is.
+    for at in [28u64, 36, 56] {
+        for wrong in [std.u32.MAX, 1000] {
+            let bytes = good.clone()
+            let to: Vec<u8> = []
+            to.push_u32_le(wrong)
+            for i in 0..4 { bytes[at + i] = to[i] }
+            assert !is_code(bytes, .Dxbc)
+        }
+    }
+}
+
+priv fn holds(bytes: [u8], name: [u8]) -> bool {
+    for i in 0..bytes.len() { if bytes[i..].starts_with(name) { return true } }
+    false
+}
+
+test "a mangled container is code only with a part of that name" (seed: u64, mut t: std.Tape) {
+    let bytes = container(if t.bool() { ["RDEF", "SHEX", "STAT"] } else { ["SFI0", "DXIL", "PSV0"] })
+    for _ in 0..t.pick(4) + 1 {
+        let at = t.pick(bytes.len())
+        bytes[at] = if t.bool() { t.pick(256).to_u8() } else { 255 }
+    }
+    let end = if t.bool() { bytes.len() } else { t.pick(bytes.len() + 1) }
+    let some = bytes[..end]
+    assert !is_code(some, .Dxil) || holds(some, b"DXIL")
+    assert !is_code(some, .Dxbc) || holds(some, b"SHEX") || holds(some, b"SHDR")
 }
 
 /// Words that a JSON of the tool has or could have.
@@ -191,12 +277,12 @@ test "a mangled map is a shader or a typed failure" (seed: u64, mut t: std.Tape)
             text = str.from_utf8(bytes)?
         }
     }
-    let (api, _, begin) = API_FILES[t.pick(5)]
+    let (api, _, code) = API_FILES[t.pick(5)]
     match try ShaderMap.from_json("lit.json", text, api, ShaderLimits {}) {
         .Ok(map) => {
             for f in map.files() { assert !f.contains("/") && !f.contains("\\") && !f.contains(":") }
             let many = map.files().len()
-            let m = map.with_code(code_like(begin, many))?
+            let m = map.with_code(codes_like(code, many))?
             // What came through keeps every rule of the contract.
             provide { Gpu.Sim } { Gpu.destroy_shader(must(try m.create())) }
         }

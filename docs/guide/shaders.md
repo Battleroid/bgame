@@ -60,7 +60,7 @@ The JSON, `version` 1:
 
 | Field | What |
 |---|---|
-| `entries[]` | `name`, `id`, `stage`, `constants`, `workgroup`, `files` by format, `bindings` (places in the list below), `glUnits` (units it uses), `capabilities` (what a Vulkan device must be asked for) |
+| `entries[]` | `name`, `id`, `stage`, `constants`, `workgroup`, `files` by format, `bindings` (places in the list below), `glUnits` (units it uses), `capabilities` (what a Vulkan device must be asked for; what all have isn't listed) |
 | vertex entries | `inputs[]`: `location`, `name`, `type`; `firstVertex`, `firstInstance` |
 | fragment entries | `outputs[]`: `location`, `type`; `blendSource` 0 and 1 where two of them are for one target (`@blend_src`) |
 | `bindings[]` | `group`, `binding`, `name`, `kind` (`uniform`, `storage`, `texture`, `sampler`, `storageTexture`), `stages` |
@@ -81,7 +81,8 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 ```
 
 - A pipeline asks for an entry point by its `id`, constants included: `main.VERTICAL1`.
-- **A `ShaderFileError` names the file, the entry point and the binding.** What the contract has no place for is `Unsupported` there, on every backend alike: `blendSource`, `sint`, `multisampled`, `1d`, `3d` and `cube` textures, storage textures that are read, buffers and textures written by a shader that draws, `i32` and `f16` inputs and outputs, every capability but `Int8`.
+- **A `ShaderFileError` names the file, the entry point and the binding.** What the contract has no place for is `Unsupported` there, on every backend alike: `blendSource`, `sint`, `multisampled`, `1d`, `3d` and `cube` textures, storage textures that are read, buffers and textures written by a shader that draws, `i32` and `f16` inputs and outputs, every capability but `Int8`. So `sample_index`, `@interpolate(…, sample)` and `dot4U8Packed` build, but don't load.
+- **`Invalid` is a map that contradicts itself,** such as two bindings on one register. The tool never writes one.
 - **A new field in the JSON** that a backend has to know about needs a new `version`: the loader skips fields it doesn't know.
 
 ## What a backend must do

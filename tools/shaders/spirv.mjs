@@ -3,8 +3,10 @@
 
 const STAGES = { 0: 'vertex', 4: 'fragment', 5: 'compute' };
 const DIMENSIONS = { 0: '1d', 1: '2d', 2: '3d', 3: 'cube' };
-/** What a Vulkan device must be asked for before it takes the shader. The rest every device has. */
-const CAPABILITIES = { 9: 'Float16', 10: 'Float64', 11: 'Int64', 22: 'Int16', 39: 'Int8', 35: 'SampleRateShading', 49: 'StorageImageExtendedFormats', 55: 'StorageImageReadWithoutFormat', 56: 'StorageImageWriteWithoutFormat', 57: 'MultiView', 61: 'GroupNonUniform' };
+/** Those that naga writes and every Vulkan device has, with nothing to ask for ("SPIR-V Capabilities" in Vulkan's specification says `VK_VERSION_1_0`): Shader, Sampled1D, Image1D, ImageQuery, DerivativeControl. */
+const ALWAYS = [1, 43, 44, 50, 51];
+/** Names of others. A Vulkan device must be asked for these before it takes the shader. For StorageImageExtendedFormats it is the format that must be asked for. */
+const CAPABILITIES = { 9: 'Float16', 10: 'Float64', 11: 'Int64', 22: 'Int16', 39: 'Int8', 35: 'SampleRateShading', 49: 'StorageImageExtendedFormats', 55: 'StorageImageReadWithoutFormat', 56: 'StorageImageWriteWithoutFormat', 57: 'MultiView', 61: 'GroupNonUniform', 32: 'ClipDistance', 45: 'SampledCubeArray', 6018: 'DotProductInput4x8BitPacked', 6019: 'DotProduct' };
 const ROW = { BUILTIN: 11, NON_WRITABLE: 24, NON_READABLE: 25, LOCATION: 30, INDEX: 32, BINDING: 33, SET: 34 };
 
 /** @param {Buffer} bytes one entry point, as `naga --entry-point X --compact -g` writes it
@@ -21,7 +23,7 @@ export function reflect(bytes, globals) {
     const op = w[i] & 0xffff, n = w[i] >>> 16, a = w.subarray(i + 1, i + n);
     if (!n) throw new Error('broken SPIR-V');
     switch (op) {
-      case 17: if (![1, 50].includes(a[0])) capabilities.push(CAPABILITIES[a[0]] ?? `spirv-${a[0]}`); break;
+      case 17: if (!ALWAYS.includes(a[0])) capabilities.push(CAPABILITIES[a[0]] ?? `spirv-${a[0]}`); break;
       case 5: names.set(a[0], text(i + 2)); break;
       case 15: if (entry) throw new Error('more than one entry point'); entry = { stage: STAGES[a[0]], id: a[1], name: text(i + 3) }; break;
       case 16: if (a[1] === 17) local = [...a.subarray(2, 5)]; break;
