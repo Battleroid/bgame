@@ -25,8 +25,10 @@ test "every vertex format reaches the shader as the number it says" {
             check_attribute(.Float16x4, [0x00, 0x3C, 0x00, 0xC0, 0x00, 0x38, 0x00, 0x40, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, -2.0, 0.5, 2.0])
             check_attribute(.Unorm16x2, [0xFF, 0xFF, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, 0.0, 0.0, 1.0])
             check_attribute(.Unorm8x4, [255, 0, 51, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, 0.0, 0.2, 1.0])
-            // Both -128 and -127 are -1.
-            check_attribute(.Snorm8x4, [127, 0x80, 0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, -1.0, -1.0, 0.0])
+            // -127 is -1. So is -128 by the specification, but Mesa's llvmpipe makes it -128/127: the check below.
+            check_attribute(.Snorm8x4, [127, 0x81, 0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1.0, -1.0, -1.0, 0.0])
+            let least = as_f32(attribute_picture(.Snorm8x4, [0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "vec4", .Rgba32Float))[0]
+            assert least == -1.0 || !LIBRARY.is_empty() && least > -1.0079 && least < -1.0
             check_whole_attribute(.Uint32, bytes, [raw[0], 0, 0, 1])
             check_whole_attribute(.Uint32x4, bytes, raw)
             check_whole_attribute(.Uint16x4, bytes, [0x3C00, 0xC000, 0x7F80, 0x4000])
@@ -64,7 +66,9 @@ priv fn attribute_picture(format: bgame.VertexFormat, bytes: [u8], kind: str, ta
     got
 }
 priv fn check_attribute(format: bgame.VertexFormat, bytes: [u8], want: [f32]) needs { bgame.Gpu } {
-    assert as_f32(attribute_picture(format, bytes, "vec4", .Rgba32Float)) == want.to_vec()
+    let got = as_f32(attribute_picture(format, bytes, "vec4", .Rgba32Float))
+    // 51 of 255 isn't a number that floats hold, so its last bit may differ.
+    for i in 0..4u64 { assert got[i] - want[i] < 0.0000001 && want[i] - got[i] < 0.0000001 }
 }
 priv fn check_whole_attribute(format: bgame.VertexFormat, bytes: [u8], want: [u32]) needs { bgame.Gpu } {
     assert as_u32(attribute_picture(format, bytes, "uvec4", .Rgba32Uint)) == want.to_vec()
