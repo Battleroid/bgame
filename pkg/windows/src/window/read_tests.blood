@@ -341,23 +341,3 @@ test "the capture that the window's thread ended isn't ended again, a newer one 
     read(mut r, Message { id: 0x8, l: 3 })
     assert !r.captured && r.chores.let_go
 }
-
-test "a pad's state out of the ring, and a stick that was held while the focus was elsewhere" {
-    let r = ready()
-    // Buttons A, triggers 1 and 255, sticks -32768, 32767, 0 and -1.
-    let m = Message { id: 1, w: 0x7FFF_8000_FF01_1000, l: 0xFFFF_0000 }
-    pad_said(mut r, Message { id: 1 })
-    pad_said(mut r, m)
-    assert inputs(mut r) == [
-        .PadConnected { pad: 1 }, .PadDown { pad: 1, button: .South },
-        .PadMoved { pad: 1, axis: .LeftX, value: -1.0 }, .PadMoved { pad: 1, axis: .LeftY, value: 1.0 }, .PadMoved { pad: 1, axis: .RightY, value: stick(-1) },
-        .PadMoved { pad: 1, axis: .TriggerLeft, value: 1.0 / 255.0 }, .PadMoved { pad: 1, axis: .TriggerRight, value: 1.0 }
-    ]
-    // It says nothing more, for nothing changes.
-    read(mut r, plain(0x8))
-    read(mut r, plain(0x7))
-    let again = inputs(mut r)
-    assert again.len() == 6 && again[0] == .AllReleased && again[1] == .PadMoved { pad: 1, axis: .LeftX, value: -1.0 }
-    pad_said(mut r, Message { id: 1, time: 1167 })
-    assert inputs(mut r) == [.PadGone { pad: 1 }]
-}

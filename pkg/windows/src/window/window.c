@@ -1,34 +1,25 @@
 // What only C can do for a window: its procedure, and the thread that Windows wants for it. The procedure puts
-// messages into a ring that Blood empties (`desk.blood`) and answers those that can't wait for that. A second thread asks
-// for the pads. So the program's own thread calls nothing of Windows in a frame: every such call can wait for a lock that
-// a program without its turn holds (`docs/guide/windows.md`). Below both, one short function for each call.
+// messages into a ring that Blood empties (`desk.blood`) and answers those that can't wait for that.
+// The program's own thread calls nothing of Windows in a frame: every such call can wait for a lock that a program without
+// its turn holds (`docs/guide/windows.md`). Below it, one short function for each call.
 #define UNICODE
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <xinput.h>
+#include <process.h>
 #include <stdint.h>
 #include <stdlib.h>
-#include <string.h>
 
 // The messages of our own: `desk.blood` has them too.
-enum { ROOM = 8192, PAD_ROOM = 256, PADS = 4, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, END, NO_FOCUS = -1 };
+enum { ROOM = 8192, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, END, NO_FOCUS = -1 };
 
 typedef struct { uint32_t id, time; uint64_t w; int64_t l; } Message;
-
-// `head` is written by the one that puts in, `tail` by the one that takes.
-typedef struct {
-    _Alignas(64) uint32_t head;
-    _Alignas(64) uint32_t tail;
-    _Alignas(64) uint32_t lost;
-    uint32_t room;
-    Message* at;
-} Ring;
 
 typedef struct {
     // Written by the window's thread before `ready`, and never again.
     HWND hwnd;
-    HANDLE thread, ready, pads, stop;
+    HANDLE thread, ready;
     HDESK desktop;
     DWORD error, style;
     const wchar_t* title;
@@ -41,27 +32,21 @@ typedef struct {
     BOOL fills;
     // Whether it was last seen to cover its screen, or -1: a minimized window doesn't say.
     int full;
-    Ring messages, states;
-    Message message[ROOM], state[PAD_ROOM];
+    // The ring: `head` is written by the window's thread, `tail` by the one that takes.
+    _Alignas(64) uint32_t head;
+    _Alignas(64) uint32_t tail;
+    _Alignas(64) uint32_t lost;
+    Message ring[ROOM];
 } Window;
 
-static BOOL put(Ring* r, Message m) {
-    uint32_t head = r->head;
-    if (head - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) == r->room) return FALSE;
-    r->at[head % r->room] = m;
-    __atomic_store_n(&r->head, head + 1, __ATOMIC_RELEASE);
-    return TRUE;
-}
-static uint32_t take(Ring* r, Message* out, size_t room) {
-    uint32_t tail = r->tail, n = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) - tail;
-    if (n > room) n = (uint32_t)room;
-    for (uint32_t i = 0; i < n; i++) out[i] = r->at[(tail + i) % r->room];
-    __atomic_store_n(&r->tail, tail + n, __ATOMIC_RELEASE);
-    return n;
-}
 static void push(Window* w, uint32_t id, uint64_t wp, int64_t lp) {
-    if (!put(&w->messages, (Message){ id, (uint32_t)GetMessageTime(), wp, lp })) __atomic_fetch_add(&w->messages.lost, 1, __ATOMIC_RELEASE);
+    uint32_t head = w->head;
+    if (head - __atomic_load_n(&w->tail, __ATOMIC_ACQUIRE) == ROOM) { __atomic_fetch_add(&w->lost, 1, __ATOMIC_RELEASE); return; }
+    w->ring[head % ROOM] = (Message){ id, (uint32_t)GetMessageTime(), wp, lp };
+    __atomic_store_n(&w->head, head + 1, __ATOMIC_RELEASE);
 }
+// With the time in ticks: what a pad said is compared with it.
+static void push_focus(Window* w) { LARGE_INTEGER now; QueryPerformanceCounter(&now); push(w, WM_SETFOCUS, 0, now.QuadPart); }
 
 static BOOL raw_mouse(HWND h, BOOL on) {
     return RegisterRawInputDevices(&(RAWINPUTDEVICE){ 1, 2, on ? 0 : RIDEV_REMOVE, on ? h : NULL }, 1, sizeof(RAWINPUTDEVICE));
@@ -125,7 +110,8 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
     Window* w = (Window*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (!w) return DefWindowProcW(h, id, wp, lp);
     switch (id) {
-    case WM_SETFOCUS: case WM_MOUSEACTIVATE: case WM_CHAR:
+    case WM_SETFOCUS: push_focus(w); break;
+    case WM_MOUSEACTIVATE: case WM_CHAR:
         push(w, id, wp, lp);
         break;
     // A key that a program sent instead of a keyboard may have no place, only a name. The upper half has room for what
@@ -221,7 +207,7 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         if (GetClientRect(h, &r)) push(w, WM_SIZE, IsIconic(h) ? SIZE_MINIMIZED : SIZE_RESTORED, MAKELPARAM(r.right, r.bottom));
         push_screens(w);
         mark(w, h, wp);
-        if (GetFocus() == h) push(w, WM_SETFOCUS, 0, 0);
+        if (GetFocus() == h) push_focus(w);
         return 0;
     }
     case END: DestroyWindow(h); return 0;
@@ -246,39 +232,6 @@ static DWORD WINAPI run(void* p) {
     return 0;
 }
 
-// Tells each state of a pad that is there, about 400 times a second, and looks for others, one place every quarter of a
-// second. When there is no room it tries again: only what was told counts as told.
-static DWORD WINAPI ask_pads(void* p) {
-    Window* w = p;
-    XINPUT_STATE told[PADS];
-    uint32_t here = 0, turn = 0;
-    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
-    HANDLE both[2] = { w->stop, timer };
-    uint64_t next = 0;
-    do {
-        uint64_t now = GetTickCount64();
-        BOOL look = now >= next;
-        if (look) next = now + 250;
-        for (uint32_t i = 0; i < PADS; i++) {
-            // All at the start.
-            if (!(here >> i & 1) && (!look || (turn >= PADS && turn % PADS != i))) continue;
-            XINPUT_STATE s;
-            uint32_t error = XInputGetState(i, &s);
-            if (error ? !(here >> i & 1) : (here >> i & 1) && s.dwPacketNumber == told[i].dwPacketNumber) continue;
-            Message m = { i, error, 0, 0 };
-            if (!error) { memcpy(&m.w, &s.Gamepad, 8); memcpy(&m.l, (char*)&s.Gamepad + 8, 4); }
-            if (!put(&w->states, m)) continue;
-            told[i] = s;
-            here = error ? here & ~(1u << i) : here | 1u << i;
-        }
-        if (look) turn = turn < PADS ? PADS : turn + 1;
-        LARGE_INTEGER due = { .QuadPart = -20000 };
-        if (here && timer) SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
-    } while (WaitForMultipleObjects(here && timer ? 2 : 1, both, FALSE, here && timer ? INFINITE : here ? 2 : 250) != WAIT_OBJECT_0);
-    if (timer) CloseHandle(timer);
-    return 0;
-}
-
 static uint32_t failed(BOOL ok) { return ok ? 0 : GetLastError(); }
 
 uint32_t bgame_win_register(void) {
@@ -290,30 +243,31 @@ uint32_t bgame_win_register(void) {
 void bgame_win_finish(Window* w) {
     if (w->hwnd) SendMessageW(w->hwnd, END, 0, 0);
     if (w->thread) { WaitForSingleObject(w->thread, INFINITE); CloseHandle(w->thread); }
-    if (w->pads) { SetEvent(w->stop); WaitForSingleObject(w->pads, INFINITE); CloseHandle(w->pads); }
-    if (w->stop) CloseHandle(w->stop);
     if (w->ready) CloseHandle(w->ready);
     _aligned_free(w);
 }
 
-// Comes back when the window is there, hidden, or with NULL and why. `pads`: with the thread that asks for them.
-Window* bgame_win_start(const wchar_t* title, uint32_t style, bool pads, uint32_t* error) {
+// Comes back when the window is there, hidden, or with NULL and why.
+Window* bgame_win_start(const wchar_t* title, uint32_t style, uint32_t* error) {
     Window* w = _aligned_malloc(sizeof *w, _Alignof(Window));
     if (!w) { *error = ERROR_OUTOFMEMORY; return NULL; }
-    *w = (Window){ .title = title, .style = style, .desktop = GetThreadDesktop(GetCurrentThreadId()),
-                    .messages = { .room = ROOM, .at = w->message }, .states = { .room = PAD_ROOM, .at = w->state } };
+    *w = (Window){ .title = title, .style = style, .desktop = GetThreadDesktop(GetCurrentThreadId()) };
     if ((w->ready = CreateEventW(NULL, FALSE, FALSE, NULL)) && (w->thread = CreateThread(NULL, 0, run, w, 0, NULL))) WaitForSingleObject(w->ready, INFINITE);
     else w->error = GetLastError();
-    if (w->hwnd && pads && (!(w->stop = CreateEventW(NULL, TRUE, FALSE, NULL)) || !(w->pads = CreateThread(NULL, 0, ask_pads, w, 0, NULL)))) w->error = GetLastError();
-    if (w->hwnd && !w->error) return w;
+    if (w->hwnd) return w;
     *error = w->error;
     bgame_win_finish(w);
     return NULL;
 }
 
-uint32_t bgame_win_take(Window* w, Message* out, size_t room) { return take(&w->messages, out, room); }
-uint32_t bgame_win_take_pads(Window* w, Message* out, size_t room) { return take(&w->states, out, room); }
-uint32_t bgame_win_lost(Window* w) { return __atomic_exchange_n(&w->messages.lost, 0, __ATOMIC_ACQUIRE); }
+uint32_t bgame_win_take(Window* w, Message* out, size_t room) {
+    uint32_t tail = w->tail, n = __atomic_load_n(&w->head, __ATOMIC_ACQUIRE) - tail;
+    if (n > room) n = (uint32_t)room;
+    for (uint32_t i = 0; i < n; i++) out[i] = w->ring[(tail + i) % ROOM];
+    __atomic_store_n(&w->tail, tail + n, __ATOMIC_RELEASE);
+    return n;
+}
+uint32_t bgame_win_lost(Window* w) { return __atomic_exchange_n(&w->lost, 0, __ATOMIC_ACQUIRE); }
 
 HWND bgame_win_native(Window* w) { return w->hwnd; }
 uint32_t bgame_win_dpi(Window* w) { return GetDpiForWindow(w->hwnd); }
@@ -335,6 +289,14 @@ uint32_t bgame_win_cursor(POINT* p) { return failed(GetCursorPos(p)); }
 uint32_t bgame_win_clip(RECT* r) { return failed(GetClipCursor(r)); }
 int32_t bgame_win_metric(int32_t which) { return GetSystemMetrics(which); }
 
+uint32_t bgame_win_pad(uint32_t slot, XINPUT_STATE* s) { return XInputGetState(slot, s); }
+unsigned __stdcall bgame_win_pads_thread(void* job); // in pads.blood
+HANDLE bgame_win_pads_thread_new(uint64_t job) { return (HANDLE)_beginthreadex(NULL, 0, bgame_win_pads_thread, (void*)job, 0, NULL); }
+HANDLE bgame_win_event(void) { return CreateEventW(NULL, TRUE, FALSE, NULL); }
+void bgame_win_event_set(HANDLE event) { SetEvent(event); }
+uint32_t bgame_win_wait(HANDLE handle, uint32_t ms) { return WaitForSingleObject(handle, ms); }
+void bgame_win_handle_close(HANDLE handle) { CloseHandle(handle); }
+uint32_t bgame_win_last_error(void) { return GetLastError(); }
 
 // A desktop that nobody sees, where neither the mouse nor the focus ever is. For tests: with one of its own, no thread
 // can disturb another or whoever sits here.

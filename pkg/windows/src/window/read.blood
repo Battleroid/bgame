@@ -3,7 +3,6 @@ namespace bgame_windows.window
 
 /// So many events wait for `InputEvents.next` at most. A program that takes none of them loses them all.
 priv const INPUT_ROOM: u64 = 4096
-priv const PADS: u64 = 4
 
 /// What the messages ask of the one who read them.
 @derive(Copy, Eq, Show)
@@ -30,6 +29,8 @@ priv struct Pad {
 
 priv struct Reader {
     priv focused: bool = false
+    /// When that came, in `Win.ticks`.
+    priv focused_at: u64 = 0
     priv captured: bool = false
     /// The last capture, for `HOLD` and `LET_GO`.
     priv number: u32 = 0
@@ -277,7 +278,10 @@ priv fn read_one(mut r: Reader, m: Message) {
         // WM_SIZE, and SIZE_MINIMIZED
         0x0005 => if m.w == 1 { resized(mut r, 0, 0) } else { resized(mut r, low(l), high_half(l)) }
         // WM_SETFOCUS, WM_KILLFOCUS
-        0x0007 => focus(mut r, true)
+        0x0007 => {
+            if !r.focused { r.focused_at = l }
+            focus(mut r, true)
+        }
         0x0008 => {
             focus(mut r, false)
             // The window's thread let that one go itself.
@@ -351,19 +355,20 @@ priv fn pad_gone(mut r: Reader, slot: u32) requires slot.to_u64() < PADS {
 }
 
 /// From the ring of the thread that asks for pads.
-priv fn pad_said(mut r: Reader, m: Message) {
-    if m.id.to_u64() >= PADS { return }
-    if m.time != 0 {
-        pad_gone(mut r, m.id)
+priv fn pad_said(mut r: Reader, n: News) {
+    if n.slot.to_u64() >= PADS { return }
+    let .Some(s) = n.state else {
+        pad_gone(mut r, n.slot)
         return
     }
-    let l = bits_of(m.l)
-    pad_seen(mut r, m.id, PadState {
-        buttons: low(m.w).to_u16()
-        trigger_left: ((m.w >> 16) & 0xFF).to_u8(), trigger_right: ((m.w >> 24) & 0xFF).to_u8()
-        left_x: signed(low(m.w >> 32)).to_i16(), left_y: signed(low(m.w >> 48)).to_i16()
-        right_x: signed(low(l)).to_i16(), right_y: signed(low(l >> 16)).to_i16()
-    })
+    // `poll` reads the messages first. So this may be older than the focus, and what was down by then has no `Down`. How
+    // the sticks lie is told all the same.
+    if r.focused && n.at < r.focused_at {
+        r.focused = false
+        pad_seen(mut r, n.slot, s)
+        r.focused = true
+    }
+    pad_seen(mut r, n.slot, s)
 }
 
 /// What a pad that is there says about itself.

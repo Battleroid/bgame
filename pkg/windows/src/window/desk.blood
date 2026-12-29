@@ -49,6 +49,8 @@ priv linear struct Live {
     /// Without WS_VISIBLE.
     priv style: u32
     priv size: (u32, u32)
+    /// Not in tests.
+    priv pads: Option<Pads>
 }
 
 /// Who made it cover the screen, and where it was before that. Somebody else doesn't say.
@@ -85,6 +87,7 @@ priv enum Doing {
     LetGo
     Hold
     Look
+    Pads
     Another
     Title
 }
@@ -110,6 +113,7 @@ priv fn doing_words(d: Doing) -> str {
         .LetGo => "letting the cursor go"
         .Hold => "holding the cursor"
         .Look => "asking for what was lost"
+        .Pads => "starting the thread for pads"
         .Another => "another window is open"
         .Title => "changing the title"
     }
@@ -143,7 +147,8 @@ priv fn shut(move v: Live, mut r: Reader) needs { Win } {
     for slot in 0u32..PADS.to_u32() { pad_gone(mut r, slot) }
     focus(mut r, false)
     settle(mut r)
-    let Live { w, .. } = move v
+    let Live { w, pads, .. } = move v
+    match move pads { .Some(p) => pads_end(move p), .None => {} }
     Win.finish(w)
 }
 
@@ -211,6 +216,18 @@ priv fn look(w: Native, mut r: Reader, mut f: Fault) needs { Win } {
     if went(mut f, .AskSize, Win.inside(w, mut inside)) { resized(mut r, wide(inside).to_u32(), high(inside).to_u32()) }
 }
 
+/// Nobody's pads are read for a window of a test.
+priv fn pads_for(showing: Showing, mut f: Fault) -> Option<Pads> needs { Win } fails { bgame.WindowError } {
+    if showing == .Behind { return .None }
+    match move try pads_start() {
+        .Ok(p) => .Some(p)
+        .Err(e) => {
+            f = e
+            fail .Refused
+        }
+    }
+}
+
 priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, mut k: Kept, mut r: Reader, mut f: Fault) -> Live needs { Win } fails { bgame.WindowError } {
     // SM_CMONITORS
     if Win.metric(80) == 0 {
@@ -220,7 +237,7 @@ priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, 
     let error = Win.register()
     if error != CLASS_IS_THERE { must(mut f, .Register, error)? }
     let style = CLIPS | if desc.resizable { OVERLAPPED } else { OVERLAPPED & ~STRETCHES }
-    let .Some(w) = Win.start(wide_text(desc.title), style, showing == .InFront, mut error) else {
+    let .Some(w) = Win.start(wide_text(desc.title), style, mut error) else {
         f = Fault { what: .Create, error }
         fail .Refused
     }
@@ -240,7 +257,8 @@ priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, 
     look(w, mut r, mut f)
     r.full = desc.fullscreen
     must(mut f, .Show, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | SHOW | if showing == .Behind { NO_FOCUS | NO_ORDER } else { 0 }))?
-    Live { id, w, style, size }
+    let pads = pads_for(showing, mut f)?
+    Live { id, w, style, size, pads }
 }
 
 priv fn capture(v: Live, mut r: Reader, mut f: Fault) needs { Win } fails { bgame.WindowError } {
@@ -279,11 +297,7 @@ priv fn take_in(v: Live, mut k: Kept, mut r: Reader, mut f: Fault) needs { Win }
         settle(mut r)
         r.chores.look = true
     }
-    for _ in 0..4 {
-        let n = Win.take_pads(v.w, mut batch).to_u64()
-        for m in batch[0..n] { pad_said(mut r, m) }
-        if n < 64 { break }
-    }
+    if v.pads is .Some(p) { p.news.with { q => news_read(q, mut r) } }
     let c = r.chores
     r.chores = Chores {}
     if c.look {

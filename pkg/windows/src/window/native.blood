@@ -28,9 +28,17 @@ priv struct DesktopHandle { priv raw: u64 }
 @derive(Copy)
 priv struct TimerHandle { priv raw: u64 }
 
+/// `HANDLE` of an event or a thread.
+@repr(transparent)
+@derive(Copy)
+priv struct Handle { priv raw: u64 }
+/// `WaitForSingleObject`: WAIT_TIMEOUT, and INFINITE.
+priv const STILL_CLOSED: u32 = 258
+priv const FOR_EVER: u32 = 0xFFFF_FFFF
+
 /// What the window's procedure put into the ring. `w` and `l` are `wParam` and `lParam`, but for `WM_INPUT`
 /// (the flags, and how far in two halves), keys without a place (what `MapVirtualKey` has for them, in the upper half of
-/// `l`), `WM_KILLFOCUS` (`l`: the capture that ended) and the messages of our own (`desk.blood`).
+/// `l`), `WM_KILLFOCUS` (`l`: the capture that ended), `WM_SETFOCUS` (`l`: when, in `ticks`) and the messages of our own (`desk.blood`).
 @repr(C)
 @derive(Copy, Eq, Show)
 priv struct Message { priv id: u32 = 0, priv time: u32 = 0, priv w: u64 = 0, priv l: i64 = 0 }
@@ -67,6 +75,7 @@ priv struct Placement {
 }
 
 /// XINPUT_GAMEPAD
+@repr(C)
 @derive(Copy, Eq, Show)
 priv struct PadState {
     priv buttons: u16 = 0
@@ -78,15 +87,18 @@ priv struct PadState {
     priv right_y: i16 = 0
 }
 
+/// XINPUT_STATE
+@repr(C)
+@derive(Copy)
+priv struct PadReport { priv number: u32 = 0, priv state: PadState = PadState {} }
+
 /// Windows, for the layers of this package. A program provides it, and has no other use for it. Where a function
 /// gives a `u32` and nothing else is said, it's `GetLastError`, or 0.
 pub extern service Win {
     priv fn register() -> u32 = "bgame_win_register"
-    priv fn start(@ptr title: [u16], style: u32, pads: bool, mut error: u32) -> Option<Native> = "bgame_win_start"
+    priv fn start(@ptr title: [u16], style: u32, mut error: u32) -> Option<Native> = "bgame_win_start"
     priv fn finish(w: Native) = "bgame_win_finish"
     priv fn take(w: Native, mut out: [Message]) -> u32 = "bgame_win_take"
-    /// What pads said: `id` is the place, `time` what `XInputGetState` said, and `w` and `l` an XINPUT_GAMEPAD.
-    priv fn take_pads(w: Native, mut out: [Message]) -> u32 = "bgame_win_take_pads"
     priv fn lost(w: Native) -> u32 = "bgame_win_lost"
     priv fn native(w: Native) -> bgame.Win32Window = "bgame_win_native"
     priv fn dpi(w: Native) -> u32 = "bgame_win_dpi"
@@ -107,6 +119,19 @@ pub extern service Win {
     priv fn cursor(mut p: Point) -> u32 = "bgame_win_cursor"
     priv fn clip(mut r: Rect) -> u32 = "bgame_win_clip"
     priv fn metric(which: i32) -> i32 = "bgame_win_metric"
+    priv fn pad(slot: u32, mut s: PadReport) -> u32 = "bgame_win_pad"
+    priv fn pads_thread_new(job: u64) -> Option<Handle> = "bgame_win_pads_thread_new"
+    /// Closed, and once it's set it stays open.
+    priv fn event() -> Option<Handle> = "bgame_win_event"
+    priv fn event_set(e: Handle) = "bgame_win_event_set"
+    priv fn wait(h: Handle, ms: u32) -> u32 = "bgame_win_wait"
+    priv fn handle_close(h: Handle) = "bgame_win_handle_close"
+    priv fn last_error() -> u32 = "bgame_win_last_error"
+    /// These are in `Ticks`, too, which a program without `Time` doesn't provide.
+    priv fn ticks() -> u64 = "bgame_win_ticks"
+    priv fn timer() -> Option<TimerHandle> = "bgame_win_timer"
+    priv fn timer_close(t: TimerHandle) = "bgame_win_timer_close"
+    priv fn timer_wait(t: TimerHandle, steps: u64) -> bool = "bgame_win_timer_wait"
     priv fn dpi_enter() -> Option<DpiContext> = "bgame_win_dpi_enter"
     priv fn dpi_leave(before: DpiContext) = "bgame_win_dpi_leave"
     /// Since Windows started.

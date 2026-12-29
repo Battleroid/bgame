@@ -10,12 +10,15 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 
 `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
 
+A game that downloads the package also allows its two callbacks, the starts of the threads for sound and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
+
 | File | What |
 |---|---|
 | `window.c`, `vulkan.c`, `clock.c` | one function for each call, and what only C can be: the window's procedure and its thread |
 | `native.blood` | the same calls as Blood sees them |
 | `read.blood`, `keys.blood`, `text.blood` | messages to events. Pure, so tested without a window |
 | `desk.blood`, `layers.blood` | what is asked of Windows and when, and the layer |
+| `pads.blood` | the thread for gamepads, and the ring to `poll` |
 | `clock.blood` | `Time` |
 
 `examples/window` writes everything that happens as text: `blood build window.main -o build/window.exe`.
@@ -79,7 +82,13 @@ D3D11 and D3D12 switch off DXGI's own Alt+Enter.
 
 ## Pads
 
-Through XInput, so four at most, and only pads that speak it. A thread of their own asks for them: those that are there about 400 times a second, and one empty place every quarter of a second, because that can take milliseconds. A change arrived 2.7 ms after it was made on average and 7 ms at worst, with a made-up pad: nobody has tried a real one. The ring has room for 256 changes; when it's full, the thread tries again with what the pad says then. A button that is already down when a pad comes, or when the focus does, counts from its next press. `poll` reads the messages before the pads, so one that went down in the same gap between two polls, just before the focus came, does count.
+Through XInput, so four at most, and only pads that speak it. `pads.blood` has the thread that asks for them, because `XInputGetState` can take milliseconds where there is no pad. Those that are there are asked about 400 times a second, and one empty place every quarter of a second.
+
+- **Windows starts the thread, and it is Blood from its first line on,** as with sound. It isn't a task, which would end with the scope that started it.
+- **A change arrived 1.2 ms after it was made on average and 2.7 ms at worst,** and with all cores busy after 4 ms and 57 ms: 8 seconds each with a made-up pad below the Blood, in a program at normal priority. Nobody has tried a real one.
+- The ring has room for 256 changes. When it's full, the thread tries again with what the pad says then.
+- **A button that is already down when a pad comes, or when the focus does, counts from its next press.** `poll` reads the messages before the pads, so both the focus and what a pad said carry the time in ticks.
+- `pads_tests.blood` plays the person with pads (`Played`), on every system.
 
 ## Clock
 
@@ -95,6 +104,6 @@ Through XInput, so four at most, and only pads that speak it. A thread of their 
 
 ## Tests
 
-Each window of a test is on a desktop of its own (`CreateDesktop`), which nobody sees: `Unseen` in `window_tests.blood`. On the real one a window under the cursor gets `WM_MOUSEMOVE`, and may get the focus when another closes, so a test there fails now and then. Pads aren't read in tests, for they belong to no desktop. A window opens on the desktop of the thread that asks for it.
+Each window of a test is on a desktop of its own (`CreateDesktop`), which nobody sees: `Unseen` in `window_tests.blood`. On the real one a window under the cursor gets `WM_MOUSEMOVE`, and may get the focus when another closes, so a test there fails now and then. No window of a test starts the thread for pads, for they belong to no desktop. A window opens on the desktop of the thread that asks for it.
 
 One test needs the real desktop, because it holds the cursor. It runs only when the PC was left alone for a minute, and says so otherwise.
