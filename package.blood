@@ -11,7 +11,7 @@ Package {
             "GetModuleHandleA", "GetProcAddress", "LoadLibraryA", "Sleep",
             "RegisterClassA", "CreateWindowExA", "ShowWindow", "UpdateWindow",
             "PeekMessageA", "TranslateMessage", "DispatchMessageA", "DestroyWindow",
-            "GetDC", "ReleaseDC",
+            "GetDC", "ReleaseDC", "GetAsyncKeyState",
             "ChoosePixelFormat", "SetPixelFormat", "SwapBuffers",
             "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglGetProcAddress",
             "glClearColor", "glClear", "glBegin", "glEnd", "glColor3f", "glVertex3f",
