@@ -67,6 +67,14 @@ const GL_COLOR_BUFFER_BIT: u32 = 0x00004000
 const GL_TRIANGLES: u32 = 0x0004
 const GL_PROJECTION: u32 = 0x1701
 const GL_MODELVIEW: u32 = 0x1700
+const GL_TEXTURE_2D: u32 = 0x0DE1
+const GL_RGBA8: i32 = 0x8058
+const GL_RGBA: u32 = 0x1908
+const GL_UNSIGNED_BYTE: u32 = 0x1401
+const GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+const GL_LINEAR: i32 = 0x2601
+const GL_FRAMEBUFFER: u32 = 0x8D40
+const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0
 
 // PFD flags: PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER.
 const PFD_FLAGS: u32 = 0x4 | 0x20 | 0x1
@@ -125,6 +133,17 @@ extern service Gl {
     fn load_identity() = "glLoadIdentity"
     fn ortho(l: f64, r: f64, b: f64, t: f64, near: f64, far: f64) = "glOrtho"
     fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn gen_textures(n: i32, mut out: u32) = "glGenTextures"
+    fn bind_texture(target: u32, tex: u32) = "glBindTexture"
+    fn tex_image_2d(target: u32, level: i32, internal: i32, w: i32, h: i32, border: i32, format: u32, ty: u32, data: u64) = "glTexImage2D"
+    fn tex_parameter_i(target: u32, pname: u32, param: i32) = "glTexParameteri"
+    fn delete_textures(n: i32, mut tex: u32) = "glDeleteTextures"
+    // FBO functions are OpenGL 3.0+ and not exported by opengl32.dll: resolved at runtime via
+    // wglGetProcAddress and called through @indirect.
+    @indirect fn gen_framebuffers(fp: u64, n: i32, mut out: u32)
+    @indirect fn bind_framebuffer(fp: u64, target: u32, fb: u32)
+    @indirect fn framebuffer_texture_2d(fp: u64, target: u32, attachment: u32, textarget: u32, tex: u32, level: i32)
+    @indirect fn delete_framebuffers(fp: u64, n: i32, mut fb: u32)
 }
 
 /// All the OpenGL handles that survive between frames. Boxed with `std.hot` and driven by the
@@ -135,6 +154,11 @@ pub struct GlState {
     pub hwnd: u64 = 0
     pub hdc: u64 = 0
     pub hglrc: u64 = 0
+    pub target_tex: u32 = 0
+    pub target_fbo: u32 = 0
+    pub target_w: u32 = 0
+    pub target_h: u32 = 0
+    pub current_target: u64 = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -260,20 +284,82 @@ pub fn gl_shutdown(s: GlState) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     let _ = Win32.destroy_window(s.hwnd)
 }
 
+pub fn gl_create_target(mut s: GlState, w: u32, h: u32) -> u64 needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    let tex: u32 = 0
+    Gl.gen_textures(1, mut tex)
+    Gl.bind_texture(GL_TEXTURE_2D, tex)
+    Gl.tex_image_2d(GL_TEXTURE_2D, 0, GL_RGBA8, w.to_i32(), h.to_i32(), 0, GL_RGBA, GL_UNSIGNED_BYTE, 0)
+    Gl.tex_parameter_i(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+    let fbo: u32 = 0
+    let fp_gen_fb = Wgl.get_proc_address(c"glGenFramebuffers")
+    let fp_bind_fb = Wgl.get_proc_address(c"glBindFramebuffer")
+    let fp_fbt2d = Wgl.get_proc_address(c"glFramebufferTexture2D")
+    Gl.gen_framebuffers(fp_gen_fb, 1, mut fbo)
+    Gl.bind_framebuffer(fp_bind_fb, GL_FRAMEBUFFER, fbo)
+    Gl.framebuffer_texture_2d(fp_fbt2d, GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0)
+    Gl.bind_framebuffer(fp_bind_fb, GL_FRAMEBUFFER, 0)
+    s.target_tex = tex
+    s.target_fbo = fbo
+    s.target_w = w
+    s.target_h = h
+    1
+}
+
+pub fn gl_destroy_target(mut s: GlState, handle: u64) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    if handle == 0 || s.target_tex == 0 { return }
+    let fp_del_fb = Wgl.get_proc_address(c"glDeleteFramebuffers")
+    Gl.delete_framebuffers(fp_del_fb, 1, mut s.target_fbo)
+    Gl.delete_textures(1, mut s.target_tex)
+    s.target_tex = 0
+    s.target_fbo = 0
+    s.target_w = 0
+    s.target_h = 0
+    s.current_target = 0
+}
+
+pub fn gl_bind_target(mut s: GlState, handle: u64) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    if handle != 0 && s.target_fbo != 0 {
+        let fp_bind_fb = Wgl.get_proc_address(c"glBindFramebuffer")
+        Gl.bind_framebuffer(fp_bind_fb, GL_FRAMEBUFFER, s.target_fbo)
+        Gl.viewport(0, 0, s.target_w.to_i32(), s.target_h.to_i32())
+        s.current_target = handle
+    }
+}
+
+pub fn gl_unbind(mut s: GlState) needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    let fp_bind_fb = Wgl.get_proc_address(c"glBindFramebuffer")
+    Gl.bind_framebuffer(fp_bind_fb, GL_FRAMEBUFFER, 0)
+    Gl.viewport(0, 0, 640, 480)
+    s.current_target = 0
+}
+
 pub layer Gpu.OpenGl(move raw: u64): Gpu needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     fn clear(color: ClearColor) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_clear(mut s, color) } }
     fn present() { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_present(mut s) } }
 }
 
+pub layer Targets.OpenGl(move raw: u64): Targets needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
+    fn create(w: u32, h: u32) -> u64 { std.hot.with_box_mut<GlState, u64>(raw) { s => gl_create_target(mut s, w, h) } }
+    fn destroy(handle: u64) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_destroy_target(mut s, handle) } }
+    fn bind(handle: u64) { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_bind_target(mut s, handle) } }
+    fn unbind() { std.hot.with_box_mut<GlState, ()>(raw) { s => gl_unbind(mut s) } }
+}
+
 pub fn gl_triangle() -> u8 needs { std.Unsafe, Win32, Gdi, Wgl, Gl } {
     let s = gl_init()
     if s.err != 0 { return s.err }
+    let t = gl_create_target(mut s, 256, 256)
+    if t == 0 { return 30 }
     loop (i: u64 = 0) {
         if i >= 120 { break }
+        gl_bind_target(mut s, t)
+        gl_clear(mut s, ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
+        gl_unbind(mut s)
         gl_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
         gl_present(mut s)
         continue(i + 1)
     }
+    gl_destroy_target(mut s, t)
     gl_shutdown(s)
     0
 }

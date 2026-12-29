@@ -22,6 +22,10 @@ const D3D11_INPUT_PER_VERTEX_DATA: i32 = 0
 
 // Vtable indices (IUnknown + inherited interfaces already counted; taken from d3d11.h).
 const D3D11_DEVICE_CREATE_BUFFER: u64 = 3
+// NOTE: ID3D11Device vtable after IUnknown (0..2): CreateBuffer=3, CreateTexture1D=4,
+// CreateTexture2D=5, CreateTexture3D=6, CreateShaderResourceView=7,
+// CreateUnorderedAccessView=8, CreateRenderTargetView=9.
+const D3D11_DEVICE_CREATE_TEXTURE_2D: u64 = 5
 const D3D11_DEVICE_CREATE_RENDER_TARGET_VIEW: u64 = 9
 const D3D11_DEVICE_CREATE_INPUT_LAYOUT: u64 = 11
 const D3D11_DEVICE_CREATE_VERTEX_SHADER: u64 = 12
@@ -41,6 +45,10 @@ const D3D11_CTX_CLEAR_RENDER_TARGET_VIEW: u64 = 50
 const D3D11_SWAPCHAIN_PRESENT: u64 = 8
 const D3D11_SWAPCHAIN_GET_BUFFER: u64 = 9
 
+const D3D11_USAGE_DEFAULT: i32 = 0
+const D3D11_BIND_RENDER_TARGET: u32 = 0x20
+const IUNKNOWN_RELEASE: u64 = 2
+
 // ---------------------------------------------------------------------------
 // Structs (x86-64 C layout; verified with clang against the Windows SDK)
 // ---------------------------------------------------------------------------
@@ -53,6 +61,21 @@ struct D3d11BufferDesc {
     cpu_access_flags: u32
     misc_flags: u32
     structure_byte_stride: u32
+}
+
+@repr(C) @derive(Copy)
+struct D3d11Texture2DDesc {
+    width: u32
+    height: u32
+    mip_levels: u32
+    array_size: u32
+    format: i32
+    sample_count: u32
+    sample_quality: u32
+    usage: i32
+    bind_flags: u32
+    cpu_access_flags: u32
+    misc_flags: u32
 }
 
 @repr(C) @derive(Copy)
@@ -93,8 +116,12 @@ extern service D3d11 {
         mut swapchain: u64, mut device: u64, mut feature_level: u32, mut context: u64,
     ) -> i32
 
+    // IUnknown (shared by every COM object)
+    @indirect fn release(fp: u64, this: u64) -> u32
+
     // ID3D11Device
     @indirect fn device_create_buffer(fp: u64, this: u64, desc: u64, init: u64, mut out: u64) -> i32
+    @indirect fn device_create_texture_2d(fp: u64, this: u64, desc: u64, init: u64, mut out: u64) -> i32
     @indirect fn device_create_render_target_view(fp: u64, this: u64, resource: u64, desc: u64, mut out: u64)
     @indirect fn device_create_input_layout(fp: u64, this: u64, elements: u64, num_elements: u32, bytecode: u64, bytecode_len: u64, mut out: u64) -> i32
     @indirect fn device_create_vertex_shader(fp: u64, this: u64, bytecode: u64, bytecode_len: u64, linkage: u64, mut out: u64) -> i32
@@ -141,6 +168,9 @@ pub struct D3d11State {
     pub fn_draw: u64 = 0
     pub fn_present: u64 = 0
     pub clear_color_ptr: u64 = 0
+    pub target_texture: u64 = 0
+    pub target_rtv: u64 = 0
+    pub current_target: u64 = 0
 }
 
 pub fn d3d11_init() -> D3d11State needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
@@ -150,6 +180,7 @@ pub fn d3d11_init() -> D3d11State needs { std.Unsafe, Win32, D3d11, D3d11Shim, V
     if std.mem.size_of<D3d11BufferDesc>() != 24 { return D3d11State { err: 90 } }
     if std.mem.size_of<SubresourceData>() != 16 { return D3d11State { err: 91 } }
     if std.mem.size_of<SwapChainDesc>() != 72 { return D3d11State { err: 92 } }
+    if std.mem.size_of<D3d11Texture2DDesc>() != 44 { return D3d11State { err: 93 } }
 
     // --- load d3d11.dll and resolve the flat entry point ---
     let d3d11_dll = Win32.load_library(c"d3d11.dll")
@@ -289,7 +320,16 @@ pub fn d3d11_init() -> D3d11State needs { std.Unsafe, Win32, D3d11, D3d11Shim, V
 pub fn d3d11_clear(mut s: D3d11State, color: ClearColor) needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
     let cp: std.ffi.MutPtr<Float4> = std.ffi.MutPtr.from_raw(s.clear_color_ptr)
     cp.write(Float4 { x: color.r, y: color.g, z: color.b, w: color.a })
-    D3d11.ctx_clear_render_target_view(s.fn_clear, s.context, s.rtv, s.clear_color_ptr)
+    let rtv: u64 = 0
+    if s.current_target == 0 {
+        rtv = s.rtv
+    } else {
+        rtv = s.target_rtv
+    }
+    let rtv_arr = heap(rtv)
+    let fn_om = vtbl_fn(s.context, D3D11_CTX_OM_SET_RENDER_TARGETS)
+    D3d11.ctx_om_set_render_targets(fn_om, s.context, 1, rtv_arr, 0)
+    D3d11.ctx_clear_render_target_view(s.fn_clear, s.context, rtv, s.clear_color_ptr)
     D3d11.ctx_draw(s.fn_draw, s.context, 3, 0)
 }
 
@@ -302,20 +342,81 @@ pub fn d3d11_shutdown(s: D3d11State) needs { std.Unsafe, Win32, D3d11, D3d11Shim
     let _ = Win32.destroy_window(s.hwnd)
 }
 
+/// Create an offscreen color target (handle 1; one target for now) and a render-target view over
+/// it. The format matches the swapchain, so the already-bound pipeline/VB/shaders need no change.
+pub fn d3d11_create_target(mut s: D3d11State, w: u32, h: u32) -> u64 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    if s.target_texture != 0 { return 0 }
+    let tex_desc = D3d11Texture2DDesc {
+        width: w,
+        height: h,
+        mip_levels: 1,
+        array_size: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        sample_count: 1,
+        sample_quality: 0,
+        usage: D3D11_USAGE_DEFAULT,
+        bind_flags: D3D11_BIND_RENDER_TARGET,
+        cpu_access_flags: 0,
+        misc_flags: 0,
+    }
+    let texture: u64 = 0
+    let fn_tex = vtbl_fn(s.device, D3D11_DEVICE_CREATE_TEXTURE_2D)
+    if D3d11.device_create_texture_2d(fn_tex, s.device, heap(tex_desc), 0, mut texture) != S_OK { return 0 }
+    let rtv: u64 = 0
+    let fn_rtv = vtbl_fn(s.device, D3D11_DEVICE_CREATE_RENDER_TARGET_VIEW)
+    D3d11.device_create_render_target_view(fn_rtv, s.device, texture, 0, mut rtv)
+    if rtv == 0 { return 0 }
+    s.target_texture = texture
+    s.target_rtv = rtv
+    1
+}
+
+pub fn d3d11_destroy_target(mut s: D3d11State, handle: u64) needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    if handle == 0 || s.target_texture == 0 { return }
+    let fn_rel_rtv = vtbl_fn(s.target_rtv, IUNKNOWN_RELEASE)
+    let _ = D3d11.release(fn_rel_rtv, s.target_rtv)
+    let fn_rel_tex = vtbl_fn(s.target_texture, IUNKNOWN_RELEASE)
+    let _ = D3d11.release(fn_rel_tex, s.target_texture)
+    s.target_texture = 0
+    s.target_rtv = 0
+    s.current_target = 0
+}
+
+pub fn d3d11_bind_target(mut s: D3d11State, handle: u64) needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    if handle != 0 && s.target_texture != 0 { s.current_target = handle }
+}
+
+pub fn d3d11_unbind(mut s: D3d11State) needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    s.current_target = 0
+}
+
 pub layer Gpu.D3d11(move raw: u64): Gpu needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
     fn clear(color: ClearColor) { std.hot.with_box_mut<D3d11State, ()>(raw) { s => d3d11_clear(mut s, color) } }
     fn present() { std.hot.with_box_mut<D3d11State, ()>(raw) { s => d3d11_present(mut s) } }
 }
 
+pub layer Targets.D3d11(move raw: u64): Targets needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
+    fn create(w: u32, h: u32) -> u64 { std.hot.with_box_mut<D3d11State, u64>(raw) { s => d3d11_create_target(mut s, w, h) } }
+    fn destroy(handle: u64) { std.hot.with_box_mut<D3d11State, ()>(raw) { s => d3d11_destroy_target(mut s, handle) } }
+    fn bind(handle: u64) { std.hot.with_box_mut<D3d11State, ()>(raw) { s => d3d11_bind_target(mut s, handle) } }
+    fn unbind() { std.hot.with_box_mut<D3d11State, ()>(raw) { s => d3d11_unbind(mut s) } }
+}
+
 fn d3d11_triangle() -> u8 needs { std.Unsafe, Win32, D3d11, D3d11Shim, VkShim } {
     let s = d3d11_init()
     if s.err != 0 { return s.err }
+    let t = d3d11_create_target(mut s, 256, 256)
+    if t == 0 { return 30 }
     loop (frame: u64 = 0) {
         if frame >= 120 { break }
+        d3d11_bind_target(mut s, t)
+        d3d11_clear(mut s, ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
+        d3d11_unbind(mut s)
         d3d11_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
         d3d11_present(mut s)
         continue(frame + 1)
     }
+    d3d11_destroy_target(mut s, t)
     d3d11_shutdown(s)
     0
 }

@@ -47,6 +47,11 @@ const D3D12_RESOURCE_DIMENSION_BUFFER: i32 = 1
 const D3D12_TEXTURE_LAYOUT_ROW_MAJOR: i32 = 1
 const D3D12_RESOURCE_FLAG_NONE: i32 = 0
 const D3D12_RESOURCE_STATE_GENERIC_READ: i32 = 0xAC3
+const D3D12_HEAP_TYPE_DEFAULT: i32 = 1
+const D3D12_RESOURCE_DIMENSION_TEXTURE2D: i32 = 3
+const D3D12_TEXTURE_LAYOUT_UNKNOWN: i32 = 0
+const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: i32 = 0x1
+const D3D12_RESOURCE_STATE_RENDER_TARGET: i32 = 0x4
 const D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA: i32 = 0
 const D3D12_APPEND_ALIGNED_ELEMENT: u32 = 0xFFFFFFFF
 const D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST: i32 = 4
@@ -282,6 +287,9 @@ struct SwapChainDesc1 {
 struct Float4 { x: f32, y: f32, z: f32, w: f32 }
 
 @repr(C) @derive(Copy)
+struct ClearValueDesc { format: i32, r: f32, g: f32, b: f32, a: f32 }
+
+@repr(C) @derive(Copy)
 struct HeapProperties {
     type: i32
     cpu_page_property: i32
@@ -388,6 +396,7 @@ extern service D3d12 {
     // Debug layer / info queue (diagnostics)
     @indirect fn d3d12_get_debug_interface(fp: u64, riid: u64, mut out: u64) -> i32
     @indirect fn query_interface(fp: u64, this: u64, riid: u64, mut out: u64) -> i32
+    @indirect fn release(fp: u64, this: u64) -> u32
     @indirect fn debug_enable_layer(fp: u64, this: u64) -> i32
     @indirect fn info_queue_get_num_stored(fp: u64, this: u64) -> u64
     @indirect fn info_queue_get_message(fp: u64, this: u64, index: u64, message: u64, mut size: u64) -> i32
@@ -490,6 +499,9 @@ pub struct D3d12State {
     pub scissor_ptr: u64 = 0
     pub clear_color_ptr: u64 = 0
     pub vbv_ptr: u64 = 0
+    pub target_resource: u64 = 0
+    pub target_rtv_handle: u64 = 0
+    pub current_target: u64 = 0
 }
 
 pub fn d3d12_init() -> D3d12State needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
@@ -514,6 +526,7 @@ pub fn d3d12_init() -> D3d12State needs { std.Unsafe, Win32, D3d12, D3d12Shim, V
     if std.mem.size_of<ResourceDesc>() != 56 { return D3d12State { err: 107 } }
     if std.mem.size_of<InputElementDesc>() != 32 { return D3d12State { err: 108 } }
     if std.mem.size_of<VertexBufferView>() != 16 { return D3d12State { err: 109 } }
+    if std.mem.size_of<ClearValueDesc>() != 20 { return D3d12State { err: 110 } }
 
     // --- load DLLs and resolve flat entry points ---
     let d3d12_dll = Win32.load_library(c"d3d12.dll")
@@ -599,7 +612,7 @@ pub fn d3d12_init() -> D3d12State needs { std.Unsafe, Win32, D3d12, D3d12Shim, V
     let riid_heap = heap(guid(0x8EFB471D, 0x616C, 0x4F49, 0x7B12F790, 0x51FA63B7))
     let heap_desc = DescriptorHeapDesc {
         type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-        num_descriptors: 2,
+        num_descriptors: 3,
         flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
         node_mask: 0,
     }
@@ -894,7 +907,7 @@ pub fn d3d12_clear(mut s: D3d12State, color: ClearColor) needs { std.Unsafe, Win
     D3d12.allocator_reset(s.fn_areset, s.allocator)
     D3d12.list_reset(s.fn_reset, s.cmdlist, s.allocator, 0)
     let bb: u64 = s.frame & 1
-    let rtv_handle = s.rtv_start + (s.rtv_inc.to_u64() * bb)
+    let rtv_handle = if s.current_target != 0 { s.target_rtv_handle } else { s.rtv_start + (s.rtv_inc.to_u64() * bb) }
     let cp: std.ffi.MutPtr<Float4> = std.ffi.MutPtr.from_raw(s.clear_color_ptr)
     cp.write(Float4 { x: color.r, y: color.g, z: color.b, w: color.a })
     D3d12.list_clear_render_target_view(s.fn_clear, s.cmdlist, rtv_handle, s.clear_color_ptr, 0, 0)
@@ -922,20 +935,97 @@ pub fn d3d12_shutdown(s: D3d12State) needs { std.Unsafe, Win32, D3d12, D3d12Shim
     let _ = Win32.destroy_window(s.hwnd)
 }
 
+/// Create an offscreen color target (handle 1; one target for now). A committed TEXTURE2D resource
+/// with an ALLOW_RENDER_TARGET flag sits in DEFAULT heap and gets its RTV in the existing RTV heap
+/// one past the two swapchain back-buffer RTVs (the heap is sized to 3 to fit it).
+pub fn d3d12_create_target(mut s: D3d12State, w: u32, h: u32) -> u64 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    if s.target_resource != 0 { return 0 }
+
+    let riid_resource = heap(guid(0x696442BE, 0xA72E, 0x4059, 0x5C5B79BC, 0xAD0F0498))
+    let heap_props = HeapProperties {
+        type: D3D12_HEAP_TYPE_DEFAULT,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        memory_pool_preference: D3D12_MEMORY_POOL_UNKNOWN,
+        creation_node_mask: 0,
+        visible_node_mask: 0,
+    }
+    let res_desc = ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: w.to_u64(),
+        height: h,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    }
+    let clear_value = ClearValueDesc {
+        format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    }
+    let target_resource: u64 = 0
+    let fn_cr = vtbl_fn(s.device, IDX_DEVICE_CREATE_COMMITTED_RESOURCE)
+    if D3d12.device_create_committed_resource(fn_cr, s.device, heap(heap_props), D3D12_HEAP_FLAG_NONE, heap(res_desc), D3D12_RESOURCE_STATE_RENDER_TARGET, heap(clear_value), riid_resource, mut target_resource) != S_OK { return 0 }
+
+    let target_rtv_handle = s.rtv_start + (s.rtv_inc.to_u64() * 2)
+    let fn_rtv = vtbl_fn(s.device, IDX_DEVICE_CREATE_RENDER_TARGET_VIEW)
+    D3d12.device_create_render_target_view(fn_rtv, s.device, target_resource, 0, target_rtv_handle)
+
+    s.target_resource = target_resource
+    s.target_rtv_handle = target_rtv_handle
+    1
+}
+
+pub fn d3d12_destroy_target(mut s: D3d12State, handle: u64) needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    if handle == 0 || s.target_resource == 0 { return }
+    let fn_release = vtbl_fn(s.target_resource, IUNKNOWN_RELEASE)
+    let _ = D3d12.release(fn_release, s.target_resource)
+    s.target_resource = 0
+    s.target_rtv_handle = 0
+    s.current_target = 0
+}
+
+pub fn d3d12_bind_target(mut s: D3d12State, handle: u64) needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    if handle != 0 && s.target_resource != 0 { s.current_target = handle }
+}
+
+pub fn d3d12_unbind(mut s: D3d12State) needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    s.current_target = 0
+}
+
 pub layer Gpu.D3d12(move raw: u64): Gpu needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
     fn clear(color: ClearColor) { std.hot.with_box_mut<D3d12State, ()>(raw) { s => d3d12_clear(mut s, color) } }
     fn present() { std.hot.with_box_mut<D3d12State, ()>(raw) { s => d3d12_present(mut s) } }
 }
 
+pub layer Targets.D3d12(move raw: u64): Targets needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
+    fn create(w: u32, h: u32) -> u64 { std.hot.with_box_mut<D3d12State, u64>(raw) { s => d3d12_create_target(mut s, w, h) } }
+    fn destroy(handle: u64) { std.hot.with_box_mut<D3d12State, ()>(raw) { s => d3d12_destroy_target(mut s, handle) } }
+    fn bind(handle: u64) { std.hot.with_box_mut<D3d12State, ()>(raw) { s => d3d12_bind_target(mut s, handle) } }
+    fn unbind() { std.hot.with_box_mut<D3d12State, ()>(raw) { s => d3d12_unbind(mut s) } }
+}
+
 fn d3d12_triangle() -> u8 needs { std.Unsafe, Win32, D3d12, D3d12Shim, VkShim } {
     let s = d3d12_init()
     if s.err != 0 { return s.err }
+    let t = d3d12_create_target(mut s, 320, 240)
+    if t == 0 { return 30 }
     loop (frame: u64 = 0) {
         if frame >= 120 { break }
+        d3d12_bind_target(mut s, t)
+        d3d12_clear(mut s, ClearColor { r: 0.2, g: 0.1, b: 0.1, a: 1.0 })
+        d3d12_unbind(mut s)
         d3d12_clear(mut s, ClearColor { r: 0.05, g: 0.06, b: 0.09, a: 1.0 })
         d3d12_present(mut s)
         continue(frame + 1)
     }
+    d3d12_destroy_target(mut s, t)
     d3d12_shutdown(s)
     0
 }

@@ -15,6 +15,7 @@ Package {
             "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglGetProcAddress",
             "glClearColor", "glClear", "glBegin", "glEnd", "glColor3f", "glVertex3f",
             "glMatrixMode", "glLoadIdentity", "glOrtho", "glViewport",
+            "glGenTextures", "glBindTexture", "glTexImage2D", "glTexParameteri", "glDeleteTextures",
             "bgame_vk_vert_spv", "bgame_vk_vert_spv_len", "bgame_vk_frag_spv", "bgame_vk_frag_spv_len",
             "bgame_dxil_vs_ptr", "bgame_dxil_vs_len", "bgame_dxil_ps_ptr", "bgame_dxil_ps_len",
             "bgame_dxbc_vs_ptr", "bgame_dxbc_vs_len", "bgame_dxbc_ps_ptr", "bgame_dxbc_ps_len",
