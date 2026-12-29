@@ -154,7 +154,7 @@ A driver may work out `a * b + c` in one step that rounds once, which is called 
 |---|---|
 | SPIR-V | `NoContraction` on every step with floats, before `spirv-opt`, which then puts no steps together either, and again behind it |
 | DXIL, DXBC | `-Gis`, "IEEE strictness" |
-| GLSL | `precise` on every variable that a step ends in. Indices, conditions, results and arguments get a variable of their own for it (`tools/shaders/exact.mjs`) |
+| GLSL | `precise` on every variable that a step ends in. Indices, conditions, results, arguments and what goes into a buffer get a variable of their own for it: Mesa 26 forgets the word at a buffer's member (`tools/shaders/exact.mjs`) |
 
 **A shader needs it** where the last bit decides over what one sees, above all for chance like `fract(sin(x * 12.9898 + 4.1414) * 43758.5453)`, and there if its picture has to be the same as a browser's or another card's. On an RTX 4090 a quarter of 1024 such numbers are more than 0.01 off without it. Chance from whole numbers, `hash * 747796405u`, needs nothing and is the same everywhere: better for anything new.
 

@@ -51,9 +51,32 @@ function divided(text, by) {
   return [...parts, text.slice(from)];
 }
 
+/** The type of `place` in GLSL, such as `list[i].at.xy`, where `types` has that of each name and `parts` those in each struct. */
+function typeOf(place, types, parts) {
+  let [, name, rest] = /^\(*(\w+)(.*)$/.exec(place) ?? [], type = types.get(name);
+  while (type && (rest = rest.replace(/^\)+/, ''))) {
+    const [base, dims] = [/^\w+/.exec(type)[0], type.replace(/^\w+/, '')], [, kind, many] = /^([iub]?)(?:vec|mat\dx?)(\d)$/.exec(base) ?? [];
+    const one = { i: 'int', u: 'uint', b: 'bool', '': 'float' }[kind];
+    if (rest[0] === '[') {
+      rest = rest.slice(closes(rest, 0) + 1);
+      // The first of several is the outer one.
+      type = dims ? base + dims.slice(closes(dims, 0) + 1) : base.startsWith('mat') ? `vec${many}` : one;
+    } else {
+      const [all, part] = /^\.(\w+)/.exec(rest) ?? [];
+      if (!all || dims) return undefined;
+      rest = rest.slice(all.length);
+      type = parts.has(base) ? parts.get(base).get(part) : one && !base.startsWith('mat') ? (part.length === 1 ? one : `${kind}vec${part.length}`) : undefined;
+    }
+  }
+  return type;
+}
+
 /** naga's GLSL in which every step with floats ends in something `precise`. That word holds for what goes into a variable. It isn't
  * sure to reach an index, a condition, a result, or what a function gets, so those go through variables of their own. A line that
- * this doesn't know is refused. */
+ * this doesn't know is refused.
+ *
+ * Mesa 26 forgets the word at a block's member, so what goes there goes through a variable as well. That isn't asked of a block alone,
+ * but of all that is declared outside of functions. */
 export function exactGlsl(text) {
   // Two statements can stand in one line.
   const lines = text.split('\n').flatMap((l) => { const pad = /^\s*/.exec(l)[0], parts = /;.*;$/.test(l) && !/\{/.test(l) ? divided(l.trim(), '; ') : []; return parts.length > 1 ? parts.map((x, i) => `${pad}${x}${i < parts.length - 1 ? ';' : ''}`) : [l]; });
@@ -65,8 +88,10 @@ export function exactGlsl(text) {
     const [to, ...value] = divided(l.trim(), ' = '), name = VARIABLE.exec(to)?.[2] ?? /^\w+/.exec(to)?.[0];
     if (value.length && works(value.join()) && (/\w\(/.test(value.join()) || /[<>=]/.test(value.join()))) ends.add(name);
   }
-  const globals = new Set();
-  let own = null, result = '', inside = '', many = 0;
+  const globals = new Set(), types = new Map(), parts = new Map();
+  /** Remembers `float name[3]`, for a struct, or outside of functions. */
+  const known = (into, declared) => { const m = /(\w+)((?:\[\w*\])*) (\w+)((?:\[\w*\])*);?$/.exec(declared.trim()); if (m) into.set(m[3], m[1] + m[4] + m[2]); };
+  let own = null, result = '', inside = '', block = '', many = 0;
   const odd = (line) => { throw new OddStep(`naga writes something in GLSL that tools/shaders/exact.mjs does not know: ${line.trim()}`); };
 
   /** `value`, in which all that `precise` wouldn't reach is a variable from `put`. `scalar`: it is one number, as in an index.
@@ -99,9 +124,12 @@ export function exactGlsl(text) {
   const outside = (line) => {
     let m;
     if (inside) {
-      if (line.startsWith('}')) { const name = /^\} (\w+)/.exec(line)?.[1]; if (inside === 'buffer' && name) globals.add(name); inside = ''; return line; }
+      if (inside instanceof Map && !line.startsWith('}')) { known(inside, line); return line; }
+      if (line.startsWith('}')) { const name = /^\} (\w+)/.exec(line)?.[1]; if (inside === 'buffer') { if (name) { globals.add(name); types.set(name, block); } } inside = ''; return line; }
       if (inside !== 'buffer') return line;
       globals.add(/ (\w+)(?:\[\w*\])*;$/.exec(line)?.[1]);
+      known(types, line);
+      known(parts.get(block), line);
       return line.replace(/^\s*/, (pad) => `${pad}precise `);
     }
     if ((m = HEAD.exec(line))) {
@@ -109,19 +137,23 @@ export function exactGlsl(text) {
       const all = divided(m[3], ', ').map((p) => { const [, how = '', type, name] = PARAMETER.exec(p) ?? (p ? odd(line) : []); if (!type || OTHER.test(type)) return p; own.add(name); return /out/.test(how) ? `precise ${p}` : p; });
       return `${m[1]} ${m[2]}(${all.join(', ')}) {`;
     }
-    if (/^struct \w+ \{$/.test(line)) { inside = 'struct'; return line; }
-    if ((m = /^(?:layout\([^)]*\) )?((?:(?:readonly|writeonly|coherent) )*)(buffer|uniform) \w+ \{(.*)$/.exec(line))) {
+    if ((m = /^struct (\w+) \{$/.exec(line))) { parts.set(m[1], inside = new Map()); return line; }
+    if ((m = /^(?:layout\([^)]*\) )?((?:(?:readonly|writeonly|coherent) )*)(buffer|uniform) (\w+) \{(.*)$/.exec(line))) {
       const written = m[2] === 'buffer' && !m[1].includes('readonly');
-      if (!m[3]) { inside = written ? 'buffer' : 'uniform'; return line; }
+      parts.set(block = m[3], new Map());
+      if (!m[4]) { inside = written ? 'buffer' : 'uniform'; return line; }
       if (!written) return line;
-      const name = / (\w+)(?:\[\w*\])*; \}(?: (\w+))?;$/.exec(m[3]) ?? odd(line);
+      const name = / (\w+)(?:\[\w*\])*; \}(?: (\w+))?;$/.exec(m[4]) ?? odd(line), held = m[4].slice(0, m[4].lastIndexOf('}'));
+      known(types, held);
+      known(parts.get(block), held);
+      if (name[2]) types.set(name[2], block);
       globals.add(name[2] ?? name[1]);
       return line.replace(' { ', ' { precise ');
     }
-    if ((m = /^layout\([^)]*\) (?:(?:smooth|flat|noperspective|centroid|sample) )*out \w+ (\w+);$/.exec(line))) { globals.add(m[1]); return line.replace(/\bout /, 'precise out '); }
+    if ((m = /^layout\([^)]*\) (?:(?:smooth|flat|noperspective|centroid|sample) )*out \w+ (\w+);$/.exec(line))) { globals.add(m[1]); known(types, line); return line.replace(/\bout /, 'precise out '); }
     // Directives, constants, and what is only read.
     if (/^(?:|#.*|const .*;|precision .*;|(?:layout\([^)]*\) )?(?:(?:readonly|writeonly|coherent|smooth|flat|noperspective|centroid|sample) )*(?:uniform|in) [^{]*;|layout\([^)]*\) in;|out gl_PerVertex .*|(?:in|out) .*gl_\w+.*;)$/.test(line)) return line;
-    if ((m = /^(?:shared )?(\w+) (\w+)(?:\[\w*\])*(?: = .*)?;$/.exec(line))) { globals.add(m[2]); return `precise ${line}`; }
+    if ((m = /^(?:shared )?(\w+) (\w+)(?:\[\w*\])*(?: = .*)?;$/.exec(line))) { globals.add(m[2]); known(types, line.split(' = ')[0]); return `precise ${line}`; }
     return odd(line);
   };
   return lines.map((line, at) => {
@@ -152,8 +184,8 @@ export function exactGlsl(text) {
     if ((m = /^(gl_\w+)/.exec(to))) return done(`${lift(to, put)} = ${m[1] === 'gl_Position' ? through('vec4', from) : m[1] === 'gl_FragDepth' ? through('float', from) : lift(from, put)};`);
     if (/^const /.test(to)) return line;
     if ((m = VARIABLE.exec(to)) && !OTHER.test(m[1])) { own.add(m[2]); return done(`${WHOLE.test(m[1]) && !ends.has(m[2]) ? '' : 'precise '}${to}${value.length ? ` = ${lift(from, put, false, true)}` : ''};`); }
-    // Into something that is `precise` already.
-    if (value.length && (m = /^\(*(\w+)/.exec(to)) && (own.has(m[1]) || globals.has(m[1]))) return done(`${lift(to, put)} = ${lift(from, put, false, true)};`);
+    // Into something that is `precise` already, though not every compiler minds the word outside of functions.
+    if (value.length && (m = /^\(*(\w+)/.exec(to)) && (own.has(m[1]) || globals.has(m[1]))) return done(`${lift(to, put)} = ${own.has(m[1]) ? lift(from, put, false, true) : through(typeOf(to, types, parts) ?? odd(line), from)};`);
     return odd(line);
   }).join('\n');
 }
