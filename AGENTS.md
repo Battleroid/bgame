@@ -15,6 +15,8 @@ Read what covers the area you touch before you start. This file is only the inde
 | `docs/guide/packages.md` | anything in a `package.blood`, native code, or a new package |
 | `docs/guide/bank.md` | the label on Blood Bank, or a failing `bank-check` |
 | `docs/guide/gpu.md` | the graphics contract: using it, or writing a backend |
+| `docs/guide/conformance.md` | proving a graphics backend, or a case that every backend has to pass |
+| `docs/guide/windows.md` | the window, input and clock on Windows |
 | `docs/guide/core.md` | `pkg/bgame/src/number/`, `pkg/bgame/src/world/`: math, chance, noise, entities, particles, paths |
 | `docs/guide/shaders.md` | any shader, or how a backend finds its bindings |
 | `docs/guide/assets.md` | models, animation, pictures, sound, settings: anything in `pkg/bgame/src/assets/` |

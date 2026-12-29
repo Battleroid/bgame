@@ -1,0 +1,44 @@
+/// Text as Windows has it, UTF-16 with a 0 at the end, and as Blood does.
+namespace bgame_windows.window
+
+/// A 0 inside would end it early, so that one is left out.
+priv fn wide_text(text: str) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(text.len() + 1)
+    for c in text.chars() {
+        if c == 0 { continue }
+        if c < 0x10000 {
+            out.push(c.to_u16())
+        } else {
+            out.push((0xD800 + ((c - 0x10000) >> 10)).to_u16())
+            out.push((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u16())
+        }
+    }
+    out.push(0)
+    out
+}
+
+/// Two halves of a character, or what stands alone. Half a character is none.
+@derive(Copy, Eq, Show)
+priv struct Joiner { priv high: u32 = 0 }
+
+priv fn joined(mut j: Joiner, unit: u32) -> Option<std.text.Char> {
+    let high = j.high
+    j.high = 0
+    if unit >= 0xD800 && unit < 0xDC00 {
+        j.high = unit
+        return .None
+    }
+    if unit >= 0xDC00 && unit < 0xE000 {
+        if high == 0 { return .None }
+        return std.text.Char.check(0x10000 + ((high - 0xD800) << 10) + (unit - 0xDC00))
+    }
+    std.text.Char.check(unit)
+}
+
+/// What Windows says about an error, without the line's end it puts there.
+priv fn plain_text(wide: [u16]) -> str {
+    let out = ""
+    let j = Joiner {}
+    for unit in wide { if joined(mut j, unit.to_u32()) is .Some(c) { std.text.push_char(mut out, c) } }
+    out.trim()
+}
