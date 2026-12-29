@@ -191,17 +191,28 @@ test "what a driver still says and tells of an earlier start goes nowhere" {
     assert held_state(held) is .Hearing
 }
 
-test "changes counts each that comes and goes" {
+test "changes counts each that comes and goes, and another default" {
     provide { Mic.Sim } {
         let before = Mic.changes()
         MicTape.plug([sim_mic("sim", true), sim_mic("b", false)])
         assert Mic.changes() == before + 1
-        // Another default is no change.
         MicTape.plug([sim_mic("sim", false), sim_mic("b", true)])
-        assert Mic.changes() == before + 1
+        assert Mic.changes() == before + 2
+        // The same ones in another order are the same list.
+        MicTape.plug([sim_mic("b", true), sim_mic("sim", false)])
+        assert Mic.changes() == before + 2
+        // Two went, one came, and that is the default.
         MicTape.plug([sim_mic("c", true)])
-        assert Mic.changes() == before + 4
+        assert Mic.changes() == before + 6
     }
+}
+
+test "a list with another name in it, or without a default, is another list" {
+    let (a, b) = (sim_mic("a", true), sim_mic("b", false))
+    assert mic_changes([a.clone(), b.clone()], [a.clone(), b.clone()]) == 0 && mic_changes([], []) == 0
+    assert mic_changes([a.clone(), b.clone()], [MicInfo { name: "headset", ..a.clone() }, b.clone()]) == 1
+    assert mic_changes([a.clone()], [MicInfo { is_default: false, ..a.clone() }]) == 1
+    assert mic_changes([], [a.clone()]) == 2 && mic_changes([b.clone()], []) == 1
 }
 
 test "the default moves on, and a chosen one is waited for" {
