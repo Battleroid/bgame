@@ -1,0 +1,168 @@
+/// Pictures as numbers: what a texture holds, taken apart, and what should be in it.
+namespace conformance
+
+/// Red, green, blue, alpha as they are stored: 0 to 1 for `Unorm`, not turned into light for `Srgb`, and whole numbers as
+/// they are. A `f64` holds all of them exactly.
+priv struct Picture { priv width: u32, priv height: u32, priv pixels: Vec<Option<[f64; 4]>> }
+
+priv fn pixel_at(p: Picture, x: u32, y: u32) -> Option<[f64; 4]> { p.pixels[(y * p.width + x).to_u64()] }
+
+/// How far a number may be off, and why that much.
+priv struct Tolerance {
+    priv by: f64
+    priv why: str
+    /// Red, green and blue are light, and `by` counts after both are turned back into sRGB.
+    priv in_srgb: bool = false
+}
+
+/// The numbers are copied, or are 0, 1 and others that every format on the way holds as they are.
+priv const EXACT: Tolerance = Tolerance { by: 0.0, why: "nothing on the way rounds" }
+/// D3D's rule for a table: turned back into sRGB, the light is at most half a step from the texel.
+priv const SRGB_TABLE: Tolerance = Tolerance { by: 0.00197, why: "half a step of 8 bits in sRGB: cards look light up in tables", in_srgb: true }
+/// Half a step is lost in the format itself, and D3D allows 0.6 of one when a float becomes a `Unorm`.
+priv const ONE_STEP: Tolerance = Tolerance { by: 0.00393, why: "one step of 8 bits: cards round a float to it their own way" }
+
+/// A pixel from what each of its channels is.
+priv fn each(f: u64 -> f64) -> [f64; 4] { [f(0), f(1), f(2), f(3)] }
+
+/// How many numbers a pixel has.
+priv fn channels(f: bgame.TextureFormat) -> u64 {
+    match f {
+        .R8Unorm | .R16Float | .R32Float | .R32Uint | .Depth32Float => 1
+        .Rg8Unorm | .Rg16Float => 2
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb | .Rgba16Float | .Rgba32Float | .Rgba32Uint => 4
+    }
+}
+
+priv fn is_bgra(f: bgame.TextureFormat) -> bool { f is .Bgra8Unorm | .Bgra8UnormSrgb }
+
+/// What is stored at `at`. Channels that the format doesn't have are 0.
+priv fn decode(f: bgame.TextureFormat, bytes: [u8], at: u64) -> [f64; 4] {
+    let out: [f64; 4] = [0.0; 4]
+    let count = channels(f)
+    let size = f.bytes_per_pixel().to_u64() / count
+    for i in 0..count {
+        let to = if is_bgra(f) && i < 3 { 2 - i } else { i }
+        let from = at + i * size
+        out[to] = if size == 1 { bytes[from].to_f64() / 255.0 }
+            else if size == 2 { half_from(std.bytes.load_u16_le(bytes, from)) }
+            else if f.is_uint() { std.bytes.load_u32_le(bytes, from).to_f64() }
+            else { std.f32.from_bits(std.bytes.load_u32_le(bytes, from)).to_f64() }
+    }
+    out
+}
+
+/// The other way around, for uploads. What doesn't fit is rounded to the nearest.
+priv fn encode(f: bgame.TextureFormat, pixel: [f64; 4], mut out: Vec<u8>) {
+    let count = channels(f)
+    let size = f.bytes_per_pixel().to_u64() / count
+    for i in 0..count {
+        let v = pixel[if is_bgra(f) && i < 3 { 2 - i } else { i }]
+        if size == 1 { out.push(std.f64.round(v * 255.0).to_u8()) }
+        else if size == 2 { push_u16(mut out, half_of(v)) }
+        else if f.is_uint() { push_u32(mut out, v.to_u32()) }
+        else { push_u32(mut out, std.f32.to_bits(v.to_f32())) }
+    }
+}
+
+priv fn push_u16(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFF).to_u8())
+    out.push(((v >> 8) & 0xFF).to_u8())
+}
+priv fn push_u32(mut out: Vec<u8>, v: u32) {
+    push_u16(mut out, v & 0xFFFF)
+    push_u16(mut out, v >> 16)
+}
+
+/// A float of 16 bits: a sign, 5 bits of exponent, 10 of mantissa.
+priv fn half_from(raw: u16) -> f64 {
+    let bits = raw.to_u32()
+    let mantissa = (bits & 0x3FF).to_f64()
+    let exponent = (bits >> 10) & 0x1F
+    let size = if exponent == 0 { mantissa * std.f64.pow(2.0, -24.0) }
+        else { (1024.0 + mantissa) * std.f64.pow(2.0, exponent.to_f64() - 25.0) }
+    if bits & 0x8000 != 0 { 0.0 - size } else { size }
+}
+
+/// For what 16 bits hold exactly or round to: `v` is 0, or between 2^-14 and 65504 in size.
+priv fn half_of(v: f64) -> u32 {
+    let sign: u32 = if v < 0.0 { 0x8000 } else { 0 }
+    let size = std.f64.abs(v)
+    if size == 0.0 { return sign }
+    let exponent: i64 = 15
+    while std.f64.pow(2.0, exponent.to_f64()) > size { exponent -= 1 }
+    let mantissa = std.f64.round(size * std.f64.pow(2.0, 10.0 - exponent.to_f64())).to_u32() - 1024
+    sign + ((exponent + 15).to_u32() << 10) + mantissa
+}
+
+/// Linear light as an sRGB format stores it, by the standard's formula.
+priv fn to_srgb(x: f64) -> f64 { if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f64.pow(x, 1.0 / 2.4) - 0.055 } }
+priv fn from_srgb(x: f64) -> f64 { if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) } }
+
+/// `color` as a target of `f` holds it after a clear or a draw, before it is rounded.
+priv fn stored(f: bgame.TextureFormat, color: [f64; 4]) -> [f64; 4] {
+    let out: [f64; 4] = [0.0; 4]
+    for i in 0..channels(f) {
+        let v = if f.bytes_per_pixel().to_u64() == channels(f) { std.num.clamp<f64>(color[i], 0.0, 1.0) } else { color[i] }
+        out[i] = if f.is_srgb() && i < 3 { to_srgb(v) } else { v }
+    }
+    out
+}
+
+/// What a shader gets from a texel of `f`: light for `Srgb`, and 0, 0, 0, 1 for what the format doesn't have.
+priv fn loaded(f: bgame.TextureFormat, texel: [f64; 4]) -> [f64; 4] {
+    let out: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+    for i in 0..channels(f) { out[i] = if f.is_srgb() && i < 3 { from_srgb(texel[i]) } else { texel[i] } }
+    out
+}
+
+/// Where the two differ.
+priv struct Difference { priv x: u32, priv y: u32, priv got: [f64; 4], priv want: [f64; 4], priv count: u64 }
+
+/// The first pixel that is off in one of the first `count` channels, and how many are. A NaN is always off. What isn't in
+/// `want` is left out.
+priv fn compare(got: Picture, want: Picture, count: u64, within: Tolerance) -> Option<Difference> {
+    let found: Option<Difference> = .None
+    let wrong: u64 = 0
+    for y in 0..want.height {
+        for x in 0..want.width {
+            let (.Some(g), .Some(w)) = (pixel_at(got, x, y), pixel_at(want, x, y)) else { continue }
+            let ok = true
+            for i in 0..count {
+                let off = if within.in_srgb && i < 3 { to_srgb(g[i]) - to_srgb(w[i]) } else { g[i] - w[i] }
+                if !(std.f64.abs(off) <= within.by) { ok = false }
+            }
+            if ok { continue }
+            wrong += 1
+            if found is .None { found = .Some(Difference { x, y, got: g, want: w, count: 0 }) }
+        }
+    }
+    if found is .Some(d) { .Some(Difference { x: d.x, y: d.y, got: d.got, want: d.want, count: wrong }) } else { .None }
+}
+
+/// A PNG that a person can look at: pixels of small pictures are made larger by a whole number, and what nobody expects
+/// anything of is gray. Numbers over 1 are divided by the largest of both pictures, `most`.
+priv fn png_of(p: Picture, count: u64, most: f64) -> Vec<u8> fails { image.Error } {
+    let zoom = std.num.max<u32>(1, 256 / std.num.max<u32>(1, std.num.max<u32>(p.width, p.height)))
+    let bytes: Vec<u8> = []
+    for y in 0..p.height * zoom {
+        for x in 0..p.width * zoom {
+            let c = pixel_at(p, x / zoom, y / zoom) ?? [0.5, 0.5, 0.5, 1.0]
+            for i in 0..3u64 {
+                let v = if i < count { c[i] / most } else { 0.0 }
+                bytes.push(std.f64.round(std.num.clamp<f64>(v, 0.0, 1.0) * 255.0).to_u8())
+            }
+            // Always opaque: alpha is told in words, and a picture that can't be seen helps nobody.
+            bytes.push(255)
+        }
+    }
+    image.png_encode(image.Image { w: p.width * zoom, h: p.height * zoom, pixels: bytes })?
+}
+
+/// The largest number in both, at least 1.
+priv fn most_of(a: Picture, b: Picture) -> f64 {
+    let most = 1.0f64
+    for p in a.pixels { if p is .Some(c) { for v in c { if v > most { most = v } } } }
+    for p in b.pixels { if p is .Some(c) { for v in c { if v > most { most = v } } } }
+    most
+}

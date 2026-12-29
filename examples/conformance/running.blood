@@ -1,0 +1,198 @@
+/// Submissions, fences, what may be destroyed when, pipelines on their way, time, and a backend without a window.
+namespace conformance
+
+priv fn running_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants(mut r, "submit.order") { took(mut r, try submit_order(mut r.trial))? }
+    if wants(mut r, "submit.fences") { took(mut r, try submit_fences(mut r.trial))? }
+    if wants(mut r, "submit.destroy") { took(mut r, try submit_destroy(mut r.trial))? }
+    if wants(mut r, "pipeline.ready") { took(mut r, try pipeline_ready(mut r.trial))? }
+    if wants(mut r, "pipeline.missing_code") { took(mut r, try pipeline_missing_code(mut r.trial))? }
+    if wants(mut r, "time.passes") { took(mut r, try time_passes(mut r.trial))? }
+    if wants(mut r, "surface.frame") { took(mut r, try surface_frame(mut r.trial))? }
+}
+
+/// Twenty submissions without a wait, each with other numbers in the same uniform buffer.
+priv fn submit_order(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Steps)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = steps_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let advance = compute(s, "advance", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move advance)
+    let uniform = steps_buffer([(0, 0)])?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let data = buffer(16, STORED)?
+    defer bgame.Gpu.destroy_buffer(move data)
+    let other = buffer(16, bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move other)
+    let step = uniform.slice(0, 8)?
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, data.whole().bound()), bgame.bind(2, other.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let mine: [u32; 4] = [0; 4]
+    for n in 0..20u32 {
+        let (times, plus) = (n % 3 + 1, n * 7)
+        bgame.Gpu.write_buffer(uniform, 0, bytes_of([times, plus, 0, 0]))?
+        let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+        c.set_pipeline(advance.id())
+        c.set_bind_group(0, g.id(), [0])
+        c.dispatch(1, 1, 1)
+        bgame.Gpu.submit(c.end())?
+        for i in 0..4u32 { mine[i] = mine[i] * times + plus + i }
+    }
+    words(mut t, "after twenty", data, .Drawing) { i => .Some(mine[i]) }?
+}
+
+/// Fences count up, a wait ends with that submission done and all before it, and then nothing is in flight.
+priv fn submit_fences(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = filled(Vec.filled<u8>(1 << 20, 3), COPIED)?
+    defer bgame.Gpu.destroy_buffer(move from)
+    let to = buffer(1 << 20, COPIED)?
+    defer bgame.Gpu.destroy_buffer(move to)
+    let fences: Vec<bgame.Fence> = []
+    for _ in 0..4 {
+        let e = bgame.Gpu.begin_encoder()
+        e.copy_buffer(from.whole(), to.whole())
+        fences.push(bgame.Gpu.submit(move e)?)
+    }
+    let first = fences[0].number()
+    for i in 0..4u64 { expect(mut t, "fence $i", fences[i].number() == first + i, "is ${fences[i].number()}, and the first is $first") }
+    let flying = bgame.Gpu.in_flight()
+    expect(mut t, "in flight", flying <= 4, "$flying of 4 submissions")
+    bgame.Gpu.wait_fence(fences[2])?
+    for i in 0..3u64 { expect(mut t, "after a wait for the third", bgame.Gpu.poll_fence(fences[i]), "submission $i isn't done") }
+    bgame.Gpu.wait_fence(fences[3])?
+    expect(mut t, "after a wait for the last", bgame.Gpu.in_flight() == 0, "${bgame.Gpu.in_flight()} are in flight")
+    // One that is done long ago is no reason to wait.
+    bgame.Gpu.wait_fence(fences[0])?
+}
+
+/// Everything that a draw needs is destroyed as soon as it is handed in, and other things take its place.
+priv fn submit_destroy(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    for n in 0..4u32 { draw_and_forget(t, to, n)? }
+    picture(mut t, "four rows", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(if x < 4 && y < 4 { [small_texel(x, y)[0] + 10.0 * (y.to_f64() + 1.0), small_texel(x, y)[1], 0.0, 1.0] } else { NOTHING }) }?
+}
+
+/// Row `n` from a texture that is gone when this returns.
+priv fn draw_and_forget(t: Trial, to: bgame.Texture, n: u32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Load)?
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_FRAGMENT, .Uniform(false)), entry(1, bgame.STAGE_FRAGMENT, .Texture { sample: .UnfilterableFloat })]) catch { e => {
+        bgame.Gpu.destroy_shader(move s)
+        fail e
+    } }
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let made = try covering(s, "flat_one", [l.id()], .Rgba32Float)
+    // A pipeline keeps what it needs of its shader.
+    bgame.Gpu.destroy_shader(move s)
+    let p = (move made)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let from = texture(4, 4, .Rgba32Float, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST)?
+    defer bgame.Gpu.destroy_texture(move from)
+    upload(from, 0, 0) { x, y => [x.to_f64() + 10.0 * (n.to_f64() + 1.0), y.to_f64(), 0.0, 1.0] }?
+    let uniform = load_buffer(0, 0, 0, 0)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, uniform.whole().bound()), bgame.bind(1, from.view().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let e = bgame.Gpu.begin_encoder()
+    let pass = if n == 0 { onto(move e, to.view(), bgame.ClearColor {}) } else { further(move e, to.view()) }
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, g.id(), [])
+    pass.set_scissor(cut(area(0, n, 4, n + 1)))
+    pass.draw(3, 1, 0, 0)
+    let _ = bgame.Gpu.submit(pass.end())?
+}
+
+/// A pipeline gets ready by itself, within ten seconds.
+priv fn pipeline_ready(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects { cull: .Back, front: .Cw })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let c = shader(t, .Shape)?
+    defer bgame.Gpu.destroy_shader(move c)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage), entry(1, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let q = compute(c, "number", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move q)
+    let until = std.perf.now_ns() + 10_000_000_000
+    while std.perf.now_ns() < until {
+        if bgame.Gpu.render_pipeline_ready(p)? && bgame.Gpu.compute_pipeline_ready(q)? { break }
+    }
+    expect(mut t, "to draw", bgame.Gpu.render_pipeline_ready(p)?, "isn't ready after ten seconds")
+    expect(mut t, "to compute", bgame.Gpu.compute_pipeline_ready(q)?, "isn't ready after ten seconds")
+}
+
+/// A shader may lack this backend's code for an entry point. Only a pipeline that asks for that one fails.
+priv fn pipeline_missing_code(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = make_shader(module(t, .Rects), t.code, "show_side")?
+    defer bgame.Gpu.destroy_shader(move s)
+    let good = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move good)
+    let bad = try rects(s, Rects { fragment: "show_side" })
+    // `Gpu.Sim` looks at no code.
+    let words = "came out fine"
+    let ok = !t.draws
+    match move bad {
+        .Ok(p) => bgame.Gpu.destroy_render_pipeline(move p)
+        .Err(e) => {
+            words = "failed with $e"
+            ok = e is .MissingBlob(3)
+        }
+    }
+    expect(mut t, "a pipeline for entry 3, which has no code", ok, "$words, and should have failed with MissingBlob")
+}
+
+/// Passes note when they begin and end, in the order they run in. What was never written is 0.
+priv fn time_passes(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    if !bgame.Gpu.limits().timestamps {
+        let none = try bgame.Gpu.create_timestamps(2)
+        let refused = none is .Err(.Unsupported)
+        if move none is .Ok(set) { bgame.Gpu.destroy_timestamps(move set) }
+        expect(mut t, "a card that can't", refused, "didn't fail with Unsupported")
+        return
+    }
+    let set = bgame.Gpu.create_timestamps(8)?
+    defer bgame.Gpu.destroy_timestamps(move set)
+    let to = texture(1024, 1024, .Rgba8Unorm, bgame.TEX_RENDER_ATTACHMENT)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let (draw, work, later) = (set.writes(1, 2)?, set.writes(3, 4)?, set.writes(6, 5)?)
+    let times: [u64; 8] = [0; 8]
+    // D3D11 gives 0 for all when the card's clock changed on the way, so it may be asked again.
+    for _ in 0..3 {
+        let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to.view() }], timestamps: .Some(draw) }).end()
+        let e = e.begin_compute(bgame.ComputePassDesc { timestamps: .Some(work) }).end()
+        run(move e)?
+        run(bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to.view() }], timestamps: .Some(later) }).end())?
+        bgame.Gpu.read_timestamps(set, 0, mut times)?
+        if times[1] != 0 && times[5] != 0 { break }
+    }
+    let told = "0 to 7: ${times[0]} ${times[1]} ${times[2]} ${times[3]} ${times[4]} ${times[5]} ${times[6]} ${times[7]}"
+    expect(mut t, "never written", times[0] == 0 && times[7] == 0, told)
+    expect(mut t, "written", times[1] != 0 && times[2] != 0 && times[3] != 0 && times[4] != 0 && times[5] != 0 && times[6] != 0, told)
+    // The second pass may begin while the first one still draws.
+    expect(mut t, "in order", times[1] <= times[2] && times[3] <= times[4] && times[1] <= times[3] && times[2] <= times[6] && times[6] <= times[5], told)
+    expect(mut t, "in nanoseconds", times[5] - std.num.min<u64>(times[1], times[5]) < 10_000_000_000, told)
+    let two: [u64; 2] = [0; 2]
+    bgame.Gpu.read_timestamps(set, 4, mut two)?
+    expect(mut t, "a part of the set", two[0] == times[4] && two[1] == times[5], "${two[0]} ${two[1]}, where all of it has $told")
+}
+
+/// Without a window everything about one fails `NoSurface`. With one, two frames are shown and one is given back.
+priv fn surface_frame(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let desc = bgame.SurfaceDesc { width: 32, height: 24 }
+    let .Some(format) = bgame.Gpu.surface_format() else {
+        let how = try bgame.Gpu.configure_surface(desc)
+        expect(mut t, "a surface without a window", how is .Err(.NoSurface), "didn't fail with NoSurface")
+        return
+    }
+    expect(mut t, "the format", format is .Bgra8Unorm | .Rgba8Unorm, "is $format")
+    bgame.Gpu.configure_surface(desc)?
+    for i in 0..3 {
+        let .Some(frame) = bgame.Gpu.acquire()? else { continue }
+        expect(mut t, "the size", frame.width() == 32 && frame.height() == 24, "is ${frame.width()} by ${frame.height()}")
+        let sent = try bgame.Gpu.submit(onto(bgame.Gpu.begin_encoder(), frame.view(), clear_to(GREEN)).end())
+        if sent is .Err(_) || i == 1 { bgame.Gpu.discard_frame(move frame) } else { bgame.Gpu.present(move frame)? }
+        bgame.Gpu.wait_fence(sent?)?
+    }
+}

@@ -1,0 +1,12 @@
+/// Draws and computes the same offscreen cases through every graphics backend of bgame and compares what comes back with
+/// what arithmetic says.
+Package {
+    name: "conformance"
+    entry: "conformance.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "gpu", source: .Blood, caps: [] }
+        Dep { name: "image", source: .Blood, caps: [] }
+    ]
+}
