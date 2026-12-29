@@ -1,0 +1,47 @@
+/// 2D UI layout: a rectangle plus the strip/grid/anchor math that menus and HUDs are built from.
+/// Screen space, top-left origin, y grows down. Pure and testable; drawing (text/glyphs over the
+/// `Gpu` service) is the follow-up, but the layout the games' `terminal`/`camp` screens need lives
+/// here.
+namespace bgame
+
+/// A 2D rectangle in pixel space.
+@derive(Copy, Eq)
+pub struct UiRect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> UiRect { UiRect { x, y, w, h } }
+
+/// Inset on all sides by `m`.
+pub fn UiRect.inset(r: UiRect, m: f32) -> UiRect { rect(r.x + m, r.y + m, r.w - 2.0 * m, r.h - 2.0 * m) }
+
+/// The i-th of `n` equal cells in a horizontal strip, `gap` between them.
+pub fn UiRect.column(r: UiRect, i: u32, n: u32, gap: f32) -> UiRect {
+    let w = (r.w - gap * (n.to_f32() - 1.0)) / n.to_f32()
+    rect(r.x + i.to_f32() * (w + gap), r.y, w, r.h)
+}
+
+/// The i-th of `n` equal cells in a vertical strip, `gap` between them.
+pub fn UiRect.row(r: UiRect, i: u32, n: u32, gap: f32) -> UiRect {
+    let h = (r.h - gap * (n.to_f32() - 1.0)) / n.to_f32()
+    rect(r.x, r.y + i.to_f32() * (h + gap), r.w, h)
+}
+
+/// A rect of size `(w, h)` inside `parent`, anchored by `(ax, ay)` in 0..1 (0 = top/left,
+/// 0.5 = center, 1 = bottom/right).
+pub fn UiRect.place(parent: UiRect, w: f32, h: f32, ax: f32, ay: f32) -> UiRect {
+    rect(parent.x + (parent.w - w) * ax, parent.y + (parent.h - h) * ay, w, h)
+}
+
+test "inset and strips lay out cleanly" {
+    let whole = rect(0.0, 0.0, 100.0, 100.0)
+    assert whole.inset(10.0) == rect(10.0, 10.0, 80.0, 80.0)
+    let cols = rect(0.0, 0.0, 100.0, 50.0)
+    assert cols.column(0, 2, 0.0) == rect(0.0, 0.0, 50.0, 50.0)
+    assert cols.column(1, 2, 0.0) == rect(50.0, 0.0, 50.0, 50.0)
+}
+
+test "place anchors a rect by its center and corners" {
+    let parent = rect(0.0, 0.0, 100.0, 100.0)
+    assert parent.place(20.0, 20.0, 0.5, 0.5) == rect(40.0, 40.0, 20.0, 20.0)
+    assert parent.place(20.0, 20.0, 0.0, 0.0) == rect(0.0, 0.0, 20.0, 20.0)
+    assert parent.place(20.0, 20.0, 1.0, 1.0) == rect(80.0, 80.0, 20.0, 20.0)
+}
