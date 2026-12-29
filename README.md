@@ -33,6 +33,8 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
   - `frame.blood` — declarative frame graph: passes name their read/write render targets, and
     `compile` topologically orders them (refusing cycles). Render-to-texture execution is next.
 - **M9 (game-facing)** — deterministic primitives the games need:
+  - `input.blood` — `Input` record + `Keyboard.poll` (VK → button/axis mapping with held/pressed
+    edge detection) + `win32_key_down` (GetAsyncKeyState), ABI-compatible with roundup2/abyssal.
   - `noise.blood` — value noise (`Noise.at`/`fbm`/`ridge`/`solid`/`smooth`) ported from
     roundup2/abyssal's `core/noise`, so one seed gives one world.
   - `sdf.blood` — signed-distance functions (`sd_sphere`/`box`/`capsule`/`plane`) + sphere-tracing
