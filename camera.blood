@@ -1,0 +1,45 @@
+/// A perspective camera: a place and a look direction (yaw/pitch), producing view and projection
+/// matrices in the engine's conventions (right-handed, Y up, -Z forward; Vulkan-style projection).
+/// The render-to-texture half of "camera + RTT" is the GPU follow-up; this is the pure camera math
+/// a game and the renderer both use.
+namespace bgame
+
+@derive(Copy, Eq)
+pub struct Camera {
+    pub at: Vec3 = Vec3 {}
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub fov_y: f32 = 1.0471976
+    pub aspect: f32 = 1.7777778
+    pub near: f32 = 0.1
+    pub far: f32 = 1000.0
+}
+
+/// The camera's orientation. Positive yaw turns left, positive pitch looks up.
+pub fn Camera.rot(c: Camera) -> Quat { Quat.from_yaw_pitch_roll(c.yaw, c.pitch, 0.0) }
+
+/// The unit direction the camera faces (-Z forward).
+pub fn Camera.forward(c: Camera) -> Vec3 { c.rot().forward() }
+
+/// The view matrix (world → camera space).
+pub fn Camera.view(c: Camera) -> Mat4 {
+    Mat4.look_at(c.at, c.at.add(c.forward()), vec3(0.0, 1.0, 0.0))
+}
+
+/// The projection matrix (camera → clip space).
+pub fn Camera.projection(c: Camera) -> Mat4 { Mat4.perspective(c.fov_y, c.aspect, c.near, c.far) }
+
+/// view-projection (world → clip space) in one matrix.
+pub fn Camera.view_proj(c: Camera) -> Mat4 { c.projection().mul(c.view()) }
+
+test "a camera looks along -Z and projects straight ahead to center" {
+    let c = Camera { at: vec3(0.0, 0.0, 3.0), yaw: 0.0, pitch: 0.0, fov_y: PI / 2.0, aspect: 1.0 }
+    assert c.forward().distance(vec3(0.0, 0.0, -1.0)) < 0.0001
+    let p = c.view_proj().transform_point(vec3(0.0, 0.0, 0.0))
+    assert std.f32.abs(p.x) < 0.0001 && std.f32.abs(p.y) < 0.0001
+}
+
+test "yaw turns the camera left" {
+    let c = Camera { at: Vec3 {}, yaw: PI / 2.0, pitch: 0.0 }
+    assert c.forward().distance(vec3(-1.0, 0.0, 0.0)) < 0.0001
+}
