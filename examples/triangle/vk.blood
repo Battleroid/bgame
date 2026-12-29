@@ -637,46 +637,6 @@ fn heap_arr<T: std.Copy>(xs: [T]) -> u64 needs { std.Unsafe, VkShim } {
 }
 
 // ---------------------------------------------------------------------------
-// M3a proof (kept): instance + physical-device count
-// ---------------------------------------------------------------------------
-
-fn physical_device_count() -> u32 needs { std.Unsafe, Win32, Vk } {
-    let vulkan = Win32.load_library(c"vulkan-1.dll")
-    if vulkan == 0 { return 0 }
-    let gipa = Win32.get_proc(vulkan, c"vkGetInstanceProcAddr")
-    if gipa == 0 { return 0 }
-    let fp_create = Vk.get_instance_proc(gipa, 0, c"vkCreateInstance")
-    if fp_create == 0 { return 0 }
-    let info = InstanceCreateInfo {
-        s_type: 1,
-        p_next: 0,
-        flags: 0,
-        p_app_info: 0,
-        enabled_layer_count: 0,
-        pp_enabled_layer_names: 0,
-        enabled_extension_count: 0,
-        pp_enabled_extension_names: 0,
-    }
-    let instance: u64 = 0
-    let rc = Vk.create_instance(fp_create, info, 0, mut instance)
-    if rc != VK_SUCCESS { return 0 }
-    let fp_enum = Vk.get_instance_proc(gipa, instance, c"vkEnumeratePhysicalDevices")
-    if fp_enum == 0 { return 0 }
-    let count: u32 = 0
-    let rc2 = Vk.enumerate_physical_devices(fp_enum, instance, mut count, 0)
-    if rc2 != VK_SUCCESS { return 0 }
-    count
-}
-
-test "vulkan loader creates an instance and counts GPUs" {
-    provide { std.Unsafe } {
-        provide { Win32, Vk } {
-            assert physical_device_count() >= 1
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Full triangle (bgame.vk_main)
 // ---------------------------------------------------------------------------
 

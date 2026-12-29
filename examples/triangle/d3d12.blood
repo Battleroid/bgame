@@ -701,7 +701,7 @@ pub fn d3d12_init() -> D3d12State needs { std.Unsafe, Win32, D3d12, D3d12Shim, V
     let vp: std.ffi.MutPtr<f32> = std.ffi.MutPtr.from_raw(data_ptr)
     loop (i: u64 = 0) {
         if i >= 9 { break }
-        vp.write_at(i, verts[i].clone())
+        vp.write_at(i, verts[i])
         continue(i + 1)
     }
     let fn_unmap = vtbl_fn(vertex_buffer, IDX_RESOURCE_UNMAP)
