@@ -9,6 +9,7 @@ Bytes in, data out: nothing in `pkg/bgame/src/assets/` opens a file, starts a ta
 | `pose.blood` | `Clip`, `Pose`, `PoseMask`, `ClipMap`, `WorldPose` |
 | `mesh.blood`, `obj.blood` | `Mesh` and its vertex and index bytes; `Mesh.from_obj` |
 | `picture.blood` | `Picture`: PNG and JPEG through Blood's `image`, mip chains, rows for upload |
+| `shader.blood` | `ShaderMap`, `ShaderModule`: what `tools/shaders` built, for `Gpu.create_shader` (`docs/guide/shaders.md`) |
 | `sound.blood`, `mixer.blood` | `Sound.from_wav`; `Voice` plays one into a stereo block |
 | `config.blood`, `hotreload.blood` | settings as text, `Config.only` finds misspelled keys; which files changed |
 
@@ -53,7 +54,7 @@ let hand = world.at(grip)                   // `grip` from m.find_node("Grip"), 
 
 ## Limits
 
-Every count is checked against the bytes that are there or against a limit before memory is taken: `ModelLimits`, `PictureOptions`, `SoundLimits`, `ObjLimits`. The defaults suit files you made yourself. **Lower them for files from strangers,** because a small file may ask for much:
+Every count is checked against the bytes that are there or against a limit before memory is taken: `ModelLimits`, `PictureOptions`, `SoundLimits`, `ObjLimits`, `ShaderLimits`. The defaults suit files you made yourself. **Lower them for files from strangers,** because a small file may ask for much:
 
 | A file of | takes | held by |
 |---|---|---|
@@ -73,4 +74,5 @@ With `vertices: 2000` and the like, no mangled file took more than 38 KB. Names 
 
 - `node pkg/bgame/src/assets/fixtures/make.mjs` writes `fixtures_tests.blood`: three small GLBs of our own, and the poses, matrices and smaller pictures they must give, worked out independently in double precision. `--glb FOLDER` also writes the files.
 - Every reader has a test that mangles a good file. To look longer: `blood test -k mangled --fuzz 60s`, and `-k "any text"`.
+- `shader_tests.blood` holds a JSON as the shader tool wrote it. After a change to what the tool writes, take a new one.
 - `blood bench -k assets` measures.

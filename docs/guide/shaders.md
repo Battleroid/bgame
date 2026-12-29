@@ -69,6 +69,21 @@ The JSON, `version` 1:
 | samplers | `comparison` |
 | each binding | `vulkan`, `d3d12`, `d3d11`, `gl`: where it goes |
 
+## Load them
+
+`ShaderMap` in `pkg/bgame/src/assets/shader.blood` reads the JSON and says which files the backend needs. The game reads those, and gets a `ShaderModule`, which makes the shader:
+
+```blood
+let map = ShaderMap.from_json("mesh.json", json, Gpu.limits().api, ShaderLimits {})?
+let codes = [std.sys.Fs.read("shaders/$file")? for file in map.files()]
+let module = map.with_code(move codes)?
+let shader = module.create()?          // again after `DeviceLost`, without reading anything
+```
+
+- A pipeline asks for an entry point by its `id`, constants included: `main.VERTICAL1`.
+- **A `ShaderFileError` names the file, the entry point and the binding.** What the contract has no place for is `Unsupported` there, on every backend alike: `blendSource`, `sint`, `multisampled`, `1d`, `3d` and `cube` textures, storage textures that are read, buffers and textures written by a shader that draws, `i32` and `f16` inputs and outputs, every capability but `Int8`.
+- **A new field in the JSON** that a backend has to know about needs a new `version`: the loader skips fields it doesn't know.
+
 ## What a backend must do
 
 - **Coordinates stay WebGPU's.** Vulkan: a viewport of negative height. OpenGL: `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`, and turn the picture over in the last blit.
