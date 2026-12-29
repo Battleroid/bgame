@@ -1,0 +1,201 @@
+/// How long the card needs for a pass with a `discard` in a shader that writes depth, for the same pass without, and with
+/// the holes in a pass for the depth alone ahead of it: docs/guide/vulkan.md.
+///
+///     discard <vulkan | d3d12 | d3d11> <folder>
+///
+/// Ends with 0, or with 1 when something fails or the picture with the depth first is another one. The folder is what tools/shaders makes of `shaders/discard.wgsl`. A program of its own, for D3D needs Windows.
+namespace bgame_vulkan_tests.discard
+
+priv const WIDTH: u32 = 1440
+priv const HEIGHT: u32 = 1080
+/// Those before the first that counts: the card's clock rises only when it has work.
+priv const WARM: u32 = 10
+priv const ROUNDS: u32 = 40
+
+@derive(Show)
+priv struct Unreadable { path: str }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let apis = [("vulkan", bgame.GpuApi.Vulkan), ("d3d12", .D3d12), ("d3d11", .D3d11)]
+    let api: Option<bgame.GpuApi> = .None
+    if args.len() == 2 { for (name, a) in apis { if name == args[0] { api = .Some(a) } } }
+    let .Some(api) = api else {
+        std.sys.Stdio.eprintln("discard <vulkan | d3d12 | d3d11> <folder>")
+        return 64
+    }
+    try {
+        let m = load(args[1], api)?
+        match api {
+            .Vulkan => provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options {}), bgame.Gpu.Hosted } { all(m)? } } }
+            .D3d12 => provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { all(m)? } }
+            _ => provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options {}), bgame.Gpu.Hosted } { all(m)? } }
+        }
+    } catch {
+        Unreadable { path } => failed("$path is missing. Build it: node tools/shaders/build.mjs --out ${args[1]} examples/vulkan/shaders/discard.wgsl")
+        bgame.ShaderFileError { file, entry, fault, .. } => failed("$file $entry: $fault")
+        std.sys.IoError { kind, path } => failed("$path: $kind")
+        e => failed("$e")
+    }
+}
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn load(folder: str, api: bgame.GpuApi) -> bgame.ShaderModule needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
+    let path = std.path.join(folder, "discard.json")
+    let json = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unreadable { path } }
+    let map = bgame.ShaderMap.from_json(path, json, api, bgame.ShaderLimits {})?
+    let codes = [read_code(std.path.join(folder, file))? for file in map.files()]
+    map.with_code(move codes)?
+}
+priv fn read_code(move path: str) -> Vec<u8> needs { std.sys.Fs } fails { Unreadable } { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unreadable { path } } }
+
+/// `draws`: in so many calls. `cut` 0: no pixel is left out, and the card can't know.
+priv struct Scene { priv name: str, priv tiles: u32, priv layers: u32, priv stacked: bool = false, priv draws: u32 = 1, priv mixed: bool = false, priv cut: f32 = 0.0 }
+
+priv fn scenes() -> [Scene; 9] { [
+    Scene { name: "one layer", tiles: 1, layers: 1 }
+    Scene { name: "4 layers of 256 tiles", tiles: 16, layers: 4 }
+    Scene { name: "4 layers of 256 tiles in 64 draws", tiles: 16, layers: 4, draws: 64 }
+    Scene { name: "4 layers of 256 tiles, a third cut", tiles: 16, layers: 4, cut: 0.3 }
+    Scene { name: "8 layers of 2304 tiles", tiles: 48, layers: 8 }
+    Scene { name: "40 layers of 256 tiles", tiles: 16, layers: 40 }
+    Scene { name: "4096 stacks of 8 tiles", tiles: 64, layers: 8, stacked: true }
+    Scene { name: "4 layers of 10000 tiles in 1000 draws", tiles: 100, layers: 4, draws: 1000 }
+    Scene { name: "4 layers of 10000 tiles in 1000 draws, by turns with a pipeline without discard", tiles: 100, layers: 4, draws: 1000, mixed: true }
+] }
+
+/// What the pipelines draw with.
+priv struct Things {
+    priv group: bgame.BindGroupId
+    priv colors: [bgame.TextureView; 4]
+    priv depth: bgame.TextureView
+    priv writes: bgame.TimestampWrites
+    priv more: bgame.TimestampWrites
+}
+
+priv const COLORS: [bgame.TextureFormat; 4] = [.Rgba8Unorm, .Rgba16Float, .Rgba8Unorm, .Rgba16Float]
+
+priv fn all(m: bgame.ShaderModule) -> u8 needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
+    let s = m.create()?
+    defer bgame.Gpu.destroy_shader(move s)
+    let seen = bgame.ShaderStages.from_bits(bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT)
+    let l = bgame.Gpu.create_bind_group_layout([bgame.LayoutEntry { binding: 0, stages: seen, kind: .Uniform(false) }, bgame.LayoutEntry { binding: 1, stages: seen, kind: .Texture { sample: .Float } }, bgame.LayoutEntry { binding: 2, stages: seen, kind: .Sampler(.Filtering) }])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let whole = pipeline(s, l, "whole", bgame.DepthState {})?
+    defer bgame.Gpu.destroy_render_pipeline(move whole)
+    let too = pipeline(s, l, "whole_too", bgame.DepthState {})?
+    defer bgame.Gpu.destroy_render_pipeline(move too)
+    let holes = pipeline(s, l, "holes", bgame.DepthState {})?
+    defer bgame.Gpu.destroy_render_pipeline(move holes)
+    let ahead = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "sheet", fragment: .Some("only_holes"), groups: [l.id()], depth: .Some(bgame.DepthState {}) })?
+    defer bgame.Gpu.destroy_render_pipeline(move ahead)
+    let behind = pipeline(s, l, "whole", bgame.DepthState { write: false, compare: .Equal })?
+    defer bgame.Gpu.destroy_render_pipeline(move behind)
+    let (c0, c1, c2, c3) = (target(COLORS[0])?, target(COLORS[1])?, target(COLORS[2])?, target(COLORS[3])?)
+    defer bgame.Gpu.destroy_texture(move c0)
+    defer bgame.Gpu.destroy_texture(move c1)
+    defer bgame.Gpu.destroy_texture(move c2)
+    defer bgame.Gpu.destroy_texture(move c3)
+    let depth = target(.Depth32Float)?
+    defer bgame.Gpu.destroy_texture(move depth)
+    let leaf = bgame.Gpu.create_texture(bgame.TextureDesc { width: 64, height: 64, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_COPY_DST | bgame.TEX_SAMPLED) })?
+    defer bgame.Gpu.destroy_texture(move leaf)
+    bgame.Gpu.write_texture(leaf, bgame.TextureOrigin {}, bgame.TextureFormat.Rgba8Unorm.tight_rows(64, 64)?, [((i * 7919) % 251).to_u8() for i in 0u32..64 * 64 * 4])?
+    let sampler = bgame.Gpu.create_sampler(bgame.SamplerDesc {})?
+    defer bgame.Gpu.destroy_sampler(move sampler)
+    let times = bgame.Gpu.create_timestamps(4)?
+    defer bgame.Gpu.destroy_timestamps(move times)
+    std.sys.Stdio.write_out("us, middle of $ROUNDS\nwhole\tholes\tratio\tdepth first\n")?
+    let same = true
+    for scene in scenes() {
+        let told = Vec.zeroed_u8(32)
+        bgame.put_u32s(mut told, 0, [scene.tiles, scene.layers, if scene.stacked { 1 } else { 0 }, 32])
+        bgame.put_f32s(mut told, 16, [scene.cut])
+        let b = bgame.Gpu.create_buffer(bgame.BufferDesc { size: 32, usage: bgame.BufferUsage.from_bits(bgame.BUF_UNIFORM | bgame.BUF_COPY_DST) })?
+        defer bgame.Gpu.destroy_buffer(move b)
+        bgame.Gpu.write_buffer(b, 0, told)?
+        let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, b.whole().bound()), bgame.bind(1, leaf.view().bound()), bgame.bind(2, sampler.bound())])?
+        defer bgame.Gpu.destroy_bind_group(move g)
+        let things = Things { group: g.id(), colors: [c0.view(), c1.view(), c2.view(), c3.view()], depth: depth.view(), writes: times.writes(0, 1)?, more: times.writes(2, 3)? }
+        let (a, z, d): (Vec<f64>, Vec<f64>, Vec<f64>) = ([], [], [])
+        for i in 0..WARM + ROUNDS {
+            // By turns, so that whatever else runs on the card meets both alike.
+            let x = once(whole, too, scene, things, times)?
+            let y = once(whole, holes, scene, things, times)?
+            let q = twice(ahead, behind, scene, things, times)?
+            if i < WARM { continue }
+            d.push(q)
+            a.push(x)
+            z.push(y)
+        }
+        once(whole, holes, scene, things, times)?
+        let picture = pixels(c0)?
+        twice(ahead, behind, scene, things, times)?
+        let other = pixels(c0)?
+        let off: u32 = 0
+        for i in 0..picture.len() { if picture[i] != other[i] { off += 1 } }
+        if off > 0 {
+            std.sys.Stdio.write_out("${scene.name}: with the depth first $off bytes of the picture are others\n")?
+            same = false
+        }
+        a.sort()
+        z.sort()
+        d.sort()
+        let (x, y) = (a[a.len() / 2], z[z.len() / 2])
+        std.sys.Stdio.write_out("${x.round()}\t${y.round()}\t${(y / x * 100.0).round() / 100.0}\t${d[d.len() / 2].round()}\t${scene.name}\n")?
+    }
+    if same { 0 } else { 1 }
+}
+
+priv fn pixels(from: bgame.Texture) -> Vec<u8> needs { bgame.Gpu } fails { bgame.GpuError } {
+    let layout = from.desc().format.copy_rows(WIDTH, HEIGHT)?
+    let back = bgame.Gpu.create_buffer(bgame.BufferDesc { size: layout.total_bytes(), usage: bgame.BufferUsage.from_bits(bgame.BUF_MAP_READ | bgame.BUF_COPY_DST) })?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture_to_buffer(from.id(), bgame.TextureOrigin {}, back.whole(), layout)
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)?
+    let bytes: Vec<u8> = Vec.zeroed_u8(back.size())
+    bgame.Gpu.read_buffer(back, 0, mut bytes)?
+    bytes
+}
+
+priv fn target(format: bgame.TextureFormat) -> bgame.Texture needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_texture(bgame.TextureDesc { width: WIDTH, height: HEIGHT, format, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_SAMPLED | (if format is .Rgba8Unorm { bgame.TEX_COPY_SRC } else { 0 })) })?
+}
+priv fn pipeline(s: bgame.Shader, l: bgame.BindGroupLayout, fragment: str, depth: bgame.DepthState) -> bgame.RenderPipeline needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "sheet", fragment: .Some(fragment), groups: [l.id()], targets: [bgame.ColorTarget { format: f } for f in COLORS], depth: .Some(depth) })?
+}
+
+/// The card's microseconds for the pass. All is drawn by `p`, or every other call by `other`.
+priv fn once(other: bgame.RenderPipeline, p: bgame.RenderPipeline, scene: Scene, t: Things, times: bgame.TimestampSet) -> f64 needs { bgame.Gpu } fails { bgame.GpuError } {
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: v } for v in t.colors], depth: .Some(bgame.DepthAttachment { view: t.depth }), timestamps: .Some(t.writes) })
+    draw(mut pass, other, p, scene, t)
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(pass.end())?)?
+    let at: [u64; 2] = [0; 2]
+    bgame.Gpu.read_timestamps(times, 0, mut at)?
+    (at[1] - at[0]).to_f64() / 1000.0
+}
+
+/// The same for two passes: the depth with its holes, then the colors where the depth is the same.
+priv fn twice(ahead: bgame.RenderPipeline, behind: bgame.RenderPipeline, scene: Scene, t: Things, times: bgame.TimestampSet) -> f64 needs { bgame.Gpu } fails { bgame.GpuError } {
+    let first = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: t.depth }), timestamps: .Some(t.writes) })
+    draw(mut first, ahead, ahead, scene, t)
+    let second = first.end().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: v } for v in t.colors], depth: .Some(bgame.DepthAttachment { view: t.depth, load: .Load }), timestamps: .Some(t.more) })
+    draw(mut second, behind, behind, scene, t)
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(second.end())?)?
+    let at: [u64; 4] = [0; 4]
+    bgame.Gpu.read_timestamps(times, 0, mut at)?
+    (at[3] - at[0]).to_f64() / 1000.0
+}
+
+priv fn draw(mut pass: bgame.RenderPass, other: bgame.RenderPipeline, p: bgame.RenderPipeline, scene: Scene, t: Things) {
+    let piece = scene.tiles * scene.tiles * scene.layers / scene.draws
+    pass.set_bind_group(0, t.group, [])
+    for n in 0..scene.draws {
+        pass.set_pipeline(if scene.mixed && n % 2 == 0 { other.id() } else { p.id() })
+        pass.draw(6, piece, 0, n * piece)
+    }
+}

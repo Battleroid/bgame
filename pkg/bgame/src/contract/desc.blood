@@ -10,6 +10,8 @@ pub const MAX_VERTEX_ATTRIBUTES: u32 = 16
 pub const MAX_BINDINGS: u32 = 16
 /// Bindings with a dynamic offset in one layout.
 pub const MAX_DYNAMIC: u32 = 4
+/// The same over all layouts of a pipeline, whichever stages see them. Vulkan promises no more, and some cards have no more.
+pub const MAX_PIPELINE_DYNAMIC: u32 = 8
 /// What one shader stage may have over all of a pipeline's layouts.
 pub const MAX_STAGE_UNIFORMS: u32 = 12
 pub const MAX_STAGE_STORAGE_BUFFERS: u32 = 8

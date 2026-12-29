@@ -75,20 +75,18 @@ priv const KINDS: [u32; 6] = [
 priv const POOL_KINDS: [u32; 6] = [512, 1024, 256, 512, 512, 256]
 priv const POOL_SETS: u32 = 256
 
-priv linear struct LayoutObject { priv handle: SetLayoutHandle, priv entries: Vec<bgame.LayoutEntry>, priv counts: [u32; 6], priv dynamic: u32 }
+priv linear struct LayoutObject { priv handle: SetLayoutHandle, priv entries: Vec<bgame.LayoutEntry>, priv counts: [u32; 6] }
 
 priv fn new_layout(mut s: State, id: u32, entries: [bgame.LayoutEntry]) needs { Vk } fails { Refused } {
     let counts: [u32; 6] = [0; 6]
-    let dynamic: u32 = 0
     for e in entries {
         for k in 0..KIND_COUNT { if KINDS[k] == binding_number(e.kind) { counts[k] += 1 } }
-        if e.kind is .Uniform(moves) && moves { dynamic += 1 }
     }
     let bindings = [SetBinding { binding: e.binding, kind: binding_number(e.kind), stages: stage_number(e.stages) } for e in entries]
     let r: i32 = 0
     let handle = made(.CreateDescriptorSetLayout, Vk.create_set_layout(s.d.table, s.d.handle, bindings, mut r), r)?
     reach(mut s.layouts, id, { => .None })
-    free_layout(s.d, std.mem.replace(mut s.layouts[id], .Some(LayoutObject { handle, entries: entries.to_vec(), counts, dynamic })))
+    free_layout(s.d, std.mem.replace(mut s.layouts[id], .Some(LayoutObject { handle, entries: entries.to_vec(), counts })))
 }
 priv fn drop_layout(mut s: State, id: u64) needs { Vk } { free_layout(s.d, std.mem.replace(mut s.layouts[id], .None)) }
 priv fn free_layout(d: Device, move l: Option<LayoutObject>) needs { Vk } {
@@ -220,19 +218,8 @@ priv fn facts_of(p: Option<PipelineObject>) -> Option<PipelineFacts> { if p is .
 
 /// The layout of a pipeline with these groups.
 priv fn pipeline_layout(mut s: State, groups: [bgame.BindGroupLayoutId]) -> PipelineLayoutHandle needs { Vk } fails { bgame.GpuError } {
-    let dynamic: u32 = 0
     let sets: Vec<SetLayoutHandle> = []
-    for g in groups {
-        if s.layouts[g.index()] is .Some(l) {
-            dynamic += l.dynamic
-            sets.push(l.handle)
-        }
-    }
-    // The contract allows 16 for a pipeline, the specification promises 8, and some cards have 15.
-    if dynamic > s.card.info.dynamic_uniforms {
-        s.words = "$dynamic dynamic uniform buffers in a pipeline, and this card has ${s.card.info.dynamic_uniforms}"
-        fail .Unsupported
-    }
+    for g in groups { if s.layouts[g.index()] is .Some(l) { sets.push(l.handle) } }
     let r: i32 = 0
     try { made(.CreatePipelineLayout, Vk.create_pipeline_layout(s.d.table, s.d.handle, sets, mut r), r)? } catch { x => fail told(mut s, x) }
 }
