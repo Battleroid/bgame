@@ -50,8 +50,9 @@ void bgame_d3d12_take(const uint8_t* mapped, uint64_t at, uint8_t* out, size_t s
 
 // --- Opening ---
 
-ID3D12Debug* bgame_d3d12_debug(int32_t* hr) { MAKE(D3D12GetDebugInterface(&IID_ID3D12Debug, &made)); }
-void bgame_d3d12_debug_on(ID3D12Debug* debug) { ID3D12Debug_EnableDebugLayer(debug); }
+ID3D12Debug3* bgame_d3d12_debug(int32_t* hr) { MAKE(D3D12GetDebugInterface(&IID_ID3D12Debug3, &made)); }
+void bgame_d3d12_debug_on(ID3D12Debug3* debug) { ID3D12Debug3_EnableDebugLayer(debug); }
+void bgame_d3d12_debug_shaders(ID3D12Debug3* debug, uint32_t on) { ID3D12Debug3_SetEnableGPUBasedValidation(debug, on); }
 
 IDXGIFactory6* bgame_d3d12_factory(uint32_t flags, int32_t* hr) { MAKE(CreateDXGIFactory2(flags, &IID_IDXGIFactory6, &made)); }
 IDXGIAdapter1* bgame_d3d12_card(IDXGIFactory6* factory, uint32_t place, int32_t* hr) {

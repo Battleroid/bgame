@@ -1,40 +1,26 @@
-/// Rays through the card's own units, below the contract: `Card` by itself, on the card and on WARP.
+/// Rays through the card's own units: on the card and on WARP, with and without the debug layer.
 namespace bgame_windows.d3d12
 
 /// `fixtures/rays.wgsl` through naga and dxc for shader model 6.5.
 priv const RAYS_LOOK: str = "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"
 
-/// A list that is written by hand, between `begin` and `end`.
-priv fn begin(mut c: Card) -> u32 needs { Dx12 } fails { bgame.GpuError } {
-    c.submitted += 1
-    sweep_rays(mut c.rays, c.done)
-    let r = open_list(mut c)?
-    Dx12.set_heaps(c.list, c.views.shown, c.samplers.heap)
-    copy_uploads(mut c)
-    r
-}
-priv fn end(mut c: Card, r: u32) needs { Dx12 } fails { bgame.GpuError } {
-    flush(mut c)
-    ran(mut c, Dx12.list_close(c.list), "Close")?
-    Dx12.execute(c.queue, c.list)
-    c.recorders[r].until = c.submitted
-    close_uploads(mut c)
-    ran(mut c, Dx12.signal(c.queue, c.timeline, c.submitted), "Signal")?
-}
-
-priv fn plain_buffer(mut c: Card, index: u32, size: u64, usage: u32) needs { Dx12 } fails { bgame.GpuError } {
-    create_buffer(mut c, index, bgame.BufferDesc { size, usage: bgame.BufferUsage.from_bits(usage) })?
-}
-priv fn fill(mut c: Card, index: u32, words: [u32]) needs { Dx12 } fails { bgame.GpuError } {
-    let bytes = Vec.zeroed_u8(words.len() * 4)
-    bgame.put_u32s(mut bytes, 0, words)
-    write_buffer(mut c, index, 0, bytes)?
+priv fn shader_rays() -> bgame.Shader needs { bgame.Gpu } {
+    let look_code = from_base64(RAYS_LOOK)
+    must(try bgame.Gpu.create_shader(bgame.ShaderDesc {
+        entries: [
+            bgame.ShaderEntry { name: "look", stage: .Compute, workgroup: [8, 8, 1], uses: [0, 1], dxil: look_code }
+        ]
+        slots: [
+            bgame.BindingSlot { group: 0, binding: 0, kind: .RayScene, min_size: 0, d3d12_register: 0, d3d12_space: 0, d3d11_register: 0, gl_unit: 0 }
+            bgame.BindingSlot { group: 0, binding: 1, kind: .Storage, min_size: 0, d3d12_register: 1, d3d12_space: 0, d3d11_register: 0, gl_unit: 0 }
+        ]
+    }))
 }
 
 /// The square from 0 to 4, at height `z`.
 priv fn square(z: f32) -> Vec<u32> { floats([0.0, 0.0, z, 4.0, 0.0, z, 0.0, 4.0, z, 4.0, 4.0, z]) }
-/// Moved by that much, in rows.
-priv fn moved(x: f32, y: f32, z: f32) -> [f32; 12] { [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, z] }
+/// Moved by that much.
+priv fn moved(x: f32, y: f32, z: f32) -> bgame.Mat4 { bgame.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0] } }
 
 /// What a ray over square `x` and `y` tells: how far down, the number of the place, and which one it is.
 priv fn told(all: Vec<u32>, x: u64, y: u64) -> Option<(f32, u32, u32)> {
@@ -43,12 +29,13 @@ priv fn told(all: Vec<u32>, x: u64, y: u64) -> Option<(f32, u32, u32)> {
     .Some((std.f32.from_bits(all[at + 1]), all[at + 2], all[at + 3]))
 }
 
-/// `low` at the square below on the left with number 7, `high` at the one above on the right with 9.
-priv fn check(all: Vec<u32>, low: Option<f32>, high: Option<f32>, second: u32) {
+/// How deep the square below on the left is, with number 7, and the one above on the right, with 9.
+priv fn check_rays(met: bgame.Buffer, low: Option<f32>, high: Option<f32>) needs { bgame.Gpu } {
+    let all = read_words(met)
     for y in 0..8u64 {
         for x in 0..8u64 {
             let want: Option<(f32, u32, u32)> = if x < 4 && y < 4 && low is .Some(d) { .Some((d, 7, 0)) }
-                else if x >= 4 && y >= 4 && high is .Some(d) { .Some((d, 9, second)) }
+                else if x >= 4 && y >= 4 && high is .Some(d) { .Some((d, 9, 1)) }
                 else { .None }
             assert told(all, x, y) == want
         }
@@ -56,150 +43,142 @@ priv fn check(all: Vec<u32>, low: Option<f32>, high: Option<f32>, second: u32) {
 }
 
 /// Builds, rays, refits and rays again in one list, then other places and none.
-priv fn verify_rays(o: Options) needs { Dx12 } fails { bgame.GpuError } {
+priv fn verify_rays() needs { bgame.Gpu } {
+    let shader = shader_rays()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let l = layout([entry(0, bgame.STAGE_COMPUTE, .RayScene), entry(1, bgame.STAGE_COMPUTE, .Storage)])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "look", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let now = buffer_of(bgame.BUF_RAYS, square(0.0))
+    defer bgame.Gpu.destroy_buffer(move now)
+    let later = buffer_of(bgame.BUF_RAYS | bgame.BUF_VERTEX, square(2.0))
+    defer bgame.Gpu.destroy_buffer(move later)
+    // 9 and 9, then 0, 1, 2 and 2, 1, 3, two bytes each.
+    let indices = buffer_of(bgame.BUF_RAYS | bgame.BUF_INDEX, [0x0009_0009, 0x0001_0000, 0x0002_0002, 0x0003_0001])
+    defer bgame.Gpu.destroy_buffer(move indices)
+    // Without indices, and with something between the corners.
+    let loose: Vec<f32> = []
+    for i in [0u64, 1, 2, 2, 1, 3] { for x in [SQUARE[i * 3] * 8.0, SQUARE[i * 3 + 1] * 8.0, 0.0, 99.0] { loose.push(x) } }
+    let corners = buffer_of(bgame.BUF_RAYS, floats(loose))
+    defer bgame.Gpu.destroy_buffer(move corners)
+
+    let body = must(try bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 100, triangles: 50, indices: .Some(.U16), moves: true, made: .FastToBuild }))
+    defer bgame.Gpu.destroy_ray_mesh(move body)
+    let level = must(try bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 6, triangles: 2, indices: .None }))
+    let scene = must(try bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 8 }))
+    defer bgame.Gpu.destroy_ray_scene(move scene)
+    let bits = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC
+    let empty = buffer(1024, bits)
+    defer bgame.Gpu.destroy_buffer(move empty)
+    let first = buffer(1024, bits)
+    defer bgame.Gpu.destroy_buffer(move first)
+    let second = buffer(1024, bits)
+    defer bgame.Gpu.destroy_buffer(move second)
+    let in_empty = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, empty.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move in_empty)
+    let in_first = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, first.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move in_first)
+    let in_second = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, second.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move in_second)
+
+    // Before anybody said what is in it.
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_empty.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+    check_rays(empty, .None, .None)
+
+    let some = bgame.RayTriangles { corners: now.whole(), corner_count: 4, indices: .Some(must(try indices.slice(4, 12))), triangles: 2 }
+    done(try bgame.Gpu.write_ray_scene(scene, [
+        bgame.RayInstance { mesh: body.id(), place: moved(0.0, 0.0, 0.0), number: 7 }
+        bgame.RayInstance { mesh: level.id(), place: moved(4.0, 4.0, 1.0), number: 9 }
+    ]))
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(body.id(), some)
+    e.build_ray_mesh(level.id(), bgame.RayTriangles { corners: corners.whole(), stride: 16, corner_count: 6, triangles: 2 })
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_first.id(), [])
+    c.dispatch(1, 1, 1)
+    // The body goes up by 2 while the scene's places stay as they are.
+    let e = c.end()
+    e.refit_ray_mesh(body.id(), bgame.RayTriangles { corners: later.whole(), ..some })
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_second.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+
+    // In the next list without waiting. The mask hides the first from these rays.
+    done(try bgame.Gpu.write_ray_scene(scene, [
+        bgame.RayInstance { mesh: body.id(), place: moved(0.0, 0.0, 0.0), number: 7, mask: 2 }
+        bgame.RayInstance { mesh: level.id(), place: moved(4.0, 4.0, -1.0), number: 9 }
+    ]))
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_empty.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+    // It goes behind that submission, for its scene was used there.
+    bgame.Gpu.destroy_ray_mesh(move level)
+    check_rays(first, .Some(10.0), .Some(9.0))
+    check_rays(second, .Some(8.0), .Some(9.0))
+    check_rays(empty, .None, .Some(11.0))
+
+    // And empty again.
+    done(try bgame.Gpu.write_ray_scene(scene, []))
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_first.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+    check_rays(first, .None, .None)
+}
+
+/// WARP always has rays, and a card may not: then it says so.
+priv fn verify_rays_on(o: Options) needs { Dx12 } fails { bgame.GpuError } {
     let before = close_card(open_card(.None, o)?)
-    let m = open_card(.None, o)?
-    let (ran, words, found) = m.with { mut c =>
-        let r = try trace_all(mut c)
-        (r is .Ok(_), c.log.words.clone(), complaints(c, true))
+    provide { NoWindow, Compiler, Driver(.None, o), bgame.Gpu.Hosted } {
+        if bgame.Gpu.limits().rays {
+            verify_rays()
+            let found = Complaints.taken()
+            assert found == []
+        } else {
+            assert o.renderer is .Card
+            let refused = try bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 1 })
+            match move refused {
+                .Ok(s) => {
+                    bgame.Gpu.destroy_ray_scene(move s)
+                    assert false
+                }
+                .Err(e) => assert e is .Unsupported
+            }
+        }
     }
     // The device has another face for rays, and lets go of that, too.
-    let after = close_card(move m)
-    assert words == "" && ran && found == []
-    assert after == before
+    assert close_card(open_card(.None, o)?) == before
 }
-
-priv fn trace_all(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
-    assert c.rays.device is .Some(_)
-    let storage = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
-    // Corners, corners later, indices, three results, and where the program reads them.
-    plain_buffer(mut c, 0, 48, storage)?
-    plain_buffer(mut c, 1, 48, storage)?
-    plain_buffer(mut c, 2, 12, storage)?
-    for i in 3..6u32 { plain_buffer(mut c, i, 1024, storage)? }
-    plain_buffer(mut c, 6, 3072, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
-    fill(mut c, 0, square(0.0))?
-    fill(mut c, 1, square(2.0))?
-    // 0, 1, 2 and 2, 1, 3 as two bytes each.
-    fill(mut c, 2, [0x0001_0000, 0x0002_0002, 0x0003_0001])?
-    create_ray_mesh(mut c, 0, 100, 50, CAN_REFIT | FAST_TO_BUILD)?
-    create_ray_mesh(mut c, 1, 4, 2, FAST_TO_TRACE)?
-    create_ray_scene(mut c, 0, 8, FAST_TO_BUILD)?
-    let root = RootParts {}
-    root.ranges.push(Range { kind: 0, count: 1, shader_register: 0, space: 0, at: 0 })
-    root.ranges.push(Range { kind: 1, count: 1, shader_register: 1, space: 0, at: 1 })
-    root.parameters.push(Parameter { kind: 0, count: 2, first: 0 })
-    let layout = make_layout(mut c.log, lend(c.device), root, 0)?
-    defer free(move layout)
-    let program = make_computing(mut c.log, lend(c.device), layout, from_base64(RAYS_LOOK))?
-    defer free(move program)
-    // Three pairs of views, one for each result.
-    let place = take_views(mut c.log, c.device, mut c.views, 3, c.submitted)?
-    for i in 0..3u32 {
-        Dx12.view_rays(c.device, c.rays.scenes[0].address, cpu_after(c.views.kept_at, c.views.step, place + i * 2))
-        Dx12.view_write(c.device, c.buffers[3 + i].memory, 0, 256, cpu_after(c.views.kept_at, c.views.step, place + i * 2 + 1))
-    }
-    Dx12.copy_descriptors(c.device, 6, cpu_after(c.views.shown_at, c.views.step, place), cpu_after(c.views.kept_at, c.views.step, place), VIEWS)
-
-    let first = RayTriangles { corners: 0, corner_count: 4, indices: .Some((2, 0, 6, .U16)) }
-    let later = RayTriangles { corners: 1, corner_count: 4, indices: .Some((2, 0, 6, .U16)) }
-    write_ray_scene(mut c, 0, [RayPlace { mesh: 0, place: moved(0.0, 0.0, 0.0), number: 7 }, RayPlace { mesh: 1, place: moved(4.0, 4.0, 1.0), number: 9 }])?
-    let r = begin(mut c)?
-    build_ray_mesh(mut c, 0, first, false)
-    build_ray_mesh(mut c, 1, first, false)
-    build_ray_scene(mut c, 0)
-    trace(mut c, lend(layout), lend(program), place, 0)
-    // The first mesh goes up by 2 while the scene and its places stay as they are.
-    build_ray_mesh(mut c, 0, later, true)
-    build_ray_scene(mut c, 0)
-    trace(mut c, lend(layout), lend(program), place, 1)
-    end(mut c, r)?
-
-    // In the next list without waiting, with other places. The mask hides the first from these rays.
-    write_ray_scene(mut c, 0, [RayPlace { mesh: 0, place: moved(0.0, 0.0, 0.0), number: 7, mask: 2 }, RayPlace { mesh: 1, place: moved(4.0, 4.0, -1.0), number: 9 }])?
-    let r = begin(mut c)?
-    build_ray_scene(mut c, 0)
-    trace(mut c, lend(layout), lend(program), place, 2)
-    for i in 0..3u32 {
-        want_buffer(mut c, 3 + i, IS_COPY_SRC)
-        flush(mut c)
-        Dx12.copy_buffer(c.list, c.buffers[6].memory, i.to_u64() * 1024, c.buffers[3 + i].memory, 0, 1024)
-    }
-    end(mut c, r)?
-    wait_for(mut c, c.submitted)?
-    check(results(mut c, 0)?, .Some(10.0), .Some(9.0), 1)
-    check(results(mut c, 1)?, .Some(8.0), .Some(9.0), 1)
-    check(results(mut c, 2)?, .None, .Some(11.0), 1)
-
-    // Nothing at all to meet.
-    write_ray_scene(mut c, 0, [])?
-    let r = begin(mut c)?
-    build_ray_scene(mut c, 0)
-    trace(mut c, lend(layout), lend(program), place, 0)
-    want_buffer(mut c, 3, IS_COPY_SRC)
-    flush(mut c)
-    Dx12.copy_buffer(c.list, c.buffers[6].memory, 0, c.buffers[3].memory, 0, 1024)
-    end(mut c, r)?
-    wait_for(mut c, c.submitted)?
-    check(results(mut c, 0)?, .None, .None, 0)
-    destroy_ray_mesh(mut c, 1)
-    destroy_ray_scene(mut c, 0)
-    // Mesh 0 is left for the end of the card.
-    assert c.rays.wanted == most_work(c.rays.meshes[0].size)
-}
-
-priv fn trace(mut c: Card, layout: Ref<RootLayout>, program: Ref<Program>, place: u32, result: u32) needs { Dx12 } {
-    want_rays(mut c)
-    want_buffer(mut c, 3 + result, IS_WRITTEN)
-    flush(mut c)
-    Dx12.compute_layout(c.list, layout)
-    Dx12.set_pipeline(c.list, program)
-    Dx12.compute_table(c.list, 0, card_after(c.views.card_at, c.views.step, place + result * 2))
-    Dx12.dispatch(c.list, 1, 1, 1)
-}
-
-priv fn results(mut c: Card, which: u64) -> Vec<u32> needs { Dx12 } fails { bgame.GpuError } {
-    let bytes = Vec.zeroed_u8(1024)
-    Dx12.take(buffer_bytes(mut c, 6)?, which * 1024, mut bytes)
-    let out: Vec<u32> = Vec.filled(256, 0u32)
-    bgame.take_u32s(bytes, 0, mut out)
-    out
-}
-
-/// Under the debug layer, too, where that is installed. WARP always has rays, and a card may not.
-priv fn verify_rays_on(o: Options) needs { Dx12 } fails { bgame.GpuError } {
-    let m = open_card(.None, o)?
-    let has = m.with { mut c => c.rays.device is .Some(_) }
-    let _ = close_card(move m)
-    assert has || o.renderer is .Card
-    if !has { return }
-    verify_rays(o)?
-    if has_debug_layer() { verify_rays(Options { debug: true, ..o })? }
+priv fn verify_rays_both(o: Options) needs { Dx12 } fails { bgame.GpuError } {
+    verify_rays_on(o)?
+    if !has_debug_layer() { return }
+    verify_rays_on(Options { debug: true, ..o })?
+    verify_rays_on(Options { debug: true, debug_shaders: true, ..o })?
 }
 @target(os: "windows")
 @tag("gpu")
-test "card: rays" { provide { Dx12 } { verify_rays_on(ON_CARD)? } }
+test "card: rays" { provide { Dx12 } { verify_rays_both(ON_CARD)? } }
 @target(os: "windows")
-test "warp: rays" { provide { Dx12 } { verify_rays_on(ON_WARP)? } }
-
-/// Smaller ones never need more than what was asked for at first, whatever kind of index they have.
-@target(os: "windows")
-test "life: fewer triangles need no more" {
-    provide { Dx12 } {
-        let m = open_card(.None, ON_WARP)?
-        m.with { mut c => if c.rays.device is .Some(d) {
-            for flags in [0u32, CAN_REFIT | FAST_TO_BUILD, FAST_TO_TRACE] {
-                let before = RaySize {}
-                for triangles in [1u32, 2, 3, 7, 64, 65, 1000, 3072, 3073, 100_000] {
-                    let now = ray_mesh_size(d, triangles * 3, triangles, flags)
-                    assert now.result >= before.result && now.build >= before.build && now.refit >= before.refit && now.result > 0
-                    before = now
-                }
-            }
-        } else { assert false } }
-        let _ = close_card(move m)
-    }
-}
+test "warp: rays" { provide { Dx12 } { verify_rays_both(ON_WARP)? } }
 
 /// Every order of builds and rays: nothing is read that isn't done, nothing changes that somebody reads, and no two builds
 /// that run beside each other work in the same place.
@@ -243,10 +222,4 @@ test "life: memory to build in" {
     assert work_for(1, 1) == LEAST_WORK && work_for(1, LEAST_WORK + 1) == 2 * LEAST_WORK
     // More than that only for a single one that needs it.
     assert work_for(1, 1_000_000_000) == MOST_WORK && work_for(MOST_WORK + 1, 1_000_000_000) == 2 * MOST_WORK
-}
-
-test "life: a place in a scene" {
-    let w = place_words(RayPlace { mesh: 0, place: moved(1.0, 2.0, 3.0), number: 0x12_3456, mask: 0xAB }, Address { raw: 0x1_2345_6700 })
-    assert w[3] == bits(1.0) && w[7] == bits(2.0) && w[11] == bits(3.0) && w[0] == bits(1.0) && w[1] == 0
-    assert w[12] == 0xAB12_3456 && w[13] == 0 && w[14] == 0x2345_6700 && w[15] == 1
 }

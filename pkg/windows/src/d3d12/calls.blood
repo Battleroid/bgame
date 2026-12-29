@@ -205,6 +205,7 @@ pub shareable extern service Dx12 {
 
     fn debug(mut hr: i32) -> Option<Own<DebugLayer>> = "bgame_d3d12_debug"
     fn debug_on(debug: Own<DebugLayer>) = "bgame_d3d12_debug_on"
+    fn debug_shaders(debug: Own<DebugLayer>, on: u32) = "bgame_d3d12_debug_shaders"
     fn factory(flags: u32, mut hr: i32) -> Option<Own<Factory>> = "bgame_d3d12_factory"
     fn card(factory: Own<Factory>, place: u32, mut hr: i32) -> Option<Own<Adapter>> = "bgame_d3d12_card"
     fn warp(factory: Own<Factory>, mut hr: i32) -> Option<Own<Adapter>> = "bgame_d3d12_warp"

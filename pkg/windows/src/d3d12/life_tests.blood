@@ -33,7 +33,7 @@ priv extern service Harm {
 /// Takes the card away from this process, as a driver that stops does.
 priv fn take_away(software: bool) needs { Dx12, Harm } fails { bgame.GpuError } {
     let log = Log {}
-    let factory = make_factory(mut log, false)?
+    let factory = make_factory(mut log, Options {})?
     defer free(move factory)
     let most: u64 = 0
     let device = make_device(factory, software, mut most)?
@@ -126,7 +126,9 @@ priv fn verify_debug(o: Options) needs { Dx12 } fails { bgame.GpuError } {
             verify_count()
             verify_look()
             verify_work()
-            verify_store()
+            // Here a flat texture is one layer of a list (docs/guide/gpu.md). GPU-based validation goes by the shader, takes it
+            // for the first layer and complains about the state of that one.
+            if !o.debug_shaders { verify_store() }
             verify_blend()
             verify_formats()
             verify_buffers()
@@ -150,6 +152,11 @@ test "life: debug layer" { provide { Dx12 } { verify_debug(ON_WARP)? } }
 @target(os: "windows")
 @tag("gpu")
 test "life: debug layer on the card" { provide { Dx12 } { verify_debug(ON_CARD)? } }
+@target(os: "windows")
+test "life: debug layer in shaders" { provide { Dx12 } { verify_debug(Options { debug_shaders: true, ..ON_WARP })? } }
+@target(os: "windows")
+@tag("gpu")
+test "life: debug layer in shaders on the card" { provide { Dx12 } { verify_debug(Options { debug_shaders: true, ..ON_CARD })? } }
 
 test "life: structures are as large as D3D12's" {
     assert std.mem.size_of<Barrier>() == 32 && std.mem.size_of<Range>() == 20 && std.mem.size_of<TargetState>() == 40

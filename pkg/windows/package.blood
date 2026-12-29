@@ -172,6 +172,7 @@ Package {
             "bgame_d3d12_take",
             "bgame_d3d12_debug",
             "bgame_d3d12_debug_on",
+            "bgame_d3d12_debug_shaders",
             "bgame_d3d12_factory",
             "bgame_d3d12_card",
             "bgame_d3d12_warp",

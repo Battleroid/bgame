@@ -21,8 +21,6 @@ priv const FAST_TO_TRACE: u32 = 0x4
 priv const FAST_TO_BUILD: u32 = 0x8
 priv const REFIT: u32 = 0x20
 
-/// Bytes of one place of a mesh in a scene, `D3D12_RAYTRACING_INSTANCE_DESC`.
-priv const INSTANCE: u64 = 64
 /// Where structures and the work on them begin.
 priv const RAY_STEP: u64 = 256
 
@@ -40,6 +38,8 @@ priv linear struct RayMeshSlot {
     priv address: Address = Address {}
     priv size: RaySize = RaySize {}
     priv flags: u32 = 0
+    /// Of its indices.
+    priv format: u32 = NO_INDEX
     /// The turn of `RayOrder` in which it was built last.
     priv turn: u64 = 0
 }
@@ -207,27 +207,26 @@ priv fn grow_work(mut c: Card, one: u64) needs { Dx12 } fails { bgame.GpuError }
 @inline
 priv fn most_work(s: RaySize) -> u64 { std.num.max<u64>(s.build, s.refit) }
 
-/// For at most so many corners and triangles, with indices of 2 bytes, of 4, or none. D3D12 promises that fewer never need
-/// more, but only with the same kind of index.
-priv fn ray_mesh_size(device: Own<Device5>, corners: u32, triangles: u32, flags: u32) -> RaySize needs { Dx12 } {
-    let all = RaySize {}
-    for format in [NO_INDEX, index_format(.U16), index_format(.U32)] {
-        let s = RaySize {}
-        Dx12.ray_mesh_size(device, corners, triangles * 3, format, flags, mut s.result, mut s.build, mut s.refit)
-        all = RaySize { result: std.num.max<u64>(all.result, s.result), build: std.num.max<u64>(all.build, s.build), refit: std.num.max<u64>(all.refit, s.refit) }
-    }
-    all
+/// For at most so many corners and triangles. D3D12 promises that fewer of them never need more.
+priv fn ray_mesh_size(device: Own<Device5>, corners: u32, triangles: u32, format: u32, flags: u32) -> RaySize needs { Dx12 } {
+    let s = RaySize {}
+    Dx12.ray_mesh_size(device, corners, triangles * 3, format, flags, mut s.result, mut s.build, mut s.refit)
+    s
 }
 
-priv fn create_ray_mesh(mut c: Card, index: u32, corners: u32, triangles: u32, flags: u32) needs { Dx12 } fails { bgame.GpuError } {
+priv fn made_for(b: bgame.RayBuild) -> u32 { match b { .FastToTrace => FAST_TO_TRACE, .FastToBuild => FAST_TO_BUILD } }
+
+priv fn create_ray_mesh(mut c: Card, index: u32, d: bgame.RayMeshDesc) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
+    let flags = made_for(d.made) | (if d.moves { CAN_REFIT } else { 0 })
+    let format = if d.indices is .Some(f) { index_format(f) } else { NO_INDEX }
     let size = RaySize {}
-    if c.rays.device is .Some(d) { size = ray_mesh_size(d, corners, triangles, flags) } else { fail .Unsupported }
+    if c.rays.device is .Some(later) { size = ray_mesh_size(later, d.corners, d.triangles, format, flags) } else { fail .Unsupported }
     grow_work(mut c, most_work(size))?
     let own = make_ray_memory(mut c.log, c.device, size.result)?
     let address = Dx12.address(own)
     c.rays.wanted += most_work(size)
-    let before = put_at(mut c.rays.meshes, index, RayMeshSlot { own: .Some(own), address, size, flags })
+    let before = put_at(mut c.rays.meshes, index, RayMeshSlot { own: .Some(own), address, size, flags, format })
     if move before is .Some(m) { free_ray_mesh(move m) }
 }
 priv fn destroy_ray_mesh(mut c: Card, index: u32) needs { Dx12 } {
@@ -238,17 +237,17 @@ priv fn destroy_ray_mesh(mut c: Card, index: u32) needs { Dx12 } {
 priv fn make_nobody(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
     if c.rays.nobody.own is .Some(_) { return }
     let size = RaySize {}
-    if c.rays.device is .Some(d) { size = ray_mesh_size(d, 3, 1, 0) }
+    if c.rays.device is .Some(d) { size = ray_mesh_size(d, 3, 1, NO_INDEX, 0) }
     grow_work(mut c, most_work(size))?
     let own = make_ray_memory(mut c.log, c.device, size.result)?
     let address = Dx12.address(own)
     free_ray_mesh(std.mem.replace(mut c.rays.nobody, RayMeshSlot { own: .Some(own), address, size }))
 }
 
-priv fn create_ray_scene(mut c: Card, index: u32, instances: u32, flags: u32) needs { Dx12 } fails { bgame.GpuError } {
+priv fn create_ray_scene(mut c: Card, index: u32, d: bgame.RaySceneDesc) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
-    let (size, count) = (RaySize {}, std.num.max<u32>(instances, 1))
-    if c.rays.device is .Some(d) { Dx12.ray_scene_size(d, count, flags, mut size.result, mut size.build, mut size.refit) } else { fail .Unsupported }
+    let (size, count, flags) = (RaySize {}, std.num.max<u32>(d.instances, 1), made_for(d.made))
+    if c.rays.device is .Some(later) { Dx12.ray_scene_size(later, count, flags, mut size.result, mut size.build, mut size.refit) } else { fail .Unsupported }
     make_nobody(mut c)?
     grow_work(mut c, most_work(size))?
     let made = make_ray_scene(mut c, count, size, flags)?
@@ -264,7 +263,7 @@ priv fn create_ray_scene(mut c: Card, index: u32, instances: u32, flags: u32) ne
 priv fn make_ray_scene(mut c: Card, count: u32, size: RaySize, flags: u32) -> RaySceneSlot needs { Dx12 } fails { bgame.GpuError } {
     let own = make_ray_memory(mut c.log, c.device, size.result)?
     errdefer free(move own)
-    let places = make_buffer(mut c.log, c.device, HEAP_DEFAULT, count.to_u64() * INSTANCE, 0)?
+    let places = make_buffer(mut c.log, c.device, HEAP_DEFAULT, count.to_u64() * bgame.RAY_INSTANCE_SIZE, 0)?
     let (address, from, from_at) = (Dx12.address(own), lend(places), Dx12.address(places))
     RaySceneSlot { own: .Some(own), places: .Some(places), address, from, from_at, state: BufferState { reads: IS_READ }, size, flags }
 }
@@ -274,50 +273,29 @@ priv fn destroy_ray_scene(mut c: Card, index: u32) needs { Dx12 } {
     free_ray_scene(std.mem.replace(mut c.rays.scenes[index], RaySceneSlot { own: .None, places: .None }))
 }
 
-/// Where one mesh stands: 3 rows of 4, and what a shader is told.
-@derive(Copy)
-priv struct RayPlace { priv mesh: u32, priv place: [f32; 12], priv number: u32, priv mask: u8 = 0xFF }
-
-/// As the card reads it. The mesh is an address in there, which is why no program ever sees it.
-priv fn place_words(p: RayPlace, mesh: Address) -> [u32; 16] {
-    let out: [u32; 16] = [0; 16]
-    for i in 0..12u64 { out[i] = std.f32.to_bits(p.place[i]) }
-    out[12] = (p.number & 0xFF_FFFF) | p.mask.to_u32() << 24
-    out[14] = (mesh.raw & 0xFFFF_FFFF).to_u32()
-    out[15] = (mesh.raw >> 32).to_u32()
-    out
-}
-
 /// Counts from the next submission on, and stays for all builds after that.
-priv fn write_ray_scene(mut c: Card, index: u32, all: [RayPlace]) needs { Dx12 } fails { bgame.GpuError } {
+priv fn write_ray_scene(mut c: Card, index: u32, all: [bgame.RayInstance]) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
     let count = std.num.max<u64>(all.len(), 1)
-    let size = count * INSTANCE
+    let size = count * bgame.RAY_INSTANCE_SIZE
     let (chunk, from) = take_room(mut c, size)?
     let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
     if c.rays.bytes.len() < size {
         c.rays.bytes.reserve(size - c.rays.bytes.len())
         while c.rays.bytes.len() < size { c.rays.bytes.push(0) }
     }
-    if all.is_empty() { bgame.put_u32s(mut c.rays.bytes, 0, place_words(RayPlace { mesh: 0, place: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], number: 0, mask: 0 }, c.rays.nobody.address)) }
-    for i in 0..all.len() { bgame.put_u32s(mut c.rays.bytes, i * INSTANCE, place_words(all[i], c.rays.meshes[all[i].mesh].address)) }
+    // Mask 0: no ray sees that point, wherever it stands.
+    if all.is_empty() {
+        bgame.put_f32s(mut c.rays.bytes, 0, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        bgame.put_u32s(mut c.rays.bytes, 48, [0, 0, (c.rays.nobody.address.raw & 0xFFFF_FFFF).to_u32(), (c.rays.nobody.address.raw >> 32).to_u32()])
+    }
+    for i in 0..all.len() { all[i].put(mut c.rays.bytes, i * bgame.RAY_INSTANCE_SIZE, c.rays.meshes[all[i].mesh.index()].address.raw) }
     Dx12.put(m, from, c.rays.bytes[0..size])
     c.uploads.push(.Places { chunk, from, to: index, size })
     c.rays.scenes[index].count = count.to_u32()
 }
 
 // --- Commands --------------------------------------------------------------------------------
-
-/// Where corners and indices are.
-@derive(Copy)
-priv struct RayTriangles {
-    priv corners: u32
-    priv corners_at: u64 = 0
-    priv stride: u32 = 12
-    priv corner_count: u32
-    /// Which buffer, where in it, how many, and of which kind.
-    priv indices: Option<(u32, u64, u32, bgame.IndexFormat)> = .None
-}
 
 /// The barrier and the place to work in for the next build.
 priv fn begin_build(mut c: Card, scene: bool, last: u64, size: u64) -> Address {
@@ -326,14 +304,19 @@ priv fn begin_build(mut c: Card, scene: bool, last: u64, size: u64) -> Address {
     address_after(c.rays.work_at, at)
 }
 
-priv fn build_ray_mesh(mut c: Card, index: u32, from: RayTriangles, refit: bool) needs { Dx12 } {
-    want_buffer(mut c, from.corners, IS_READ)
-    let g = RayGeometry { corners: address_after(c.buffers[from.corners].address, from.corners_at), stride: from.stride.to_u64(), corner_count: from.corner_count }
-    if from.indices is .Some((buffer, at, count, format)) {
-        want_buffer(mut c, buffer, IS_READ)
-        g.indices = address_after(c.buffers[buffer].address, at)
-        g.index_count = count
-        g.index_format = index_format(format)
+priv fn build_ray_mesh(mut c: Card, index: u32, from: bgame.RayTriangles, refit: bool) needs { Dx12 } {
+    let corners = from.corners.buffer().index()
+    want_buffer(mut c, corners, IS_READ)
+    let g = RayGeometry { corners: address_after(c.buffers[corners].address, from.corners.offset()), stride: from.stride.to_u64(), corner_count: from.corner_count }
+    if from.indices is .Some(s) {
+        let indices = s.buffer().index()
+        want_buffer(mut c, indices, IS_READ)
+        g.indices = address_after(c.buffers[indices].address, s.offset())
+        g.index_count = from.triangles * 3
+        g.index_format = c.rays.meshes[index].format
+    } else {
+        // Without indices D3D12 counts the triangles by their corners.
+        g.corner_count = from.triangles * 3
     }
     let (size, flags, last, to) = (c.rays.meshes[index].size, c.rays.meshes[index].flags, c.rays.meshes[index].turn, c.rays.meshes[index].address)
     let work = begin_build(mut c, false, last, if refit { size.refit } else { size.build })

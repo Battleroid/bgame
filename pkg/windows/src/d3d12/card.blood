@@ -120,15 +120,17 @@ priv fn alive(c: Card) fails { bgame.GpuError } { if c.log.lost { fail .DeviceLo
 
 // --- Opening ---------------------------------------------------------------------------------
 
-priv fn make_factory(mut l: Log, debug: bool) -> Own<Factory> needs { Dx12 } fails { bgame.GpuError } {
+priv fn make_factory(mut l: Log, o: Options) -> Own<Factory> needs { Dx12 } fails { bgame.GpuError } {
     let hr = NOT_FAILED
-    if debug {
+    if o.debug {
         // It's an optional part of Windows, and a program that asked for it wants to know that it isn't there.
         let .Some(d) = Dx12.debug(mut hr) else { fail .Unsupported }
         Dx12.debug_on(d)
+        // It stays for all later devices, too, so whoever doesn't want it says that.
+        Dx12.debug_shaders(d, if o.debug_shaders { 1 } else { 0 })
         free(move d)
     }
-    let .Some(f) = Dx12.factory(if debug { 1 } else { 0 }, mut hr) else { fail wrong(mut l, hr, "CreateDXGIFactory2", .NoDevice) }
+    let .Some(f) = Dx12.factory(if o.debug { 1 } else { 0 }, mut hr) else { fail wrong(mut l, hr, "CreateDXGIFactory2", .NoDevice) }
     f
 }
 
@@ -239,7 +241,7 @@ priv const ZEROS: u64 = 1_048_576
 priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mutex<Card> needs { Dx12 } fails { bgame.GpuError } {
     let log = Log {}
     let software = o.renderer is .Software
-    let factory = make_factory(mut log, o.debug)?
+    let factory = make_factory(mut log, o)?
     errdefer free(move factory)
     let most: u64 = 0
     let device = make_device(factory, software, mut most)?
@@ -248,6 +250,8 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
     errdefer free_if(move notes)
     if o.debug {
         let said = make_notes(mut log, device)?
+        // The first thing it says then is that this is slow.
+        if o.debug_shaders { Dx12.notes_clear(said) }
         free_if(std.mem.replace(mut notes, .Some(said)))
     }
     let queue = make_queue(mut log, device)?
@@ -282,6 +286,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
     recorders.push_linear(move first)
     let target_step = Dx12.heap_step(device, TARGETS)
     let tears = Dx12.can_tear(factory) != 0
+    let has_rays = rays.device is .Some(_)
     let limits = bgame.GpuLimits {
         api: .D3d12
         max_texture_size: 16_384
@@ -290,7 +295,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         // A raw view counts its words, 2 to the power of 27 at most.
         max_storage_size: std.num.min<u64>(most, 536_870_912)
         timestamps: frequency > 0
-        rays: false
+        rays: has_rays
     }
     std.sync.Mutex.new(Card {
         log

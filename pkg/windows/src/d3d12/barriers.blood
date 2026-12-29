@@ -26,7 +26,7 @@ priv fn buffer_reads(u: bgame.BufferUsage) -> u32 {
     (if u.has(bgame.BUF_COPY_SRC) { IS_COPY_SRC } else { 0 })
         | (if u.has(bgame.BUF_INDEX) { IS_INDEX } else { 0 })
         | (if u.bits & (bgame.BUF_VERTEX | bgame.BUF_UNIFORM) != 0 { IS_CONSTANTS } else { 0 })
-        | (if u.has(bgame.BUF_STORAGE) { IS_READ } else { 0 })
+        | (if u.bits & (bgame.BUF_STORAGE | bgame.BUF_RAYS) != 0 { IS_READ } else { 0 })
         | (if u.has(bgame.BUF_INDIRECT) { IS_ARGUMENT } else { 0 })
 }
 
