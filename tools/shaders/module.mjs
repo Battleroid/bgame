@@ -63,6 +63,7 @@ export function globalsOf(text) {
     const name = some(g.name), t = at(g.ty);
     if (!some(g.binding)) continue;
     if (t.is === 'Image') { out.set(name, t.class.is === 'Storage' ? { format: t.class.format.toLowerCase() } : {}); continue; }
+    if (t.is === 'AccelerationStructure') { out.set(name, {}); continue; }
     if (t.is === 'Sampler') { out.set(name, { comparison: t.comparison === 'true' }); continue; }
     const known = { size: size(t), stride: strideOf(t) };
     try { laid(t, g.space === 'Uniform' ? 16 : 1, name); } catch (e) { known.glsl = e.message; }

@@ -43,7 +43,7 @@ With any backend that draws:
 node examples/conformance/prove.mjs build/conformance.exe d3d11 software
 ```
 
-It spoils one shader at a time in a copy, or leaves out an option of `shaders.json`, runs all cases, and ends with 1 unless exactly the cases fail that should. With `--formats dxbc` it builds only what the backend takes. Half a minute on WARP; without `software` one run comes after the other, since the card is shared.
+It spoils one shader at a time in a copy, or leaves out an option of `shaders.json`, runs all cases, and ends with 1 unless exactly the cases fail that should. With `--formats dxbc` it builds only what the backend takes. Shaders that have no code for the backend, such as `rays` on D3D11 and OpenGL, are left out, and it says how many mistakes that were. Half a minute on WARP; without `software` one run comes after the other, since the card is shared.
 
 A shader doesn't reach uploads, copies, clears, masks, viewports or time. For those a backend was spoiled: D3D11 in 74 places, such as an offset left out or a state left as it was. A case noticed 71 of them, and the other three change nothing that can be seen on WARP. Do the same for a new backend.
 

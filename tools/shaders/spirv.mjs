@@ -6,7 +6,7 @@ const DIMENSIONS = { 0: '1d', 1: '2d', 2: '3d', 3: 'cube' };
 /** Those that naga writes and every Vulkan device has, with nothing to ask for ("SPIR-V Capabilities" in Vulkan's specification says `VK_VERSION_1_0`): Shader, Sampled1D, Image1D, ImageQuery, DerivativeControl. */
 const ALWAYS = [1, 43, 44, 50, 51];
 /** Names of others. A Vulkan device must be asked for these before it takes the shader. For StorageImageExtendedFormats it is the format that must be asked for. */
-const CAPABILITIES = { 9: 'Float16', 10: 'Float64', 11: 'Int64', 22: 'Int16', 39: 'Int8', 35: 'SampleRateShading', 49: 'StorageImageExtendedFormats', 55: 'StorageImageReadWithoutFormat', 56: 'StorageImageWriteWithoutFormat', 57: 'MultiView', 61: 'GroupNonUniform', 32: 'ClipDistance', 45: 'SampledCubeArray', 6018: 'DotProductInput4x8BitPacked', 6019: 'DotProduct' };
+const CAPABILITIES = { 9: 'Float16', 10: 'Float64', 11: 'Int64', 22: 'Int16', 39: 'Int8', 35: 'SampleRateShading', 49: 'StorageImageExtendedFormats', 55: 'StorageImageReadWithoutFormat', 56: 'StorageImageWriteWithoutFormat', 57: 'MultiView', 61: 'GroupNonUniform', 32: 'ClipDistance', 45: 'SampledCubeArray', 6018: 'DotProductInput4x8BitPacked', 6019: 'DotProduct', 4472: 'RayQuery' };
 const ROW = { BUILTIN: 11, NON_WRITABLE: 24, NON_READABLE: 25, LOCATION: 30, INDEX: 32, BINDING: 33, SET: 34 };
 
 /** @param {Buffer} bytes one entry point, as `naga --entry-point X --compact -g` writes it
@@ -35,6 +35,7 @@ export function reflect(bytes, globals) {
       case 24: types.set(a[0], { kind: 'matrix', of: a[1], many: a[2] }); break;
       case 25: types.set(a[0], { kind: 'image', of: a[1], dimension: a[2], depth: a[3] === 1, array: a[4] === 1, multisampled: a[5] === 1, storage: a[6] === 2 }); break;
       case 26: types.set(a[0], { kind: 'sampler' }); break;
+      case 5341: types.set(a[0], { kind: 'rayScene' }); break;
       case 28: types.set(a[0], { kind: 'array', of: a[1], many: a[2] }); break;
       case 29: types.set(a[0], { kind: 'array', of: a[1], many: null }); break;
       case 30: types.set(a[0], { kind: 'struct', members: [...a.subarray(1)] }); break;
@@ -62,6 +63,7 @@ export function reflect(bytes, globals) {
     byId.set(id, b);
     bindings.push(b);
     if (t.kind === 'sampler') Object.assign(b, { kind: 'sampler', comparison: globals.get(name).comparison });
+    else if (t.kind === 'rayScene') b.kind = 'rayScene';
     else if (t.kind === 'image') {
       const dimension = `${DIMENSIONS[t.dimension]}${t.array ? '-array' : ''}`;
       if (t.storage) Object.assign(b, { kind: 'storageTexture', access: m[ROW.NON_READABLE] ? 'write' : m[ROW.NON_WRITABLE] ? 'read' : 'read_write', dimension, format: globals.get(name).format });
