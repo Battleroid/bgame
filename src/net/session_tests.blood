@@ -1,0 +1,315 @@
+namespace bgame
+
+/// A small game in whole numbers, so that a state that crossed the line is the same to the last bit.
+/// Everybody walks and presses; a press draws from the common chance.
+struct Yard { step: u32 = 0, chance: Rng = Rng { state: 5 }, at: [u32; 8] = [500; 8], coins: [u32; 8] = [0; 8] }
+
+priv fn Yard.walk<W: Walk + ?Discard>(mut y: Yard, mut w: W) {
+    w.part()
+    w.whole(mut y.step, 0xffffffff)
+    w.chance(mut y.chance)
+    w.part()
+    for i in 0u64..8 {
+        w.whole(mut y.at[i], 1000)
+        w.whole(mut y.coins[i], 1000000)
+    }
+}
+
+impl Playable for Yard {
+    fn tell(mut g: Yard, mut w: Telling) { g.walk(mut w) }
+    fn hear(mut g: Yard, mut r: Reading) { g.walk(mut r) }
+    fn step(mut g: Yard, inputs: [Input]) {
+        g.step += 1
+        for i in 0..inputs.len() {
+            if inputs[i].move_x > 0.0 && g.at[i] < 1000 { g.at[i] += 1 }
+            if inputs[i].move_x < 0.0 && g.at[i] > 0 { g.at[i] -= 1 }
+            if inputs[i].is_pressed(BTN_USE) { g.coins[i] += g.chance.below(9) + 1 }
+        }
+    }
+}
+
+priv fn yard_hash(mut y: Yard) -> StateHash {
+    let page = Page.new()
+    let w = move page.tell(Step {})
+    y.walk(mut w)
+    page = w.done()
+    page.row.hash()
+}
+
+/// The guest, when that is what came of a packet.
+priv fn playing(move j: Joined<Yard>) -> Guest<Yard> fails { WireError } {
+    match move j {
+        .Playing(g) => g
+        .Waiting(_) | .Refused { .. } => fail .Short
+    }
+}
+
+test "a guest joins, plays ahead, and its press reaches the host in the step it was made" {
+    let host = Host.new(Yard {}, 2, 1)
+    let o = Pen.new(4000)
+    for _ in 0u32..10 { host.step(Input { gone: true }) }
+    let seat = host.join()?
+    assert (try host.join()).is_err()
+    let joining = Joining.new(Yard {}, 2, 77)
+    joining.tell(mut o)?
+    assert host.hear(seat, o.bytes())? == .Heard
+    o.clear()
+    host.tell(seat, mut o)?
+    let guest = playing(joining.hear(o.bytes()))?
+    assert guest.world.step == 10 && guest.seat() == seat
+    assert guest.step(Input { pressed: BTN_USE, move_x: 1.0 }) == .Hurried
+    assert guest.world.coins[1] > 0 && guest.world.at[1] == 502 && guest.now().number() == 12
+    let coins = guest.world.coins[1]
+    o.clear()
+    guest.tell(mut o)?
+    assert host.hear(seat, o.bytes())? == .Heard
+    host.step(Input { gone: true })
+    host.step(Input { gone: true })
+    assert host.world.coins[1] == coins && host.world.at[1] == 502
+}
+
+/// A host and a guest who have met.
+struct Pair { host: Host<Yard>, guest: Guest<Yard>, seat: Seat, pen: Pen }
+
+priv fn Pair.meet() -> Pair fails { WireError, Vacant, Taken, PenFull } { Pair.meet_at(1, 1)? }
+
+/// They meet after `steps` steps of a host with this session number.
+priv fn Pair.meet_at(session: u64, steps: u32) -> Pair fails { WireError, Vacant, Taken, PenFull } {
+    let host = Host.new(Yard {}, 2, session)
+    let seat = host.join()?
+    for _ in 0..steps { host.step(Input {}) }
+    let (guest, pen) = let_in(mut host, seat, 1)?
+    Pair { host: move host, guest: move guest, seat, pen: move pen }
+}
+
+/// A new program that joins in a seat, over a line that loses nothing.
+priv fn let_in(mut host: Host<Yard>, seat: Seat, ticket: u32) -> (Guest<Yard>, Pen) fails { WireError, Vacant, PenFull } {
+    let pen = Pen.new(4000)
+    let joining = Joining.new(Yard {}, 2, ticket)
+    joining.tell(mut pen)?
+    let _ = host.hear(seat, pen.bytes())?
+    pen.clear()
+    host.tell(seat, mut pen)?
+    let guest = playing(joining.hear(pen.bytes()))?
+    (move guest, move pen)
+}
+
+priv fn Pair.round(mut p: Pair) fails { WireError, Vacant, PenFull } {
+    p.host.step(Input { move_x: 1.0 })
+    let _ = p.guest.step(Input { move_x: 1.0, pressed: BTN_USE })
+    p.pen.clear()
+    p.guest.tell(mut p.pen)?
+    let _ = p.host.hear(p.seat, p.pen.bytes())?
+    p.pen.clear()
+    p.host.tell(p.seat, mut p.pen)?
+    let _ = p.guest.hear(p.pen.bytes())?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn quiet_round(mut p: Pair) fails { WireError, Vacant, PenFull } { p.round()? }
+
+test "a step of both ends, with a packet each way, allocates and copies nothing" {
+    let p = Pair.meet()?
+    for _ in 0u32..100 { quiet_round(mut p)? }
+    assert p.guest.hash() == p.host.hash() && p.guest.heard() == p.host.now() && p.guest.now() > p.host.now()
+}
+
+test "whatever a peer sends, both ends take it or refuse it, and go on" (seed: u64, mut t: std.Tape) {
+    let p = Pair.meet()?
+    for _ in 0u32..t.pick(4).to_u32() { p.round()? }
+    for _ in 0u32..6 {
+        p.pen.clear()
+        let to_host = t.pick(2) == 0
+        if to_host { p.guest.tell(mut p.pen)? } else { p.host.tell(p.seat, mut p.pen)? }
+        let bytes = std.slice.to_vec(p.pen.bytes())
+        match t.pick(3) {
+            // Bits turned over, the head left alone now and then so that more of it is read.
+            0 => for _ in 0..t.pick(4) + 1 {
+                let at = t.pick(bytes.len())
+                bytes[at] = bytes[at] ^ (1u8 << t.pick(8).to_u8())
+            }
+            1 => bytes.truncate(t.pick(bytes.len()))
+            _ => {
+                bytes.truncate(3)
+                for b in t.bytes(80) { bytes.push(b) }
+            }
+        }
+        if to_host {
+            let _: Option<FromGuest> = try p.host.hear(p.seat, bytes)
+        } else {
+            let _: Option<FromHost> = try p.guest.hear(bytes)
+        }
+        // Somebody who joins hears it too, more than once.
+        let newcomer: Vec<Joining<Yard>> = [Joining.new(Yard {}, 2, 1)]
+        for _ in 0u32..3 {
+            let Some(j) = (try newcomer.pop()).ok() else { break }
+            match move j.hear(bytes) {
+                .Waiting(j) | .Refused { joining: j, .. } => newcomer.push(j)
+                .Playing(g) => {
+                    let _ = g.step(Input {})
+                    assert steps_after(g.now(), g.heard()) <= MOST_AHEAD
+                }
+            }
+        }
+        for _ in 0u32..40 { let _ = p.guest.step(Input { move_x: 1.0 }) }
+        assert steps_after(p.guest.now(), p.guest.heard()) <= MOST_AHEAD
+        p.host.step(Input {})
+        assert p.host.world.at[1] <= 1000
+        if (try p.host.silent(p.seat)).is_err() { return }
+    }
+}
+
+test "a seat goes to one guest at a time, and a late packet of the one before says nothing" {
+    let p = Pair.meet()?
+    p.round()?
+    p.pen.clear()
+    p.guest.tell(mut p.pen)?
+    let late = std.slice.to_vec(p.pen.bytes())
+    p.pen.clear()
+    p.guest.tell_leave(mut p.pen)?
+    assert (try p.host.join_at(p.seat)).is_err()
+    assert p.host.hear(p.seat, p.pen.bytes())? == .Left
+    p.host.step(Input {})
+    assert p.host.inputs()[1].gone
+    let heard: Option<FromGuest> = try p.host.hear(p.seat, late)
+    assert heard.is_none() && (try p.host.join_at(Seat.HOST)).is_err()
+    assert p.host.join()? == p.seat
+    assert p.host.hear(p.seat, late)? == .Late
+    let hello = Pen.new(100)
+    let Pair { host, guest, seat, pen } = move p
+    let joining = move guest.leave(2)
+    joining.tell(mut hello)?
+    assert host.hear(seat, hello.bytes())? == .Heard
+    pen.clear()
+    host.tell(seat, mut pen)?
+    // Whoever has another ticket isn't meant.
+    assert Joining.new(Yard {}, 2, 3).hear(pen.bytes()) is .Waiting(_)
+    let again = playing(joining.hear(pen.bytes()))?
+    assert again.world.step == host.world.step && again.seat() == seat
+}
+
+test "a guest that starts again in its seat isn't bothered by what it sent before" {
+    let p = Pair.meet()?
+    for _ in 0u32..5 { p.round()? }
+    p.pen.clear()
+    p.guest.tell_leave(mut p.pen)?
+    let bye = std.slice.to_vec(p.pen.bytes())
+    let (guest, _) = let_in(mut p.host, p.seat, 2)?
+    p.guest = move guest
+    let hello = Pen.new(100)
+    Joining.new(Yard {}, 2, 1).tell(mut hello)?
+    assert p.host.hear(p.seat, bye)? == .Late && p.host.hear(p.seat, hello.bytes())? == .Late
+    for _ in 0u32..100 { p.round()? }
+    assert p.guest.heard() == p.host.now() && p.guest.hash() == p.host.hash()
+}
+
+test "a guest of a host that is gone doesn't take the next one for it" {
+    let old = Pair.meet_at(1, 1)?
+    for _ in 0u32..20 { old.round()? }
+    let p = Pair.meet_at(2, 1)?
+    p.guest = move old.guest
+    for _ in 0u32..100 {
+        p.round()?
+        assert p.guest.heard().number() == 21
+    }
+    assert p.guest.silent() == 100
+}
+
+test "a guest with another row than the host's refuses what is told against it" {
+    let a = Pair.meet_at(1, 1)?
+    let b = Pair.meet_at(1, 1)?
+    a.host.world.at[7] = 3
+    for _ in 0u32..20 {
+        a.round()?
+        b.round()?
+    }
+    // Same session number, against the rule, so only the rows differ.
+    b.pen.clear()
+    b.host.step(Input {})
+    b.host.tell(b.seat, mut b.pen)?
+    assert a.guest.hear(b.pen.bytes())? == .Late
+}
+
+test "while the host stands still its packets are small, and the guest knows that it is there" {
+    let p = Pair.meet()?
+    for _ in 0u32..5 { p.round()? }
+    for _ in 0u32..50 {
+        p.pen.clear()
+        p.guest.tell(mut p.pen)?
+        assert p.host.hear(p.seat, p.pen.bytes())? == .Heard
+        p.pen.clear()
+        p.host.tell(p.seat, mut p.pen)?
+        assert p.pen.bytes().len() < 14
+        assert p.guest.hear(p.pen.bytes())? == .Paused && p.guest.silent() == 0
+        let _ = p.guest.step(Input {})
+    }
+    assert p.guest.step(Input {}) == .Cut
+    for _ in 0u32..100 { p.round()? }
+    assert p.guest.hash() == p.host.hash() && p.guest.step(Input {}) == .Stepped && !p.guest.is_too_late()
+}
+
+/// Another game: one number.
+@derive(Copy)
+struct Other { x: u32 = 0 }
+impl Playable for Other {
+    fn tell(mut g: Other, mut w: Telling) {
+        w.part()
+        w.whole(mut g.x, 9)
+    }
+    fn hear(mut g: Other, mut r: Reading) {
+        r.part()
+        r.whole(mut g.x, 9)
+    }
+    fn step(mut g: Other, inputs: [Input]) {}
+}
+
+test "a host of another game, or with other seats, is refused by name" {
+    let host = Host.new(Other {}, 2, 1)
+    let seat = host.join()?
+    let o = Pen.new(100)
+    host.tell(seat, mut o)?
+    assert Joining.new(Yard {}, 2, 0).hear(o.bytes()) is .Refused { why: .OtherGame, .. }
+    let three = Host.new(Yard {}, 3, 1)
+    let _ = three.join()?
+    let pen = Pen.new(4000)
+    three.tell(seat, mut pen)?
+    assert Joining.new(Yard {}, 2, 0).hear(pen.bytes()) is .Refused { why: .OtherGame, .. }
+}
+
+test "a replay of a session gives the host's run again" {
+    let p = Pair.meet()?
+    let r = Recorder.new(5, 2, 20, 9000)
+    let start = Host.new(Yard {}, 2, 1)
+    // `meet` took one step before anybody recorded.
+    r.record(p.host.inputs(), .None)?
+    for _ in 0u32..99 {
+        p.round()?
+        let after: Option<StateHash> = if r.is_due() { .Some(p.host.hash()) } else { .None }
+        r.record(p.host.inputs(), after)?
+    }
+    let replay = Replay.load(r.save()?)?
+    let play = replay.play()
+    let inputs: [Input; 2] = [Input {}; 2]
+    let checked: u32 = 0
+    while play.next(mut inputs) {
+        start.world.step(inputs)
+        if !play.is_due() { continue }
+        play.check(yard_hash(mut start.world))?
+        checked += 1
+    }
+    assert checked == 5 && start.world.coins[1] > 0
+}
+
+pub fn bench_session_round(mut b: std.perf.Bencher) -> u64 {
+    let sum: u64 = 0
+    let met: Option<Pair> = try Pair.meet()
+    let p = match move met {
+        .Some(p) => p
+        .None => return 0
+    }
+    while b.step() {
+        let went: Option<()> = try p.round()
+        if went.is_some() { sum += 1 }
+    }
+    sum
+}

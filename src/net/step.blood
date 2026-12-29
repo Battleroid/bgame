@@ -1,0 +1,44 @@
+/// Steps of a simulation, counted.
+namespace bgame
+
+/// Which step. A run starts at 0 and has room for a year at 60 a second.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct Step { priv n: u32 = 0 }
+
+/// How many steps lie between a row and an older one it is told against.
+pub type Age = u32 where self >= 1 && self <= 1024
+
+const MOST_AGE: u32 = 1024
+const LAST_STEP: u32 = 0x7fffffff
+
+/// `.None` past the last step there is, so a number from outside never makes a `Step` that can't go on.
+pub fn Step.of(n: u32) -> Option<Step> { if n <= LAST_STEP { .Some(Step { n }) } else { .None } }
+pub fn Step.number(t: Step) -> u32 { t.n }
+pub fn Step.next(t: Step) -> Step { Step { n: t.n + 1 } }
+/// How much older `old` is, if it is older and not too old to tell a row against.
+pub fn Step.since(t: Step, old: Step) -> Option<Age> { if t.n > old.n { Age.check(t.n - old.n) } else { .None } }
+
+/// This many steps after `old`: 0 when it isn't later.
+priv fn steps_after(t: Step, old: Step) -> u32 { if t.n > old.n { t.n - old.n } else { 0 } }
+
+/// What the state came to at one step, to find out where two runs part.
+@derive(Copy, Eq, Show)
+pub struct StateHash { priv raw: u64 = 0xcbf29ce484222325 }
+
+/// Takes one more number in. The order counts.
+@overflow(wrap)
+pub fn StateHash.mix(h: StateHash, v: u64) -> StateHash {
+    let z = (h.raw.rotate_left(23) ^ v) * 0xBF58476D1CE4E5B9
+    StateHash { raw: z ^ (z >> 29) }
+}
+
+pub fn StateHash.exact(h: StateHash, x: f32) -> StateHash { h.mix(std.f32.to_bits(x).to_u64()) }
+
+test "a step from outside can always go on, and an age is never 0 or too large" {
+    assert Step.of(0xffffffff).is_none()
+    let .Some(last) = Step.of(LAST_STEP) else { fail WireError.Nonsense }
+    assert last.next().number() == LAST_STEP + 1
+    let t = Step {}
+    assert t.since(t).is_none() && t.since(t.next()).is_none() && last.since(t).is_none()
+    assert t.next().since(t) is .Some(_)
+}

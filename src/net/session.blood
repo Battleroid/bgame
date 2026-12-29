@@ -1,42 +1,627 @@
-/// The lockstep net session: one end of a deterministic multiplayer game. Both ends share a seed
-/// and feed identical inputs, so they evolve in lockstep; the host is authoritative, and a guest
-/// that runs ahead predicts (via `Page.predict`) and is corrected by the host's `Page` deltas. The
-/// game-specific host/guest/seats machinery (roundup2's crew swap, connection state) builds on
-/// this plus `Page`/`Pen`/`Reader`/`Replay`.
+/// A game for several players, each on a machine of their own, over a line that loses, delays and
+/// reorders. It says what the packets mean and nothing else: bytes go in and come out, and whoever has a
+/// socket carries them. A packet can be larger than one datagram, so the carrier has to split those.
+///
+/// The `Host` runs the game that counts. A `Guest` runs the same game some steps ahead of it, so that a
+/// player's own doings show at once. The host tells each guest its state, against the last row that
+/// guest has said it got; the guest takes it over and does the steps since then again, with what its
+/// player did in them. Nothing is sent twice for being lost: every packet holds all that is still
+/// missing.
+///
+/// Every step: `host.step(input)`, then `host.tell(seat, mut pen)` for each guest, as often as the line can
+/// take. And `guest.step(input)`, `guest.tell(mut pen)`. Packets go to `hear` when they come.
 namespace bgame
 
-/// Which side of a session is authoritative.
-@derive(Copy, Eq)
-pub enum Role { Host, Guest }
-
-pub struct Session {
-    pub role: Role
-    pub tick: u64
-    pub rng: Rng
+/// A game that can be played together. It is deterministic: the same state and inputs give the same
+/// state, with no clock and no chance but an `Rng` that is part of the state.
+pub trait Playable {
+    /// Writes the state into a row. Both this and `hear` hand over to one function over any `Walk`.
+    fn tell(mut g: Self, mut w: Telling)
+    /// Takes the state from a row.
+    fn hear(mut g: Self, mut r: Reading)
+    /// Goes on by 1/60 s. `inputs` holds one for each seat.
+    fn step(mut g: Self, inputs: [Input])
 }
 
-pub fn Session.new(role: Role, seed: u64) -> Session {
-    Session { role: role, tick: 0, rng: Rng.new(seed) }
+const WIRE_VERSION: u64 = 1
+/// Rows that each end keeps to tell and hear others against: about a second.
+const ROWS: u64 = 64
+/// How far a guest goes ahead of the last row it heard. Half a second; behind that it waits.
+const MOST_AHEAD: u32 = 32
+/// The first two bits of what a guest writes.
+const SAYS_HELLO: u64 = 0
+const SAYS_INPUTS: u64 = 1
+const SAYS_BYE: u64 = 2
+/// How many earlier guests of a seat are remembered, so that a late hello of one doesn't throw the next out.
+const TICKETS: u64 = 8
+/// The host keeps inputs that are this many steps early, plus one.
+const INPUTS: u64 = 64
+/// How many steps early the inputs of a guest should arrive, and between which it leaves things alone.
+const EARLY: i64 = 3
+const LEAST_EARLY: i64 = 1
+const MOST_EARLY: i64 = 5
+
+// ---------------------------------------------------------------------------
+// The host
+// ---------------------------------------------------------------------------
+
+/// Nobody is in this seat.
+@derive(Copy, Eq, Show)
+pub struct Vacant {}
+/// All seats are taken, or this one is.
+@derive(Copy, Eq, Show)
+pub struct Taken {}
+
+/// An input and the step it is for.
+@derive(Copy)
+priv struct Timed { step: Step = Step {}, input: Input = Input {}, there: bool = false }
+
+/// One guest, as the host sees it.
+priv struct Chair {
+    taken: bool = false
+    /// Which of all visits this is, so that a late packet of an earlier one says nothing.
+    visit: u32 = 0
+    /// The numbers that the last guests here chose for themselves, and where the next one goes.
+    tickets: [Option<u32>; 8] = [.None; 8]
+    ticket: u64 = 0
+    /// The newest row the guest has.
+    has: Option<Step> = .None
+    /// The newest input that came.
+    newest: Option<Step> = .None
+    last: Input = Input { gone: true }
+    coming: Vec<Timed> = []
+    silent: u32 = 0
 }
 
-pub fn Session.is_host(s: Session) -> bool { s.role == Role.Host }
-
-/// Advance one tick and draw the session's chance, returning the draw. Host and guest draw
-/// identically, so their systems stay in lockstep without sending every value.
-pub fn Session.step(mut s: Session) -> u64 {
-    s.tick += 1
-    s.rng.next()
+pub struct Host<G> {
+    /// The game that counts. It may be changed between two steps; every guest hears of it.
+    pub world: G
+    priv page: Page
+    priv rows: Vec<Kept>
+    priv told: Option<Step> = .None
+    priv now: Step = Step {}
+    priv chairs: Vec<Chair>
+    priv inputs: Vec<Input>
+    priv visits: Rng
 }
 
-test "host and guest with one seed stay in lockstep" {
-    let host = Session.new(Role.Host, 42)
-    let guest = Session.new(Role.Guest, 42)
-    assert host.is_host() && !guest.is_host()
-    loop (i: u64 = 0) {
-        if i >= 1000 { break }
-        assert host.step() == guest.step()
-        continue(i + 1)
+/// A row and what it comes to. Until `there` it is nothing yet.
+priv struct Kept { row: Row, hash: StateHash = StateHash {}, there: bool = false }
+
+/// What a guest's packet came to.
+@derive(Copy, Eq, Show)
+pub enum FromGuest { Heard, Left, Late }
+
+/// The first of the seats is the host's own. `session` is another number for every host there ever is, by
+/// chance or from a clock: with it, guests of one that is gone can't take this one for it.
+pub fn Host.new<G: Playable>(move world: G, seats: SeatCount, session: u64) -> Host<G> {
+    let page = Page.new()
+    learn(mut world, mut page)
+    Host {
+        world: move world
+        rows: blank_rows(page.layout)
+        page: move page
+        chairs: [Chair { coming: Vec.filled(INPUTS, Timed {}) } for _ in 0..seats]
+        inputs: Vec.filled(seats.to_u64(), Input { gone: true })
+        visits: Rng.new(session)
     }
-    assert host.rng.state == guest.rng.state
-    assert host.tick == guest.tick
+}
+
+/// Finds out what the rows look like.
+priv fn learn<G: Playable>(mut world: G, mut page: Page) {
+    let w = std.mem.take(mut page).tell(Step {})
+    world.tell(mut w)
+    page = w.done()
+}
+
+priv fn blank_rows(l: Layout) -> Vec<Kept> { [Kept { row: l.blank() } for _ in 0..ROWS] }
+
+/// Swaps a new row in, and works out what it comes to.
+priv fn keep(mut rows: Vec<Kept>, mut row: Row) {
+    let at = place_of(row.step)
+    std.mem.swap(mut rows[at].row, mut row)
+    rows[at].hash = rows[at].row.hash()
+    rows[at].there = true
+}
+
+priv fn has_row(rows: Vec<Kept>, step: Step) -> bool { rows[place_of(step)].there && rows[place_of(step)].row.step == step }
+
+/// Where the row of a step is kept.
+priv fn place_of(s: Step) -> u64 { s.number().to_u64() % ROWS }
+
+pub fn Host.now<G>(h: Host<G>) -> Step { h.now }
+/// What everybody did in the last step, for a `Recorder`.
+pub fn Host.inputs<G>(h: Host<G>) -> [Input] { h.inputs.view_of() }
+
+/// Gives a guest the first seat that is free.
+pub fn Host.join<G>(mut h: Host<G>) -> Seat fails { Taken } {
+    for at in 1..h.chairs.len() { if !h.chairs[at].taken { return h.join_at(Seat { at: at.to_u32() })? } }
+    fail Taken {}
+}
+
+/// Gives a guest who returns the seat that was theirs.
+pub fn Host.join_at<G>(mut h: Host<G>, seat: Seat) -> Seat fails { Taken } {
+    let at = seat.index()
+    if at == 0 || at >= h.chairs.len() || h.chairs[at].taken { fail Taken {} }
+    let visit = h.next_visit()
+    sit(mut h.chairs[at], true, visit)
+    h.chairs[at].tickets = [.None; 8]
+    seat
+}
+
+priv fn Host.next_visit<G>(mut h: Host<G>) -> u32 { (h.visits.next() >> 32).to_u32() }
+
+/// Takes a guest out, for instance when the line is down. `Input.gone` tells the game.
+pub fn Host.leave<G>(mut h: Host<G>, seat: Seat) fails { Vacant } {
+    let at = h.chair_of(seat)?
+    sit(mut h.chairs[at], false, h.chairs[at].visit)
+}
+
+priv fn sit(mut c: Chair, taken: bool, visit: u32) {
+    c.taken = taken
+    c.visit = visit
+    c.has = .None
+    c.newest = .None
+    c.last = Input { gone: !taken }
+    c.silent = 0
+    for t in mut c.coming { t.there = false }
+}
+
+priv fn Host.chair_of<G>(h: Host<G>, seat: Seat) -> u64 fails { Vacant } {
+    let at = seat.index()
+    if at == 0 || at >= h.chairs.len() || !h.chairs[at].taken { fail Vacant {} }
+    at
+}
+
+/// For how many steps nothing has come from a guest.
+pub fn Host.silent<G>(h: Host<G>, seat: Seat) -> u32 fails { Vacant } { h.chairs[h.chair_of(seat)?].silent }
+
+/// Goes on by a step. `mine` is what the player at the host does; without one, `Input { gone: true }`.
+/// A guest whose input isn't there goes on with what they last did.
+pub fn Host.step<G: Playable>(mut h: Host<G>, mine: Input) {
+    h.now = h.now.next()
+    h.inputs[0] = mine.clean()
+    for at in 1..h.chairs.len() { h.inputs[at] = due(mut h.chairs[at], h.now) }
+    h.world.step(h.inputs)
+}
+
+priv fn due(mut c: Chair, now: Step) -> Input {
+    if !c.taken { return Input { gone: true } }
+    c.silent = c.silent.saturating_add(1)
+    let t = c.coming[now.number().to_u64() % INPUTS]
+    c.last = if t.there && t.step == now { t.input } else { c.last.carried() }
+    c.last
+}
+
+/// The state as it is now, as a row that guests can hold on to.
+priv fn Host.capture<G: Playable>(mut h: Host<G>) {
+    if h.told == Option.Some(h.now) { return }
+    let w = std.mem.take(mut h.page).tell(h.now)
+    h.world.tell(mut w)
+    h.page = w.done()
+    keep(mut h.rows, mut h.page.row)
+    h.told = .Some(h.now)
+}
+
+/// What the state comes to after this step, for a `Recorder`, or to compare two machines. Like what guests
+/// are told, it is the state as it was when it was first asked for in this step.
+pub fn Host.hash<G: Playable>(mut h: Host<G>) -> StateHash {
+    h.capture()
+    h.rows[place_of(h.now)].hash
+}
+
+/// Writes a packet for one guest. After `PenFull` nothing in it is of use.
+pub fn Host.tell<G: Playable>(mut h: Host<G>, seat: Seat, mut o: Pen) fails { Vacant, PenFull } {
+    let at = h.chair_of(seat)?
+    h.capture()
+    let c: view Chair = h.chairs[at]
+    o.put(WIRE_VERSION, 8)
+    o.put(c.visit.to_u64(), 32)
+    o.put(h.now.number().to_u64(), 32)
+    o.bit(c.newest.is_some())
+    if c.newest is .Some(newest) { o.int(early(newest, h.now), 3) }
+    // The guest's own row, if it is still here and the guest still has it too.
+    let old: Option<Step> = if c.has is .Some(has) && has_row(h.rows, has) && steps_after(h.now, has) < ROWS { .Some(has) } else { .None }
+    o.bit(old.is_some())
+    if old is .Some(has) {
+        o.put(steps_after(h.now, has).to_u64(), 6)
+        if has == h.now {
+            // The game stands still, and the guest knows all of it.
+            o.finish()?
+            return
+        }
+        o.put(check_of(h.rows[place_of(has)].hash), 16)
+    } else {
+        // Somebody who has nothing yet also hears who is meant, where they sit, and what game this is.
+        o.put((c.tickets[c.ticket] ?? 0).to_u64(), 32)
+        o.put(seat.index(), 3)
+        o.put(h.chairs.len() - 1, 3)
+        o.put(print_of(h.page.layout), 32)
+    }
+    for i in h.inputs { i.tell(Input {}, mut o) }
+    let row: view Row = h.rows[place_of(h.now)].row
+    if old is .Some(has) { h.page.layout.tell(row, h.rows[place_of(has)].row, mut o) } else { h.page.layout.tell_whole(row, mut o) }
+    o.finish()?
+}
+
+/// Shows that both ends mean the same row.
+priv fn check_of(h: StateHash) -> u64 { h.raw >> 48 }
+
+priv fn print_of(l: Layout) -> u64 { l.fingerprint().raw >> 32 }
+
+/// How many steps before `now` an input came; below 0 when it was late.
+priv fn early(input: Step, now: Step) -> i64 { input.number().to_i64() - now.number().to_i64() }
+
+/// Takes a packet that came from the guest in `seat`: the carrier knows whose it is.
+pub fn Host.hear<G>(mut h: Host<G>, seat: Seat, bytes: [u8]) -> FromGuest fails { WireError, Vacant } {
+    let at = h.chair_of(seat)?
+    let i = Reader.of(bytes)
+    if i.get(8)? != WIRE_VERSION { fail WireError.Nonsense }
+    let says = i.get(2)?
+    let who = i.get(32)?.to_u32()
+    if says == SAYS_HELLO {
+        i.finish()?
+        return h.greet(at, who)
+    }
+    chair_hear(mut h.chairs[at], h.now, says, who, mut i)?
+}
+
+/// Somebody who knows nothing yet. When there was another guest in this seat, they are gone: a program
+/// that starts again, say. The same one asking once more changes nothing.
+priv fn Host.greet<G>(mut h: Host<G>, at: u64, ticket: u32) -> FromGuest {
+    let now = h.chairs[at].ticket
+    if h.chairs[at].tickets[now] != Option.Some(ticket) {
+        for old in h.chairs[at].tickets { if old == Option.Some(ticket) { return .Late } }
+        let visit = h.next_visit()
+        sit(mut h.chairs[at], true, visit)
+        h.chairs[at].ticket = (now + 1) % TICKETS
+        h.chairs[at].tickets[(now + 1) % TICKETS] = .Some(ticket)
+    }
+    h.chairs[at].silent = 0
+    .Heard
+}
+
+priv fn chair_hear(mut c: Chair, now: Step, says: u64, visit: u32, mut i: Reader) -> FromGuest fails { WireError } {
+    if visit != c.visit { return .Late }
+    if says == SAYS_BYE {
+        i.finish()?
+        sit(mut c, false, visit)
+        return .Left
+    }
+    if says != SAYS_INPUTS { fail .Nonsense }
+    let .Some(has) = Step.of(i.get(32)?.to_u32()) else { fail WireError.Nonsense }
+    let count = i.get(6)?
+    if count > MOST_AHEAD || has.n > now.n { fail WireError.Nonsense }
+    let inputs: [Input; 32] = [Input {}; 32]
+    let last = Input {}
+    for k in 0..count {
+        last = Input.hear(last, mut i)?
+        inputs[k] = last
+    }
+    i.finish()?
+    c.silent = 0
+    if c.has.is_none() || c.has is .Some(old) && has > old { c.has = .Some(has) }
+    for k in 0..count {
+        let step = Step { n: has.n + 1 + k.to_u32() }
+        if c.newest.is_none() || c.newest is .Some(old) && step > old { c.newest = .Some(step) }
+        // In one visit every input that is sent for a step is the same, and one for a step that is over is of no use.
+        if step > now && steps_after(step, now) < INPUTS { c.coming[step.number().to_u64() % INPUTS] = Timed { step, input: inputs[k], there: true } }
+    }
+    .Heard
+}
+
+// ---------------------------------------------------------------------------
+// The guest
+// ---------------------------------------------------------------------------
+
+/// Why nobody can play with this host.
+@derive(Copy, Eq, Show)
+pub enum JoinError {
+    /// What came makes no sense.
+    Wire(WireError)
+    /// The host has another game, another version of it, or another number of seats.
+    OtherGame
+}
+
+/// Somebody who wants to play, and has no state yet.
+pub struct Joining<G> { priv world: G, priv ticket: u32, priv page: Page, priv rows: Vec<Kept>, priv seen: Vec<Input>, priv mine: Vec<Input> }
+
+/// What a packet from the host makes of somebody who joins.
+pub enum Joined<G> {
+    /// It wasn't for this visit, or needs a row that nobody here has.
+    Waiting(Joining<G>)
+    Playing(Guest<G>)
+    Refused { joining: Joining<G>, why: JoinError }
+}
+
+/// What a packet from the host is told against.
+@derive(Copy)
+priv enum Against {
+    /// The row of that many steps before, and what it comes to.
+    Row { age: Age, check: u64 }
+    Nothing { ticket: u32, seat: Seat, seats: u64, print: u64 }
+    /// Nothing happened since the row of this same step.
+    Same
+}
+
+@derive(Copy)
+priv struct Head { visit: u32, step: Step, newest: Option<Step>, against: Against }
+
+priv fn Head.hear(mut i: Reader) -> Head fails { WireError } {
+    if i.get(8)? != WIRE_VERSION { fail .Nonsense }
+    let visit = i.get(32)?.to_u32()
+    let .Some(step) = Step.of(i.get(32)?.to_u32()) else { fail .Nonsense }
+    let newest: Option<Step> = .None
+    if i.bit()? {
+        let n = step.number().to_i64() + i.int(3)?
+        // A guest may be ahead of the last step there is.
+        if n < 0 || n > (LAST_STEP + MOST_AHEAD).to_i64() { fail .Nonsense }
+        newest = .Some(Step { n: n.to_u32() })
+    }
+    if !i.bit()? {
+        let against = Against.Nothing { ticket: i.get(32)?.to_u32(), seat: Seat { at: i.get(3)?.to_u32() }, seats: i.get(3)? + 1, print: i.get(32)? }
+        return Head { visit, step, newest, against }
+    }
+    let against: Against = match Age.check(i.get(6)?.to_u32()) {
+        .Some(age) => .Row { age, check: i.get(16)? }
+        .None => .Same
+    }
+    Head { visit, step, newest, against }
+}
+
+/// `world` is a game of the same kind; its state is replaced by the host's. `ticket` is a number by chance,
+/// another one for every time that somebody joins.
+pub fn Joining.new<G: Playable>(move world: G, seats: SeatCount, ticket: u32) -> Joining<G> {
+    let page = Page.new()
+    learn(mut world, mut page)
+    Joining { world: move world, ticket, rows: blank_rows(page.layout), page: move page, seen: Vec.filled(seats.to_u64(), Input {}), mine: Vec.filled(ROWS, Input {}) }
+}
+
+/// Writes a packet that asks for the state. Send one every few steps until `hear` says `Playing`.
+pub fn Joining.tell<G>(j: Joining<G>, mut o: Pen) fails { PenFull } {
+    o.put(WIRE_VERSION, 8)
+    o.put(SAYS_HELLO, 2)
+    o.put(j.ticket.to_u64(), 32)
+    o.finish()?
+}
+
+/// Takes a packet from the host. With the first whole state the game begins.
+pub fn Joining.hear<G: Playable>(move j: Joining<G>, bytes: [u8]) -> Joined<G> {
+    let welcome = try { j.take(bytes)? } catch {
+        JoinError.OtherGame => return .Refused { joining: move j, why: .OtherGame }
+        JoinError.Wire(why) => return .Refused { joining: move j, why: .Wire(why) }
+        WireError.Short => return .Refused { joining: move j, why: .Wire(.Short) }
+        WireError.Nonsense => return .Refused { joining: move j, why: .Wire(.Nonsense) }
+    }
+    if welcome is .Some(w) { .Playing(enter(move j, w)) } else { .Waiting(move j) }
+}
+
+/// What a welcome says besides the state, which is in `Joining` then.
+@derive(Copy)
+priv struct Welcome { visit: u32, seat: Seat, step: Step }
+
+priv fn Joining.take<G>(mut j: Joining<G>, bytes: [u8]) -> Option<Welcome> fails { WireError, JoinError } {
+    let i = Reader.of(bytes)
+    let head = Head.hear(mut i)?
+    let .Nothing { ticket, seat, seats, print } = head.against else { return .None }
+    if ticket != j.ticket { return .None }
+    if print != print_of(j.page.layout) || seats != j.seen.len() { fail JoinError.OtherGame }
+    if seat.index() == 0 || seat.index() >= seats { fail WireError.Nonsense }
+    for k in 0..seats { j.seen[k] = Input.hear(Input {}, mut i)? }
+    j.page.layout.hear_whole(head.step, mut i, mut j.page.row)?
+    i.finish()?
+    .Some(Welcome { visit: head.visit, seat, step: head.step })
+}
+
+priv fn enter<G: Playable>(move j: Joining<G>, w: Welcome) -> Guest<G> {
+    let Joining { world, page, rows, seen, mine, .. } = move j
+    keep(mut rows, mut page.row)
+    let g = Guest {
+        world: move world, page: move page, rows: move rows, visit: w.visit, seat: w.seat, heard: w.step, inputs: seen.clone(), seen: move seen
+        now: w.step, mine: move mine, judged_from: later(w.step, EARLY * 2 + 1)
+    }
+    g.settle()
+    g
+}
+
+/// One end that plays along, ahead of the host.
+pub struct Guest<G> {
+    /// The game as this player sees it. What is changed here lasts until the host is heard again.
+    pub world: G
+    priv page: Page
+    priv rows: Vec<Kept>
+    priv visit: u32
+    priv seat: Seat
+    /// The newest row that came, and what everybody did in its step.
+    priv heard: Step
+    priv seen: Vec<Input>
+    /// Whether it still has to be taken over.
+    priv fresh: bool = true
+    /// The step that `world` is at.
+    priv now: Step
+    /// What this player did in each step after `heard`.
+    priv mine: Vec<Input>
+    priv inputs: Vec<Input>
+    /// What was done while a step was left out.
+    priv kept: Input = Input {}
+    /// Steps to do in addition, or to leave out.
+    priv owed: i64 = EARLY
+    /// The first input that shows what the last change of `owed` did.
+    priv judged_from: Step
+    priv silent: u32 = 0
+    /// How early the newest input was at the host, when it last said so.
+    priv early: Option<i64> = .None
+}
+
+/// What a guest's step came to.
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    Stepped
+    /// Two steps, because the inputs reach the host too late.
+    Hurried
+    /// None, because they get there too early. What the player did counts in the next one.
+    Held
+    /// None, because the host hasn't been heard for too long. What the player did is lost.
+    Cut
+}
+
+/// What a packet from the host came to.
+@derive(Copy, Eq, Show)
+pub enum FromHost {
+    Heard
+    /// The host is there, but its game stands still.
+    Paused
+    /// It is older than what is known, or needs a row that is gone.
+    Late
+    /// It is for another visit. When they go on coming, the host has let this seat go: `leave`, and join again.
+    Elsewhere
+}
+
+/// Stops playing. The same memory can join again, with a new `ticket`. Send what `tell_leave` writes first,
+/// so that the others don't have to wait for the line to fall silent.
+pub fn Guest.leave<G>(move g: Guest<G>, ticket: u32) -> Joining<G> {
+    let Guest { world, page, rows, seen, mine, .. } = move g
+    for k in mut rows { k.there = false }
+    Joining { world: move world, ticket, page: move page, rows: move rows, seen: move seen, mine: move mine }
+}
+
+priv fn later(s: Step, by: i64) -> Step { Step { n: s.n + by.to_u32() } }
+
+pub fn Guest.seat<G>(g: Guest<G>) -> Seat { g.seat }
+/// The step that `world` is at.
+pub fn Guest.now<G>(g: Guest<G>) -> Step { g.now }
+/// The host's newest step that is known here.
+pub fn Guest.heard<G>(g: Guest<G>) -> Step { g.heard }
+/// For how many steps nothing has come from the host.
+pub fn Guest.silent<G>(g: Guest<G>) -> u32 { g.silent }
+/// What the state came to at the host in the step `heard`.
+pub fn Guest.hash<G>(g: Guest<G>) -> StateHash { g.rows[place_of(g.heard)].hash }
+/// Whether the host got the newest inputs only after their step was over, so that they counted for nothing.
+/// For a moment that is normal. When it stays, the line is longer than a guest can be ahead.
+pub fn Guest.is_too_late<G>(g: Guest<G>) -> bool { if g.early is .Some(by) { by < LEAST_EARLY } else { false } }
+
+/// Takes a packet from the host. The game follows with the next `step`.
+pub fn Guest.hear<G>(mut g: Guest<G>, bytes: [u8]) -> FromHost fails { WireError } {
+    let i = Reader.of(bytes)
+    let head = Head.hear(mut i)?
+    if head.visit != g.visit { return .Elsewhere }
+    if head.against is .Same {
+        i.finish()?
+        if head.step != g.heard { return .Late }
+        g.silent = 0
+        return .Paused
+    }
+    if head.step <= g.heard { return .Late }
+    // All of it is read before any of it counts.
+    let base: Option<Step> = .None
+    if head.against is .Row { age, check } {
+        if age > head.step.n { fail .Nonsense }
+        let old = Step { n: head.step.n - age }
+        if !has_row(g.rows, old) || check_of(g.rows[place_of(old)].hash) != check { return .Late }
+        base = .Some(old)
+    }
+    let inputs: [Input; 8] = [Input {}; 8]
+    for k in 0..g.seen.len() { inputs[k] = Input.hear(Input {}, mut i)? }
+    if base is .Some(old) {
+        g.page.layout.hear(head.step, g.rows[place_of(old)].row, mut i, mut g.page.row)?
+    } else {
+        g.page.layout.hear_whole(head.step, mut i, mut g.page.row)?
+    }
+    i.finish()?
+    keep(mut g.rows, mut g.page.row)
+    for k in 0..g.seen.len() { g.seen[k] = inputs[k] }
+    g.heard = head.step
+    g.fresh = true
+    g.silent = 0
+    if head.newest is .Some(newest) { g.judge(newest) }
+    .Heard
+}
+
+/// Whether the inputs reach the host in time, and what to do about it. A change shows only once an
+/// input from after it has arrived, so until then there is no other.
+priv fn Guest.judge<G>(mut g: Guest<G>, newest: Step) {
+    let by = early(newest, g.heard)
+    g.early = .Some(by)
+    if g.owed != 0 || newest < g.judged_from { return }
+    if by >= LEAST_EARLY && by <= MOST_EARLY { return }
+    g.owed = std.num.clamp(EARLY - by, -MOST_AHEAD.to_i64(), MOST_AHEAD.to_i64())
+    g.judged_from = later(g.now, std.num.max(g.owed, 0) * 2 + 1)
+}
+
+/// Takes the host's state over, and does again what came after it.
+priv fn Guest.settle<G: Playable>(mut g: Guest<G>) {
+    g.fresh = false
+    let at = place_of(g.heard)
+    std.mem.swap(mut g.page.row, mut g.rows[at].row)
+    let r = std.mem.take(mut g.page).read()
+    g.world.hear(mut r)
+    g.page = r.done()
+    std.mem.swap(mut g.page.row, mut g.rows[at].row)
+    for k in 0..g.inputs.len() { g.inputs[k] = g.seen[k].carried() }
+    if g.now <= g.heard {
+        // The host has overtaken it.
+        if g.now < g.heard {
+            g.now = g.heard
+            g.owed = EARLY
+            g.judged_from = later(g.now, EARLY * 2 + 1)
+        }
+        return
+    }
+    for n in g.heard.n + 1..=g.now.n { g.simulate(Step { n }) }
+}
+
+priv fn Guest.simulate<G: Playable>(mut g: Guest<G>, step: Step) {
+    g.inputs[g.seat.index()] = g.mine[place_of(step)]
+    g.world.step(g.inputs)
+}
+
+/// Goes on by a step, with what the player does. Call it once every 1/60 s: it does one step more or
+/// fewer now and then, to stay as far ahead of the host as the line is long.
+pub fn Guest.step<G: Playable>(mut g: Guest<G>, input: Input) -> Progress {
+    g.silent = g.silent.saturating_add(1)
+    if g.fresh { g.settle() }
+    let now = g.kept.joined(input.clean())
+    if g.owed < 0 {
+        g.owed += 1
+        g.kept = now
+        return .Held
+    }
+    g.kept = Input {}
+    if !g.go(now) { return .Cut }
+    if g.owed == 0 { return .Stepped }
+    g.owed -= 1
+    if g.go(now.carried()) { .Hurried } else { .Stepped }
+}
+
+/// One step, unless it is too far ahead already.
+priv fn Guest.go<G: Playable>(mut g: Guest<G>, input: Input) -> bool {
+    if steps_after(g.now, g.heard) >= MOST_AHEAD { return false }
+    g.now = g.now.next()
+    g.mine[place_of(g.now)] = input
+    g.simulate(g.now)
+    true
+}
+
+/// Writes a packet for the host: which row came last, and every input since then.
+pub fn Guest.tell<G>(g: Guest<G>, mut o: Pen) fails { PenFull } {
+    o.put(WIRE_VERSION, 8)
+    o.put(SAYS_INPUTS, 2)
+    o.put(g.visit.to_u64(), 32)
+    o.put(g.heard.number().to_u64(), 32)
+    o.put(steps_after(g.now, g.heard).to_u64(), 6)
+    let last = Input {}
+    for n in g.heard.n + 1..g.now.n + 1 {
+        let input = g.mine[place_of(Step { n })]
+        input.tell(last, mut o)
+        last = input
+    }
+    o.finish()?
+}
+
+/// Writes a packet that says goodbye.
+pub fn Guest.tell_leave<G>(g: Guest<G>, mut o: Pen) fails { PenFull } {
+    o.put(WIRE_VERSION, 8)
+    o.put(SAYS_BYE, 2)
+    o.put(g.visit.to_u64(), 32)
+    o.finish()?
 }
