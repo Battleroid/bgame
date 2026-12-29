@@ -181,3 +181,35 @@ test "perspective maps near plane to z=0 and far plane to z=1" {
     let f = p.transform_point(vec3(0.0, 0.0, -50.0))
     assert std.f32.abs(f.z - 1.0) < 0.0001
 }
+
+/// A placement: a position, orientation and uniform scale in some space. The games use `Placed` to
+/// place model parts; this is its reusable core — a model built around the origin is moved into
+/// world space by `within`, and a point in the model by `place_point`.
+@derive(Copy, Eq)
+pub struct Place {
+    pub at: Vec3 = Vec3 {}
+    pub rot: Quat = Quat {}
+    pub scale: f32 = 1.0
+}
+
+pub fn Place.identity() -> Place { Place { at: Vec3 {}, rot: Quat {}, scale: 1.0 } }
+
+/// This place expressed inside a parent at `at` with orientation `rot`.
+pub fn Place.within(p: Place, at: Vec3, rot: Quat) -> Place {
+    Place { at: at.add(rot.turn(p.at.scale(p.scale))), rot: rot.times(p.rot), scale: p.scale }
+}
+
+/// A point in this place's space, in the parent's space.
+pub fn Place.place_point(p: Place, v: Vec3) -> Vec3 { p.at.add(p.rot.turn(v.scale(p.scale))) }
+
+/// A direction in this place's space, in the parent's space (ignores position and scale).
+pub fn Place.place_dir(p: Place, v: Vec3) -> Vec3 { p.rot.turn(v) }
+
+test "a place moves and turns a point into world space" {
+    let p = Place { at: vec3(10.0, 0.0, 0.0), rot: Quat.from_yaw_pitch_roll(PI / 2.0, 0.0, 0.0), scale: 2.0 }
+    let w = p.place_point(vec3(0.0, 0.0, -1.0))
+    // yaw left 90 turns -Z into -X; scaled by 2, then translated +10 on X.
+    assert w.distance(vec3(8.0, 0.0, 0.0)) < 0.0001
+    let child = Place.identity().within(p.at, p.rot)
+    assert child.at.distance(vec3(10.0, 0.0, 0.0)) < 0.0001
+}
