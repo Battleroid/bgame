@@ -1,0 +1,293 @@
+/// Buffers, textures, samplers, bind groups and times: what a program makes, reads and writes outside of a submission.
+///
+/// Each kind has a table by `index()` of its id. An empty place keeps the room of its lists, so what is made anew each
+/// frame allocates nothing in the program's memory.
+namespace bgame_windows.d3d12
+
+priv const NOWHERE: Ref<Memory> = Ref { raw: 0 }
+
+/// Puts `value` at `index`, which is the next place at most, and gives what was there.
+priv fn put_at<T: ?Discard + std.Storable>(mut table: Vec<T>, index: u32, move value: T) -> Option<T> {
+    if index.to_u64() == table.len_linear() {
+        table.push_linear(move value)
+        return .None
+    }
+    .Some(std.mem.replace(mut table[index], move value))
+}
+
+// --- Buffers ---------------------------------------------------------------------------------
+
+/// `memory` is `own`, for whoever only uses it.
+priv linear struct BufferSlot {
+    priv own: Option<Own<Memory>>
+    priv memory: Ref<Memory>
+    priv address: Address
+    /// Of a `BUF_MAP_READ` buffer.
+    priv mapped: Option<Mapped>
+    priv state: BufferState
+}
+
+priv fn free_buffer(move b: BufferSlot) needs { Dx12 } {
+    let BufferSlot { own, .. } = move b
+    free_if(move own)
+}
+
+priv fn put_buffer(mut c: Card, index: u32, move b: BufferSlot) needs { Dx12 } {
+    let before = put_at(mut c.buffers, index, move b)
+    if move before is .Some(old) { free_buffer(move old) }
+}
+
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+priv fn create_buffer(mut c: Card, index: u32, d: bgame.BufferDesc) needs { Dx12 } fails { bgame.GpuError } {
+    alive(c)?
+    let reads_back = d.usage.has(bgame.BUF_MAP_READ)
+    // A constant buffer's view has a multiple of 256 bytes.
+    let size = if d.usage.has(bgame.BUF_UNIFORM) { round_up(d.size, 256) } else { d.size }
+    let own = make_buffer(mut c.log, c.device, if reads_back { HEAP_READBACK } else { HEAP_DEFAULT }, size, if d.usage.has(bgame.BUF_STORAGE) { ALLOW_WRITES } else { 0 })?
+    errdefer free(move own)
+    let mapped: Option<Mapped> = .None
+    if reads_back { mapped = .Some(map_buffer(mut c.log, own, true)?) }
+    let (memory, address) = (lend(own), Dx12.address(own))
+    put_buffer(mut c, index, BufferSlot { own: .Some(own), memory, address, mapped, state: BufferState { fixed: reads_back, reads: buffer_reads(d.usage) } })
+}
+
+priv fn destroy_buffer(mut c: Card, index: u32) needs { Dx12 } {
+    // What was on its way to it when a submission failed.
+    c.uploads.retain { u => !(u is .Buffer { to, .. } && to == index) }
+    put_buffer(mut c, index, BufferSlot { own: .None, memory: NOWHERE, address: Address {}, mapped: .None, state: BufferState {} })
+}
+
+/// The card may be gone and not have said so: then its fence stands at the end, and what is in the memory means nothing.
+priv fn still_there(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
+    look(mut c)
+    alive(c)?
+}
+
+/// Where the program reads a `BUF_MAP_READ` buffer.
+priv fn buffer_bytes(mut c: Card, index: u32) -> Mapped needs { Dx12 } fails { bgame.GpuError } {
+    still_there(mut c)?
+    let .Some(m) = c.buffers[index].mapped else { fail .Unsupported }
+    m
+}
+
+// --- Textures --------------------------------------------------------------------------------
+
+priv linear struct TextureSlot {
+    priv own: Option<Own<Memory>>
+    priv memory: Ref<Memory>
+    priv desc: bgame.TextureDesc
+    /// Of each mip of the first layer, then of the second. While they are `alike`, only the first counts.
+    priv states: Vec<u32>
+    priv alike: bool
+    /// A shader wrote to it, and maybe nothing has waited for that yet.
+    priv wrote: bool
+}
+
+priv const NO_TEXTURE: bgame.TextureDesc = bgame.TextureDesc { width: 1, height: 1, format: .R8Unorm, usage: bgame.TextureUsage { bits: 0 } }
+
+priv fn free_texture(move t: TextureSlot) needs { Dx12 } {
+    let TextureSlot { own, .. } = move t
+    free_if(move own)
+}
+
+/// Makes `own` the texture at `index`, in the common state. Gives what was there.
+priv fn put_texture(mut c: Card, index: u32, move own: Option<Own<Memory>>, desc: bgame.TextureDesc) -> Option<Own<Memory>> {
+    if index.to_u64() == c.textures.len_linear() {
+        c.textures.push_linear(TextureSlot { own: .None, memory: NOWHERE, desc, states: [], alike: true, wrote: false })
+    }
+    c.textures[index].memory = if own is .Some(m) { lend(m) } else { NOWHERE }
+    c.textures[index].desc = desc
+    c.textures[index].alike = true
+    c.textures[index].wrote = false
+    c.textures[index].states.clear()
+    for i in 0..desc.mips * desc.layers { c.textures[index].states.push(IS_COMMON) }
+    std.mem.replace(mut c.textures[index].own, move own)
+}
+
+priv fn create_texture(mut c: Card, index: u32, d: bgame.TextureDesc) needs { Dx12 } fails { bgame.GpuError } {
+    alive(c)?
+    let depth = d.format.is_depth()
+    let target = d.usage.has(bgame.TEX_RENDER_ATTACHMENT)
+    let flags = (if target && !depth { ALLOW_TARGET } else { 0 })
+        | (if target && depth { ALLOW_DEPTH } else { 0 })
+        | (if d.usage.has(bgame.TEX_STORAGE) { ALLOW_WRITES } else { 0 })
+        | (if target && depth && !d.usage.has(bgame.TEX_SAMPLED) { DENY_SHADERS } else { 0 })
+    let hr = NOT_FAILED
+    let made = Dx12.texture(c.device, d.width, d.height, d.layers, d.mips, memory_format(d), flags, if target { format_of(d.format) } else { 0 }, 1.0, mut hr)
+    let .Some(own) = made else { fail wrong(mut c.log, hr, "CreateCommittedResource", .OutOfMemory) }
+    free_if(put_texture(mut c, index, .Some(own), d))
+}
+
+priv fn destroy_texture(mut c: Card, index: u32) needs { Dx12 } {
+    c.uploads.retain { u => !(u is .Texture { to, .. } && to == index) }
+    free_if(put_texture(mut c, index, .None, NO_TEXTURE))
+}
+
+// --- Bind groups -----------------------------------------------------------------------------
+
+/// What a group shows, and as what: from this come the barriers.
+@derive(Copy)
+priv enum Use {
+    Buffer { index: u32, need: u32, stages: bgame.ShaderStages }
+    Texture { index: u32, part: Part, need: u32, stages: bgame.ShaderStages }
+}
+
+priv struct GroupSlot {
+    priv uses: Vec<Use> = []
+    /// Where its views are, and how long a run they have.
+    priv views: Option<(u32, u32)> = .None
+    priv samplers: Option<u32> = .None
+    /// Where its bindings with a dynamic offset begin, from the lowest number up.
+    priv moving: [Address; 4] = [Address {}; 4]
+}
+
+@inline
+priv fn moves(k: bgame.BindingKind) -> bool { k is .Uniform(true) }
+@inline
+priv fn is_sampler(k: bgame.BindingKind) -> bool { k is .Sampler(_) }
+
+@inline
+priv fn address_after(a: Address, offset: u64) -> Address { Address { raw: a.raw + offset } }
+
+/// Writes the view of one binding to where the program keeps it, and notes what it uses.
+priv fn write_view(mut c: Card, group: u32, e: bgame.LayoutEntry, r: bgame.Binding, at: CpuPlace) needs { Dx12 } {
+    match r {
+        .Buffer(s) => {
+            let b = s.buffer().index()
+            let memory = c.buffers[b].memory
+            let (first, words) = (s.offset() / 4, (s.size() / 4).to_u32())
+            let need = match e.kind {
+                .Storage => IS_WRITTEN
+                .ReadStorage => IS_READ
+                _ => IS_CONSTANTS
+            }
+            if need == IS_WRITTEN { Dx12.view_write(c.device, memory, first, words, at) }
+            else if need == IS_READ { Dx12.view_read(c.device, memory, first, words, at) }
+            else { Dx12.view_constants(c.device, address_after(c.buffers[b].address, s.offset()), round_up(s.size(), 256).to_u32(), at) }
+            c.groups[group].uses.push(.Buffer { index: b, need, stages: e.stages })
+        }
+        .Texture(v) => {
+            let t = v.texture().index()
+            let memory = c.textures[t].memory
+            let p = part_of(v)
+            // One layer of several can only be named as a list of one. A shader that thinks it's a flat texture reads it right.
+            let flat = v.desc().layers == 1 && v.part().dimension is .D2
+            let writes = e.kind is .StorageTexture { .. }
+            if writes {
+                let f = format_of(v.format())
+                if flat { Dx12.view_store_flat(c.device, memory, f, p.mip, at) } else { Dx12.view_store_layers(c.device, memory, f, p.mip, p.layer, p.layers, at) }
+            } else {
+                let f = read_format(v.format())
+                if flat { Dx12.view_flat(c.device, memory, f, p.mip, p.mips, at) } else { Dx12.view_layers(c.device, memory, f, p.mip, p.mips, p.layer, p.layers, at) }
+            }
+            c.groups[group].uses.push(.Texture { index: t, part: p, need: if writes { IS_WRITTEN } else { texture_reads(v.desc()) }, stages: e.stages })
+        }
+        // Those are in the other heap.
+        .Sampler { .. } => {}
+    }
+}
+
+priv fn create_bind_group(mut c: Card, index: u32, layout: u32, entries: [bgame.BindGroupEntry]) needs { Dx12 } fails { bgame.GpuError } {
+    alive(c)?
+    if index.to_u64() == c.groups.len() { c.groups.push(GroupSlot {}) }
+    c.groups[index].uses.clear()
+    let (views, samplers, moving) = (0u32, 0u32, 0u32)
+    let states: [SamplerState; 16] = [NO_SAMPLER; 16]
+    for i in 0..entries.len() {
+        let e = c.layouts[layout][i]
+        if entries[i].resource is .Sampler { id, .. } {
+            let .Some(s) = c.sampler_states[id.index()] else { fail .Unsupported }
+            states[samplers] = s
+            samplers += 1
+        } else if moves(e.kind) && entries[i].resource is .Buffer(s) {
+            let b = s.buffer().index()
+            c.groups[index].moving[moving] = address_after(c.buffers[b].address, s.offset())
+            c.groups[index].uses.push(.Buffer { index: b, need: IS_CONSTANTS, stages: e.stages })
+            moving += 1
+        } else { views += 1 }
+    }
+    let set: Option<u32> = .None
+    if samplers > 0 { set = .Some(take_set(mut c.log, c.device, mut c.samplers, states, samplers)?) }
+    let run: Option<(u32, u32)> = .None
+    if views > 0 {
+        let length = run_for(views)
+        let taken = try take_views(mut c.log, c.device, mut c.views, length, c.submitted)
+        match taken {
+            .Ok(at) => run = .Some((at, length))
+            .Err(e) => {
+                if set is .Some(s) { give_set(mut c.samplers, s) }
+                fail e
+            }
+        }
+    }
+    c.groups[index].samplers = set
+    c.groups[index].views = run
+    let .Some(r) = run else { return }
+    let place = r.0
+    for i in 0..entries.len() {
+        let e = c.layouts[layout][i]
+        if is_sampler(e.kind) || moves(e.kind) { continue }
+        let at = cpu_after(c.views.kept_at, c.views.step, place)
+        write_view(mut c, index, e, entries[i].resource, at)
+        place += 1
+    }
+    Dx12.copy_descriptors(c.device, views, cpu_after(c.views.shown_at, c.views.step, r.0), cpu_after(c.views.kept_at, c.views.step, r.0), VIEWS)
+}
+
+priv fn destroy_bind_group(mut c: Card, index: u32) {
+    if c.groups[index].views is .Some(r) { room_give(mut c.views.room, r.0, r.1) }
+    if c.groups[index].samplers is .Some(s) { give_set(mut c.samplers, s) }
+    c.groups[index].views = .None
+    c.groups[index].samplers = .None
+    c.groups[index].uses.clear()
+}
+
+// --- Times -----------------------------------------------------------------------------------
+
+priv linear struct StampSlot { priv times: Option<Own<Times>>, priv back: Option<Own<Memory>>, priv heap: Ref<Times>, priv memory: Ref<Memory>, priv mapped: Option<Mapped> }
+
+priv fn free_stamps(move s: StampSlot) needs { Dx12 } {
+    let StampSlot { times, back, .. } = move s
+    free_if(move times)
+    free_if(move back)
+}
+priv fn put_stamps(mut c: Card, index: u32, move s: StampSlot) needs { Dx12 } {
+    let before = put_at(mut c.stamps, index, move s)
+    if move before is .Some(old) { free_stamps(move old) }
+}
+
+priv fn create_timestamps(mut c: Card, index: u32, count: u32) needs { Dx12 } fails { bgame.GpuError } {
+    alive(c)?
+    let hr = NOT_FAILED
+    let .Some(times) = Dx12.times(c.device, count, mut hr) else { fail wrong(mut c.log, hr, "CreateQueryHeap", .OutOfMemory) }
+    errdefer free(move times)
+    let back = make_buffer(mut c.log, c.device, HEAP_READBACK, count.to_u64() * 8, 0)?
+    errdefer free(move back)
+    let mapped = map_buffer(mut c.log, back, true)?
+    let (heap, memory) = (lend(times), lend(back))
+    put_stamps(mut c, index, StampSlot { times: .Some(times), back: .Some(back), heap, memory, mapped: .Some(mapped) })
+}
+priv fn destroy_timestamps(mut c: Card, index: u32) needs { Dx12 } {
+    put_stamps(mut c, index, StampSlot { times: .None, back: .None, heap: Ref { raw: 0 }, memory: NOWHERE, mapped: .None })
+}
+
+/// Seconds and the rest apart, so that nothing gets too large on the way.
+priv fn nanoseconds(ticks: u64, frequency: u64) -> u64 requires frequency > 0 {
+    ticks / frequency * 1_000_000_000 + ticks % frequency * 1_000_000_000 / frequency
+}
+
+/// Where the times of a set are, and how many ticks they have in a second.
+priv fn stamp_bytes(mut c: Card, index: u32) -> (Mapped, u64) needs { Dx12 } fails { bgame.GpuError } {
+    still_there(mut c)?
+    let .Some(m) = c.stamps[index].mapped else { fail .Unsupported }
+    (m, c.frequency)
+}
+
+priv fn read_times(from: Mapped, frequency: u64, first: u32, mut out: [u64]) needs { Dx12 } {
+    for i in 0..out.len() {
+        let bytes: [u8; 8] = [0; 8]
+        Dx12.take(from, (first.to_u64() + i) * 8, mut bytes)
+        out[i] = nanoseconds(std.bytes.load_u64_le(bytes, 0), frequency)
+    }
+}

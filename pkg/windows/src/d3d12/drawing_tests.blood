@@ -1,0 +1,449 @@
+/// What this layer draws and computes, read back and compared with what arithmetic says. Each `prove_*` runs on the card
+/// and on WARP: `on_tests.blood`.
+namespace bgame_windows.d3d12
+
+priv const TARGET: u32 = bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC
+priv const VERTEX_AND_FRAGMENT: u32 = bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT
+
+priv fn pixel(bytes: Vec<u8>, width: u64, x: u64, y: u64) -> [u8; 4] {
+    let at = (y * width + x) * 4
+    [bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]
+}
+
+/// Three targets of two formats, a uniform with a dynamic offset, viewport and scissor.
+priv fn prove_paint() needs { bgame.Gpu } {
+    let shader = shader_paint()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let nothing = layout([])
+    defer bgame.Gpu.destroy_bind_group_layout(move nothing)
+    let paint = layout([entry(2, VERTEX_AND_FRAGMENT, .Uniform(true))])
+    defer bgame.Gpu.destroy_bind_group_layout(move paint)
+    let colors = buffer(512 + 32, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move colors)
+    write_words(colors, 256, floats([1.0, 0.4, 0.2, 0.8, 0.0, 0.0, 0.0, 0.0]))
+    write_words(colors, 512, floats([0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]))
+    let nobody = group(nothing, [])
+    defer bgame.Gpu.destroy_bind_group(move nobody)
+    let look = group(paint, [bgame.bind(2, must(try colors.slice(256, 32)).bound())])
+    defer bgame.Gpu.destroy_bind_group(move look)
+    let a = texture(flat(16, 8, .Rgba8Unorm, TARGET))
+    defer bgame.Gpu.destroy_texture(move a)
+    let b = texture(flat(16, 8, .Bgra8Unorm, TARGET))
+    defer bgame.Gpu.destroy_texture(move b)
+    let whole = texture(flat(16, 8, .Rgba32Uint, TARGET))
+    defer bgame.Gpu.destroy_texture(move whole)
+    let p = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: shader.id()
+        vertex: "cover"
+        fragment: .Some("fill_three")
+        groups: [nothing.id(), paint.id()]
+        targets: [bgame.ColorTarget { format: .Rgba8Unorm }, bgame.ColorTarget { format: .Bgra8Unorm, write: bgame.WRITE_RED | bgame.WRITE_ALPHA }, bgame.ColorTarget { format: .Rgba32Uint }]
+    }))
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let blue = bgame.ClearColor { b: 1.0 }
+    let e = bgame.Gpu.begin_encoder()
+    let r = e.begin_render(bgame.RenderPassDesc { colors: [
+        bgame.ColorAttachment { view: a.view(), load: .Clear(blue) }
+        bgame.ColorAttachment { view: b.view(), load: .Clear(blue) }
+        bgame.ColorAttachment { view: whole.view(), load: .Clear(bgame.ClearColor { r: 7.0, g: 9.0 }) }
+    ] })
+    // The group comes before the pipeline that needs it, and stays when the offset changes.
+    r.set_bind_group(1, look.id(), [0])
+    r.set_bind_group(0, nobody.id(), [])
+    r.set_pipeline(p.id())
+    r.set_scissor(area(0, 0, 4, 8))
+    r.draw(3, 1, 0, 0)
+    r.set_bind_group(1, look.id(), [256])
+    r.set_scissor(area(0, 0, 16, 8))
+    r.set_viewport(8.0, 4.0, 8.0, 4.0)
+    r.draw(3, 1, 0, 0)
+    let _ = must(try bgame.Gpu.submit(r.end()))
+
+    let first = read(a)
+    // 0.4 and 0.2 of 255 are whole: 102 and 51.
+    assert pixel(first, 16, 3, 7) == [255, 102, 51, 204]
+    assert pixel(first, 16, 4, 7) == [0, 0, 255, 0]
+    assert pixel(first, 16, 8, 3) == [0, 0, 255, 0]
+    assert pixel(first, 16, 8, 4) == [0, 255, 0, 255]
+    assert pixel(first, 16, 15, 7) == [0, 255, 0, 255]
+    // Only red and alpha were written, and blue comes first in this format. Half of 255 rounds to 127 or 128.
+    let second = pixel(read(b), 16, 0, 0)
+    assert second[0] == 255 && second[1] == 0 && (second[2] == 127 || second[2] == 128) && second[3] == 102
+    let third = as_words(read(whole))
+    assert third[0] == 255 && third[1] == 102 && third[2] == 51 && third[3] == 204
+    assert third[4 * 4] == 7 && third[4 * 4 + 1] == 9 && third[4 * 4 + 2] == 0
+}
+
+/// A square of two triangles, 0.5 wide, with a color for each corner's index.
+priv const SQUARE: [f32; 12] = [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0]
+
+/// Vertex, index and instance buffers with a base, depth, and the same draws from arguments on the card.
+priv fn prove_mesh() needs { bgame.Gpu } {
+    let shader = shader_mesh()
+    defer bgame.Gpu.destroy_shader(move shader)
+    // One square that is never drawn, then one near and one far away.
+    let corners: Vec<f32> = []
+    for z in [0.9f32, 0.25, 0.75] { for i in 0..4u64 { corners.push(SQUARE[i * 3]); corners.push(SQUARE[i * 3 + 1]); corners.push(z) } }
+    let vertices = buffer_of(bgame.BUF_VERTEX, floats(corners))
+    defer bgame.Gpu.destroy_buffer(move vertices)
+    // Two numbers nobody draws, then a square, seen counterclockwise.
+    let indices = buffer_of(bgame.BUF_INDEX, [9, 9, 0, 1, 2, 2, 1, 3])
+    defer bgame.Gpu.destroy_buffer(move indices)
+    // Color, then where it goes: 4 and 8 bytes.
+    let red: u32 = 0xFF00_00FF
+    let green: u32 = 0xFF00_FF00
+    let blue: u32 = 0xFFFF_0000
+    let instances = buffer_of(bgame.BUF_VERTEX, [0, bits(9.0), bits(9.0), red, bits(-1.0), bits(0.5), green, bits(0.0), bits(-0.5), blue, bits(0.0), bits(-0.5), blue, bits(0.5), bits(0.5)])
+    defer bgame.Gpu.destroy_buffer(move instances)
+    let arguments = buffer_of(bgame.BUF_INDIRECT, [0, 6, 1, 0, 0, 0])
+    defer bgame.Gpu.destroy_buffer(move arguments)
+    let color = texture(flat(8, 8, .Rgba8Unorm, TARGET))
+    defer bgame.Gpu.destroy_texture(move color)
+    let depth = texture(flat(8, 8, .Depth32Float, bgame.TEX_RENDER_ATTACHMENT))
+    defer bgame.Gpu.destroy_texture(move depth)
+    let buffers: [bgame.VertexLayout; 2] = [
+        bgame.VertexLayout { stride: 12, attributes: [bgame.VertexAttribute { location: 0, format: .Float32x3, offset: 0 }] }
+        bgame.VertexLayout { stride: 12, step: .Instance, attributes: [bgame.VertexAttribute { location: 3, format: .Unorm8x4, offset: 0 }, bgame.VertexAttribute { location: 5, format: .Float32x2, offset: 4 }] }
+    ]
+    let desc = bgame.RenderPipelineDesc {
+        shader: shader.id()
+        vertex: "place"
+        fragment: .Some("show")
+        buffers
+        targets: [bgame.ColorTarget { format: .Rgba8Unorm }]
+        depth: .Some(bgame.DepthState {})
+        cull: .Back
+    }
+    let p = must(try bgame.Gpu.create_render_pipeline(desc))
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let turned = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { front: .Cw, ..desc }))
+    defer bgame.Gpu.destroy_render_pipeline(move turned)
+    let e = bgame.Gpu.begin_encoder()
+    let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: color.view() }], depth: .Some(bgame.DepthAttachment { view: depth.view(), store: .Discard }) })
+    r.set_vertex_buffer(0, vertices.whole())
+    r.set_vertex_buffer(1, instances.whole())
+    r.set_index_buffer(indices.whole(), .U32)
+    r.set_pipeline(p.id())
+    // Near and red at the top left, near and green below the middle.
+    r.draw_indexed(6, 2, 2, 4, 1)
+    // Far away in blue where the green one is: the depth keeps it out.
+    r.set_vertex_buffer(1, must(try instances.slice(36, 12)))
+    r.draw_indexed(6, 1, 2, 8, 0)
+    // At the top right, where nothing is, but from the back nobody sees it.
+    r.set_pipeline(turned.id())
+    r.set_vertex_buffer(1, must(try instances.slice(48, 12)))
+    r.draw_indexed(6, 1, 2, 4, 0)
+    let _ = must(try bgame.Gpu.submit(r.end()))
+    let got = read(color)
+    // -1 to -0.5 is x 0 and 1; 0.5 to 1 is y 0 and 1, for up is where y grows.
+    assert pixel(got, 8, 0, 0) == [255, 0, 0, 255] && pixel(got, 8, 1, 1) == [255, 0, 0, 255]
+    assert pixel(got, 8, 2, 0) == [0; 4] && pixel(got, 8, 0, 2) == [0; 4]
+    assert pixel(got, 8, 6, 0) == [0; 4] && pixel(got, 8, 7, 1) == [0; 4]
+    // 0 to 0.5 is x 4 and 5; -0.5 to 0 is y 4 and 5.
+    assert pixel(got, 8, 4, 4) == [0, 255, 0, 255] && pixel(got, 8, 5, 5) == [0, 255, 0, 255]
+    assert pixel(got, 8, 6, 5) == [0; 4] && pixel(got, 8, 4, 3) == [0; 4]
+
+    // The first square of the buffer at 0 and 0, with its arguments on the card.
+    let e = bgame.Gpu.begin_encoder()
+    let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: color.view() }], depth: .Some(bgame.DepthAttachment { view: depth.view() }) })
+    r.set_pipeline(p.id())
+    r.set_vertex_buffer(0, must(try vertices.slice(48, 48)))
+    r.set_vertex_buffer(1, must(try instances.slice(24, 12)))
+    let short = buffer_of(bgame.BUF_INDEX, [0x0001_0000, 0x0002_0002, 0x0003_0001])
+    defer bgame.Gpu.destroy_buffer(move short)
+    r.set_index_buffer(short.whole(), .U16)
+    r.draw_indexed_indirect(must(try arguments.slice(4, 20)))
+    let _ = must(try bgame.Gpu.submit(r.end()))
+    let got = read(color)
+    assert pixel(got, 8, 4, 4) == [0, 255, 0, 255] && pixel(got, 8, 0, 0) == [0; 4]
+}
+
+/// First vertex, base vertex and first instance reach the shader, and after them a draw that has none.
+priv fn prove_count() needs { bgame.Gpu } {
+    let shader = shader_count()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let color = texture(flat(4, 4, .R32Uint, TARGET))
+    defer bgame.Gpu.destroy_texture(move color)
+    let indices = buffer_of(bgame.BUF_INDEX, [0, 1, 2])
+    defer bgame.Gpu.destroy_buffer(move indices)
+    let arguments = buffer_of(bgame.BUF_INDIRECT, [3, 1, 0, 0])
+    defer bgame.Gpu.destroy_buffer(move arguments)
+    let p = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: shader.id(), vertex: "number", fragment: .Some("tell"), targets: [bgame.ColorTarget { format: .R32Uint }] }))
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let e = bgame.Gpu.begin_encoder()
+    let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: color.view(), load: .Clear(bgame.ClearColor { r: 7.0 }) }] })
+    r.set_pipeline(p.id())
+    r.set_index_buffer(indices.whole(), .U32)
+    r.set_scissor(area(0, 0, 4, 1))
+    r.draw(3, 1, 6, 4)
+    r.set_scissor(area(0, 1, 4, 2))
+    r.draw_indexed(3, 2, 0, 9, 2)
+    r.set_scissor(area(0, 2, 4, 3))
+    r.draw_indirect(arguments.whole())
+    let _ = must(try bgame.Gpu.submit(r.end()))
+    let got = as_words(read(color))
+    // The second of the two instances is drawn last. The third begins at 0 and 0, and the last row keeps the 7
+    // it was cleared to.
+    assert got[0] == 4006 && got[3] == 4006
+    assert got[4] == 3009
+    assert got[8] == 0 && got[12] == 7
+}
+
+/// A flat texture and a list through samplers, and a depth that one pass tests against, compares with and reads.
+priv fn prove_look() needs { bgame.Gpu } {
+    look_with(0, 153)
+    // At 0.6 a step is 2 to the power of -24, so this many are 0.2: 0.8 is 204.
+    look_with(3_355_443, 204)
+}
+
+/// `deep`: the depth that is read when the depth of 0.6 is drawn with that bias.
+priv fn look_with(bias: i32, deep: u8) needs { bgame.Gpu } {
+    let (paint, look) = (shader_paint(), shader_look())
+    defer bgame.Gpu.destroy_shader(move paint)
+    defer bgame.Gpu.destroy_shader(move look)
+    let nothing = layout([])
+    defer bgame.Gpu.destroy_bind_group_layout(move nothing)
+    let colors = layout([entry(2, VERTEX_AND_FRAGMENT, .Uniform(false))])
+    defer bgame.Gpu.destroy_bind_group_layout(move colors)
+    let seen = layout([
+        entry(0, bgame.STAGE_FRAGMENT, .Texture {})
+        entry(1, bgame.STAGE_FRAGMENT, .Sampler(.Filtering))
+        entry(2, bgame.STAGE_FRAGMENT, .Texture { dimension: .D2Array })
+        entry(3, bgame.STAGE_FRAGMENT, .Sampler(.Filtering))
+        entry(4, bgame.STAGE_FRAGMENT, .Texture { sample: .Depth })
+        entry(5, bgame.STAGE_FRAGMENT, .Sampler(.Comparison))
+    ])
+    defer bgame.Gpu.destroy_bind_group_layout(move seen)
+    // Black and white: a linear sampler gives one half between them.
+    let gray = texture(flat(2, 1, .R8Unorm, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST))
+    defer bgame.Gpu.destroy_texture(move gray)
+    done(try bgame.Gpu.write_texture(gray, bgame.TextureOrigin {}, must(try bgame.TextureFormat.R8Unorm.tight_rows(2, 1)), [0, 255]))
+    // Four layers of two sizes. Only the small one of layer 2 has 51 in it.
+    let many = texture(bgame.TextureDesc { layers: 4, mips: 2, ..flat(4, 4, .Rgba8Unorm, bgame.TEX_SAMPLED | bgame.TEX_COPY_DST) })
+    defer bgame.Gpu.destroy_texture(move many)
+    for layer in 0..4u32 {
+        for mip in 0..2u32 {
+            let size = bgame.mip_size(4, mip)
+            let bytes: Vec<u8> = Vec.filled(size.to_u64() * size.to_u64() * 4, if layer == 2 && mip == 1 { 51u8 } else { 200 })
+            done(try bgame.Gpu.write_texture(many, bgame.TextureOrigin { mip, layer }, must(try bgame.TextureFormat.Rgba8Unorm.tight_rows(size, size)), bytes))
+        }
+    }
+    let depth = texture(flat(4, 4, .Depth32Float, bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_SAMPLED))
+    defer bgame.Gpu.destroy_texture(move depth)
+    let target = texture(flat(4, 4, .Rgba8Unorm, TARGET))
+    defer bgame.Gpu.destroy_texture(move target)
+    let soft = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { mag: .Linear, min: .Linear }))
+    defer bgame.Gpu.destroy_sampler(move soft)
+    let hard = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc {}))
+    defer bgame.Gpu.destroy_sampler(move hard)
+    let against = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { compare: .Some(.LessEqual) }))
+    defer bgame.Gpu.destroy_sampler(move against)
+    let uniform = buffer(32, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    write_words(uniform, 0, floats([0.0, 0.0, 0.0, 0.0, 0.6, 0.0, 0.0, 0.0]))
+    let nobody = group(nothing, [])
+    defer bgame.Gpu.destroy_bind_group(move nobody)
+    let far = group(colors, [bgame.bind(2, uniform.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move far)
+    // In another order than the layout has them.
+    let all = group(seen, [bgame.bind(5, against.bound()), bgame.bind(4, depth.view().bound()), bgame.bind(3, hard.bound()), bgame.bind(2, many.view().bound()), bgame.bind(1, soft.bound()), bgame.bind(0, gray.view().bound())])
+    defer bgame.Gpu.destroy_bind_group(move all)
+    let only_depth = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: paint.id(), vertex: "cover", groups: [nothing.id(), colors.id()], depth: .Some(bgame.DepthState { compare: .Always, bias }) }))
+    defer bgame.Gpu.destroy_render_pipeline(move only_depth)
+    let reads = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: look.id()
+        vertex: "whole"
+        fragment: .Some("read")
+        groups: [seen.id()]
+        targets: [bgame.ColorTarget { format: .Rgba8Unorm }]
+        depth: .Some(bgame.DepthState { write: false, compare: .Less })
+    }))
+    defer bgame.Gpu.destroy_render_pipeline(move reads)
+    let e = bgame.Gpu.begin_encoder()
+    let d = e.begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: depth.view() }) })
+    d.set_pipeline(only_depth.id())
+    d.set_bind_group(0, nobody.id(), [])
+    d.set_bind_group(1, far.id(), [])
+    d.draw(3, 1, 0, 0)
+    let r = d.end().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: target.view() }], depth: .Some(depth.view().read_only_depth()) })
+    r.set_pipeline(reads.id())
+    r.set_bind_group(0, all.id(), [])
+    r.draw(3, 1, 0, 0)
+    let _ = must(try bgame.Gpu.submit(r.end()))
+    let got = pixel(read(target), 4, 2, 2)
+    // Between 0 and 255; the 51 of that layer; 0.5 is nearer than the depth, so it's lit; and the depth itself.
+    assert (got[0] == 127 || got[0] == 128) && got[1] == 51 && got[2] == 255 && got[3] == deep
+}
+
+priv const WORDS: u32 = 100
+
+/// Dispatches that count on what those before them wrote, with uniform, read and written buffers.
+priv fn prove_work() needs { bgame.Gpu } {
+    let shader = shader_work()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let l = layout([entry(0, bgame.STAGE_COMPUTE, .Uniform(true)), entry(1, bgame.STAGE_COMPUTE, .ReadStorage), entry(2, bgame.STAGE_COMPUTE, .Storage)])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let add = buffer(512, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move add)
+    write_words(add, 0, [5, WORDS, 0, 0])
+    write_words(add, 256, [1, WORDS, 0, 0])
+    let storage = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
+    let a = buffer_of(storage, [i.to_u32() for i in 0..WORDS.to_u64()])
+    defer bgame.Gpu.destroy_buffer(move a)
+    // The second half of it is bound, so nothing may come into the first.
+    let b = buffer(1024, storage)
+    defer bgame.Gpu.destroy_buffer(move b)
+    let there = group(l, [bgame.bind(0, must(try add.slice(0, 16)).bound()), bgame.bind(1, a.whole().bound()), bgame.bind(2, must(try b.slice(512, 512)).bound())])
+    defer bgame.Gpu.destroy_bind_group(move there)
+    let back = group(l, [bgame.bind(0, must(try add.slice(0, 16)).bound()), bgame.bind(1, must(try b.slice(512, 512)).bound()), bgame.bind(2, a.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move back)
+    let sum = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "sum", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move sum)
+    let grow = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "grow", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move grow)
+    let arguments = buffer_of(bgame.BUF_INDIRECT | bgame.BUF_STORAGE, [0, WORDS / 4, 1, 1])
+    defer bgame.Gpu.destroy_buffer(move arguments)
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_compute(bgame.ComputePassDesc {})
+    p.set_pipeline(sum.id())
+    p.set_bind_group(0, there.id(), [0])
+    p.dispatch(WORDS / 4, 1, 1)
+    // In place, seven times: x becomes 2x + 1.
+    p.set_pipeline(grow.id())
+    p.set_bind_group(0, there.id(), [256])
+    for _ in 0..7u32 { p.dispatch(WORDS / 4, 1, 1) }
+    // Back to where it came from, as many as a buffer says.
+    p.set_pipeline(sum.id())
+    p.set_bind_group(0, back.id(), [0])
+    p.dispatch_indirect(must(try arguments.slice(4, 12)))
+    let _ = must(try bgame.Gpu.submit(p.end()))
+    let (first, second) = (read_words(a), read_words(b))
+    for i in 0..WORDS.to_u64() {
+        let grown = ((i.to_u32() + 5) + 1) * 128 - 1
+        assert second[128 + i] == grown
+        assert first[i] == grown + 5
+        assert second[i] == 0
+    }
+}
+
+/// The largest buffer that can be bound, up to its last word.
+priv fn prove_largest() needs { bgame.Gpu } {
+    let shader = shader_work()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let l = layout([entry(2, bgame.STAGE_COMPUTE, .Storage)])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let size = bgame.Gpu.limits().max_storage_size
+    let b = buffer(size, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)
+    defer bgame.Gpu.destroy_buffer(move b)
+    let g = group(l, [bgame.bind(2, b.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let p = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "finish", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    run_once(p.id(), g.id())
+    let back = buffer(8, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move back)
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(must(try b.slice(size - 8, 8)), back.whole())
+    let f = must(try bgame.Gpu.submit(move e))
+    done(try bgame.Gpu.wait_fence(f))
+    assert words_of(back) == [0u32, (size / 4).to_u32()].to_vec()
+}
+
+/// Storage textures, flat and in a list, and each mip made from the one before.
+priv fn prove_store() needs { bgame.Gpu } {
+    let shader = shader_work()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let nothing = layout([])
+    defer bgame.Gpu.destroy_bind_group_layout(move nothing)
+    let nobody = group(nothing, [])
+    defer bgame.Gpu.destroy_bind_group(move nobody)
+    let l = layout([entry(0, bgame.STAGE_COMPUTE, .StorageTexture { format: .Rgba8Unorm }), entry(1, bgame.STAGE_COMPUTE, .StorageTexture { format: .R32Uint, dimension: .D2Array })])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let mips = layout([entry(0, bgame.STAGE_COMPUTE, .StorageTexture { format: .Rgba8Unorm }), entry(1, bgame.STAGE_COMPUTE, .Texture {})])
+    defer bgame.Gpu.destroy_bind_group_layout(move mips)
+    let bits = bgame.TEX_STORAGE | bgame.TEX_SAMPLED | bgame.TEX_COPY_SRC
+    // The picture is the second layer of two, so its views are of a list.
+    let picture = texture(bgame.TextureDesc { layers: 2, mips: 4, ..flat(8, 8, .Rgba8Unorm, bits) })
+    defer bgame.Gpu.destroy_texture(move picture)
+    let numbers = texture(bgame.TextureDesc { layers: 3, ..flat(8, 8, .R32Uint, bits) })
+    defer bgame.Gpu.destroy_texture(move numbers)
+    let last_two = must(try numbers.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 1 }))
+    let g = group(l, [bgame.bind(0, must(try picture.mip_view(0, 1)).bound()), bgame.bind(1, last_two.bound())])
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to_second = group(mips, [bgame.bind(0, must(try picture.mip_view(1, 1)).bound()), bgame.bind(1, must(try picture.mip_view(0, 1)).bound())])
+    defer bgame.Gpu.destroy_bind_group(move to_second)
+    let to_third = group(mips, [bgame.bind(0, must(try picture.mip_view(2, 1)).bound()), bgame.bind(1, must(try picture.mip_view(1, 1)).bound())])
+    defer bgame.Gpu.destroy_bind_group(move to_third)
+    let paint = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "paint", groups: [nothing.id(), l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move paint)
+    let shrink = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "shrink", groups: [nothing.id(), nothing.id(), mips.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move shrink)
+    let e = bgame.Gpu.begin_encoder()
+    let p = e.begin_compute(bgame.ComputePassDesc {})
+    p.set_bind_group(0, nobody.id(), [])
+    p.set_bind_group(1, g.id(), [])
+    p.set_pipeline(paint.id())
+    p.dispatch(2, 2, 1)
+    p.set_pipeline(shrink.id())
+    p.set_bind_group(1, nobody.id(), [])
+    p.set_bind_group(2, to_second.id(), [])
+    p.dispatch(4, 4, 1)
+    p.set_bind_group(2, to_third.id(), [])
+    p.dispatch(2, 2, 1)
+    let _ = must(try bgame.Gpu.submit(p.end()))
+    let first = read_part(picture.id(), picture.desc(), 0, 1)
+    assert pixel(first, 8, 5, 3) == [5, 3, 255, 255]
+    assert pixel(read_part(picture.id(), picture.desc(), 0, 0), 8, 5, 3) == [0; 4]
+    // Four neighbors of 2x and 2x + 1 are 2x + 0.5 on the average, which rounds to one of the two; the next to about 4x + 1.5.
+    let second = pixel(read_part(picture.id(), picture.desc(), 1, 1), 4, 3, 1)
+    assert (second[0] == 6 || second[0] == 7) && (second[1] == 2 || second[1] == 3) && second[2] == 255
+    let third = pixel(read_part(picture.id(), picture.desc(), 2, 1), 2, 1, 0)
+    assert third[0] >= 5 && third[0] <= 6 && third[1] >= 1 && third[1] <= 2
+    assert pixel(read_part(picture.id(), picture.desc(), 3, 1), 1, 0, 0) == [0; 4]
+    let words = as_words(read_part(numbers.id(), numbers.desc(), 0, 1))
+    assert words[8 * 7 + 6] == 76
+    assert as_words(read_part(numbers.id(), numbers.desc(), 0, 2))[8 * 7 + 6] == 506
+    assert as_words(read_part(numbers.id(), numbers.desc(), 0, 0))[8 * 7 + 6] == 0
+}
+
+/// Blending, and a strip.
+priv fn prove_blend() needs { bgame.Gpu } {
+    let shader = shader_paint()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let nothing = layout([])
+    defer bgame.Gpu.destroy_bind_group_layout(move nothing)
+    let nobody = group(nothing, [])
+    defer bgame.Gpu.destroy_bind_group(move nobody)
+    let l = layout([entry(2, VERTEX_AND_FRAGMENT, .Uniform(false))])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let uniform = buffer(32, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    write_words(uniform, 0, floats([0.2, 0.4, 0.0, 0.4, 0.0, 0.0, 0.0, 0.0]))
+    let g = group(l, [bgame.bind(2, uniform.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move g)
+    // Over; and what is there times the color, whose alpha counts for the alpha.
+    let darken = bgame.Blend { color: bgame.BlendPart { src: .Zero, dst: .Src }, alpha: bgame.BlendPart { src: .Zero, dst: .Src } }
+    for turn in 0..2u64 {
+        let target = texture(flat(4, 4, .Rgba8Unorm, TARGET))
+        defer bgame.Gpu.destroy_texture(move target)
+        let blend = if turn == 0 { bgame.BLEND_OVER } else { darken }
+        let p = must(try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+            shader: shader.id()
+            vertex: "cover"
+            fragment: .Some("fill")
+            groups: [nothing.id(), l.id()]
+            targets: [bgame.ColorTarget { format: .Rgba8Unorm, blend: .Some(blend) }]
+        }))
+        defer bgame.Gpu.destroy_render_pipeline(move p)
+        let e = bgame.Gpu.begin_encoder()
+        let r = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: target.view(), load: .Clear(bgame.ClearColor { r: 1.0, g: 0.0, b: 1.0, a: 1.0 }) }] })
+        r.set_bind_group(0, nobody.id(), [])
+        r.set_bind_group(1, g.id(), [])
+        r.set_pipeline(p.id())
+        r.draw(3, 1, 0, 0)
+        let _ = must(try bgame.Gpu.submit(r.end()))
+        let got = pixel(read(target), 4, 1, 1)
+        // 0.2 + 0.6 is 204, 0.4 is 102, 0.6 is 153. Times: 51, 0, 0, and 0.4 for the alpha.
+        assert got == if turn == 0 { [204u8, 102, 153, 255] } else { [51u8, 0, 0, 102] }
+    }
+}

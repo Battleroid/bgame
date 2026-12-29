@@ -1,0 +1,126 @@
+/// Who may do what with a buffer or a texture right now, and the barriers that change it.
+///
+/// Buffers begin every submission in the common state, and their first use takes them out of it without a barrier.
+/// Textures stay as they are from submission to submission, each mip of each layer by itself.
+///
+/// Reading is one state: a buffer or texture that has to change for a read is made ready for all that its usage allows,
+/// so the next read of another kind needs nothing.
+namespace bgame_windows.d3d12
+
+@derive(Copy)
+priv struct BufferState {
+    /// Where it can only be in one state for good: what is mapped.
+    priv fixed: bool = false
+    /// All that its usage lets somebody read it as.
+    priv reads: u32 = 0
+    /// Of submission `at`. In any other it is common again.
+    priv now: u32 = 0
+    priv at: u64 = 0
+    /// `now` came by itself, from the first use, and not from a barrier: more kinds of reading come by themselves, too.
+    priv by_itself: bool = false
+    /// A shader wrote to it, and nothing has waited for that yet.
+    priv wrote: bool = false
+}
+
+priv fn buffer_reads(u: bgame.BufferUsage) -> u32 {
+    (if u.has(bgame.BUF_COPY_SRC) { IS_COPY_SRC } else { 0 })
+        | (if u.has(bgame.BUF_INDEX) { IS_INDEX } else { 0 })
+        | (if u.bits & (bgame.BUF_VERTEX | bgame.BUF_UNIFORM) != 0 { IS_CONSTANTS } else { 0 })
+        | (if u.has(bgame.BUF_STORAGE) { IS_READ } else { 0 })
+        | (if u.has(bgame.BUF_INDIRECT) { IS_ARGUMENT } else { 0 })
+}
+
+/// How a shader that reads a texture finds it. For a depth that is the state in which a pass can test against it, too.
+priv fn texture_reads(d: bgame.TextureDesc) -> u32 {
+    if !d.format.is_depth() { return IS_READ }
+    (if d.usage.has(bgame.TEX_SAMPLED) { IS_READ } else { 0 }) | (if d.usage.has(bgame.TEX_RENDER_ATTACHMENT) { IS_DEPTH_READ } else { 0 })
+}
+
+@inline
+priv fn is_write(state: u32) -> bool { state & (IS_WRITTEN | IS_COPY_DST | IS_TARGET | IS_DEPTH) != 0 }
+
+@inline
+priv fn change(memory: Ref<Memory>, part: u32, before: u32, after: u32) -> Barrier { Barrier { kind: 0, memory, part, before, after } }
+/// All that shaders wrote to it so far comes before all that they do with it from here on.
+@inline
+priv fn after_writes(memory: Ref<Memory>) -> Barrier { Barrier { kind: 2, memory } }
+
+/// From the next `flush` on the buffer can be used as `need`.
+priv fn want_buffer(mut c: Card, index: u32, need: u32) {
+    let s = c.buffers[index].state
+    if s.fixed { return }
+    if s.at != c.submitted { s = BufferState { reads: s.reads, at: c.submitted } }
+    let memory = c.buffers[index].memory
+    if is_write(need) {
+        if s.now == need {
+            if s.wrote { c.barriers.push(after_writes(memory)) }
+        } else {
+            if s.now == IS_COMMON { s.by_itself = true } else {
+                c.barriers.push(change(memory, WHOLE, s.now, need))
+                s.by_itself = false
+            }
+            s.now = need
+        }
+        s.wrote = need == IS_WRITTEN
+    } else if s.now & need != need {
+        if s.now == IS_COMMON || s.by_itself && !is_write(s.now) {
+            s.now |= need
+            s.by_itself = true
+        } else {
+            c.barriers.push(change(memory, WHOLE, s.now, s.reads))
+            s.now = s.reads
+            s.by_itself = false
+        }
+        s.wrote = false
+    }
+    c.buffers[index].state = s
+}
+
+/// Some mips and layers of a texture.
+@derive(Copy)
+priv struct Part { priv mip: u32, priv mips: u32, priv layer: u32, priv layers: u32 }
+
+@inline
+priv fn part_of(v: bgame.TextureView) -> Part {
+    let p = v.part()
+    Part { mip: p.base_mip, mips: p.mips, layer: p.base_layer, layers: p.layers }
+}
+@inline
+priv fn one_part(at: bgame.TextureOrigin) -> Part { Part { mip: at.mip, mips: 1, layer: at.layer, layers: 1 } }
+
+/// From the next `flush` on that part of the texture is in state `need`.
+priv fn want_texture(mut c: Card, index: u32, p: Part, need: u32) {
+    let memory = c.textures[index].memory
+    let (mips, layers) = (c.textures[index].desc.mips, c.textures[index].desc.layers)
+    let whole = p.mips == mips && p.layers == layers
+    let stayed = false
+    if whole && c.textures[index].alike {
+        let now = c.textures[index].states[0]
+        if now == need { stayed = true } else { c.barriers.push(change(memory, WHOLE, now, need)) }
+        c.textures[index].states[0] = need
+    } else {
+        if c.textures[index].alike {
+            for i in 1..mips * layers { c.textures[index].states[i] = c.textures[index].states[0] }
+        }
+        for layer in p.layer..p.layer + p.layers {
+            for mip in p.mip..p.mip + p.mips {
+                let i = mip + layer * mips
+                let now = c.textures[index].states[i]
+                if now == need { stayed = true } else { c.barriers.push(change(memory, i, now, need)) }
+                c.textures[index].states[i] = need
+            }
+        }
+        c.textures[index].alike = whole
+    }
+    if need == IS_WRITTEN {
+        if stayed && c.textures[index].wrote { c.barriers.push(after_writes(memory)) }
+        c.textures[index].wrote = true
+    }
+}
+
+/// Hands over the barriers that were asked for.
+priv fn flush(mut c: Card) needs { Dx12 } {
+    if c.barriers.is_empty() { return }
+    Dx12.barriers(c.list, c.barriers)
+    c.barriers.clear()
+}

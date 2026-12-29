@@ -1,0 +1,76 @@
+/// Every proof on the card of this PC and on WARP. CI has no card and leaves the first out (`gpu`).
+namespace bgame_windows.d3d12
+
+priv const ON_CARD: Options = Options {}
+priv const ON_WARP: Options = Options { renderer: .Software }
+
+@target(os: "windows")
+@tag("gpu")
+test "card: paint" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_paint() } } }
+@target(os: "windows")
+test "warp: paint" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_paint() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: mesh" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_mesh() } } }
+@target(os: "windows")
+test "warp: mesh" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_mesh() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: count" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_count() } } }
+@target(os: "windows")
+test "warp: count" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_count() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: look" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_look() } } }
+@target(os: "windows")
+test "warp: look" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_look() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: work" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_work() } } }
+@target(os: "windows")
+test "warp: work" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_work() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: store" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_store() } } }
+@target(os: "windows")
+test "warp: store" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_store() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: blend" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_blend() } } }
+@target(os: "windows")
+test "warp: blend" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_blend() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: formats" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_formats() } } }
+@target(os: "windows")
+test "warp: formats" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_formats() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: buffers" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_buffers() } } }
+@target(os: "windows")
+test "warp: buffers" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_buffers() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: times" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_times() } } }
+@target(os: "windows")
+test "warp: times" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_times() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: many groups" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_many_groups() } } }
+@target(os: "windows")
+test "warp: many groups" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_many_groups() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: warm" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_warm() } } }
+@target(os: "windows")
+test "warp: warm" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_warm() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: refusals" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_refusals() } } }
+@target(os: "windows")
+test "warp: refusals" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_refusals() } } }
+@target(os: "windows")
+@tag("gpu")
+test "card: largest" { provide { Dx12 } { provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_largest() } } }
+@target(os: "windows")
+test "warp: largest" { provide { Dx12 } { provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_largest() } } }
