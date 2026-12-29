@@ -87,7 +87,7 @@ pub service Gpu {
     /// but not when it gives `None`: a loop has to wait by itself then, with `Clock.wait_until`.
     /// The first pass on it has to clear it.
     fn acquire() -> Option<SurfaceFrame> fails { GpuError }
-    /// Shows it, after all that was submitted before.
+    /// Shows it, after all that was submitted before. It may wait for the screen.
     fn present(move f: SurfaceFrame) fails { GpuError }
     /// Gives it back unseen, when something failed on the way.
     fn discard_frame(move f: SurfaceFrame)

@@ -90,11 +90,14 @@ priv fn find_entry(entries: [BindGroupEntry], binding: u32) -> Option<BindGroupE
 
 // --- Pipelines -------------------------------------------------------------------------------
 
-/// The layouts are there, and no stage has more over all of them than every card can take.
+/// The layouts are there, and neither a stage nor the pipeline has more over all of them than every card can take.
 priv fn check_groups(s: HostState, groups: [BindGroupLayoutId]) fails { GpuError } {
     alive(s)?
     if groups.len() > MAX_BIND_GROUPS.to_u64() { fail misuse(.TooMany) }
     for g in groups { known(s, s.layouts, g.raw)? }
+    let dynamic: u32 = 0
+    for g in groups { for e in s.layout_records[g.raw.index] { if e.kind is .Uniform(true) { dynamic += 1 } } }
+    if dynamic > MAX_PIPELINE_DYNAMIC { fail misuse(.TooMany) }
     for stage in [STAGE_VERTEX, STAGE_FRAGMENT, STAGE_COMPUTE] {
         let (uniforms, buffers, images, textures, samplers, written) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32)
         for g in groups {

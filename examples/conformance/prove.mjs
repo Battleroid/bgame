@@ -40,6 +40,7 @@ const MISTAKES = [
   ['looks', 'place, 2, 0.0', 'place, 1, 0.0', 'store.then_look'],
   ['looks', '3.0, 4.0', '3.0, 5.0', 'store.then_look'],
   ['most_compute', 'vec4u(r_d[id.x] * 5u)', 'vec4u(r_c[id.x] * 5u)', 'bind.most_compute'],
+  ['most_dynamic', 'return h;', 'return g;', 'bind.most_dynamic'],
   ['most_fragment', 'return u_l;', 'return u_k;', 'bind.most_fragment'],
   ['most_fragment', '(t_p, s_p,', '(t_o, s_p,', 'bind.most_fragment'],
   ['most_fragment', '(t_p, s_p,', '(t_p, s_o,', 'bind.most_fragment'],

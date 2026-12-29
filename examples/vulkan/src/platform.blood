@@ -8,6 +8,8 @@ pub extern service Sys {
     fn late() -> u32 = "bgame_vkt_late"
     fn live() -> i32 = "bgame_vkt_live"
     fn fault_name(mut out: [u8]) = "bgame_vkt_fault_name"
+    fn hide(on: u32) = "bgame_vkt_hide"
+    fn waited() -> u64 = "bgame_vkt_waited"
     fn has_headless() -> u32 = "bgame_vkt_has_headless"
     fn headless(i: bgame.VkInstance) -> Option<bgame.VkSurface> = "bgame_vkt_headless"
 }
