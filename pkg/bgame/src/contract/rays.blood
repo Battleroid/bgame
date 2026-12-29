@@ -95,5 +95,8 @@ priv fn is_ray_place(p: Mat4) -> bool {
     let (ax, ay, az) = (p.m[0].to_f64(), p.m[1].to_f64(), p.m[2].to_f64())
     let (bx, by, bz) = (p.m[4].to_f64(), p.m[5].to_f64(), p.m[6].to_f64())
     let (cx, cy, cz) = (p.m[8].to_f64(), p.m[9].to_f64(), p.m[10].to_f64())
-    ax * (by * cz - bz * cy) - bx * (ay * cz - az * cy) + cx * (ay * bz - az * by) != 0.0
+    let size = ax * (by * cz - bz * cy) - bx * (ay * cz - az * cy) + cx * (ay * bz - az * by)
+    // The same with nothing taken away. A flat one that was multiplied together keeps some rounding of it: `Mat4.inverse`.
+    let most = ax.abs() * (by.abs() * cz.abs() + bz.abs() * cy.abs()) + bx.abs() * (ay.abs() * cz.abs() + az.abs() * cy.abs()) + cx.abs() * (ay.abs() * bz.abs() + az.abs() * by.abs())
+    size.abs() > 2.0e-7 * most
 }

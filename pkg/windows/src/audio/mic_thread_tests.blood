@@ -177,10 +177,10 @@ priv layer MicScript(move cues: Vec<MicCue>, usual: u64, link: view MicLink, spe
         }
     }
     fn leave(e: Entered) { st.with { mut d => d.entered -= 1 } }
-    fn all(w: Watch) -> Vec<str> fails { Fault } {
+    fn all(w: Watch) -> Vec<bgame.MicInfo> fails { Fault } {
         st.with { mut d =>
             mic_break(mut d, .ListDevices)?
-            ["$n" for n in 0..d.has]
+            [bgame.MicInfo { id: bgame.MicId.from_text("$n"), name: "microphone $n", is_default: n == d.usual } for n in 1..d.has + 1]
         }
     }
     fn watch(bells: Bells) -> Watch fails { Fault } {
@@ -520,7 +520,7 @@ test "a stop and a start while a device doesn't answer is another start, and wha
     }
 }
 
-test "the lookout counts its first look and each that comes and goes, over a time in which Windows can't say" {
+test "the lookout counts its first look, each that comes and goes, and a new default once, over a time in which Windows can't say" {
     provide { CatchFeed, bgame.Mic.Hosted } {
         let (mic, tap) = bgame.Mic.open(bgame.MicDesc {})?
         defer bgame.Mic.close(move mic)
@@ -529,12 +529,20 @@ test "the lookout counts its first look and each that comes and goes, over a tim
         let e = Event { raw: 1 }
         let bells = Bells { asked: e, changed: e, ready: e }
         let broken = Fault { call: .ListDevices, code: 0x8000_4005 }
-        let scripts: Vec<(Vec<MicCue>, u64)> = [([.Nothing], 1), ([.Has(3), .Has(3), .Has(0)], 1 + 1 + 3), ([.Breaks(broken), .Has(5), .Nothing], 1 + 3)]
+        let scripts: Vec<(Vec<MicCue>, u64)> = [
+            ([.Nothing], 1), ([.Has(3), .Has(3), .Has(0)], 1 + 1 + 4), ([.Breaks(broken), .Has(5), .Nothing], 1 + 3)
+            // The first of the three roles that Windows tells of isn't the one for calls.
+            ([.Usual(1), .Usual(2), .Usual(2), .Nothing], 1 + 1), ([.Usual(2), .Usual(1)], 1 + 2)
+            // Unplugged, and Windows takes the other one.
+            ([.Usual(2), .Has(1), .Usual(1), .Nothing], 1 + 1 + 2 + 1)
+            // Another default while it couldn't look.
+            ([.Breaks(broken), .Usual(2), .Nothing], 1 + 1)
+        ]
         for (cues, count) in scripts {
             let (link, speaker) = (mic_link(), speaker_cells())
             let seen = std.sync.Atomic.new(0u64)
             let all: Vec<MicCue> = cues.clone()
-            provide { MicScript(move all, 2, link, speaker, mic) } { look_on(seen, link.closed, link.fault, bells) }
+            provide { MicScript(move all, 1, link, speaker, mic) } { look_on(seen, link.closed, link.fault, bells) }
             assert seen.load(.Relaxed) == count
         }
         // COM isn't there at first. It says so and tries again.

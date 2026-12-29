@@ -1,0 +1,285 @@
+/// What rays meet, without a card: the scenes of `rays.blood`, what is wanted there, and a walk through every triangle.
+/// `walk_tests.blood` holds the numbers that were worked out by hand against the walk.
+namespace conformance
+
+@derive(Copy)
+priv struct Ask {
+    priv start: bgame.Vec3
+    priv way: bgame.Vec3
+    priv least: f32 = 0.0
+    priv most: f32 = 1000.0
+    priv mask: u32 = 0xFF
+    priv level: u32 = 0
+}
+
+@derive(Copy)
+priv struct Met {
+    /// Its place in the list, and what the program gave it.
+    priv instance: u32
+    priv number: u32
+    priv triangle: u32
+    /// In lengths of the ray's way.
+    priv far: f64
+    /// Of the second and the third corner.
+    priv share: [f64; 2] = [0.0, 0.0]
+    /// The corners go around counterclockwise, seen from where the ray starts, in the mesh's own space.
+    priv front: bool = false
+    /// The place, as the mesh has it.
+    priv own: [f64; 3] = [0.0, 0.0, 0.0]
+}
+
+@derive(Copy)
+priv enum Answer { Nothing, Hit(Met) }
+
+priv struct Mesh { priv corners: Vec<bgame.Vec3>, priv indices: Vec<u32> }
+priv struct Body { priv mesh: Mesh, priv place: bgame.Mat4, priv number: u32, priv mask: u8 = 0xFF }
+
+// --- Shapes ----------------------------------------------------------------------------------
+
+/// 4 wide and 2 high, so that nothing of it can be swapped unseen.
+priv fn one_triangle() -> Mesh { Mesh { corners: [bgame.vec3(0.0, 0.0, 0.0), bgame.vec3(4.0, 0.0, 0.0), bgame.vec3(0.0, 2.0, 0.0)], indices: [0, 1, 2] } }
+
+/// 4 by 4, from two triangles.
+priv fn square() -> Mesh {
+    Mesh { corners: [bgame.vec3(0.0, 0.0, 0.0), bgame.vec3(4.0, 0.0, 0.0), bgame.vec3(4.0, 4.0, 0.0), bgame.vec3(0.0, 4.0, 0.0)], indices: [0, 1, 2, 0, 2, 3] }
+}
+priv fn moved(corners: [bgame.Vec3], by: bgame.Vec3) -> Vec<bgame.Vec3> { [c.add(by) for c in corners] }
+
+priv const ALONG: bgame.Vec3 = bgame.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+priv const BACK: bgame.Vec3 = bgame.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+
+/// From 1 in front of z = 0.
+priv fn ahead(x: f32, y: f32) -> Ask { Ask { start: bgame.vec3(x, y, -1.0), way: ALONG } }
+
+// --- rays.triangle ---------------------------------------------------------------------------
+
+priv const TRIANGLE_X: f32 = 10.0
+priv const TRIANGLE_Z: f32 = 4.0
+priv const SQUARE_X: f32 = 8.0
+priv const SQUARE_Z: f32 = 8.0
+
+/// The triangle reaches from 10 to 14 and up to 2, 5 from where most rays begin. The square is 4 behind it, from 8 to 12.
+priv fn triangle_rays() -> (Vec<Ask>, Vec<Option<Answer>>) {
+    let near = Met { instance: 1, number: 1, triangle: 0, far: 5.0, share: [0.25, 0.25] }
+    let behind = Met { instance: 2, number: 2, triangle: 0, far: 9.0, share: [0.625, 0.125] }
+    let plain = ahead(11.0, 0.5)
+    let list: Vec<(Ask, Answer)> = [
+        (plain, .Hit(near))
+        (ahead(12.0, 0.25), .Hit(Met { share: [0.5, 0.125], ..near }))
+        // Beside both, and past the long side of the first, where the square is.
+        (ahead(13.5, 1.5), .Nothing)
+        (ahead(11.5, 1.5), .Hit(Met { share: [0.5, 0.375], ..behind }))
+        // The other half of the square.
+        (ahead(9.0, 3.0), .Hit(Met { triangle: 1, share: [0.25, 0.5], ..behind }))
+        // Twice as fast is half as far.
+        (Ask { way: bgame.vec3(0.0, 0.0, 2.0), ..plain }, .Hit(Met { far: 2.5, ..near }))
+        // It ends before the triangle, and it begins behind it.
+        (Ask { most: 3.5, ..plain }, .Nothing)
+        (Ask { least: 7.0, ..plain }, .Hit(behind))
+        (Ask { least: 7.0, most: 7.75, ..plain }, .Nothing)
+        // From behind, through the square first.
+        (Ask { start: bgame.vec3(11.0, 0.5, 20.0), way: BACK, ..plain }, .Hit(Met { far: 12.0, ..behind }))
+        (Ask { start: bgame.vec3(11.0, 0.5, 6.0), way: BACK, ..plain }, .Hit(Met { far: 2.0, ..near }))
+        // Away from all.
+        (Ask { way: BACK, ..plain }, .Nothing)
+        // Slanted: 1 to the side for each 1 ahead.
+        (Ask { start: bgame.vec3(6.0, 0.5, -1.0), way: bgame.vec3(1.0, 0.0, 1.0), ..plain }, .Hit(near))
+    ]
+    ([a.0 for a in list], [Option.Some(a.1) for a in list])
+}
+priv fn triangle_bodies() -> Vec<Body> {
+    [away(one_triangle(), -500.0, 0.0, 0), away(one_triangle(), TRIANGLE_X, TRIANGLE_Z, 1), away(square(), SQUARE_X, SQUARE_Z, 2)]
+}
+priv fn away(move mesh: Mesh, x: f32, z: f32, number: u32) -> Body { Body { mesh, place: bgame.Place { at: bgame.vec3(x, 0.0, z) }.to_mat4(), number } }
+
+// --- rays.instances --------------------------------------------------------------------------
+
+priv fn at_place(m: [f32; 16], number: u32, mask: u8) -> Body { Body { mesh: one_triangle(), place: bgame.mat4(m), number, mask } }
+/// The triangle as it is; a quarter turn about z; twice as wide and half as high; mirrored; tipped over so that its back is in
+/// front; and one that no ray sees, before the first.
+priv fn six_places() -> Vec<Body> {
+    [
+        at_place([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 1.0], 70, 0x01)
+        at_place([0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 20.0, 0.0, 3.0, 1.0], 0xFF_FFFF, 0x02)
+        at_place([2.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 40.0, 0.0, 4.0, 1.0], 72, 0x82)
+        at_place([-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 60.0, 0.0, 5.0, 1.0], 73, 0xFF)
+        at_place([1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 80.0, 0.0, 6.0, 1.0], 74, 0xFF)
+        at_place([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0], 75, 0x00)
+    ]
+}
+priv fn place_rays() -> (Vec<Ask>, Vec<Option<Answer>>) {
+    // Where all of them are met, as the mesh has it: 1, 0.5, 0.
+    let hit = Met { instance: 0, number: 70, triangle: 0, far: 3.0, own: [1.0, 0.5, 0.0] }
+    let list: Vec<(Ask, Answer)> = [
+        (ahead(1.0, 0.5), .Hit(hit))
+        (ahead(19.5, 1.0), .Hit(Met { instance: 1, number: 0xFF_FFFF, far: 4.0, ..hit }))
+        // Where it would be if it were turned the other way, or not at all.
+        (ahead(20.5, -1.0), .Nothing)
+        (ahead(21.0, 0.5), .Nothing)
+        (ahead(42.0, 0.25), .Hit(Met { instance: 2, number: 72, far: 5.0, ..hit }))
+        (ahead(47.0, 0.0625), .Hit(Met { instance: 2, number: 72, far: 5.0, own: [3.5, 0.125, 0.0], ..hit }))
+        (ahead(41.0, 1.5), .Nothing)
+        (ahead(59.0, 0.5), .Hit(Met { instance: 3, number: 73, far: 6.0, ..hit }))
+        (ahead(61.0, 0.5), .Nothing)
+        (ahead(81.0, -0.5), .Hit(Met { instance: 4, number: 74, far: 7.0, front: true, ..hit }))
+        (ahead(81.0, 0.5), .Nothing)
+        // From the other side.
+        (Ask { start: bgame.vec3(1.0, 0.5, 12.0), way: BACK }, .Hit(Met { far: 10.0, front: true, ..hit }))
+        (Ask { start: bgame.vec3(81.0, -0.5, 12.0), way: BACK }, .Hit(Met { instance: 4, number: 74, far: 6.0, ..hit }))
+        // Masks: one bit in common is enough.
+        (Ask { mask: 0x01, ..ahead(1.0, 0.5) }, .Hit(hit))
+        (Ask { mask: 0xFE, ..ahead(1.0, 0.5) }, .Nothing)
+        (Ask { mask: 0x01, ..ahead(19.5, 1.0) }, .Nothing)
+        (Ask { mask: 0x80, ..ahead(42.0, 0.25) }, .Hit(Met { instance: 2, number: 72, far: 5.0, ..hit }))
+        (Ask { mask: 0x80, ..ahead(19.5, 1.0) }, .Nothing)
+        (Ask { mask: 0x00, ..ahead(59.0, 0.5) }, .Nothing)
+    ]
+    ([a.0 for a in list], [Option.Some(a.1) for a in list])
+}
+
+// --- rays.refit, rays.order, rays.rebuild ----------------------------------------------------
+
+/// Two at each of the three places where a square can be: 100 apart, and each 1 further away than the one before.
+priv fn square_rays() -> Vec<Ask> { [ahead(100.0 * (i / 2).to_f32() + 3.0 - 2.0 * (i % 2).to_f32(), 1.0 + 2.0 * (i % 2).to_f32()) for i in 0..6u32] }
+
+/// The first instance is a square at `place`, and nothing is elsewhere.
+priv fn square_met(place: u32) -> Vec<Option<Answer>> {
+    [Option.Some(if i / 2 == place { Answer.Hit(Met { instance: 0, number: 0, triangle: i % 2, far: 1.0 + place.to_f64() }) } else { .Nothing }) for i in 0..6u32]
+}
+/// So many instances, each in the place of its number.
+priv fn squares_met(count: u32) -> Vec<Option<Answer>> {
+    [Option.Some(if i / 2 < count { Answer.Hit(Met { instance: i / 2, number: i / 2, triangle: i % 2, far: 1.0 + (i / 2).to_f64() }) } else { .Nothing }) for i in 0..6u32]
+}
+
+// --- rays.many -------------------------------------------------------------------------------
+
+/// Which of the 16 rays meet the square.
+priv const MANY: [bool; 16] = [true, false, false, true, true, false, true, false, false, false, true, false, true, true, true, true]
+
+/// Twice eight. Each eight takes its loads from another mip in turn, and two of them from one that isn't there.
+priv fn many_rays() -> Vec<Ask> { [Ask { level: many_level(i), ..ahead(if MANY[i] { 1.0 } else { 9.0 }, 3.0) } for i in 0..16u64] }
+priv fn many_level(i: u64) -> u32 { if i % 4 == 3 { 5 } else { (i / 4 + i).to_u32() % 2 } }
+
+/// For each eight the bits, and the sum of what is loaded: 1 to 8 in the first mip, 100 to 400 in the second, 0 outside.
+priv fn many_met() -> [u32; 4] {
+    let out: [u32; 4] = [0; 4]
+    for i in 0..16u64 {
+        let k = i % 8
+        if MANY[i] { out[i / 8 * 2] |= 1u32 << k.to_u32() }
+        out[i / 8 * 2 + 1] += match many_level(i) {
+            0 => k.to_u32() + 1
+            1 => if k < 4 { 100 * (k.to_u32() + 1) } else { 0 }
+            _ => 0
+        }
+    }
+    out
+}
+
+// --- rays.against_walk -----------------------------------------------------------------------
+
+/// Five heaps of 60 triangles each, turned and stretched, close enough to stand in each other's way.
+priv fn heaps() -> Vec<Body> {
+    let chance = bgame.Rng.new(7)
+    let all: Vec<Body> = []
+    for n in 0..5u32 {
+        let mesh = Mesh { corners: [], indices: [] }
+        for i in 0..60u32 {
+            let at = within(mut chance, 1.0)
+            for k in 0..3u32 {
+                mesh.corners.push(at.add(within(mut chance, 0.5)))
+                mesh.indices.push(i * 3 + k)
+            }
+        }
+        let turn = bgame.Quat.from_yaw_pitch_roll(chance.range(-3.0, 3.0), chance.range(-1.5, 1.5), chance.range(-3.0, 3.0))
+        let place = bgame.Place { at: within(mut chance, 2.0), rot: turn, scale: chance.range(0.6, 1.4) }.to_mat4()
+        // Half of them mirrored.
+        if n % 2 == 1 { for i in 0..3u64 { place.m[i] = -place.m[i] } }
+        all.push(Body { mesh, place, number: n })
+    }
+    all
+}
+priv fn within(mut chance: bgame.Rng, far: f32) -> bgame.Vec3 { bgame.vec3(chance.range(-far, far), chance.range(-far, far), chance.range(-far, far)) }
+
+/// 64 by 64, each from somewhere 10 away at somewhere near the middle.
+priv fn rays_around() -> Vec<Ask> {
+    let chance = bgame.Rng.new(11)
+    let out: Vec<Ask> = []
+    for _ in 0..4096 {
+        let side = bgame.Quat.from_yaw_pitch_roll(chance.range(-3.0, 3.0), chance.range(-1.5, 1.5), 0.0)
+        let start = side.forward().scale(10.0)
+        out.push(Ask { start, way: within(mut chance, 2.5).sub(start).unit() })
+    }
+    out
+}
+
+// --- The walk --------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Point { priv x: f64, priv y: f64, priv z: f64 }
+
+priv fn wide(v: bgame.Vec3) -> Point { Point { x: v.x.to_f64(), y: v.y.to_f64(), z: v.z.to_f64() } }
+priv fn less(a: Point, b: Point) -> Point { Point { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+priv fn dot(a: Point, b: Point) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn cross(a: Point, b: Point) -> Point { Point { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+priv fn size(a: Point) -> f64 { dot(a, a).sqrt() }
+
+/// Column `i` of a place.
+priv fn column(m: bgame.Mat4, i: u64) -> Point { Point { x: m.m[i * 4].to_f64(), y: m.m[i * 4 + 1].to_f64(), z: m.m[i * 4 + 2].to_f64() } }
+
+/// What makes `v` out of the first three columns: the way back from the scene to the mesh, by Cramer's rule.
+priv fn undone(m: bgame.Mat4, v: Point) -> Point {
+    let (a, b, c) = (column(m, 0), column(m, 1), column(m, 2))
+    let all = dot(a, cross(b, c))
+    Point { x: dot(v, cross(b, c)) / all, y: dot(a, cross(v, c)) / all, z: dot(a, cross(b, v)) / all }
+}
+
+priv fn corner_of(m: Mesh, i: u64) -> Point { wide(m.corners[m.indices[i]]) }
+
+/// So close to a side, or to another triangle, a card may see it otherwise: it reckons with 32 bits.
+priv const EDGE: f64 = 0.001
+
+/// How far off a card may see a thing.
+priv fn far_off(far: f64) -> f64 { 0.001 + 0.002 * far }
+
+/// The first triangle that the ray meets. `.None`: too close to a side, or to another one, to say.
+priv fn walk(a: Ask, bodies: Vec<Body>) -> Option<Answer> {
+    let best: Option<Met> = .None
+    // The nearest thing beside it, and the nearest that may be there or not.
+    let doubt: f64 = std.f64.INFINITY
+    for b in 0..bodies.len() {
+        if bodies[b].mask.to_u32() & a.mask == 0 { continue }
+        let start = undone(bodies[b].place, less(wide(a.start), column(bodies[b].place, 3)))
+        let way = undone(bodies[b].place, wide(a.way))
+        for i in 0..bodies[b].mesh.indices.len() / 3 {
+            let first = corner_of(bodies[b].mesh, i * 3)
+            let (one, two) = (less(corner_of(bodies[b].mesh, i * 3 + 1), first), less(corner_of(bodies[b].mesh, i * 3 + 2), first))
+            let p = cross(way, two)
+            let det = dot(one, p)
+            if det == 0.0 { continue }
+            let s = less(start, first)
+            let q = cross(s, one)
+            let (u, v, far) = (dot(s, p) / det, dot(way, q) / det, dot(two, q) / det)
+            // Seen from the side, a small step of the ray goes a long way in the triangle.
+            let slant = det.abs() / (size(cross(one, two)) * size(way))
+            let edge = EDGE / slant
+            if u < -edge || v < -edge || u + v > 1.0 + edge { continue }
+            if far < a.least.to_f64() - EDGE || far > a.most.to_f64() + EDGE { continue }
+            let sure = u > edge && v > edge && u + v < 1.0 - edge && far > a.least.to_f64() + EDGE && far < a.most.to_f64() - EDGE
+            if !sure {
+                doubt = std.f64.min(doubt, far)
+                continue
+            }
+            if best is .Some(m) && m.far <= far {
+                doubt = std.f64.min(doubt, far)
+                continue
+            }
+            if best is .Some(m) { doubt = std.f64.min(doubt, m.far) }
+            best = .Some(Met {
+                instance: b.to_u32(), number: bodies[b].number, triangle: i.to_u32(), far, share: [u, v], front: det > 0.0
+                own: [start.x + way.x * far, start.y + way.y * far, start.z + way.z * far]
+            })
+        }
+    }
+    let .Some(m) = best else { return if doubt < std.f64.INFINITY { .None } else { .Some(.Nothing) } }
+    if doubt < m.far + 2.0 * far_off(m.far) { .None } else { .Some(.Hit(m)) }
+}

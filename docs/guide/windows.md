@@ -8,7 +8,7 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 }
 ```
 
-`Window.Hosted` gives `bgame.Clipboard` and `bgame.ScreenReader`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`, and `Program` is `ProgramFolder`, which needs only `Win`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
+`Window.Hosted` gives `bgame.Clipboard` and `bgame.ScreenReader`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`, and `Program` is `ProgramFolder`, which needs only `Win`. `MessageBox` is `Notice`, and needs only `Box`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
 
 A game that downloads the package also allows its three callbacks, the starts of the threads for sound, for the microphone and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_mic_thread", "bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
 
@@ -21,6 +21,7 @@ A game that downloads the package also allows its three callbacks, the starts of
 | `pads.blood` | the thread for gamepads, and the ring to `poll` |
 | `board.blood`, `say.blood` | the clipboard and sentences for a screen reader, with the threads that wait for other programs |
 | `clock.blood` | `Time` |
+| `notice.blood`, `terminal.blood` | `MessageBox`, and `join_terminal` |
 | `folder.blood` | `Program`: `GetModuleFileNameW`. The prefix `\\?\` is left out where the path is short enough, because `std.path.join` writes `/`, which Windows doesn't take behind it. For longer ones use `std.path.join_in` |
 
 `pkg/windows/src/thread/` holds the places for a game's threads, for the loop (below) and for sound (`windows-audio.md`).
@@ -133,6 +134,27 @@ The answer was there after 1.6 ms in the middle of three runs, asked for each mi
 - `UiaClientsAreListening` said yes in every call here, also when no such program was started. So a thread per sentence is what it costs without a reader, too.
 
 **Heard by a small program, never by a real reader.** `proof/hear.c` in `pkg/windows/` listens and writes what it hears; it can also keep the elements (`keep`) or never come back (`hang`). Tried with `examples/window --say` and with two windows after each other in one program: all three ways every window was heard, closed after 3 to 42 ms, and `poll` took 0.23 ms at worst.
+
+## Without a console
+
+A game links without one by a line in its own `package.blood`. A package it depends on can't say it, and its `main` stays as it is:
+
+```blood
+ffi: Ffi { windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
+```
+
+What `std.sys.Stdio` and a trap write then, tried from `cmd` and Windows PowerShell 5.1 in a console of their own:
+
+| Started | Output | With `join_terminal()` first |
+|---|---|---|
+| from a terminal | lost: `write_out` fails with `IoError`, `eprintln` says nothing | on the terminal |
+| into a file from `cmd`, or into a pipe | arrives | arrives there, and the other stream is on the terminal |
+| into a file with `>` from PowerShell | lost, and the file is empty: use `\| Out-File` | the same |
+| by a program without a console | lost | lost, and it returns false |
+
+- **`bgame_windows.window.join_terminal()`** is one call at the start of `main` (`AttachConsole`, which would take the output away from a file that `cmd` had opened, so that is put back). No test covers it: it was tried with a program in each of these cases. In a program with a console it does nothing.
+- **PowerShell doesn't wait for such a program,** and doesn't know its exit code, unless its output goes into a pipe. So its output may come after the next prompt.
+- **`Notice`** says why a game can't start. The box plays Windows' sound for errors, and holds up the thread that shows it. It is drawn for the scale of the main screen: Windows makes a message box no more than "system aware", even for a thread that sees every screen in its own pixels, and would stretch it on a screen with another scale. Seen only at 100%. It has the look of old Windows, because the new one needs a manifest. A test shows one without the icon, which is silent, on a desktop that nobody sees. After the second box in a program, threads of Windows' text input stay on the desktop it was on.
 
 ## What Windows does and nobody expects
 

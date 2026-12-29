@@ -658,7 +658,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
             alive(s)?
             refuse(!s.limits.rays, .Unsupported)?
             let id = RaySceneId { raw: slots_add(mut s.ray_scenes, s.scope) }
-            put_at(mut s.rays.scenes, id.raw.index, RaySceneRecord {})
+            put_at(mut s.rays.scenes, id.raw.index, ray_scene_record(desc))
             id
         }
         try { GpuDriver.create_ray_scene(id, desc)? } catch { e => { not_made(st, .RayScene(id), e); fail e } }

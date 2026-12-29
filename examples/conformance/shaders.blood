@@ -3,9 +3,9 @@ namespace conformance
 
 /// The WGSL files in `shaders/`.
 @derive(Copy, Eq)
-priv enum Wgsl { Rects, Count, Attributes, Targets, Look, Load, Depth, Groups, VertexReads, Steps, Shape, Arguments, Store, Looks, MostFragment, MostCompute, MostDynamic, Hash, HashLoose, Own }
+priv enum Wgsl { Rects, Count, Attributes, Targets, Look, Load, Depth, Groups, VertexReads, Steps, Shape, Arguments, Store, Looks, MostFragment, MostCompute, MostDynamic, Hash, HashLoose, Own, Rays }
 
-priv const ALL_WGSL: [Wgsl; 20] = [.Rects, .Count, .Attributes, .Targets, .Look, .Load, .Depth, .Groups, .VertexReads, .Steps, .Shape, .Arguments, .Store, .Looks, .MostFragment, .MostCompute, .MostDynamic, .Hash, .HashLoose, .Own]
+priv const ALL_WGSL: [Wgsl; 21] = [.Rects, .Count, .Attributes, .Targets, .Look, .Load, .Depth, .Groups, .VertexReads, .Steps, .Shape, .Arguments, .Store, .Looks, .MostFragment, .MostCompute, .MostDynamic, .Hash, .HashLoose, .Own, .Rays]
 
 priv fn file_of(w: Wgsl) -> str {
     match w {
@@ -29,6 +29,7 @@ priv fn file_of(w: Wgsl) -> str {
         .Hash => "hash"
         .HashLoose => "hash_loose"
         .Own => "own"
+        .Rays => "rays"
     }
 }
 
@@ -48,10 +49,13 @@ priv fn read_code(move path: str) -> Vec<u8> needs { std.sys.Fs } fails { Unread
     std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unreadable { path } }
 }
 
-/// All of them, in the order of `ALL_WGSL`.
+/// All of them, in the order of `ALL_WGSL`. The last is for rays, and has no code for an API without them.
 priv fn load_all(folder: str, api: bgame.GpuApi) -> Vec<bgame.ShaderModule> needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
     let all: Vec<bgame.ShaderModule> = []
-    for w in ALL_WGSL { all.push(load_module(folder, w, api)?) }
+    for w in ALL_WGSL {
+        if w == .Rays && api is .D3d11 | .OpenGl { continue }
+        all.push(load_module(folder, w, api)?)
+    }
     all
 }
 

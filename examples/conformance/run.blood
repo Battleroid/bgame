@@ -7,6 +7,8 @@ priv struct Run {
     priv trial: Trial
     /// Names of cases, or of groups of them: what stands before the dot. Empty: all.
     priv picked: Vec<str>
+    /// A card without units for rays is a failure.
+    priv need_rays: bool
     /// Only their names are wanted.
     priv listing: bool
     /// Where pictures of failures go.
@@ -94,5 +96,6 @@ priv fn all_cases(mut r: Run) needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.
     sampling_cases(mut r)?
     binding_cases(mut r)?
     compute_cases(mut r)?
+    ray_cases(mut r)?
     running_cases(mut r)?
 }

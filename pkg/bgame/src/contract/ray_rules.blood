@@ -37,6 +37,12 @@ priv struct RaySceneRecord {
     priv good_at: u64 = 0
 }
 
+/// With room for as many meshes as most games have, so that a scene that grows takes none in a frame.
+priv fn ray_scene_record(d: RaySceneDesc) -> RaySceneRecord {
+    let room = std.num.min<u32>(d.instances, 1024).to_u64()
+    RaySceneRecord { written: Vec.with_capacity(room), holds: Vec.with_capacity(room), held: Vec.with_capacity(room) }
+}
+
 /// Whether `s` can have them.
 priv fn check_instances(h: HostState, s: RayScene, instances: [RayInstance]) fails { GpuError } {
     known(h, h.ray_scenes, s.id.raw)?
