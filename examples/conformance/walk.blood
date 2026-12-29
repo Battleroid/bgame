@@ -238,10 +238,13 @@ priv fn corner_of(m: Mesh, i: u64) -> Point { wide(m.corners[m.indices[i]]) }
 /// So close to a side, or to another triangle, a card may see it otherwise: it reckons with 32 bits.
 priv const EDGE: f64 = 0.001
 
-/// The first triangle that the ray meets. `.None`: too close to a side to say.
+/// How far off a card may see a thing.
+priv fn far_off(far: f64) -> f64 { 0.001 + 0.002 * far }
+
+/// The first triangle that the ray meets. `.None`: too close to a side, or to another one, to say.
 priv fn walk(a: Ask, bodies: Vec<Body>) -> Option<Answer> {
     let best: Option<Met> = .None
-    // The nearest thing that may be there or not.
+    // The nearest thing beside it, and the nearest that may be there or not.
     let doubt: f64 = std.f64.INFINITY
     for b in 0..bodies.len() {
         if bodies[b].mask.to_u32() & a.mask == 0 { continue }
@@ -267,7 +270,7 @@ priv fn walk(a: Ask, bodies: Vec<Body>) -> Option<Answer> {
                 continue
             }
             if best is .Some(m) && m.far <= far {
-                doubt = if far - m.far < EDGE / slant { std.f64.min(doubt, far) } else { doubt }
+                doubt = std.f64.min(doubt, far)
                 continue
             }
             if best is .Some(m) { doubt = std.f64.min(doubt, m.far) }
@@ -278,5 +281,5 @@ priv fn walk(a: Ask, bodies: Vec<Body>) -> Option<Answer> {
         }
     }
     let .Some(m) = best else { return if doubt < std.f64.INFINITY { .None } else { .Some(.Nothing) } }
-    if doubt < m.far + 10.0 * EDGE { .None } else { .Some(.Hit(m)) }
+    if doubt < m.far + 2.0 * far_off(m.far) { .None } else { .Some(.Hit(m)) }
 }

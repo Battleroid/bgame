@@ -130,9 +130,11 @@ priv fn stand(mesh: bgame.RayMeshId, x: f32, z: f32, number: u32) -> bgame.RayIn
 
 // --- Comparing -------------------------------------------------------------------------------
 
-/// Neither API says how exact a distance is. WARP and the card were at most 1 in 100,000 off, so this leaves much room, and is
-/// still far less than between any two things in these scenes.
-priv const FAR_OFF: f64 = 0.001
+/// Neither API says how exact these are. An RTX 4090, WARP and Mesa agreed with a walk within 0.2 % of the distance, and
+/// within this in the shares.
+priv const SHARE_OFF: f64 = 0.005
+/// A place in the mesh comes from the distance.
+priv const PLACE_OFF: f64 = 0.02
 
 /// Which of the finer things are compared. A mistake in one of them is then told by one case, not by all.
 @derive(Copy)
@@ -171,18 +173,18 @@ priv fn told_wrong(bytes: [u8], at: u64, finer: Finer, want: Answer) -> str {
     if instance != w.instance || number != w.number || triangle != w.triangle {
         return "triangle $triangle of instance $instance with number $number at ${near[2]}, wanted triangle ${w.triangle} of ${w.instance} with ${w.number} at ${w.far}"
     }
-    if !close(near[2], w.far) { return "at ${near[2]}, wanted ${w.far} within $FAR_OFF" }
-    if finer.share && !(close(near[0], w.share[0]) && close(near[1], w.share[1])) { return "shares ${near[0]} ${near[1]}, wanted ${w.share[0]} ${w.share[1]} within $FAR_OFF" }
+    if !close(near[2], w.far, far_off(w.far)) { return "at ${near[2]}, wanted ${w.far} within ${far_off(w.far)}" }
+    if finer.share && !(close(near[0], w.share[0], SHARE_OFF) && close(near[1], w.share[1], SHARE_OFF)) { return "shares ${near[0]} ${near[1]}, wanted ${w.share[0]} ${w.share[1]} within $SHARE_OFF" }
     let front = std.bytes.load_u32_le(bytes, at + 28)
     if finer.front && front != (if w.front { 1u32 } else { 0 }) { return "front $front, wanted ${w.front}" }
     let own: [f32; 3] = [0.0; 3]
     bgame.take_f32s(bytes, at + 32, mut own)
-    if finer.own && !(close(own[0], w.own[0]) && close(own[1], w.own[1]) && close(own[2], w.own[2])) {
-        return "at ${own[0]} ${own[1]} ${own[2]} of the mesh, wanted ${w.own[0]} ${w.own[1]} ${w.own[2]} within $FAR_OFF"
+    if finer.own && !(close(own[0], w.own[0], PLACE_OFF) && close(own[1], w.own[1], PLACE_OFF) && close(own[2], w.own[2], PLACE_OFF)) {
+        return "at ${own[0]} ${own[1]} ${own[2]} of the mesh, wanted ${w.own[0]} ${w.own[1]} ${w.own[2]} within $PLACE_OFF"
     }
     ""
 }
-priv fn close(got: f32, want: f64) -> bool { (got.to_f64() - want).abs() <= FAR_OFF }
+priv fn close(got: f32, want: f64, off: f64) -> bool { (got.to_f64() - want).abs() <= off }
 
 // --- The cases -------------------------------------------------------------------------------
 

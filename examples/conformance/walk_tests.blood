@@ -53,6 +53,6 @@ test "the rays from all around meet much, miss much, and are seldom in doubt" {
             .Some(.Hit(m)) => { hits += 1; each[m.instance] += 1 }
         }
     }
-    assert hits > 150 && misses > 50 && doubts < 15
+    assert hits > 150 && misses > 50 && doubts < 40
     for n in each { assert n > 10 }
 }
