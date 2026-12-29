@@ -1,0 +1,109 @@
+/// What the contract's words are in OpenGL's.
+namespace bgame_windows.gl
+
+/// How a texture is kept, and what its pixels are on the way in and out.
+@derive(Copy, Eq)
+priv struct PixelFormat { priv kept: u32, priv order: u32, priv kind: u32 }
+
+/// OpenGL has no format that keeps blue first. Those are kept red first and turned around on the way, which no shader sees.
+priv fn pixel_format(f: bgame.TextureFormat) -> PixelFormat {
+    let (kept, order, kind): (u32, u32, u32) = match f {
+        .R8Unorm => (0x8229, 0x1903, 0x1401)
+        .Rg8Unorm => (0x822B, 0x8227, 0x1401)
+        .Rgba8Unorm => (0x8058, 0x1908, 0x1401)
+        .Rgba8UnormSrgb => (0x8C43, 0x1908, 0x1401)
+        .Bgra8Unorm => (0x8058, 0x80E1, 0x1401)
+        .Bgra8UnormSrgb => (0x8C43, 0x80E1, 0x1401)
+        .R16Float => (0x822D, 0x1903, 0x140B)
+        .Rg16Float => (0x822F, 0x8227, 0x140B)
+        .Rgba16Float => (0x881A, 0x1908, 0x140B)
+        .R32Float => (0x822E, 0x1903, 0x1406)
+        .Rgba32Float => (0x8814, 0x1908, 0x1406)
+        .R32Uint => (0x8236, 0x8D94, 0x1405)
+        .Rgba32Uint => (0x8D70, 0x8D99, 0x1405)
+        .Depth32Float => (0x8CAC, 0x1902, 0x1406)
+    }
+    PixelFormat { kept, order, kind }
+}
+
+@derive(Copy, Eq)
+priv struct NumberFormat { priv count: u32, priv kind: u32, priv normalized: bool = false }
+
+priv fn number_format(f: bgame.VertexFormat) -> NumberFormat {
+    match f {
+        .Float32 => NumberFormat { count: 1, kind: 0x1406 }
+        .Float32x2 => NumberFormat { count: 2, kind: 0x1406 }
+        .Float32x3 => NumberFormat { count: 3, kind: 0x1406 }
+        .Float32x4 => NumberFormat { count: 4, kind: 0x1406 }
+        .Float16x2 => NumberFormat { count: 2, kind: 0x140B }
+        .Float16x4 => NumberFormat { count: 4, kind: 0x140B }
+        .Uint32 => NumberFormat { count: 1, kind: 0x1405 }
+        .Uint32x4 => NumberFormat { count: 4, kind: 0x1405 }
+        .Uint16x4 => NumberFormat { count: 4, kind: 0x1403 }
+        .Uint8x4 => NumberFormat { count: 4, kind: 0x1401 }
+        .Unorm16x2 => NumberFormat { count: 2, kind: 0x1403, normalized: true }
+        .Unorm8x4 => NumberFormat { count: 4, kind: 0x1401, normalized: true }
+        .Snorm8x4 => NumberFormat { count: 4, kind: 0x1400, normalized: true }
+    }
+}
+
+priv fn index_kind(f: bgame.IndexFormat) -> u32 { match f { .U16 => 0x1403, .U32 => 0x1405 } }
+
+priv fn compare_word(c: bgame.CompareOp) -> u32 {
+    match c {
+        .Never => 0x0200
+        .Less => 0x0201
+        .Equal => 0x0202
+        .LessEqual => 0x0203
+        .Greater => 0x0204
+        .NotEqual => 0x0205
+        .GreaterEqual => 0x0206
+        .Always => 0x0207
+    }
+}
+
+priv fn factor_word(f: bgame.BlendFactor) -> u32 {
+    match f {
+        .Zero => 0
+        .One => 1
+        .Src => 0x0300
+        .OneMinusSrc => 0x0301
+        .SrcAlpha => 0x0302
+        .OneMinusSrcAlpha => 0x0303
+        .DstAlpha => 0x0304
+        .OneMinusDstAlpha => 0x0305
+        .Dst => 0x0306
+        .OneMinusDst => 0x0307
+    }
+}
+
+priv fn blend_word(o: bgame.BlendOp) -> u32 {
+    match o {
+        .Add => 0x8006
+        .Min => 0x8007
+        .Max => 0x8008
+        .Subtract => 0x800A
+        .ReverseSubtract => 0x800B
+    }
+}
+
+priv fn address_word(a: bgame.AddressMode) -> u32 {
+    match a { .ClampToEdge => GL_CLAMP_TO_EDGE, .Repeat => GL_REPEAT, .MirrorRepeat => GL_MIRRORED_REPEAT }
+}
+
+priv fn min_filter_word(min: bgame.FilterMode, mip: bgame.FilterMode) -> u32 {
+    match (min, mip) {
+        (.Nearest, .Nearest) => GL_NEAREST_MIPMAP_NEAREST
+        (.Linear, .Nearest) => GL_LINEAR_MIPMAP_NEAREST
+        (.Nearest, .Linear) => GL_NEAREST_MIPMAP_LINEAR
+        (.Linear, .Linear) => GL_LINEAR_MIPMAP_LINEAR
+    }
+}
+
+priv fn topology_word(t: bgame.Topology) -> u32 {
+    match t { .TriangleList => GL_TRIANGLES, .TriangleStrip => GL_TRIANGLE_STRIP, .LineList => GL_LINES }
+}
+
+priv fn stage_word(s: bgame.ShaderStage) -> u32 {
+    match s { .Vertex => GL_VERTEX_SHADER, .Fragment => GL_FRAGMENT_SHADER, .Compute => GL_COMPUTE_SHADER }
+}

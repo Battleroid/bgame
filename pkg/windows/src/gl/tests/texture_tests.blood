@@ -1,0 +1,218 @@
+namespace bgame_windows.gl
+
+@target(os: "windows") @tag("gpu")
+test "uploads with gaps between the rows, into a corner of a mip of a layer, and copies between them" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            for format in [bgame.TextureFormat.Rgba8Unorm, .Bgra8Unorm, .Rgba8UnormSrgb, .Bgra8UnormSrgb, .R8Unorm, .Rg8Unorm, .R16Float, .Rg16Float, .Rgba16Float, .R32Float, .Rgba32Float, .R32Uint, .Rgba32Uint] {
+                for layers in [1u32, 3] { check_upload(format, layers) }
+            }
+            expect_silence()
+        }
+    }
+}
+
+/// Two rows of three pixels at 1, 1 of mip 1 come back byte for byte, and nothing around them changed.
+priv fn check_upload(format: bgame.TextureFormat, layers: u32) needs { bgame.Gpu } {
+    let size = format.bytes_per_pixel().to_u64()
+    let t = texture(bgame.TextureDesc { width: 11, height: 7, layers, mips: 3, format, usage: bgame.TextureUsage.from_bits(EVERY_USE) })
+    let rows = gpu.RowLayout.new(3, 2, format.bytes_per_pixel(), 64) ?? stop("rows")
+    // Small numbers, so that every one is good in floats, too, and the last row ends where its pixels do.
+    let bytes = Vec.zeroed_u8(64 + 3 * size)
+    for i in 0..bytes.len() { bytes[i] = (i % 60 + 1).to_u8() }
+    must(try bgame.Gpu.write_texture(t, bgame.TextureOrigin { mip: 1, layer: layers - 1, x: 1, y: 1 }, rows, bytes))
+    let got = pixels_at(t, bgame.TextureOrigin { mip: 1, layer: layers - 1 })
+    for y in 0..3u64 {
+        for i in 0..5 * size {
+            let inside = y >= 1 && i >= size && i < 4 * size
+            assert got[y * 5 * size + i] == (if inside { bytes[(y - 1) * 64 + i - size] } else { 0 })
+        }
+    }
+    // From there to mip 0 of the first layer, and from there on to mip 2.
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_texture(t.id(), bgame.TextureOrigin { mip: 1, layer: layers - 1, x: 1, y: 1 }, t.id(), bgame.TextureOrigin { x: 7, y: 4 }, 3, 2)
+    e.copy_texture(t.id(), bgame.TextureOrigin { x: 8, y: 5 }, t.id(), bgame.TextureOrigin { mip: 2 }, 2, 1)
+    done(move e)
+    let small = pixels_at(t, bgame.TextureOrigin { mip: 2 })
+    for i in 0..2 * size { assert small[i] == bytes[64 + size + i] }
+    let large = pixels_at(t, bgame.TextureOrigin {})
+    for i in 0..11 * size { assert large[4 * 11 * size + i] == (if i >= 7 * size && i < 10 * size { bytes[i - 7 * size] } else { 0 }) }
+    bgame.Gpu.destroy_texture(move t)
+}
+
+@target(os: "windows") @tag("gpu")
+test "samplers, views of mips and layers, and one texture on two units" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let read = """
+                #version 460 core
+                layout(local_size_x = 1) in;
+                layout(binding = 6) uniform sampler2D soft;
+                layout(binding = 7) uniform sampler2D exact;
+                layout(binding = 0) uniform sampler2DArray layered;
+                layout(binding = 1) uniform usampler2D whole;
+                layout(std430, binding = 0) buffer To { vec4 to[]; };
+                void main() {
+                    // Between the two middle pixels of 4 by 1: the first sampler mixes, repeats and mirrors.
+                    to[0] = textureLod(soft, vec2(0.5, 0.5), 0.0);
+                    to[1] = textureLod(soft, vec2(1.125, 0.5), 0.0);
+                    to[2] = textureLod(soft, vec2(0.5, 0.5), 1.0);
+                    to[3] = texelFetch(exact, ivec2(3, 0), 0);
+                    to[4] = texelFetch(exact, ivec2(1, 0), 1);
+                    to[5] = texelFetch(layered, ivec3(0, 0, 1), 0);
+                    to[6] = vec4(texelFetch(whole, ivec2(1, 0), 0));
+                    to[7] = vec4(textureQueryLevels(exact), textureQueryLevels(layered), textureSize(layered, 0).z, textureSize(layered, 0).x);
+                }
+                """
+            let flat: bgame.BindingKind = .Texture { sample: .UnfilterableFloat }
+            let slots: [bgame.BindingSlot; 6] = [
+                slot(0, 0, .Texture {}, 0), slot(0, 1, .Sampler {}, 0), slot(1, 0, .Texture { dimension: .D2Array }, 0), slot(1, 1, .Texture { sample: .Uint }, 0), slot(0, 2, .Storage, 0)
+                slot(1, 2, .Texture {}, 0)
+            ]
+            let pairs: [bgame.SamplerPair; 4] = [pair((0, 0), .Some((0, 1)), 6), pair((0, 0), .None, 7), pair((1, 0), .None, 0), pair((1, 1), .None, 1)]
+            let s = computing(read, slots, pairs)
+            defer bgame.Gpu.destroy_shader(move s)
+            let l0 = layout([entry(0, COMPUTING, .Texture {}), entry(1, COMPUTING, .Sampler {}), entry(2, COMPUTING, .Storage)])
+            defer bgame.Gpu.destroy_bind_group_layout(move l0)
+            let l1 = layout([entry(0, COMPUTING, .Texture { dimension: .D2Array }), entry(1, COMPUTING, .Texture { sample: .Uint }), entry(2, COMPUTING, flat)])
+            defer bgame.Gpu.destroy_bind_group_layout(move l1)
+            let run = runs(s, [l0.id(), l1.id()])
+            defer bgame.Gpu.destroy_compute_pipeline(move run)
+
+            // 0, 51, 204, 255 in red, and in mip 1: 102, 153.
+            let t = texture(bgame.TextureDesc { width: 4, height: 1, mips: 3, format: .R8Unorm, usage: bgame.TextureUsage.from_bits(EVERY_USE) })
+            defer bgame.Gpu.destroy_texture(move t)
+            must(try bgame.Gpu.write_texture(t, bgame.TextureOrigin {}, must(try bgame.TextureFormat.R8Unorm.tight_rows(4, 1)), [0, 51, 204, 255]))
+            must(try bgame.Gpu.write_texture(t, bgame.TextureOrigin { mip: 1 }, must(try bgame.TextureFormat.R8Unorm.tight_rows(2, 1)), [102, 153]))
+            // Mip 1 of layers 1 and 2 of 4.
+            let many = texture(bgame.TextureDesc { width: 4, height: 4, layers: 4, mips: 3, format: .Rgba8UnormSrgb, usage: bgame.TextureUsage.from_bits(EVERY_USE) })
+            defer bgame.Gpu.destroy_texture(move many)
+            must(try bgame.Gpu.write_texture(many, bgame.TextureOrigin { mip: 1, layer: 2 }, must(try bgame.TextureFormat.Rgba8UnormSrgb.tight_rows(1, 1)), [255, 188, 0, 51]))
+            let whole = picture(2, 1, .Rgba32Uint)
+            defer bgame.Gpu.destroy_texture(move whole)
+            must(try bgame.Gpu.write_texture(whole, bgame.TextureOrigin {}, must(try bgame.TextureFormat.Rgba32Uint.tight_rows(2, 1)), bytes_u32([1, 2, 3, 4, 5, 6, 7, 8])))
+            let soft = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { address_u: .MirrorRepeat, mag: .Linear, min: .Linear, mip: .Linear }))
+            defer bgame.Gpu.destroy_sampler(move soft)
+            let to = buffer(128, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)
+            defer bgame.Gpu.destroy_buffer(move to)
+            let g0 = must(try bgame.Gpu.create_bind_group(l0, [bgame.bind(0, must(try t.view_with(bgame.ViewDesc { mips: 2 })).bound()), bgame.bind(1, soft.bound()), bgame.bind(2, to.whole().bound())]))
+            defer bgame.Gpu.destroy_bind_group(move g0)
+            let part = must(try many.view_with(bgame.ViewDesc { dimension: .D2Array, base_mip: 1, mips: 1, base_layer: 1, layers: 2 }))
+            let g1 = must(try bgame.Gpu.create_bind_group(l1, [bgame.bind(0, part.bound()), bgame.bind(1, whole.view().bound()), bgame.bind(2, t.view().bound())]))
+            defer bgame.Gpu.destroy_bind_group(move g1)
+
+            let e = bgame.Gpu.begin_encoder()
+            let p = e.begin_compute(bgame.ComputePassDesc {})
+            p.set_pipeline(run.id())
+            p.set_bind_group(0, g0.id(), [])
+            p.set_bind_group(1, g1.id(), [])
+            p.dispatch(1, 1, 1)
+            done(p.end())
+            let got = as_f32(contents(to))
+            check_close(got, 0, [0.5, 0.0, 0.0, 1.0])
+            // Mirrored at 1: 1.125 is 0.875, the middle of the last pixel.
+            check_close(got, 1, [1.0, 0.0, 0.0, 1.0])
+            check_close(got, 2, [0.5, 0.0, 0.0, 1.0])
+            check_close(got, 3, [1.0, 0.0, 0.0, 1.0])
+            check_close(got, 4, [0.6, 0.0, 0.0, 1.0])
+            // sRGB of 188 is 0.5029, and alpha is as it is.
+            check_close(got, 5, [1.0, 0.5029, 0.0, 0.2])
+            check_close(got, 6, [5.0, 6.0, 7.0, 8.0])
+            check_close(got, 7, [2.0, 1.0, 2.0, 2.0])
+            expect_silence()
+        }
+    }
+}
+
+priv fn check_close(got: [f32], at: u64, want: [f32; 4]) {
+    for i in 0..4u64 {
+        let off = got[at * 4 + i] - want[i]
+        if !(off > -0.003 && off < 0.003) { let _ = dbg("$at, $i: ${got[at * 4 + i]}, and not ${want[i]}") }
+        assert off > -0.003 && off < 0.003
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "mips made by drawing each from the one before" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let fragment = """
+                #version 460 core
+                layout(binding = 2) uniform sampler2D above;
+                layout(location = 0) out vec4 color;
+                void main() {
+                    ivec2 at = ivec2(gl_FragCoord.xy) * 2;
+                    color = (texelFetch(above, at, 0) + texelFetch(above, at + ivec2(1, 0), 0) + texelFetch(above, at + ivec2(0, 1), 0) + texelFetch(above, at + ivec2(1, 1), 0)) / 4.0;
+                }
+                """
+            let s = drawing(EVERYWHERE, fragment, [slot(0, 0, .Texture { sample: .UnfilterableFloat }, 0)], [pair((0, 0), .None, 2)], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move s)
+            let l = layout([entry(0, DRAWING, .Texture { sample: .UnfilterableFloat })])
+            defer bgame.Gpu.destroy_bind_group_layout(move l)
+            let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", groups: [l.id()], targets: [bgame.ColorTarget { format: .Rgba32Float }] })
+            defer bgame.Gpu.destroy_render_pipeline(move draw)
+            let t = texture(bgame.TextureDesc { width: 8, height: 8, layers: 2, mips: 4, format: .Rgba32Float, usage: bgame.TextureUsage.from_bits(EVERY_USE) })
+            defer bgame.Gpu.destroy_texture(move t)
+            // Red is x + 8 y, so the mean over all is 31.5.
+            let numbers: Vec<f32> = []
+            for i in 0..64u32 { for x in [i.to_f32(), 0.0, 0.0, 1.0] { numbers.push(x) } }
+            must(try bgame.Gpu.write_texture(t, bgame.TextureOrigin { layer: 1 }, must(try bgame.TextureFormat.Rgba32Float.tight_rows(8, 8)), bytes_f32(numbers)))
+            let groups: Vec<bgame.BindGroup> = Vec.new_linear()
+            defer groups.drain_with { move g => bgame.Gpu.destroy_bind_group(move g) }
+            for mip in 0..3u32 { groups.push(must(try bgame.Gpu.create_bind_group(l, [bgame.bind(0, must(try t.mip_view(mip, 1)).bound())]))) }
+            let e = bgame.Gpu.begin_encoder()
+            for mip in 1..4u32 {
+                let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: must(try t.mip_view(mip, 1)) }] })
+                p.set_pipeline(draw.id())
+                p.set_bind_group(0, groups[mip - 1].id(), [])
+                p.draw(3, 1, 0, 0)
+                e = p.end()
+            }
+            done(move e)
+            assert as_f32(pixels_at(t, bgame.TextureOrigin { mip: 3, layer: 1 })) == [31.5, 0.0, 0.0, 1.0]
+            assert as_f32(pixels_at(t, bgame.TextureOrigin { mip: 2, layer: 1 }))[4] == 17.5
+            assert as_f32(pixels_at(t, bgame.TextureOrigin { mip: 1, layer: 0 }))[0] == 0.0
+            expect_silence()
+        }
+    }
+}
+
+@target(os: "windows") @tag("gpu")
+test "a shader that compares leaves nothing behind when its sampler and texture go" {
+    provide { Gl, bgame_windows.window.Win } {
+        provide { bgame_windows.window.Driver, Driver(.None, loud()), bgame.Gpu.Hosted } {
+            let fragment = """
+                #version 460 core
+                layout(binding = 0) uniform sampler2DShadow deep;
+                layout(location = 0) out vec4 color;
+                void main() { color = vec4(textureLod(deep, vec3(0.5, 0.5, 0.25), 0.0)); }
+                """
+            let kind: bgame.BindingKind = .Texture { sample: .Depth }
+            let s = drawing(EVERYWHERE, fragment, [slot(0, 0, kind, 0), slot(0, 1, .Sampler(.Comparison), 0)], [pair((0, 0), .Some((0, 1)), 0)], [], ONE_OUTPUT)
+            defer bgame.Gpu.destroy_shader(move s)
+            let l = layout([entry(0, DRAWING, kind), entry(1, DRAWING, .Sampler(.Comparison))])
+            defer bgame.Gpu.destroy_bind_group_layout(move l)
+            let draw = plain(s, bgame.RenderPipelineDesc { shader: s.id(), vertex: "", groups: [l.id()], targets: RGBA8 })
+            defer bgame.Gpu.destroy_render_pipeline(move draw)
+            let t = picture(1, 1, .Rgba8Unorm)
+            defer bgame.Gpu.destroy_texture(move t)
+            for depth in [0.125f32, 0.75] {
+                let z = depth_picture(2, 2)
+                let compare = must(try bgame.Gpu.create_sampler(bgame.SamplerDesc { compare: .Some(.Less) }))
+                let g = must(try bgame.Gpu.create_bind_group(l, [bgame.bind(0, z.view().bound()), bgame.bind(1, compare.bound())]))
+                // The clears come while the shader of the round before could still be set.
+                let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: z.view(), load: .Clear(depth) }) }).end()
+                let p = e.begin_render(bgame.RenderPassDesc { colors: [onto(t, BLACK)] })
+                p.set_pipeline(draw.id())
+                p.set_bind_group(0, g.id(), [])
+                p.draw(3, 1, 0, 0)
+                done(p.end())
+                bgame.Gpu.destroy_bind_group(move g)
+                bgame.Gpu.destroy_sampler(move compare)
+                bgame.Gpu.destroy_texture(move z)
+                assert pixels(t)[0] == (if depth > 0.25 { 255 } else { 0 })
+            }
+            expect_silence()
+        }
+    }
+}

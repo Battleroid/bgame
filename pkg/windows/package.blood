@@ -305,6 +305,7 @@ Package {
             "Sleep",
 
             // gl
+            "bgame_gl_*"
 
         ]
         windows: Link {
@@ -325,6 +326,7 @@ Package {
                 "src/d3d11/d3d11.c",
 
                 // gl
+                "src/gl/calls.c"
 
             ]
             libs: [
@@ -346,7 +348,7 @@ Package {
                 "user32",
                 "gdi32",
 
-                // gl
+                // gl, which also needs `user32` and `gdi32`
 
             ]
         }

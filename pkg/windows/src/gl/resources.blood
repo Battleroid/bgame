@@ -1,0 +1,270 @@
+/// Buffers, textures, samplers, what a bind group holds, and sets of times.
+namespace bgame_windows.gl
+
+// --- Buffers ---------------------------------------------------------------------------------
+
+priv linear struct HeldBuffer {
+    priv buffer: GlBuffer
+    /// Bytes it takes up: a uniform buffer is rounded up, for a block's size may be more than what is in it.
+    priv memory: u64
+    /// Of a `BUF_MAP_READ` buffer.
+    priv mapped: Option<Mapped>
+}
+
+priv fn free_held_buffer(t: Table, move b: HeldBuffer) needs { Gl } {
+    let HeldBuffer { buffer, .. } = move b
+    free_buffer(t, move buffer)
+}
+
+priv fn up_to_256(size: u64) -> u64 { (size + 255) / 256 * 256 }
+
+priv fn create_buffer(mut c: Card, id: bgame.BufferId, desc: bgame.BufferDesc) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let t = c.t
+    let memory = if desc.usage.has(bgame.BUF_UNIFORM) { up_to_256(desc.size) } else { desc.size }
+    let read = desc.usage.has(bgame.BUF_MAP_READ)
+    let flags = if read { GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_CLIENT_STORAGE_BIT }
+        else if desc.usage.has(bgame.BUF_COPY_DST) { GL_DYNAMIC_STORAGE_BIT }
+        else { 0 }
+    let b = HeldBuffer { buffer: new_buffer(t), memory, mapped: .None }
+    errdefer free_held_buffer(t, move b)
+    if read || desc.usage.has(bgame.BUF_COPY_DST) {
+        // Zeros from here and not from the card: NVIDIA's driver would put it into the card's memory for that, and move it
+        // out again as soon as the program writes or reads.
+        let zeros = Vec.zeroed_u8(memory)
+        Gl.buffer_storage(t, b.buffer.name, memory, .Some(zeros), flags)
+    } else {
+        Gl.buffer_storage(t, b.buffer.name, memory, .None, flags)
+        Gl.buffer_zero(t, b.buffer.name, 0, memory)
+    }
+    if read { b.mapped = Gl.buffer_map(t, b.buffer.name, memory, GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT) }
+    check(mut c, "create_buffer")?
+    slab_put(mut c.buffers, id.index(), move b)
+}
+
+priv fn destroy_buffer(mut c: Card, id: bgame.BufferId) needs { Gl } {
+    resume(mut c)
+    if slab_take(mut c.buffers, id.index()) is .Some(b) { free_held_buffer(c.t, move b) }
+    listen(mut c)
+}
+
+priv fn held_buffer(c: Card, id: bgame.BufferId) -> view HeldBuffer { c.buffers.items[slab_at(c.buffers, id.index())] }
+priv fn buffer_name(c: Card, id: bgame.BufferId) -> u32 { held_buffer(c, id).buffer.name }
+
+/// OpenGL does everything in the order it is told, so this counts from the next submission on by itself.
+priv fn write_buffer(mut c: Card, id: bgame.BufferId, offset: u64, bytes: [u8]) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    Gl.buffer_write(c.t, buffer_name(c, id), offset, bytes)
+    check(mut c, "write_buffer")?
+}
+
+/// The memory of a `BUF_MAP_READ` buffer. Only those are read.
+priv fn mapped_buffer(mut c: Card, id: bgame.BufferId) -> Mapped needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let .Some(from) = held_buffer(c, id).mapped else { fail .Unsupported }
+    from
+}
+
+// --- Textures --------------------------------------------------------------------------------
+
+priv linear struct HeldTexture {
+    priv texture: GlTexture
+    priv desc: bgame.TextureDesc
+    /// Parts of it that some bind group shows, or once did. They go with it.
+    priv views: Vec<HeldView>
+}
+priv linear struct HeldView { priv part: bgame.ViewDesc, priv texture: GlTexture }
+
+priv fn free_held_texture(t: Table, move x: HeldTexture) needs { Gl } {
+    let HeldTexture { texture, desc: _, views } = move x
+    views.drain_with { move v => free_view(t, move v) }
+    free_texture(t, move texture)
+}
+priv fn free_view(t: Table, move v: HeldView) needs { Gl } {
+    let HeldView { part: _, texture } = move v
+    free_texture(t, move texture)
+}
+
+priv fn target_word(layers: u32) -> u32 { if layers == 1 { GL_TEXTURE_2D } else { GL_TEXTURE_2D_ARRAY } }
+
+/// For reads without a sampler. As they come, the filters mix mips, and a texture of whole numbers is then incomplete and
+/// gives nothing.
+priv fn plain_filters(t: Table, name: u32) needs { Gl } {
+    Gl.texture_parameter(t, name, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST)
+    Gl.texture_parameter(t, name, GL_TEXTURE_MAG_FILTER, GL_NEAREST)
+}
+
+/// One that holds zeros.
+priv fn make_texture(mut c: Card, desc: bgame.TextureDesc, call: str) -> HeldTexture needs { Gl } fails { bgame.GpuError } {
+    let t = c.t
+    let f = pixel_format(desc.format)
+    let x = HeldTexture { texture: new_texture(t, target_word(desc.layers)), desc, views: Vec.new_linear() }
+    errdefer free_held_texture(t, move x)
+    let name = x.texture.name
+    if desc.layers == 1 { Gl.texture_storage(t, name, desc.mips, f.kept, desc.width, desc.height) }
+    else { Gl.texture_storage_layers(t, name, desc.mips, f.kept, desc.width, desc.height, desc.layers) }
+    check(mut c, call)?
+    plain_filters(t, name)
+    for mip in 0..desc.mips { Gl.texture_zero(t, name, mip, f.order, f.kind) }
+    check(mut c, call)?
+    x
+}
+
+priv fn create_texture(mut c: Card, id: bgame.TextureId, desc: bgame.TextureDesc) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let x = make_texture(mut c, desc, "create_texture")?
+    slab_put(mut c.textures, id.index(), move x)
+}
+
+priv fn destroy_texture(mut c: Card, id: bgame.TextureId) needs { Gl } {
+    resume(mut c)
+    if slab_take(mut c.textures, id.index()) is .Some(x) {
+        forget_targets(mut c, x.texture.name)
+        free_held_texture(c.t, move x)
+    }
+    listen(mut c)
+}
+
+/// Its name, and whether it has layers.
+priv fn texture_name(c: Card, id: bgame.TextureId) -> (u32, bool) {
+    let x = held_texture(c, id)
+    (x.texture.name, x.desc.layers > 1)
+}
+priv fn held_texture(c: Card, id: bgame.TextureId) -> view HeldTexture { c.textures.items[slab_at(c.textures, id.index())] }
+
+priv fn write_texture(mut c: Card, id: bgame.TextureId, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let t = c.t
+    let x = held_texture(c, id)
+    let f = pixel_format(x.desc.format)
+    Gl.pixel_store(t, GL_UNPACK_ROW_LENGTH, pixels_in_row(layout))
+    if x.desc.layers == 1 { Gl.texture_write(t, x.texture.name, at.mip, at.x, at.y, layout.width(), layout.height(), f.order, f.kind, bytes) }
+    else { Gl.texture_write_layer(t, x.texture.name, at.mip, at.x, at.y, at.layer, layout.width(), layout.height(), f.order, f.kind, bytes) }
+    check(mut c, "write_texture")?
+}
+
+/// From one row to the next, in pixels. It is always a whole number of them, for both are powers of two or the rows are
+/// tight.
+priv fn pixels_in_row(l: gpu.RowLayout) -> i32 { (l.aligned_bpr() / l.bytes_per_pixel().to_u64()).to_i32() }
+
+/// The texture that shows this part, which is made when somebody first asks for it.
+priv fn view_name(mut c: Card, v: bgame.TextureView) -> u32 needs { Gl } fails { bgame.GpuError } {
+    let t = c.t
+    let at = slab_at(c.textures, v.texture().index())
+    let part = v.part()
+    let desc = v.desc()
+    let name = c.textures.items[at].texture.name
+    let array = part.dimension is .D2Array
+    if part.base_mip == 0 && part.mips == desc.mips && part.layers == desc.layers && array == (desc.layers > 1) { return name }
+    for w in c.textures.items[at].views { if w.part == part { return w.texture.name } }
+    let view = HeldView { part, texture: new_texture_name(t) }
+    errdefer free_view(t, move view)
+    Gl.texture_view(t, view.texture.name, if array { GL_TEXTURE_2D_ARRAY } else { GL_TEXTURE_2D }, name, pixel_format(desc.format).kept, part.base_mip, part.mips, part.base_layer, part.layers)
+    check(mut c, "create_bind_group")?
+    plain_filters(t, view.texture.name)
+    let shown = view.texture.name
+    c.textures.items[at].views.push(move view)
+    shown
+}
+
+// --- Samplers --------------------------------------------------------------------------------
+
+priv fn create_sampler(mut c: Card, id: bgame.SamplerId, d: bgame.SamplerDesc) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let t = c.t
+    let s = new_sampler(t)
+    errdefer free_sampler(t, move s)
+    Gl.sampler_enum(t, s.name, GL_TEXTURE_WRAP_S, address_word(d.address_u))
+    Gl.sampler_enum(t, s.name, GL_TEXTURE_WRAP_T, address_word(d.address_v))
+    Gl.sampler_enum(t, s.name, GL_TEXTURE_MAG_FILTER, if d.mag is .Nearest { GL_NEAREST } else { GL_LINEAR })
+    Gl.sampler_enum(t, s.name, GL_TEXTURE_MIN_FILTER, min_filter_word(d.min, d.mip))
+    Gl.sampler_f32(t, s.name, GL_TEXTURE_MIN_LOD, d.lod_min)
+    Gl.sampler_f32(t, s.name, GL_TEXTURE_MAX_LOD, d.lod_max)
+    if d.anisotropy > 1 { Gl.sampler_f32(t, s.name, GL_TEXTURE_MAX_ANISOTROPY, std.num.min<f32>(d.anisotropy.to_f32(), c.can.anisotropy)) }
+    if d.compare is .Some(op) {
+        Gl.sampler_enum(t, s.name, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE)
+        Gl.sampler_enum(t, s.name, GL_TEXTURE_COMPARE_FUNC, compare_word(op))
+    }
+    check(mut c, "create_sampler")?
+    slab_put(mut c.samplers, id.index(), move s)
+}
+
+priv fn destroy_sampler(mut c: Card, id: bgame.SamplerId) needs { Gl } {
+    resume(mut c)
+    if slab_take(mut c.samplers, id.index()) is .Some(s) { free_sampler(c.t, move s) }
+    listen(mut c)
+}
+
+// --- Bind groups -----------------------------------------------------------------------------
+
+/// One thing in a bind group, by its name in OpenGL. It stands where its binding stands in the layout.
+@derive(Copy, Eq)
+priv enum Held {
+    Buffer { name: u32, offset: u64, size: u64, memory: u64 }
+    Texture { name: u32 }
+    Sampler { name: u32 }
+}
+
+priv fn create_layout(mut c: Card, id: bgame.BindGroupLayoutId, entries: [bgame.LayoutEntry]) {
+    while c.layouts.len() <= id.index().to_u64() { c.layouts.push([]) }
+    c.layouts[id.index()].clear()
+    for e in entries { c.layouts[id.index()].push(e) }
+}
+
+/// The list keeps its room, so a group that is made anew for each frame allocates nothing.
+priv fn create_group(mut c: Card, id: bgame.BindGroupId, entries: [bgame.BindGroupEntry]) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    while c.groups.len() <= id.index().to_u64() { c.groups.push([]) }
+    c.groups[id.index()].clear()
+    for e in entries {
+        let held: Held = match e.resource {
+            .Buffer(s) => .Buffer { name: buffer_name(c, s.buffer()), offset: s.offset(), size: s.size(), memory: held_buffer(c, s.buffer()).memory }
+            .Texture(v) => .Texture(view_name(mut c, v)?)
+            .Sampler { id: which, .. } => .Sampler(sampler_name(c, which))
+        }
+        c.groups[id.index()].push(held)
+    }
+}
+
+priv fn sampler_name(c: Card, id: bgame.SamplerId) -> u32 { c.samplers.items[slab_at(c.samplers, id.index())].name }
+
+// --- Times -----------------------------------------------------------------------------------
+
+/// `written`: a query that nobody used has no result, and the contract says 0.
+priv linear struct HeldStamps { priv queries: Vec<GlQuery>, priv written: Vec<bool> }
+
+priv fn free_stamps(t: Table, move s: HeldStamps) needs { Gl } {
+    let HeldStamps { queries, written: _ } = move s
+    queries.drain_with { move q => free_query(t, move q) }
+}
+
+priv fn create_stamps(mut c: Card, id: bgame.TimestampSetId, count: u32) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let t = c.t
+    let s = HeldStamps { queries: Vec.new_linear(), written: Vec.filled(count.to_u64(), false) }
+    errdefer free_stamps(t, move s)
+    for _ in 0..count { s.queries.push(new_query(t)) }
+    check(mut c, "create_timestamps")?
+    slab_put(mut c.stamps, id.index(), move s)
+}
+
+priv fn destroy_stamps(mut c: Card, id: bgame.TimestampSetId) needs { Gl } {
+    resume(mut c)
+    if slab_take(mut c.stamps, id.index()) is .Some(s) { free_stamps(c.t, move s) }
+    listen(mut c)
+}
+
+priv fn read_stamp(mut c: Card, id: bgame.TimestampSetId, at: u64) -> u64 needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let k = slab_at(c.stamps, id.index())
+    if !c.stamps.items[k].written[at] { return 0 }
+    let time = Gl.read_time(c.t, c.stamps.items[k].queries[at].name)
+    check(mut c, "read_timestamps")?
+    time
+}
+
+priv fn note_time(mut c: Card, set: bgame.TimestampSetId, at: u32) needs { Gl } {
+    let k = slab_at(c.stamps, set.index())
+    Gl.note_time(c.t, c.stamps.items[k].queries[at].name)
+    c.stamps.items[k].written[at] = true
+}
