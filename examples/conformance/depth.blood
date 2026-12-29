@@ -1,0 +1,354 @@
+/// Depth: testing against it, writing it, bias, and reading it back as a texture.
+namespace conformance
+
+priv fn depth_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if wants(mut r, "depth.zeros") { took(mut r, try depth_zeros(mut r.trial))? }
+    if wants(mut r, "depth.clear") { took(mut r, try depth_clear(mut r.trial))? }
+    if wants(mut r, "depth.compare") { took(mut r, try depth_compare(mut r.trial))? }
+    if wants(mut r, "depth.write") { took(mut r, try depth_write(mut r.trial))? }
+    if wants(mut r, "depth.only") { took(mut r, try depth_only(mut r.trial))? }
+    if wants(mut r, "depth.bias") { took(mut r, try depth_bias(mut r.trial))? }
+    if wants(mut r, "depth.read_only") { took(mut r, try depth_read_only(mut r.trial))? }
+    if wants(mut r, "depth.compared") { took(mut r, try depth_compared(mut r.trial))? }
+    if wants(mut r, "depth.smooth") { took(mut r, try depth_smooth(mut r.trial))? }
+    if wants(mut r, "depth.both_ways") { took(mut r, try depth_both_ways(mut r.trial))? }
+    if wants(mut r, "depth.layers") { took(mut r, try depth_layers(mut r.trial))? }
+}
+
+priv const DEPTH_TEXTURE: u32 = bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_SAMPLED
+
+priv fn cleared_depth(to: bgame.TextureView, depth: f32) -> bgame.DepthAttachment { bgame.DepthAttachment { view: to, load: .Clear(depth) } }
+
+/// What `depth.wgsl` binds.
+priv fn depth_layout() -> bgame.BindGroupLayout needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_bind_group_layout([
+        entry(0, bgame.STAGE_FRAGMENT, .Uniform(false))
+        entry(1, bgame.STAGE_FRAGMENT, .Texture { sample: .Depth })
+        entry(2, bgame.STAGE_FRAGMENT, .Sampler(.Comparison))
+        entry(3, bgame.STAGE_FRAGMENT, .Texture { sample: .Depth, dimension: .D2Array })
+    ])?
+}
+
+/// Draws what `fragment` of `depth.wgsl` makes of `depth` to a new target of `format`, and compares it. `layers` goes to the
+/// binding that wants several.
+priv fn show_depth(mut t: Trial, label: str, fragment: str, depth: bgame.TextureView, look: Look, how: bgame.SamplerDesc, format: bgame.TextureFormat, within: Tolerance, want: (u32, u32) -> Option<[f64; 4]>) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Depth)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = depth_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = covering(s, fragment, [l.id()], format)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let sampler = bgame.Gpu.create_sampler(how)?
+    defer bgame.Gpu.destroy_sampler(move sampler)
+    let uniform = look_buffer(look)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    // The binding that isn't looked at has to have something in it, too.
+    let flat_too = texture(4, 4, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move flat_too)
+    let layers_too = bgame.Gpu.create_texture(bgame.TextureDesc { width: 4, height: 4, layers: 2, format: .Depth32Float, usage: usage_of(DEPTH_TEXTURE) })?
+    defer bgame.Gpu.destroy_texture(move layers_too)
+    let is_flat = depth.part().dimension is .D2
+    let g = bgame.Gpu.create_bind_group(l, [
+        bgame.bind(0, uniform.whole().bound())
+        bgame.bind(1, (if is_flat { depth } else { flat_too.view() }).bound())
+        bgame.bind(2, sampler.bound())
+        bgame.bind(3, (if is_flat { layers_too.view() } else { depth }).bound())
+    ])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to = target(format)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, g.id(), [])
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, label, to, bgame.TextureOrigin {}, within, .Drawing, want)?
+}
+
+/// A depth texture as numbers.
+priv fn plain_depth(mut t: Trial, label: str, depth: bgame.Texture, within: Tolerance, want: (u32, u32) -> f64) needs { bgame.Gpu } fails { bgame.GpuError } {
+    show_depth(mut t, label, "plain", depth.view(), Look { scale: [1.0, 1.0] }, bgame.SamplerDesc { compare: .Some(.Less) }, .R32Float, within) { x, y => .Some([want(x, y), 0.0, 0.0, 0.0]) }?
+}
+
+/// New depth textures hold 0, the nearest there is.
+priv fn depth_zeros(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    {
+        let old = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+        defer bgame.Gpu.destroy_texture(move old)
+        run(bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(cleared_depth(old.view(), 0.75)) }).end())?
+    }
+    let new = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move new)
+    plain_depth(mut t, "never drawn to", new, EXACT) { _, _ => 0.0 }?
+}
+
+/// A pass clears to any depth, the next one finds it, and a clear after a `Discard` is as good as any.
+priv fn depth_clear(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move z)
+    let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(cleared_depth(z.view(), 0.3)) }).end()
+    let e = e.begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: z.view(), load: .Load }) }).end()
+    run(move e)?
+    // 0.3 as a float of 32 bits.
+    plain_depth(mut t, "0.3", z, EXACT) { _, _ => 0.3f32.to_f64() }?
+    let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view: z.view(), store: .Discard }) }).end()
+    let e = e.begin_render(bgame.RenderPassDesc { depth: .Some(cleared_depth(z.view(), 0.625)) }).end()
+    run(move e)?
+    plain_depth(mut t, "after a discard", z, EXACT) { _, _ => 0.625 }?
+}
+
+priv const COMPARES: [bgame.CompareOp; 8] = [.Never, .Less, .Equal, .LessEqual, .Greater, .NotEqual, .GreaterEqual, .Always]
+
+priv fn holds(op: bgame.CompareOp, a: f64, b: f64) -> bool {
+    match op {
+        .Never => false
+        .Less => a < b
+        .Equal => a == b
+        .LessEqual => a <= b
+        .Greater => a > b
+        .NotEqual => a != b
+        .GreaterEqual => a >= b
+        .Always => true
+    }
+}
+
+/// Four columns each of depth 0.25, 0.5 and 0.75. Behind them nothing.
+priv fn three_depths(mut v: Vec<f32>, color: [f32; 4]) {
+    rect(mut v, area(0, 0, 4, 16), 0.25, color)
+    rect(mut v, area(4, 0, 8, 16), 0.5, color)
+    rect(mut v, area(8, 0, 12, 16), 0.75, color)
+}
+priv fn depth_of_column(x: u32) -> f64 { if x < 4 { 0.25 } else if x < 8 { 0.5 } else { 0.75 } }
+
+/// Depths in front of, at and behind what is there, with each comparison. The new depth stands on the left of it.
+priv fn depth_compare(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let v: Vec<f32> = []
+    three_depths(mut v, ink(RED))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move z)
+    for op in COMPARES {
+        let p = rects(s, Rects { depth: .Some(bgame.DepthState { compare: op }) })?
+        defer bgame.Gpu.destroy_render_pipeline(move p)
+        let pass = onto_with_depth(bgame.Gpu.begin_encoder(), to.view(), BLACK, cleared_depth(z.view(), 0.5))
+        pass.set_pipeline(p.id())
+        pass.set_vertex_buffer(0, corners.whole())
+        pass.draw(18, 1, 0, 0)
+        run(pass.end())?
+        picture(mut t, "$op", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some(if x < 12 && holds(op, depth_of_column(x), 0.5) { RED } else { DARK }) }?
+        plain_depth(mut t, "$op, the depth after it", z, EXACT) { x, _ => if x < 12 && holds(op, depth_of_column(x), 0.5) { depth_of_column(x) } else { 0.5 } }?
+    }
+}
+
+/// What is nearer stays, in whichever order it comes and also in the next pass. Without `write` only the color changes.
+priv fn depth_write(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let writes_it = rects(s, Rects { depth: .Some(bgame.DepthState {}) })?
+    defer bgame.Gpu.destroy_render_pipeline(move writes_it)
+    let only_tests = rects(s, Rects { depth: .Some(bgame.DepthState { write: false }) })?
+    defer bgame.Gpu.destroy_render_pipeline(move only_tests)
+    let v: Vec<f32> = []
+    rect(mut v, area(0, 0, 8, 8), 0.25, ink(RED))
+    rect(mut v, area(4, 0, 12, 8), 0.5, ink(GREEN))
+    rect(mut v, area(0, 4, 16, 12), 0.75, ink(BLUE))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move z)
+    let pass = onto_with_depth(bgame.Gpu.begin_encoder(), to.view(), BLACK, cleared_depth(z.view(), 1.0))
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.set_pipeline(writes_it.id())
+    pass.draw(6, 1, 0, 0)
+    pass.set_pipeline(only_tests.id())
+    pass.draw(6, 1, 6, 0)
+    let pass = pass.end().begin_render(bgame.RenderPassDesc {
+        colors: [bgame.ColorAttachment { view: to.view(), load: .Load }]
+        depth: .Some(bgame.DepthAttachment { view: z.view(), load: .Load })
+    })
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.set_pipeline(writes_it.id())
+    pass.draw(6, 1, 12, 0)
+    run(pass.end())?
+    picture(mut t, "the colors", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if inside(area(0, 0, 8, 8), x, y) { RED }
+            // Green left no depth, so blue goes over it though it is behind.
+            else if y >= 4 && y < 12 { BLUE }
+            else if x >= 8 && x < 12 && y < 4 { GREEN }
+            else { DARK })
+    }?
+    plain_depth(mut t, "the depth", z, EXACT) { x, y => if inside(area(0, 0, 8, 8), x, y) { 0.25 } else if y >= 4 && y < 12 { 0.75 } else { 1.0 } }?
+}
+
+/// A pipeline without a fragment shader in a pass without a color.
+priv fn depth_only(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = shadow_pipeline(s, bgame.DepthState {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let v: Vec<f32> = []
+    three_depths(mut v, ink(RED))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move z)
+    draw_depth(p, corners, 18, z.view(), 1.0)?
+    plain_depth(mut t, "three depths", z, EXACT) { x, _ => if x < 12 { depth_of_column(x) } else { 1.0 } }?
+}
+
+priv fn shadow_pipeline(s: bgame.Shader, depth: bgame.DepthState) -> bgame.RenderPipeline needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "place", buffers: [bgame.VertexLayout { stride: CORNER, attributes: CORNERS }], depth: .Some(depth) })?
+}
+
+/// `count` corners into `to` alone, which is cleared to `clear` before.
+priv fn draw_depth(p: bgame.RenderPipeline, corners: bgame.Buffer, count: u32, to: bgame.TextureView, clear: f32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(cleared_depth(to, clear)) })
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, corners.whole())
+    pass.draw(count, 1, 0, 0)
+    run(pass.end())?
+}
+
+/// `bias` counts in the steps that a float has at the triangle's largest depth, `bias_slope` in how much the depth changes
+/// from pixel to pixel.
+priv fn depth_bias(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let v: Vec<f32> = []
+    // On the left all at 0.5. On the right from 0.25 to 0.5, a 32nd more with each of 8 pixels.
+    rect(mut v, area(0, 0, 8, 16), 0.5, ink(RED))
+    let slope: Vec<f32> = []
+    rect(mut slope, area(8, 0, 16, 16), 0.0, ink(RED))
+    for i in 0..slope.len() { v.push(if i % 8 == 2 { if slope[i - 2] == 1.0 { 0.5 } else { 0.25 } } else { slope[i] }) }
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move z)
+    // A float has 23 bits behind the first. From 0.5 on one step is 2^-24.
+    let step = std.f64.pow(2.0, -24.0)
+    let within = Tolerance { by: 0.0001, why: "how exactly the slope is reckoned is up to the card" }
+    for (bias, bias_slope) in [(0i32, 0.0f32), (1048576, 0.0), (-2097152, 0.0), (0, 2.0), (0, -1.0), (1048576, 2.0)] {
+        let p = shadow_pipeline(s, bgame.DepthState { compare: .Always, bias, bias_slope })?
+        defer bgame.Gpu.destroy_render_pipeline(move p)
+        draw_depth(p, corners, 12, z.view(), 1.0)?
+        plain_depth(mut t, "bias $bias, slope $bias_slope", z, within) { x, _ =>
+            let plain = if x < 8 { 0.5 } else { 0.25 + (x.to_f64() - 7.5) / 32.0 }
+            let steep = if x < 8 { 0.0 } else { 1.0 / 32.0 }
+            plain + bias.to_f64() * step + bias_slope.to_f64() * steep
+        }?
+    }
+}
+
+/// One pass tests against the depth and reads it as a texture.
+priv fn depth_read_only(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let fill = shadow_pipeline(s, bgame.DepthState {})?
+    defer bgame.Gpu.destroy_render_pipeline(move fill)
+    let v: Vec<f32> = []
+    // Nearest on the left, where the triangle that reads can't be in front of it.
+    rect(mut v, area(0, 0, 4, 16), 0.0, ink(RED))
+    rect(mut v, area(4, 0, 8, 16), 0.5, ink(RED))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    defer bgame.Gpu.destroy_texture(move z)
+    draw_depth(fill, corners, 12, z.view(), 0.75)?
+
+    let reader = shader(t, .Load)?
+    defer bgame.Gpu.destroy_shader(move reader)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_FRAGMENT, .Uniform(false)), entry(1, bgame.STAGE_FRAGMENT, .Texture { sample: .UnfilterableFloat })])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc {
+        shader: reader.id(), vertex: "cover", fragment: .Some("flat_one"), groups: [l.id()]
+        targets: [bgame.ColorTarget { format: .R32Float }]
+        depth: .Some(bgame.DepthState { write: false })
+    })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let uniform = load_buffer(0, 0, 0, 0)?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, uniform.whole().bound()), bgame.bind(1, z.view().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to = target(.R32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto_with_depth(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor { r: 9.0 }, z.view().read_only_depth())
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, g.id(), [])
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    picture(mut t, "tested and read", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some([if x < 4 { 9.0 } else if x < 8 { 0.5 } else { 0.75 }, 0.0, 0.0, 0.0]) }?
+    plain_depth(mut t, "the depth after it", z, EXACT) { x, _ => if x < 4 { 0.0 } else if x < 8 { 0.5 } else { 0.75 } }?
+}
+
+/// A texture with the three depths, and 1 behind them.
+priv fn with_three_depths(t: Trial) -> bgame.Texture needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = shadow_pipeline(s, bgame.DepthState {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let v: Vec<f32> = []
+    three_depths(mut v, ink(RED))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
+    errdefer bgame.Gpu.destroy_texture(move z)
+    draw_depth(p, corners, 18, z.view(), 1.0)?
+    z
+}
+priv fn depth_there(x: u32) -> f64 { if x < 12 { depth_of_column(x) } else { 1.0 } }
+
+/// A sampler that compares: the shader's number stands on the left of what is in the texture.
+priv fn depth_compared(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let z = with_three_depths(t)?
+    defer bgame.Gpu.destroy_texture(move z)
+    for op in COMPARES {
+        show_depth(mut t, "0.5 $op", "compared", z.view(), Look { scale: [1.0 / 16.0, 1.0 / 16.0], compare: 0.5 }, bgame.SamplerDesc { compare: .Some(op) }, .R32Float, EXACT) { x, _ =>
+            .Some([if holds(op, 0.5, depth_there(x)) { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+        }?
+    }
+}
+
+/// Whether 0.6 is no farther than what column `x` has. The last column goes on.
+priv fn lit(x: u32) -> f64 { if 0.6 <= depth_there(x) { 1.0 } else { 0.0 } }
+
+/// With linear filters four comparisons are mixed, not four depths. The places are half a texel to the right.
+priv fn depth_smooth(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let z = with_three_depths(t)?
+    defer bgame.Gpu.destroy_texture(move z)
+    let within = Tolerance { by: 0.004, why: "weights have 8 bits" }
+    let how = bgame.SamplerDesc { mag: .Linear, min: .Linear, compare: .Some(.LessEqual) }
+    show_depth(mut t, "0.6 against two columns", "compared", z.view(), Look { scale: [1.0 / 16.0, 1.0 / 16.0], shift: [1.0 / 32.0, 0.0], compare: 0.6 }, how, .R32Float, within) { x, _ =>
+        .Some([(lit(x) + lit(x + 1)) / 2.0, 0.0, 0.0, 0.0])
+    }?
+}
+
+/// Compared and read as it is, in one draw.
+priv fn depth_both_ways(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let z = with_three_depths(t)?
+    defer bgame.Gpu.destroy_texture(move z)
+    show_depth(mut t, "red compared, green read", "both_ways", z.view(), Look { scale: [1.0 / 16.0, 1.0 / 16.0], compare: 0.6 }, bgame.SamplerDesc { compare: .Some(.Greater) }, .Rgba32Float, EXACT) { x, _ =>
+        .Some([if 0.6 > depth_there(x) { 1.0 } else { 0.0 }, depth_there(x), 0.0, 1.0])
+    }?
+}
+
+/// One layer after another is drawn to, then a view of the last three picks among them.
+priv fn depth_layers(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let z = bgame.Gpu.create_texture(bgame.TextureDesc { width: SIDE, height: SIDE, layers: 4, format: .Depth32Float, usage: usage_of(DEPTH_TEXTURE) })?
+    defer bgame.Gpu.destroy_texture(move z)
+    for layer in 0..4u32 {
+        let view = z.mip_view(0, layer)?
+        run(bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(cleared_depth(view, 0.125 + 0.25 * layer.to_f32())) }).end())?
+    }
+    let last = z.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 1 })?
+    for (layer, compare) in [(0u32, 0.375f32), (1, 0.625), (2, 0.875)] {
+        show_depth(mut t, "layer $layer of the view", "layered", last, Look { scale: [1.0 / 16.0, 1.0 / 16.0], compare, layer }, bgame.SamplerDesc { compare: .Some(.Equal) }, .R32Float, EXACT) { _, _ => .Some([1.0, 0.0, 0.0, 0.0]) }?
+    }
+    show_depth(mut t, "another layer's depth", "layered", last, Look { scale: [1.0 / 16.0, 1.0 / 16.0], compare: 0.125, layer: 0 }, bgame.SamplerDesc { compare: .Some(.Equal) }, .R32Float, EXACT) { _, _ => .Some(NOTHING) }?
+}
