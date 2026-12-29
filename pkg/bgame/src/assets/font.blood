@@ -34,7 +34,7 @@ pub struct FontLimits {
     pub file_bytes: u64 = 67_108_864
     /// Of one glyph with all its components
     pub glyph_points: u32 = 10_000
-    /// Of all glyphs that letters have. Each takes 12 bytes for as long as the font is there.
+    /// Of all glyphs that letters have, components counted each time. Each takes 12 bytes for as long as the font is there.
     pub points: u32 = 16_000_000
     /// Of one glyph, those inside of others counted too
     pub components: u32 = 256
@@ -112,12 +112,13 @@ pub fn Typeface.from_ttf(file: [u8], limits: FontLimits) -> Typeface fails { Fon
     let listed: Vec<u16> = []
     let ranges = read_letters(file, cmap, mut listed)?
     let face = Typeface { metrics: font_metrics(file, hhea, em)?, ranges, listed, glyphs: Vec.filled(glyphs.to_u64(), GlyphOutline {}), points: [] }
+    let work = FontWork {}
     let read: Vec<bool> = Vec.filled(glyphs.to_u64(), false)
     // The first is the sign for missing letters.
-    add_outline(f, 0, mut read, mut face)?
+    add_outline(f, 0, mut work, mut read, mut face)?
     for i in 0..face.ranges.len() {
         let range = face.ranges[i]
-        for letter in range.first..=range.last { add_outline(f, face.find(letter), mut read, mut face)? }
+        for letter in range.first..=range.last { add_outline(f, face.find(letter), mut work, mut read, mut face)? }
     }
     face
 }
@@ -126,16 +127,16 @@ pub fn Typeface.has(f: Typeface, letter: u32) -> bool { f.find(letter) != 0 }
 
 /// From this letter to the next, without rounding, as canvas has it in `measureText(letter).width`.
 pub fn Typeface.advance(f: Typeface, letter: u32, size: f32) -> f32 {
-    (f.glyphs[f.find(letter)].advance.to_f64() * font_scale(f, size)).to_f32()
+    in_pixels(f, f.glyphs[f.find(letter)].advance.to_f64(), size)
 }
 
 /// How far the font says that letters go up from the baseline, without rounding. Browsers round it to whole pixels.
-pub fn Typeface.ascent(f: Typeface, size: f32) -> f32 { (f.metrics.ascent.to_f64() * font_scale(f, size)).to_f32() }
+pub fn Typeface.ascent(f: Typeface, size: f32) -> f32 { in_pixels(f, f.metrics.ascent.to_f64(), size) }
 
 /// How far down, as a positive number, without rounding.
-pub fn Typeface.descent(f: Typeface, size: f32) -> f32 { (0.0 - f.metrics.descent.to_f64() * font_scale(f, size)).to_f32() }
+pub fn Typeface.descent(f: Typeface, size: f32) -> f32 { in_pixels(f, 0.0 - f.metrics.descent.to_f64(), size) }
 
-priv fn font_scale(f: Typeface, size: f32) -> f64 { size.to_f64() / f.metrics.units_per_em.to_f64() }
+priv fn in_pixels(f: Typeface, units: f64, size: f32) -> f32 { (units * size.to_f64() / f.metrics.units_per_em.to_f64()).to_f32() }
 
 /// The letter's glyph.
 priv fn outline_of(f: Typeface, letter: u32) -> GlyphOutline { f.glyphs[f.find(letter)] }
@@ -156,15 +157,14 @@ priv fn Typeface.find(f: Typeface, letter: u32) -> u64 {
 }
 
 /// Reads a glyph once.
-priv fn add_outline(f: FontFile, glyph: u64, mut read: Vec<bool>, mut face: Typeface) fails { FontError } {
+priv fn add_outline(f: FontFile, glyph: u64, mut work: FontWork, mut read: Vec<bool>, mut face: Typeface) fails { FontError } {
     if read[glyph] { return }
     read[glyph] = true
     // The last advance goes for all glyphs behind it.
     let advance = font_u16(f.file, f.hmtx, std.num.min(glyph, f.wide_metrics.to_u64() - 1) * 4)?.to_u32()
     let first = face.points.len()
-    let components: u32 = 0
-    let by = add_glyph(f, glyph.to_u32(), 0, first, mut face.points, mut components)?
-    if face.points.len() > f.limits.points.to_u64() { fail .TooMuch { of: .FontPoint, limit: f.limits.points.to_u64() } }
+    work.components = 0
+    let by = add_glyph(f, glyph.to_u32(), 0, first, mut face.points, mut work)?
     // Only now, since components may be put together by them.
     drop_anchors(mut face.points, first)
     for i in first..face.points.len() {
@@ -321,12 +321,16 @@ priv fn read_short_letters(file: [u8], s: FontSpan, at: u64, mut listed: Vec<u16
 @derive(Copy)
 priv struct OutlinePoint { x: f32, y: f32, on: bool, last: bool }
 
+/// What was read so far: components of this glyph, and points of all, with those that aren't kept.
+@derive(Copy)
+priv struct FontWork { components: u32 = 0, points: u64 = 0 }
+
 /// How deep components may lie in each other. Fonts that are made well stay below 3.
 priv const MOST_NESTED: u32 = 8
 
 /// Adds the points of a glyph, and gives how far they have to go to the right. Those of the glyph that it is a part of begin at
 /// `whole`.
-priv fn add_glyph(f: FontFile, glyph: u32, depth: u32, whole: u64, mut out: Vec<OutlinePoint>, mut components: u32) -> f32 fails { FontError } {
+priv fn add_glyph(f: FontFile, glyph: u32, depth: u32, whole: u64, mut out: Vec<OutlinePoint>, mut work: FontWork) -> f32 fails { FontError } {
     let at = glyph.to_u64()
     let (begin, end) = if f.long_loca {
         (font_u32(f.file, f.loca, at * 4)?.to_u64(), font_u32(f.file, f.loca, at * 4 + 4)?.to_u64())
@@ -338,10 +342,10 @@ priv fn add_glyph(f: FontFile, glyph: u32, depth: u32, whole: u64, mut out: Vec<
     let contours = font_i16(f.file, f.glyf, begin)?
     let left = font_i16(f.file, f.glyf, begin + 2)?
     if contours >= 0 {
-        add_contours(f, begin, contours.to_u64(), whole, mut out)?
+        add_contours(f, begin, contours.to_u64(), whole, mut out, mut work)?
     } else {
         // One of them may say where all of it goes.
-        if add_components(f, begin + 10, depth, whole, mut out, mut components)? is .Some(by) { return by }
+        if add_components(f, begin + 10, depth, whole, mut out, mut work)? is .Some(by) { return by }
     }
     // Where the ink begins is said twice. `hmtx` counts, if it goes that far.
     let wide = f.wide_metrics.to_u64()
@@ -357,11 +361,13 @@ priv const REPEAT: u8 = 8
 priv const SAME_X: u8 = 16
 priv const SAME_Y: u8 = 32
 
-priv fn add_contours(f: FontFile, begin: u64, contours: u64, whole: u64, mut out: Vec<OutlinePoint>) fails { FontError } {
+priv fn add_contours(f: FontFile, begin: u64, contours: u64, whole: u64, mut out: Vec<OutlinePoint>, mut work: FontWork) fails { FontError } {
     if contours == 0 { return }
     let base = out.len()
     let (count, ends) = (font_u16(f.file, f.glyf, begin + 8 + contours * 2)?.to_u64() + 1, begin + 10)
     if base - whole + count > f.limits.glyph_points.to_u64() { fail .TooMuch { of: .GlyphPoint, limit: f.limits.glyph_points.to_u64() } }
+    work.points += count
+    if work.points > f.limits.points.to_u64() { fail .TooMuch { of: .FontPoint, limit: f.limits.points.to_u64() } }
     let at = ends + contours * 2
     at += 2 + font_u16(f.file, f.glyf, at)?.to_u64()
     let flags: Vec<u8> = Vec.with_capacity(count)
@@ -422,14 +428,14 @@ priv const FOUR_SCALES: u16 = 0x0080
 priv const SCALED_OFFSET: u16 = 0x0800
 
 /// `.Some`: how far to the right the whole has to go, because a component says so.
-priv fn add_components(f: FontFile, begin: u64, depth: u32, whole: u64, mut out: Vec<OutlinePoint>, mut components: u32) -> Option<f32> fails { FontError } {
+priv fn add_components(f: FontFile, begin: u64, depth: u32, whole: u64, mut out: Vec<OutlinePoint>, mut work: FontWork) -> Option<f32> fails { FontError } {
     if depth >= MOST_NESTED { fail .Invalid { table: .Glyf, at: begin, expected: "glyphs no more than $MOST_NESTED deep in each other" } }
     let base = out.len()
     let at = begin
     let by: Option<f32> = .None
     loop {
-        components += 1
-        if components > f.limits.components { fail .TooMuch { of: .Component, limit: f.limits.components.to_u64() } }
+        work.components += 1
+        if work.components > f.limits.components { fail .TooMuch { of: .Component, limit: f.limits.components.to_u64() } }
         let flags = font_u16(f.file, f.glyf, at)?
         let glyph = font_u16(f.file, f.glyf, at + 2)?.to_u32()
         if glyph >= f.glyphs { fail .Invalid { table: .Glyf, at: at + 2, expected: "a glyph of the font" } }
@@ -450,7 +456,7 @@ priv fn add_components(f: FontFile, begin: u64, depth: u32, whole: u64, mut out:
             yy = font_part(f, mut at)?
         }
         let own = out.len()
-        let alone = add_glyph(f, glyph, depth + 1, whole, mut out, mut components)?
+        let alone = add_glyph(f, glyph, depth + 1, whole, mut out, mut work)?
         if flags & OWN_METRICS != 0 { by = .Some(alone) }
         for i in own..out.len() {
             let p = out[i]

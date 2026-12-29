@@ -32,7 +32,7 @@ priv fn put_u16(mut file: Vec<u8>, at: u64, x: u16) {
 
 /// The letter drawn into bytes that fit it.
 priv fn drawn(f: Typeface, letter: u32, size: f32, shift: f32) -> Vec<u8> {
-    let place = Placing { scale: font_scale(f, size), shift: shift.to_f64() }
+    let place = placing(f, size, shift.to_f64())
     let b = glyph_box(outline_of(f, letter), place)
     let out: Vec<u8> = Vec.filled(b.width.to_u64() * b.height.to_u64(), 77)
     draw_placed(f, letter, place, mut out, b.width.to_u64())
@@ -56,6 +56,8 @@ test "letters, advances and heights of a font" {
     assert odd.advance(0x1F600, 1000.0) == 600.0 && odd.advance(0x416, 1000.0) == 600.0
     // What the font lacks is as wide as the box that it shows.
     assert odd.advance('x', 1000.0) == 500.0 && odd.cover('x', 100.0) == GlyphBox { left: 5, top: -70, width: 40, height: 70 }
+    // 700 units of 1000 are 49 pixels, and not a little more.
+    assert odd.cover('x', 70.0) == GlyphBox { left: 3, top: -49, width: 29, height: 49 }
     // `OS/2` has other heights, but doesn't say that they count.
     assert odd.metrics == FontMetrics { units_per_em: 1000, ascent: 910, descent: -240, line_gap: 33 }
     let file = fixture(ODD)
@@ -99,7 +101,9 @@ test "components that lie in themselves, or are too many, end" {
     assert (try Typeface.from_ttf(loops, FontLimits {})) is .Err(.Invalid { table: .Glyf, .. })
     assert (try Typeface.from_ttf(file, FontLimits { components: 3 })) is .Err(.TooMuch { of: .Component, limit: 3 })
     assert (try Typeface.from_ttf(file, FontLimits { glyph_points: 11 })) is .Err(.TooMuch { of: .GlyphPoint, limit: 11 })
-    assert (try Typeface.from_ttf(file, FontLimits { points: 20 })) is .Err(.TooMuch { of: .FontPoint, limit: 20 })
+    assert (try Typeface.from_ttf(file, FontLimits { points: 59 })) is .Err(.TooMuch { of: .FontPoint, limit: 59 })
+    // One of these is by itself and isn't kept, but was work.
+    assert (try Typeface.from_ttf(file, FontLimits { points: 60 })).is_ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -112,7 +116,7 @@ test "letters are as gray as exact areas say, and as FreeType draws them" {
     let (off, pixels): (u64, u64) = (0, 0)
     for k in KNOWN_GLYPHS {
         let f: view Typeface = fonts[if k.odd { 1u64 } else { 0 }]
-        let g = glyph_box(outline_of(f, k.letter), Placing { scale: font_scale(f, k.px), shift: k.shift.to_f64() })
+        let g = glyph_box(outline_of(f, k.letter), placing(f, k.px, k.shift.to_f64()))
         let mine = drawn(f, k.letter, k.px, k.shift)
         if k.shift == 0.0 { assert g == f.cover(k.letter, k.px) }
         let e = k.exact
@@ -181,7 +185,7 @@ test "letters larger than what is worked on at once have no seams" {
     let points = f.points.view_of()
     let g = outline_of(f, 0x44)
     let own = points[g.first.to_u64()..(g.first + g.count).to_u64()]
-    let one_to_one = Placing { scale: 1.0, shift: 0.3 }
+    let one_to_one = Placing { size: 1000.0, em: 1000.0, shift: 0.3 }
     let (near, far): (Vec<u8>, Vec<u8>) = (Vec.zeroed_u8(601 * 100), Vec.zeroed_u8(8601 * 100))
     draw_outline(own, one_to_one, GlyphBox { left: 0, top: -250, width: 601, height: 100 }, mut near, 601)
     draw_outline(own, one_to_one, GlyphBox { left: -8000, top: -250, width: 8601, height: 100 }, mut far, 8601)

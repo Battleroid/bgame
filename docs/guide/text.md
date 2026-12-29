@@ -47,7 +47,7 @@ Measured in Chrome 159 on Windows with the fonts of the tests, `fillText` and `m
 
 ## Speed
 
-`blood bench -k bench_text`, on one core: reading a font of 129 letters 67 µs, drawing the 95 letters of ASCII at 24 pixels 334 µs, so 3.5 µs each. Both took about twice as long while the PC was busy with other builds.
+`blood bench -k bench_text`, on one core: reading a font of 129 letters 67 µs, drawing the 95 letters of ASCII at 24 pixels 334 µs, so 3.5 µs each. Both took about twice as long while the PC was busy with other builds. A letter whose box has more than about 8,000 pixels (90 by 90) is drawn in pieces, and each piece looks at all points: an @ of Arial takes 1.5 ms at a size of 1000 and 31 ms at 4000. For fonts from strangers lower `glyph_points`: 10,000 of them, all zigzag, take a second at 1000.
 
 ## Tests
 
