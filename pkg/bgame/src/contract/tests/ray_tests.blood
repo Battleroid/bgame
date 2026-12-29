@@ -1,0 +1,470 @@
+/// Rays on the simulated card, which follows none: what may be built from what, and in which order.
+namespace bgame
+
+priv const FLAT_BODY: RayMeshDesc = RayMeshDesc { corners: 4, triangles: 2, moves: true }
+
+/// Two triangles, a scene for four of them, and a group with it.
+priv linear struct RayKit { priv corners: Buffer, priv indices: Buffer, priv still: RayMesh, priv body: RayMesh, priv world: RayScene, priv layout: BindGroupLayout, priv group: BindGroup }
+
+priv fn ray_kit() -> RayKit needs { Gpu } {
+    let corners = buffer(48, BUF_RAYS | BUF_STORAGE | BUF_COPY_DST)
+    let indices = buffer(24, BUF_RAYS | BUF_COPY_DST)
+    let bytes: [u8; 24] = [0; 24]
+    put_u32s(mut bytes, 0, [0, 1, 2, 2, 1, 3])
+    must(try Gpu.write_buffer(indices, 0, bytes))
+    let still = must(try Gpu.create_ray_mesh(RayMeshDesc { moves: false, ..FLAT_BODY }))
+    let body = must(try Gpu.create_ray_mesh(FLAT_BODY))
+    let world = must(try Gpu.create_ray_scene(RaySceneDesc { instances: 4 }))
+    let layout = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: WORK, kind: .RayScene }]))
+    let group = must(try Gpu.create_bind_group(layout, [bind(0, world.bound())]))
+    RayKit { corners, indices, still, body, world, layout, group }
+}
+priv fn ray_kit_free(move k: RayKit) needs { Gpu } {
+    let RayKit { corners, indices, still, body, world, layout, group } = move k
+    Gpu.destroy_buffer(move corners)
+    Gpu.destroy_buffer(move indices)
+    Gpu.destroy_ray_mesh(move still)
+    Gpu.destroy_ray_mesh(move body)
+    Gpu.destroy_ray_scene(move world)
+    Gpu.destroy_bind_group_layout(move layout)
+    Gpu.destroy_bind_group(move group)
+}
+
+priv fn flat(k: RayKit) -> RayTriangles { RayTriangles { corners: k.corners.whole(), corner_count: 4, indices: .Some(k.indices.whole()), triangles: 2 } }
+priv fn stands(mesh: RayMeshId) -> RayInstance { RayInstance { mesh, place: Mat4.identity() } }
+
+/// A pass that has the scene bound.
+priv fn looks(k: RayKit, move e: Encoder) -> Encoder {
+    let p = e.begin_compute(ComputePassDesc {})
+    p.set_bind_group(0, k.group.id(), [])
+    p.end()
+}
+/// Both meshes and the scene.
+priv fn all_built(k: RayKit) -> Encoder needs { Gpu } {
+    let e = Gpu.begin_encoder()
+    e.build_ray_mesh(k.still.id(), flat(k))
+    e.build_ray_mesh(k.body.id(), flat(k))
+    e.build_ray_scene(k.world.id())
+    e
+}
+
+test "bodies are refitted and seen, frame after frame" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        Gpu.write_ray_scene(k.world, [stands(k.still.id()), stands(k.body.id()), stands(k.body.id())])?
+        assert broken(looks(k, all_built(k))) == .None
+        for _ in 0..3 {
+            let e = Gpu.begin_encoder()
+            e.refit_ray_mesh(k.body.id(), flat(k))
+            e.build_ray_scene(k.world.id())
+            assert broken(looks(k, move e)) == .None
+        }
+        // Nothing moved.
+        assert broken(looks(k, Gpu.begin_encoder())) == .None
+    }
+}
+
+test "what was never built can't be used" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        assert broken(looks(k, Gpu.begin_encoder())) == .Some((.NotBuilt, 1))
+        Gpu.write_ray_scene(k.world, [stands(k.body.id())])?
+        assert broken(looks(k, Gpu.begin_encoder())) == .Some((.NotBuilt, 1))
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        assert broken(move e) == .Some((.NotBuilt, 0))
+        let e = Gpu.begin_encoder()
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(move e) == .Some((.NotBuilt, 0))
+        // A scene that nobody wrote to is empty, and that is no mistake.
+        Gpu.write_ray_scene(k.world, [])?
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        assert broken(looks(k, move e)) == .None
+    }
+}
+
+test "a scene is behind when one of its meshes was built after it" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        Gpu.write_ray_scene(k.world, [stands(k.body.id())])?
+        assert broken(looks(k, all_built(k))) == .None
+        // Within one recording, also when the group was fine before.
+        let e = looks(k, Gpu.begin_encoder())
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(looks(k, move e)) == .Some((.RaySceneBehind, 5))
+        // From one submission to the next.
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(k.body.id(), flat(k))
+        assert broken(move e) == .None
+        assert broken(looks(k, Gpu.begin_encoder())) == .Some((.RaySceneBehind, 1))
+        // In the wrong order.
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(looks(k, move e)) == .Some((.RaySceneBehind, 3))
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        assert broken(looks(k, move e)) == .None
+        // A mesh that isn't in it doesn't matter.
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(k.still.id(), flat(k))
+        assert broken(looks(k, move e)) == .None
+    }
+}
+
+test "what is written to a scene counts from its next build on" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        Gpu.write_ray_scene(k.world, [stands(k.still.id())])?
+        assert broken(looks(k, all_built(k))) == .None
+        Gpu.write_ray_scene(k.world, [stands(k.body.id())])?
+        let e = Gpu.begin_encoder()
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(looks(k, move e)) == .None
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(looks(k, move e)) == .Some((.RaySceneBehind, 3))
+    }
+}
+
+test "a submission that was turned down has built nothing" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        Gpu.write_ray_scene(k.world, [stands(k.body.id())])?
+        let e = all_built(k)
+        e.build_ray_mesh(k.body.id(), flat(k))
+        e.build_ray_scene(k.world.id())
+        assert broken(looks(k, looks_nowhere(move e))) == .Some((.MissingUsage, 5))
+        assert broken(looks(k, Gpu.begin_encoder())) == .Some((.NotBuilt, 1))
+        // Turned down by the driver.
+        GpuTape.fail(.Submit, 0, .PipelineRefused)
+        assert (try Gpu.submit(looks(k, all_built(k)))) is .Err(.PipelineRefused)
+        let e = Gpu.begin_encoder()
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(move e) == .Some((.NotBuilt, 0))
+        assert broken(looks(k, all_built(k))) == .None
+        // The scene keeps what it had, and so it is not behind.
+        Gpu.write_ray_scene(k.world, [stands(k.still.id())])?
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        assert broken(looks_nowhere(move e)) == .Some((.MissingUsage, 1))
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(k.still.id(), flat(k))
+        assert broken(looks(k, move e)) == .None
+        let e = Gpu.begin_encoder()
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(looks(k, move e)) == .Some((.RaySceneBehind, 2))
+    }
+}
+/// Breaks a rule.
+priv fn looks_nowhere(move e: Encoder) -> Encoder needs { Gpu } {
+    let b = buffer(16, BUF_VERTEX)
+    e.clear_buffer(b.whole())
+    Gpu.destroy_buffer(move b)
+    e
+}
+
+/// What becomes of one build of `mesh`, or of a refit after a good build of it.
+priv fn build_rule(k: RayKit, mesh: RayMeshId, t: RayTriangles, refit: bool) -> Option<Rule> needs { Gpu } {
+    let e = Gpu.begin_encoder()
+    if refit {
+        e.build_ray_mesh(mesh, flat(k))
+        e.refit_ray_mesh(mesh, t)
+    } else { e.build_ray_mesh(mesh, t) }
+    match broken(move e) {
+        .None => .None
+        .Some((rule, at)) => {
+            assert at == (if refit { 1 } else { 0 })
+            .Some(rule)
+        }
+    }
+}
+
+test "what a mesh can be built from" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let other = buffer(48, BUF_STORAGE | BUF_VERTEX)
+        defer Gpu.destroy_buffer(move other)
+        let (m, good) = (k.body.id(), flat(k))
+        for refit in [false, true] {
+            assert build_rule(k, m, good, refit) == .None
+            assert build_rule(k, m, RayTriangles { corners: other.whole(), ..good }, refit) == .Some(.MissingUsage)
+            assert build_rule(k, m, RayTriangles { indices: .Some(other.whole()), ..good }, refit) == .Some(.MissingUsage)
+            assert build_rule(k, m, RayTriangles { corner_count: 0, ..good }, refit) == .Some(.Empty)
+            assert build_rule(k, m, RayTriangles { triangles: 0, ..good }, refit) == .Some(.Empty)
+            assert build_rule(k, m, RayTriangles { stride: 0, ..good }, refit) == .Some(.Empty)
+            assert build_rule(k, m, RayTriangles { stride: 14, ..good }, refit) == .Some(.Unaligned)
+            assert build_rule(k, m, RayTriangles { stride: 8, ..good }, refit) == .Some(.OutOfBounds)
+            assert build_rule(k, m, RayTriangles { stride: 16, ..good }, refit) == .Some(.OutOfBounds)
+            assert build_rule(k, m, RayTriangles { corners: k.corners.slice(4, 44)?, ..good }, refit) == .Some(.OutOfBounds)
+            assert build_rule(k, m, RayTriangles { indices: .Some(k.indices.slice(4, 20)?), ..good }, refit) == .Some(.OutOfBounds)
+            assert build_rule(k, m, RayTriangles { triangles: 3, ..good }, refit) == .Some(.TooMany)
+            // It was created with indices.
+            assert build_rule(k, m, RayTriangles { indices: .None, triangles: 1, ..good }, refit) == .Some(.LayoutMismatch)
+        }
+        assert build_rule(k, m, RayTriangles { indices: .None, ..good }, false) == .Some(.OutOfBounds)
+        assert build_rule(k, m, RayTriangles { triangles: 1, ..good }, false) == .None
+        assert build_rule(k, m, RayTriangles { triangles: 1, ..good }, true) == .Some(.LayoutMismatch)
+        assert build_rule(k, k.still.id(), good, true) == .Some(.MissingUsage)
+        // The third index names a corner that isn't one of these. Only the simulated card looks.
+        assert build_rule(k, m, RayTriangles { corner_count: 2, triangles: 1, ..good }, false) == .Some(.OutOfBounds)
+        assert build_rule(k, m, RayTriangles { corner_count: 3, triangles: 1, ..good }, false) == .None
+        // And only it sees that a refit has other ones.
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(m, good)
+        e.clear_buffer(k.indices.whole())
+        e.refit_ray_mesh(m, good)
+        assert broken(move e) == .Some((.LayoutMismatch, 2))
+    }
+}
+
+test "small indices, and none at all" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let small = Gpu.create_ray_mesh(RayMeshDesc { indices: .Some(.U16), ..FLAT_BODY })?
+        defer Gpu.destroy_ray_mesh(move small)
+        let bare = Gpu.create_ray_mesh(RayMeshDesc { indices: .None, ..FLAT_BODY })?
+        defer Gpu.destroy_ray_mesh(move bare)
+        let bytes: [u8; 12] = [0; 12]
+        put_u32s(mut bytes, 0, [0x0001_0000, 0x0002_0002, 0x0003_0001])
+        Gpu.write_buffer(k.indices, 0, bytes)?
+        assert build_rule(k, small.id(), RayTriangles { indices: .Some(k.indices.slice(0, 12)?), ..flat(k) }, false) == .None
+        assert build_rule(k, small.id(), RayTriangles { indices: .Some(k.indices.slice(0, 8)?), ..flat(k) }, false) == .Some(.OutOfBounds)
+        assert build_rule(k, bare.id(), RayTriangles { indices: .None, triangles: 1, ..flat(k) }, false) == .None
+        assert build_rule(k, bare.id(), RayTriangles { triangles: 1, ..flat(k) }, false) == .Some(.LayoutMismatch)
+    }
+}
+
+priv fn write_rule(k: RayKit, list: [RayInstance]) -> Option<Rule> needs { Gpu } { rule_of(try Gpu.write_ray_scene(k.world, list)) }
+/// With one number of its place changed.
+priv fn bent(i: RayInstance, at: u64, n: f32) -> RayInstance {
+    let p = Mat4.identity()
+    p.m[at] = n
+    RayInstance { place: p, ..i }
+}
+
+test "what can stand in a scene" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let one = stands(k.body.id())
+        assert write_rule(k, [one, one, one, one]) == .None
+        assert write_rule(k, [one, one, one, one, one]) == .Some(.TooMany)
+        assert write_rule(k, [RayInstance { number: MAX_RAY_NUMBER - 1, mask: 0, ..one }]) == .None
+        assert write_rule(k, [one, RayInstance { number: MAX_RAY_NUMBER, ..one }]) == .Some(.OutOfBounds)
+        // Mirrored, stretched and moved.
+        for (at, n) in [(0u64, -1.0f32), (5, 0.001), (12, -400.0), (4, 9.0)] { assert write_rule(k, [bent(one, at, n)]) == .None }
+        // Flat, no numbers, and with a last row of its own.
+        for (at, n) in [(10u64, 0.0f32), (0, std.f32.NAN), (13, std.f32.INFINITY), (3, 1.0), (11, 0.5), (15, 2.0)] { assert write_rule(k, [bent(one, at, n)]) == .Some(.NoPlace) }
+        // A place in rows where columns belong.
+        let turned = Place { at: vec3(1.0, 2.0, 3.0) }.to_mat4().transpose()
+        assert write_rule(k, [RayInstance { place: turned, ..one }]) == .Some(.NoPlace)
+    }
+}
+
+test "a mesh goes when the card is done with every scene that has it" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let short = must(try Gpu.create_ray_mesh(FLAT_BODY))
+        let id = short.id()
+        must(try Gpu.write_ray_scene(k.world, [stands(id)]))
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(id, flat(k))
+        e.build_ray_scene(k.world.id())
+        assert broken(move e) == .None
+        GpuTape.finish_at_once(false)
+        // This one uses it only through the scene.
+        let last = must(try Gpu.submit(looks(k, Gpu.begin_encoder())))
+        Gpu.destroy_ray_mesh(move short)
+        assert GpuTape.live().ray_meshes == 3
+        must(try Gpu.wait_fence(last))
+        assert GpuTape.live().ray_meshes == 2
+        GpuTape.finish_at_once(true)
+        // It is gone from the scene that is there, and from the one that would be built.
+        assert broken(looks(k, Gpu.begin_encoder())) == .Some((.StaleHandle, 1))
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        assert broken(move e) == .Some((.StaleHandle, 0))
+        assert rule_of(try Gpu.write_ray_scene(k.world, [stands(id)])) == .Some(.StaleHandle)
+        // Its place goes to another, which nobody takes for it.
+        let next = must(try Gpu.create_ray_mesh(FLAT_BODY))
+        defer Gpu.destroy_ray_mesh(move next)
+        assert next.id().index() == id.index()
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(next.id(), flat(k))
+        assert broken(looks(k, move e)) == .Some((.StaleHandle, 2))
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(id, flat(k))
+        assert broken(move e) == .Some((.StaleHandle, 0))
+        must(try Gpu.write_ray_scene(k.world, [stands(next.id())]))
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(next.id(), flat(k))
+        e.build_ray_scene(k.world.id())
+        assert broken(looks(k, move e)) == .None
+    }
+}
+
+test "a scene that is gone is found out in its group" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let short = must(try Gpu.create_ray_scene(RaySceneDesc { instances: 1 }))
+        let g = must(try Gpu.create_bind_group(k.layout, [bind(0, short.bound())]))
+        defer Gpu.destroy_bind_group(move g)
+        let (id, bound) = (short.id(), short.bound())
+        Gpu.destroy_ray_scene(move short)
+        let p = Gpu.begin_encoder().begin_compute(ComputePassDesc {})
+        p.set_bind_group(0, g.id(), [])
+        assert broken(p.end()) == .Some((.StaleHandle, 1))
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(id)
+        assert broken(move e) == .Some((.StaleHandle, 0))
+        assert group_rule(.RayScene, bound) == .Some(.StaleHandle)
+        assert group_rule(.RayScene, k.world.bound()) == .None
+        assert group_rule(.RayScene, k.corners.whole().bound()) == .Some(.LayoutMismatch)
+        assert group_rule(.ReadStorage, k.world.bound()) == .Some(.LayoutMismatch)
+    }
+}
+
+test "meshes and scenes of another Gpu are turned down" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let (mesh, scene, from) = (k.body.id(), k.world.id(), flat(k))
+        provide { Gpu.Sim } {
+            let own = ray_kit()
+            defer ray_kit_free(move own)
+            assert rule_of(try Gpu.write_ray_scene(own.world, [stands(mesh)])) == .Some(.ForeignHandle)
+            assert build_rule(own, own.body.id(), from, false) == .Some(.ForeignHandle)
+            assert build_rule(own, mesh, flat(own), false) == .Some(.ForeignHandle)
+            let e = Gpu.begin_encoder()
+            e.build_ray_scene(scene)
+            assert broken(move e) == .Some((.ForeignHandle, 0))
+            assert rule_of(try Gpu.write_ray_scene(k.world, [])) == .Some(.ForeignHandle)
+        }
+    }
+}
+
+priv fn mesh_desc_rule(d: RayMeshDesc) -> Option<Rule> { rule_of(try d.validate()) }
+
+test "descriptions of meshes and scenes" {
+    assert mesh_desc_rule(FLAT_BODY) == .None
+    assert mesh_desc_rule(RayMeshDesc { corners: 0, ..FLAT_BODY }) == .Some(.Empty)
+    assert mesh_desc_rule(RayMeshDesc { triangles: 0, ..FLAT_BODY }) == .Some(.Empty)
+    assert mesh_desc_rule(RayMeshDesc { triangles: MAX_RAY_TRIANGLES + 1, ..FLAT_BODY }) == .Some(.TooMany)
+    assert rule_of(try RaySceneDesc { instances: MAX_RAY_INSTANCES }.validate()) == .None
+    assert rule_of(try RaySceneDesc { instances: 0 }.validate()) == .Some(.Empty)
+    assert rule_of(try RaySceneDesc { instances: MAX_RAY_INSTANCES + 1 }.validate()) == .Some(.TooMany)
+    assert rule_of(try validate_layout([LayoutEntry { binding: 0, stages: VERTEX_AND_FRAGMENT, kind: .RayScene }])) == .Some(.ConflictingUsage)
+}
+
+test "a card without units for rays says so, and takes the buffers all the same" {
+    provide { Gpu.SimWithoutRays } {
+        assert !Gpu.limits().rays
+        let b = buffer(48, BUF_RAYS | BUF_VERTEX)
+        Gpu.destroy_buffer(move b)
+        assert refusal(try Gpu.create_ray_mesh(FLAT_BODY)) == .Unsupported
+        assert refusal(try Gpu.create_ray_scene(RaySceneDesc { instances: 4 })) == .Unsupported
+        assert refusal(try Gpu.create_bind_group_layout([LayoutEntry { binding: 0, stages: WORK, kind: .RayScene }])) == .Unsupported
+        assert GpuTape.live() == GpuLive {}
+    }
+}
+/// The failure. There has to be one.
+priv fn refusal<T: ?Discard>(move r: Result<T, GpuError>) -> GpuError {
+    match move r { .Ok(made) => made_it(move made), .Err(e) => e }
+}
+/// Traps.
+priv fn made_it<T: ?Discard>(move made: T) -> GpuError requires false { made_it(move made) }
+
+test "when a mesh, a scene or its instances can't be had, nothing is left" {
+    provide { Gpu.Sim } {
+        GpuTape.fail(.CreateRayMesh, 0, .OutOfMemory)
+        assert refusal(try Gpu.create_ray_mesh(FLAT_BODY)) == .OutOfMemory
+        GpuTape.fail(.CreateRayScene, 0, .OutOfMemory)
+        assert refusal(try Gpu.create_ray_scene(RaySceneDesc { instances: 4 })) == .OutOfMemory
+        assert GpuTape.live() == GpuLive {}
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        Gpu.write_ray_scene(k.world, [stands(k.still.id())])?
+        assert broken(looks(k, all_built(k))) == .None
+        // The scene has the instances it had.
+        GpuTape.fail(.WriteRayScene, 0, .OutOfMemory)
+        assert (try Gpu.write_ray_scene(k.world, [stands(k.body.id())])) is .Err(.OutOfMemory)
+        let e = Gpu.begin_encoder()
+        e.build_ray_scene(k.world.id())
+        e.refit_ray_mesh(k.body.id(), flat(k))
+        assert broken(looks(k, move e)) == .None
+    }
+}
+
+test "an instance as both APIs want it" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let columns = mat4([1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0, 7.0, 8.0, 9.0, 0.0, 10.0, 11.0, 12.0, 1.0])
+        let out: [u8; 72] = [0xEE; 72]
+        RayInstance { mesh: k.body.id(), place: columns, number: 0x00AB_CDEF, mask: 0x81 }.put(mut out, 4, 0x1122_3344_5566_7788)
+        let rows: [f32; 12] = [0.0; 12]
+        take_f32s(out, 4, mut rows)
+        assert rows == [1.0, 4.0, 7.0, 10.0, 2.0, 5.0, 8.0, 11.0, 3.0, 6.0, 9.0, 12.0]
+        let rest: [u32; 4] = [9; 4]
+        take_u32s(out, 52, mut rest)
+        assert rest == [0x81AB_CDEFu32, 0, 0x5566_7788, 0x1122_3344]
+        assert out[3] == 0xEE && out[68] == 0xEE
+    }
+}
+
+test "meshes and scenes in a bag" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        let (bag, other) = (GpuBag.new(), GpuBag.new())
+        let mesh = must(try bag.create_ray_mesh(FLAT_BODY))
+        let world = must(try bag.create_ray_scene(RaySceneDesc { instances: 2 }))
+        let layout = must(try bag.create_bind_group_layout([LayoutEntry { binding: 0, stages: WORK, kind: .RayScene }]))
+        let _ = must(try bag.create_bind_group(layout, [bind(0, world.bound())]))
+        must(try bag.write_ray_scene(world, [stands(mesh)]))
+        assert rule_of(try other.write_ray_scene(world, [])) == .Some(.StaleHandle)
+        let e = Gpu.begin_encoder()
+        e.build_ray_mesh(mesh, flat(k))
+        e.build_ray_scene(world.id())
+        assert broken(move e) == .None
+        bag.free()
+        other.free()
+        let live = GpuTape.live()
+        assert live.ray_meshes == 2 && live.ray_scenes == 1
+    }
+}
+
+/// A frame of a game whose bodies move.
+priv fn ray_frame(k: RayKit) needs { Gpu, GpuTape } fails { GpuError } {
+    Gpu.write_ray_scene(k.world, [stands(k.still.id()), stands(k.body.id()), stands(k.body.id())])?
+    let e = Gpu.begin_encoder()
+    e.refit_ray_mesh(k.body.id(), flat(k))
+    e.build_ray_scene(k.world.id())
+    let fence = Gpu.submit(looks(k, move e))?
+    Gpu.wait_fence(fence)?
+    GpuTape.clear()
+}
+@budget(max_heap_allocs: 0)
+priv fn lean_ray_frame(k: RayKit) needs { Gpu, GpuTape } fails { GpuError } { ray_frame(k)? }
+
+test "a frame with rays allocates nothing" {
+    provide { Gpu.Sim } {
+        let k = ray_kit()
+        defer ray_kit_free(move k)
+        assert broken(all_built(k)) == .None
+        for _ in 0..3 { ray_frame(k)? }
+        for _ in 0..20 { lean_ray_frame(k)? }
+    }
+}

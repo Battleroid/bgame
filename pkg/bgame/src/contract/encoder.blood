@@ -84,6 +84,33 @@ pub fn Encoder.copy_texture_to_buffer(mut e: Encoder, from: TextureId, at: Textu
     e.rec.add(.CopyTextureToBuffer { from, at, to: BufferSlice { size: layout.total_bytes(), ..to }, layout })
 }
 
+/// Whether a mesh can be built from it, as far as one sees without knowing the mesh.
+priv fn triangles_ok(mut r: Recording, mesh: RayMeshId, t: RayTriangles) -> bool {
+    if !r.owns(mesh.raw) || !r.owns(t.corners.buffer.raw) || !r.expect(t.corners.desc.usage.has(BUF_RAYS), .MissingUsage) { return false }
+    if t.indices is .Some(i) && (!r.owns(i.buffer.raw) || !r.expect(i.desc.usage.has(BUF_RAYS), .MissingUsage)) { return false }
+    if !r.expect(t.corner_count > 0 && t.triangles > 0 && t.stride > 0, .Empty) || !r.expect(t.stride % 4 == 0, .Unaligned) { return false }
+    if t.indices is .None && !r.expect(t.triangles.to_u64() * 3 <= t.corner_count.to_u64(), .OutOfBounds) { return false }
+    r.expect(t.stride >= 12 && (t.corner_count.to_u64() - 1) * t.stride.to_u64() + 12 <= t.corners.size, .OutOfBounds)
+}
+
+/// Builds the mesh from what is in the buffers by then, also when a shader wrote it earlier in this encoder. Every scene that
+/// has the mesh is to be built again after it. A triangle with a corner whose x is no number isn't there.
+pub fn Encoder.build_ray_mesh(mut e: Encoder, mesh: RayMeshId, from: RayTriangles) {
+    if triangles_ok(mut e.rec, mesh, from) { e.rec.add(.BuildRayMesh { mesh, from }) }
+}
+
+/// Moves the corners of a mesh that `moves`, which is much faster than to build it again. All else is as it was at the last build:
+/// how many there are, what is in the indices, and which triangles are there. Rays get slower when it bends far out of shape.
+pub fn Encoder.refit_ray_mesh(mut e: Encoder, mesh: RayMeshId, from: RayTriangles) {
+    if triangles_ok(mut e.rec, mesh, from) { e.rec.add(.RefitRayMesh { mesh, from }) }
+}
+
+/// Builds the scene with the instances of the last `Gpu.write_ray_scene`. After every build and refit of their meshes, also
+/// when no instance has moved.
+pub fn Encoder.build_ray_scene(mut e: Encoder, scene: RaySceneId) {
+    if e.rec.owns(scene.raw) { e.rec.add(.BuildRayScene { scene }) }
+}
+
 // --- Render passes ---------------------------------------------------------------------------
 
 /// Everything drawn until `end` goes into the targets of `desc`, which all have one size.

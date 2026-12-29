@@ -290,6 +290,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         // A raw view counts its words, 2 to the power of 27 at most.
         max_storage_size: std.num.min<u64>(most, 536_870_912)
         timestamps: frequency > 0
+        rays: false
     }
     std.sync.Mutex.new(Card {
         log

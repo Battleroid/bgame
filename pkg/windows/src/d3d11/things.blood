@@ -447,6 +447,7 @@ priv fn make_item(mut c: Card, kind: bgame.BindingKind, r: bgame.Binding, turn: 
     let hr: i32 = 0
     match r {
         .Sampler { id, .. } => .Sampler { index: id.index() }
+        .RayScene(_) => fail .Unsupported
         .Buffer(b) => {
             if kind is .Uniform(_) {
                 return .Uniform { buffer: b.buffer().index(), first: (b.offset() / 16).to_u32(), count: (up(b.size(), 256) / 16).to_u32(), turn }

@@ -99,8 +99,9 @@ priv struct ShaderBindingDoc {
     comparison: bool = false
     format: str = ""
     d3d12: ShaderRegisterDoc
-    d3d11: ShaderSlotDoc
-    gl: ShaderPointDoc
+    /// Neither of these two has a scene for rays.
+    d3d11: Option<ShaderSlotDoc> = .None
+    gl: Option<ShaderPointDoc> = .None
 }
 
 @derive(std.Json)
@@ -255,19 +256,20 @@ priv fn first_user(doc: ShaderDoc, slot: u64) -> str {
 priv fn shader_slot(b: ShaderBindingDoc, before: [BindingSlot]) -> BindingSlot fails { ShaderFault } {
     if b.group >= MAX_BIND_GROUPS { fail .Unsupported { feature: "more than $MAX_BIND_GROUPS groups" } }
     let (kind, register, point) = shader_binding(b)?
-    if b.d3d12.register != register || b.d3d11.register != register { fail .Invalid { expected: "registers of the letter $register" } }
+    let old = if kind is .RayScene { ShaderSlotDoc { register: register.clone(), slot: 0 } } else { (b.d3d11 ?? fail .Invalid { expected: "d3d11" }).clone() }
+    if b.d3d12.register != register || old.register != register { fail .Invalid { expected: "registers of the letter $register" } }
     let buffer = kind is .Uniform(_) | .ReadStorage | .Storage
     let size = b.size ?? 0
     if buffer && size == 0 { fail .Invalid { expected: "the size of the buffer" } }
     if kind is .Uniform(_) && size > MAX_UNIFORM_SIZE { fail .Unsupported { feature: "a uniform of more than $MAX_UNIFORM_SIZE bytes" } }
     if register == "b" && b.d3d12.index == 0 && b.d3d12.space == FIRST_SPACE_D3D12 { fail .Invalid { expected: "b0 of space $FIRST_SPACE_D3D12 left to the first vertex" } }
-    let slot = BindingSlot { group: b.group, binding: b.binding, kind, min_size: size, d3d12_register: b.d3d12.index, d3d12_space: b.d3d12.space, d3d11_register: b.d3d11.slot, gl_unit: point }
+    let slot = BindingSlot { group: b.group, binding: b.binding, kind, min_size: size, d3d12_register: b.d3d12.index, d3d12_space: b.d3d12.space, d3d11_register: old.slot, gl_unit: point }
     for o in before {
         // Two entry points may have different things at one group and binding. What is bound there goes to either.
         if o.group == slot.group && o.binding == slot.binding { continue }
         if register_file(o.kind) == register_file(kind) {
             if o.d3d12_register == slot.d3d12_register && o.d3d12_space == slot.d3d12_space { fail .Invalid { expected: "a D3D12 register of its own, not that of @group(${o.group}) @binding(${o.binding})" } }
-            if o.d3d11_register == slot.d3d11_register { fail .Invalid { expected: "a D3D11 register of its own, not that of @group(${o.group}) @binding(${o.binding})" } }
+            if !(kind is .RayScene) && !(o.kind is .RayScene) && o.d3d11_register == slot.d3d11_register { fail .Invalid { expected: "a D3D11 register of its own, not that of @group(${o.group}) @binding(${o.binding})" } }
         }
         if gl_points(kind) is .Some(p) && gl_points(o.kind) == .Some(p) && o.gl_unit == slot.gl_unit { fail .Invalid { expected: "an OpenGL point of its own, not that of @group(${o.group}) @binding(${o.binding})" } }
     }
@@ -281,7 +283,7 @@ priv enum RegisterFile { Constant, Read, Write, Sampler }
 priv fn register_file(kind: BindingKind) -> RegisterFile {
     match kind {
         .Uniform(_) => .Constant
-        .ReadStorage | .Texture { .. } => .Read
+        .ReadStorage | .Texture { .. } | .RayScene => .Read
         .Storage | .StorageTexture { .. } => .Write
         .Sampler(_) => .Sampler
     }
@@ -296,16 +298,18 @@ priv fn gl_points(kind: BindingKind) -> Option<GlPoints> {
         .Uniform(_) => .Some(.Uniform)
         .ReadStorage | .Storage => .Some(.Storage)
         .StorageTexture { .. } => .Some(.Image)
-        .Texture { .. } | .Sampler(_) => .None
+        .Texture { .. } | .Sampler(_) | .RayScene => .None
     }
 }
 
 /// What it is, the letter of its registers, and its place in OpenGL. Textures and samplers have theirs in `glUnits`.
 priv fn shader_binding(b: ShaderBindingDoc) -> (BindingKind, str, u32) fails { ShaderFault } {
+    if b.kind == "rayScene" { return (.RayScene, "t", 0) }
+    let gl = b.gl ?? fail .Invalid { expected: "gl" }
     match b.kind {
-        "uniform" => (.Uniform(false), "b", b.gl.uniform ?? fail .Invalid { expected: "gl.uniform" })
+        "uniform" => (.Uniform(false), "b", gl.uniform ?? fail .Invalid { expected: "gl.uniform" })
         "storage" => {
-            let point = b.gl.storage ?? fail .Invalid { expected: "gl.storage" }
+            let point = gl.storage ?? fail .Invalid { expected: "gl.storage" }
             match b.access {
                 "read" => (.ReadStorage, "t", point)
                 "read_write" => (.Storage, "u", point)
@@ -319,7 +323,7 @@ priv fn shader_binding(b: ShaderBindingDoc) -> (BindingKind, str, u32) fails { S
         }
         "storageTexture" => {
             if b.access != "write" { fail .Unsupported { feature: "a storage texture with access ${b.access}" } }
-            (.StorageTexture { format: shader_format(b.format)?, dimension: shader_dimension(b.dimension)? }, "u", b.gl.image ?? fail .Invalid { expected: "gl.image" })
+            (.StorageTexture { format: shader_format(b.format)?, dimension: shader_dimension(b.dimension)? }, "u", gl.image ?? fail .Invalid { expected: "gl.image" })
         }
         kind => fail .Unsupported { feature: "a binding of kind $kind" }
     }
@@ -369,8 +373,8 @@ priv fn shader_pair(u: ShaderUnitDoc, slots: [BindingSlot], before: [SamplerPair
 priv fn shader_part(e: ShaderEntryDoc, slots: [BindingSlot], pairs: [SamplerPair]) -> ShaderPart fails { ShaderFault } {
     if !is_shader_name(e.id) || !is_shader_name(e.name) { fail .Invalid { expected: "a name and an id for each entry point" } }
     for c in e.capabilities {
-        // `bgame_vulkan` turns this one on where the card has it. It turns on no other.
-        if c != "Int8" { fail .Unsupported { feature: "the SPIR-V capability $c" } }
+        // `bgame_vulkan` turns these on where the card has them, and no other.
+        if c != "Int8" && c != "RayQuery" { fail .Unsupported { feature: "the SPIR-V capability $c" } }
     }
     let stage: ShaderStage = match e.stage {
         "vertex" => .Vertex
@@ -417,7 +421,7 @@ priv fn shader_uses(places: [u32], slots: [BindingSlot], stage: ShaderStage) -> 
         if at.to_u64() >= slots.len() { fail .Invalid { expected: "a binding that the shader has, and not number $at" } }
         let s = slots[at]
         if uses_place(out, slots, s.group, s.binding) { fail .Invalid { expected: "@group(${s.group}) @binding(${s.binding}) once" } }
-        if !(stage is .Compute) && s.kind is .Storage | .StorageTexture { .. } { fail .Unsupported { feature: "@group(${s.group}) @binding(${s.binding}) written by a shader that draws" } }
+        if !(stage is .Compute) && s.kind is .Storage | .StorageTexture { .. } | .RayScene { fail .Unsupported { feature: "@group(${s.group}) @binding(${s.binding}) in a shader that draws" } }
         out.push(at)
     }
     out

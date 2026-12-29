@@ -28,6 +28,10 @@ pub struct RenderPipelineId { priv raw: ObjectId = ObjectId {} }
 pub struct ComputePipelineId { priv raw: ObjectId = ObjectId {} }
 @derive(Copy, Eq, Show)
 pub struct TimestampSetId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct RayMeshId { priv raw: ObjectId = ObjectId {} }
+@derive(Copy, Eq, Show)
+pub struct RaySceneId { priv raw: ObjectId = ObjectId {} }
 
 @inline
 pub fn BufferId.index(id: BufferId) -> u32 { id.raw.index }
@@ -47,6 +51,10 @@ pub fn RenderPipelineId.index(id: RenderPipelineId) -> u32 { id.raw.index }
 pub fn ComputePipelineId.index(id: ComputePipelineId) -> u32 { id.raw.index }
 @inline
 pub fn TimestampSetId.index(id: TimestampSetId) -> u32 { id.raw.index }
+@inline
+pub fn RayMeshId.index(id: RayMeshId) -> u32 { id.raw.index }
+@inline
+pub fn RaySceneId.index(id: RaySceneId) -> u32 { id.raw.index }
 
 /// One `Gpu.submit`. The card finishes them in the order they were handed in.
 @derive(Copy, Eq, Show)

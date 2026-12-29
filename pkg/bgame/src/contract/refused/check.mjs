@@ -18,6 +18,8 @@ const blood = process.argv[2] ?? process.env.BLOOD ?? join(homedir(), `.local/bl
 
 const row = "needs { bgame.Gpu } fails { bgame.GpuError }";
 const make = "bgame.Gpu.create_buffer(bgame.BufferDesc { size: 16, usage: bgame.BufferUsage.from_bits(bgame.BUF_COPY_DST) })?";
+const mesh = "bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 3, triangles: 1 })?";
+const scene = "bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 1 })?";
 const pass = "bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})";
 
 const cases = [
@@ -33,6 +35,21 @@ const cases = [
     { name: "many pipelines that nobody takes", why: "linear_not_consumed",
       good: `pub fn f(move p: bgame.Pipelines) needs { bgame.Gpu } { p.free() }`,
       bad: `pub fn f(move p: bgame.Pipelines) needs { bgame.Gpu } { let _ = p }` },
+    { name: "a mesh for rays that is never destroyed", why: "linear_not_consumed",
+      good: `pub fn f() ${row} { let m = ${mesh}; bgame.Gpu.destroy_ray_mesh(move m) }`,
+      bad: `pub fn f() ${row} { let m = ${mesh} }` },
+    { name: "a scene for rays that leaks when it can't be written", why: "linear_not_consumed",
+      good: `pub fn f() ${row} { let s = ${scene}; defer bgame.Gpu.destroy_ray_scene(move s); bgame.Gpu.write_ray_scene(s, [])? }`,
+      bad: `pub fn f() ${row} { let s = ${scene}; bgame.Gpu.write_ray_scene(s, [])?; bgame.Gpu.destroy_ray_scene(move s) }` },
+    { name: "a mesh for rays that is destroyed twice", why: "use_after_move",
+      good: `pub fn f(move m: bgame.RayMesh) needs { bgame.Gpu } { bgame.Gpu.destroy_ray_mesh(move m) }`,
+      bad: `pub fn f(move m: bgame.RayMesh) needs { bgame.Gpu } { bgame.Gpu.destroy_ray_mesh(move m); bgame.Gpu.destroy_ray_mesh(move m) }` },
+    { name: "a scene for rays that is built inside of a pass", why: "dot_call",
+      good: `pub fn f(mut e: bgame.Encoder, s: bgame.RaySceneId) { e.build_ray_scene(s) }`,
+      bad: `pub fn f(mut e: bgame.ComputePass, s: bgame.RaySceneId) { e.build_ray_scene(s) }` },
+    { name: "a mesh where a scene for rays belongs", why: "type_mismatch",
+      good: `pub fn f(mut e: bgame.Encoder, s: bgame.RayScene) { e.build_ray_scene(s.id()) }`,
+      bad: `pub fn f(mut e: bgame.Encoder, s: bgame.RayMesh) { e.build_ray_scene(s.id()) }` },
     { name: "a buffer that is destroyed twice", why: "use_after_move",
       good: `pub fn f(move b: bgame.Buffer) needs { bgame.Gpu } { bgame.Gpu.destroy_buffer(move b) }`,
       bad: `pub fn f(move b: bgame.Buffer) needs { bgame.Gpu } { bgame.Gpu.destroy_buffer(move b); bgame.Gpu.destroy_buffer(move b) }` },
@@ -232,7 +249,7 @@ try {
     say(fine.ok, "the good twins compile", fine.text);
     for (const c of named("bad")) {
         const { text } = results[kinds.indexOf(c.why)];
-        say(text.split("\n").some((l) => l.includes(` ${c.why}: `) && l.includes(c.id)), `refused: ${c.name}`, text);
+        say(text.split("\n").some((l) => /^\[\w+\] rejected (\w+)/.exec(l)?.[1] === c.why && l.includes(c.id)), `refused: ${c.name}`, text);
     }
 } finally {
     rmSync(root, { recursive: true, force: true });

@@ -83,6 +83,23 @@ test "all that the JSON says about a shader arrives" {
     ][..]
 }
 
+/// What the tool writes for a scene for rays: nothing for D3D11 and OpenGL.
+priv const RAYS: str = r#"{"version":1,"name":"rays","entries":[{"name":"trace","id":"trace","stage":"compute","constants":{},"workgroup":[8,8,1],"capabilities":["RayQuery"],"files":{"spv":"rays.trace.spv","dxil":"rays.trace.dxil"},"bindings":[0,1],"glUnits":[]}],"bindings":[{"group":0,"binding":0,"name":"world","kind":"rayScene","stages":["compute"],"vulkan":{"set":0,"binding":0},"d3d12":{"register":"t","index":0,"space":0}},{"group":0,"binding":1,"name":"from_","kind":"storage","access":"read","size":16,"stride":16,"stages":["compute"],"vulkan":{"set":0,"binding":1},"d3d12":{"register":"t","index":1,"space":0},"d3d11":{"register":"t","slot":0},"gl":{"storage":0}}],"glUnits":[]}"#
+
+test "a scene for rays has a place in Vulkan and D3D12 alone" {
+    let m = lit(RAYS)?.with_code(codes_like(.Spirv, 1))?
+    assert m.slots()[0] == BindingSlot { group: 0, binding: 0, kind: .RayScene, d3d12_register: 0, d3d12_space: 0, d3d11_register: 0, gl_unit: 0 }
+    for api in [GpuApi.D3d11, .OpenGl] { assert (try ShaderMap.from_json("rays.json", RAYS, api, ShaderLimits {})) is .Err(ShaderFileError { fault: .NotBuilt { .. }, .. }) }
+    // Everything else needs its place there.
+    assert (try lit(RAYS.replace(",\"d3d11\":{\"register\":\"t\",\"slot\":0}", ""))) is .Err(ShaderFileError { fault: .Invalid { expected }, .. }) && expected == "d3d11"
+    assert (try lit(RAYS.replace(",\"gl\":{\"storage\":0}", ""))) is .Err(ShaderFileError { fault: .Invalid { expected }, .. }) && expected == "gl"
+    // D3D12 counts it with what is read.
+    assert (try lit(RAYS.replace("\"index\":1", "\"index\":0"))) is .Err(ShaderFileError { fault: .Invalid { .. }, .. })
+    assert (try lit(RAYS.replace("\"workgroup\":[8,8,1],", "").replace("\"compute\"", "\"fragment\""))) is .Err(ShaderFileError { fault: .Unsupported { .. }, .. })
+    provide { Gpu.Sim } { Gpu.destroy_shader(must(try m.create())) }
+    provide { Gpu.SimWithoutRays } { assert refusal(try m.create()) == .Unsupported }
+}
+
 test "the simulated card takes the shader, and makes a pipeline that fits it" {
     provide { Gpu.Sim } {
         let m = lit(LIT)?.with_code(codes_like(.Spirv, 3))?
@@ -118,7 +135,7 @@ test "what the contract doesn't have is refused, with the place it is at" {
         ("\"location\":2", "\"location\":16", "place.TWICE1", .None, "@location(16), where 16 is the end")
         ("\"workgroup\"", "\"capabilities\":[\"Int8\",\"Int64\"],\"workgroup\"", "step.TWICE1", .None, "the SPIR-V capability Int64")
         ("\"stage\":\"vertex\"", "\"stage\":\"mesh\"", "place.TWICE1", .None, "a stage called mesh")
-        ("\"bindings\":[1,2,3,4]", "\"bindings\":[1,2,3,4,6]", "paint.TWICE1", .None, "@group(2) @binding(1) written by a shader that draws")
+        ("\"bindings\":[1,2,3,4]", "\"bindings\":[1,2,3,4,6]", "paint.TWICE1", .None, "@group(2) @binding(1) in a shader that draws")
         ("2d-array", "cube", "paint.TWICE1", .Some((1u32, 4u32)), "a texture of dimension cube")
         ("\"depth\"", "\"sint\"", "paint.TWICE1", .Some((1, 4)), "a texture of sint")
         ("\"sample\":\"float\"", "\"sample\":\"float\",\"multisampled\":true", "paint.TWICE1", .Some((1, 6)), "a multisampled texture")

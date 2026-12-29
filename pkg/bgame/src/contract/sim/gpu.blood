@@ -3,10 +3,17 @@
 /// can be read back; it follows index buffers and indirect arguments; and `GpuTape` says what
 /// was asked of it, makes it slow, makes it fail and takes the card away.
 ///
-/// It draws no triangles and runs no shaders.
+/// It draws no triangles, runs no shaders and follows no rays.
 namespace bgame
 
-pub bundle Gpu.Sim = { GpuDriver.Sim, PipelineMaker.Idle, Gpu.Hosted }
+pub bundle Gpu.Sim = { SimLimits.All, GpuDriver.Sim, PipelineMaker.Idle, Gpu.Hosted }
+/// For what a game does on a card that has no units for rays.
+pub bundle Gpu.SimWithoutRays = { SimLimits.WithoutRays, GpuDriver.Sim, PipelineMaker.Idle, Gpu.Hosted }
+
+/// What the simulated card can do. A test may have a layer of its own, for example with small textures.
+pub service SimLimits { fn limits() -> GpuLimits }
+pub layer SimLimits.All: SimLimits { fn limits() -> GpuLimits { SIM_LIMITS } }
+pub layer SimLimits.WithoutRays: SimLimits { fn limits() -> GpuLimits { GpuLimits { rays: false, ..SIM_LIMITS } } }
 
 /// What a test sees of the simulated card, and what it can do to it.
 pub service GpuTape {
@@ -30,7 +37,7 @@ pub service GpuTape {
 }
 
 @derive(Copy, Eq, Show)
-pub enum GpuCallKind { CreateBuffer, CreateTexture, CreateSampler, CreateShader, CreateBindGroupLayout, CreateBindGroup, CreateRenderPipeline, CreateComputePipeline, CreateTimestamps, WriteBuffer, WriteTexture, ReadBuffer, Submit, Wait, ConfigureSurface, Acquire, Present }
+pub enum GpuCallKind { CreateBuffer, CreateTexture, CreateSampler, CreateShader, CreateBindGroupLayout, CreateBindGroup, CreateRenderPipeline, CreateComputePipeline, CreateTimestamps, CreateRayMesh, CreateRayScene, WriteBuffer, WriteTexture, WriteRayScene, ReadBuffer, Submit, Wait, ConfigureSurface, Acquire, Present }
 
 @derive(Copy, Eq, Show)
 pub enum GpuCall {
@@ -55,6 +62,11 @@ pub enum GpuCall {
     DestroyComputePipeline { id: ComputePipelineId }
     CreateTimestamps { id: TimestampSetId, count: u32 }
     DestroyTimestamps { id: TimestampSetId }
+    CreateRayMesh { id: RayMeshId, desc: RayMeshDesc }
+    DestroyRayMesh { id: RayMeshId }
+    CreateRayScene { id: RaySceneId, desc: RaySceneDesc }
+    DestroyRayScene { id: RaySceneId }
+    WriteRayScene { id: RaySceneId, instances: u32 }
     /// The commands of a submission stand before it, one call each.
     Command { command: GpuCommand }
     Submit { number: u64 }
@@ -76,6 +88,8 @@ pub struct GpuLive {
     pub render_pipelines: u32 = 0
     pub compute_pipelines: u32 = 0
     pub timestamps: u32 = 0
+    pub ray_meshes: u32 = 0
+    pub ray_scenes: u32 = 0
 }
 
 priv const SIM_LIMITS: GpuLimits = GpuLimits {
@@ -85,6 +99,7 @@ priv const SIM_LIMITS: GpuLimits = GpuLimits {
     max_buffer_size: 268_435_456
     max_storage_size: 134_217_728
     timestamps: true
+    rays: true
 }
 priv const SIM_FORMAT: TextureFormat = .Bgra8Unorm
 
@@ -95,6 +110,10 @@ priv struct SimFault { priv kind: GpuCallKind, priv skip: u32, priv error: GpuEr
 priv struct SimBuffer { priv size: u64 = 0, priv data: Vec<u8> = [] }
 priv struct SimTexture { priv desc: TextureDesc, priv data: Vec<u8> = [] }
 priv struct SimPipeline { priv needs: [VertexNeed; 8] = [VertexNeed {}; 8], priv count: u32 = 0 }
+
+/// `indices`: a number for what was in them at the last build.
+@derive(Copy)
+priv struct SimRayMesh { priv format: Option<IndexFormat> = .None, priv indices: u64 = 0 }
 
 /// What a draw finds set.
 priv struct SimBound {
@@ -111,6 +130,7 @@ priv struct SimCard {
     priv textures: Vec<SimTexture> = []
     priv pipelines: Vec<SimPipeline> = []
     priv stamps: Vec<Vec<u64>> = []
+    priv ray_meshes: Vec<SimRayMesh> = []
     priv at_once: bool = true
     priv submitted: u64 = 0
     priv done: u64 = 0
@@ -315,7 +335,17 @@ priv fn sim_run(mut c: SimCard, mut b: SimBound, list: CommandList, command: Gpu
             }
         }
         .BeginCompute { timestamps } => if timestamps is .Some(t) { sim_stamp(mut c, t.set, t.begin) }
-        .EndRender | .EndCompute | .SetViewport { .. } | .SetScissor { .. } | .Draw { .. } | .SetBindGroup { .. } | .SetComputePipeline { .. } | .Dispatch { .. } => {}
+        .BuildRayMesh { mesh, from } => {
+            let (there, indices) = sim_triangles(c, c.ray_meshes[mesh.raw.index].format, from)
+            if !there { return .Some(.OutOfBounds) }
+            c.ray_meshes[mesh.raw.index].indices = indices
+        }
+        .RefitRayMesh { mesh, from } => {
+            let (there, indices) = sim_triangles(c, c.ray_meshes[mesh.raw.index].format, from)
+            if !there { return .Some(.OutOfBounds) }
+            if indices != c.ray_meshes[mesh.raw.index].indices { return .Some(.LayoutMismatch) }
+        }
+        .BuildRayScene { .. } | .EndRender | .EndCompute | .SetViewport { .. } | .SetScissor { .. } | .Draw { .. } | .SetBindGroup { .. } | .SetComputePipeline { .. } | .Dispatch { .. } => {}
     }
     .None
 }
@@ -334,19 +364,36 @@ priv fn sim_end(mut c: SimCard, list: CommandList, open: GpuCommand) {
     }
 }
 
+/// Index `k` of those in `s`.
+priv fn sim_index(c: SimCard, s: BufferSlice, format: IndexFormat, k: u64) -> u32 {
+    match format {
+        .U32 => sim_word(c, s, k)
+        .U16 => {
+            let word = sim_word(c, s, k / 2)
+            if k % 2 == 0 { word & 0xFFFF } else { word >> 16 }
+        }
+    }
+}
+
+/// Whether every index has its corner, and a number that is another one for other indices.
+priv fn sim_triangles(c: SimCard, format: Option<IndexFormat>, t: RayTriangles) -> (bool, u64) {
+    let sum: u64 = 0xCBF2_9CE4_8422_2325
+    if t.indices is .Some(s) && format is .Some(f) {
+        for k in 0..t.triangles.to_u64() * 3 {
+            let i = sim_index(c, s, f, k)
+            if i >= t.corner_count { return (false, 0) }
+            sum = (sum ^ i.to_u64()).wrapping_mul(0x100_0000_01B3)
+        }
+    }
+    (true, sum)
+}
+
 /// Every index of the draw finds its vertex in every buffer.
 priv fn sim_indices(c: SimCard, b: SimBound, indices: u32, first: u32, base: i32) -> Option<Rule> {
     let .Some(i) = b.index else { return .Some(.MissingIndexBuffer) }
     let highest: i64 = -1
     for k in first.to_u64()..first.to_u64() + indices.to_u64() {
-        let raw = match i.1 {
-            .U32 => sim_word(c, i.0, k)
-            .U16 => {
-                let word = sim_word(c, i.0, k / 2)
-                if k % 2 == 0 { word & 0xFFFF } else { word >> 16 }
-            }
-        }
-        let vertex = raw.to_i64() + base.to_i64()
+        let vertex = sim_index(c, i.0, i.1, k).to_i64() + base.to_i64()
         if vertex < 0 { return .Some(.OutOfBounds) }
         highest = std.num.max<i64>(highest, vertex)
     }
@@ -383,11 +430,11 @@ priv fn sim_submit(mut c: SimCard, list: CommandList, fence: Fence) fails { GpuE
     c.calls.push(.Submit(fence.number))
 }
 
-pub layer GpuDriver.Sim: GpuDriver, GpuTape {
+pub layer GpuDriver.Sim: GpuDriver, GpuTape needs { SimLimits } {
     let st: std.sync.Mutex<SimCard> = sim_open()
     defer sim_close(st)
 
-    fn limits() -> GpuLimits { SIM_LIMITS }
+    fn limits() -> GpuLimits { SimLimits.limits() }
     fn message() -> str { st.with { mut c => c.words.clone() } }
 
     fn create_buffer(id: BufferId, desc: BufferDesc) fails { GpuError } {
@@ -527,6 +574,33 @@ pub layer GpuDriver.Sim: GpuDriver, GpuTape {
     fn destroy_timestamps(id: TimestampSetId) { st.with { mut c => c.live.timestamps -= 1; c.calls.push(.DestroyTimestamps(id)) } }
     fn read_timestamps(id: TimestampSetId, first: u32, mut out: [u64]) {
         for i in 0..out.len() { out[i] = st.with { mut c => c.stamps[id.raw.index][first.to_u64() + i] } }
+    }
+
+    fn create_ray_mesh(id: RayMeshId, desc: RayMeshDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateRayMesh)?
+            // One that failed left its place out.
+            while c.ray_meshes.len() < id.raw.index.to_u64() { c.ray_meshes.push(SimRayMesh {}) }
+            put_at(mut c.ray_meshes, id.raw.index, SimRayMesh { format: desc.indices })
+            c.live.ray_meshes += 1
+            c.calls.push(.CreateRayMesh { id, desc })
+        }
+    }
+    fn destroy_ray_mesh(id: RayMeshId) { st.with { mut c => c.live.ray_meshes -= 1; c.calls.push(.DestroyRayMesh(id)) } }
+    fn create_ray_scene(id: RaySceneId, desc: RaySceneDesc) fails { GpuError } {
+        st.with { mut c =>
+            sim_turn(mut c, .CreateRayScene)?
+            c.live.ray_scenes += 1
+            c.calls.push(.CreateRayScene { id, desc })
+        }
+    }
+    fn destroy_ray_scene(id: RaySceneId) { st.with { mut c => c.live.ray_scenes -= 1; c.calls.push(.DestroyRayScene(id)) } }
+    fn write_ray_scene(id: RaySceneId, instances: [RayInstance]) fails { GpuError } {
+        let count = instances.len().to_u32()
+        st.with { mut c =>
+            sim_turn(mut c, .WriteRayScene)?
+            c.calls.push(.WriteRayScene { id, instances: count })
+        }
     }
 
     fn submit(list: CommandList, fence: Fence) fails { GpuError } { st.with { mut c => sim_submit(mut c, list, fence)? } }

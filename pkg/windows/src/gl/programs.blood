@@ -142,6 +142,7 @@ priv fn route(c: Card, s: HeldShader, stages: [Option<Stage>; 2], groups: [bgame
                 }
                 // Those are in the pairs.
                 .Texture { .. } | .Sampler(_) => continue
+                .RayScene => fail Refusal { error: .Unsupported, words: "OpenGL has no scenes for rays" }
             }
             if slot.kind is .Storage | .StorageTexture { .. } { r.writes = true }
             let .Some(p) = place(c.layouts[groups[slot.group].index()], slot.binding) else { continue }
