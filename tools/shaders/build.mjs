@@ -23,6 +23,8 @@ const EXTENSIONS = { vertex: 'vert', fragment: 'frag', compute: 'comp' };
 const KITS = 'C:/Program Files (x86)/Windows Kits/10/bin';
 /** Where first vertex and first instance are for D3D: a register space far from any group, and the last slot of D3D11. */
 const DRAW_SPACE = 15, DRAW_SLOT = 13;
+/** What has ray queries. Direct3D 11 and OpenGL have nothing like them. */
+const WITH_RAYS = ['spv', 'dxil'];
 /** Direct3D 11.0 has so many of each for one stage. The last constant buffer is ours. */
 const D3D11 = { b: 13, t: 128, s: 16, u: 8 };
 /** A depth texture that is not only compared with has a second name in GLSL, at this binding and up. WebGPU allows none so high. */
@@ -131,7 +133,7 @@ function plainDepth(code) {
 // --- Where things are bound -------------------------------------------------------------------------------------------
 
 const place = (b) => `${b.group} ${b.binding}`;
-const LETTER = { uniform: 'b', sampler: 's', texture: 't', storageTexture: 'u' };
+const LETTER = { uniform: 'b', sampler: 's', texture: 't', rayScene: 't', storageTexture: 'u' };
 const letterOf = (b) => LETTER[b.kind] ?? (b.access === 'read' ? 't' : 'u');
 
 /** One map for all entry points of a shader. Vulkan and D3D12 keep group and binding; D3D11 and OpenGL count from 0, in order of group and binding. */
@@ -153,8 +155,9 @@ function bindingMap(entries) {
     const letter = letterOf(b), kind = { uniform: 'uniform', storage: 'storage', storageTexture: 'image' }[b.kind];
     return {
       ...b, ...(b.kind === 'texture' && { filtered }), ...(b.kind === 'sampler' && { comparison }), stages: Object.values(PROFILES).map((p) => Object.keys(PROFILES).find((s) => PROFILES[s] === p)).filter((s) => stages.includes(s)),
-      vulkan: { set: b.group, binding: b.binding }, d3d12: { register: letter, index: b.binding, space: b.group }, d3d11: { register: letter, slot: next(letter, b) },
-      gl: kind ? { [kind]: next(kind, b) } : { units: glUnits.filter((u) => String(b.kind === 'sampler' ? u.sampler : u.texture) === String([b.group, b.binding])).map((u) => u.unit) },
+      vulkan: { set: b.group, binding: b.binding }, d3d12: { register: letter, index: b.binding, space: b.group },
+      ...(b.kind !== 'rayScene' && { d3d11: { register: letter, slot: next(letter, b) },
+        gl: kind ? { [kind]: next(kind, b) } : { units: glUnits.filter((u) => String(b.kind === 'sampler' ? u.sampler : u.texture) === String([b.group, b.binding])).map((u) => u.unit) } }),
     };
   });
   return { bindings, glUnits, counts };
@@ -275,17 +278,17 @@ const kit = (tool) => (existsSync(KITS) ? readdirSync(KITS).filter((v) => /^10\.
 async function main() {
   const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' }, include: { type: 'string', multiple: true, default: [] }, formats: { type: 'string', default: FORMATS.join() }, only: { type: 'string' }, jobs: { type: 'string' }, timeout: { type: 'string', default: '900' }, dxc: { type: 'string' }, fxc: { type: 'string' }, naga: { type: 'string', default: 'naga' }, 'spirv-opt': { type: 'string' }, 'no-spirv-opt': { type: 'boolean' }, 'keep-loop-counters': { type: 'boolean' }, 'keep-load-checks': { type: 'boolean' }, keep: { type: 'boolean' }, cache: { type: 'string', default: join(tmpdir(), 'bgame-shader-cache') }, 'no-cache': { type: 'boolean' }, report: { type: 'string' }, help: { type: 'boolean' } } });
   if (o.help || !o.out || !positionals.length) { console.log(HELP); return o.help ? 0 : 2; }
-  const formats = [...new Set(o.formats.split(','))], wrong = formats.find((f) => !FORMATS.includes(f)), out = resolve(o.out), jobs = Number(o.jobs ?? availableParallelism()), limit = Number(o.timeout);
+  const asked = [...new Set(o.formats.split(','))], wrong = asked.find((f) => !FORMATS.includes(f)), out = resolve(o.out), jobs = Number(o.jobs ?? availableParallelism()), limit = Number(o.timeout);
   if (wrong !== undefined) throw new Trouble(`--formats: there is no "${wrong}", only ${FORMATS.join(', ')}`);
   if (!(jobs >= 1) || !(limit > 0)) throw new Trouble('--jobs and --timeout must be numbers above 0');
   const tools = { naga: o.naga, dxc: o.dxc ?? kit('dxc.exe'), fxc: o.fxc ?? kit('fxc.exe'), opt: o['no-spirv-opt'] ? undefined : o['spirv-opt'] ?? spirvTool('spirv-opt') }, version = await run(tools.naga, ['--version'], '.', 20);
   if (!version.ok) throw new Trouble(`naga does not run: ${version.text}\nInstall it with: cargo install naga-cli --version ${NAGA} --locked`);
   if (version.text !== NAGA) throw new Trouble(`this needs naga ${NAGA}, and here is ${version.text}. Install it with: cargo install naga-cli --version ${NAGA} --locked`);
-  for (const [format, tool] of [['dxil', 'dxc'], ['dxbc', 'fxc']]) if (formats.includes(format) && !existsSync(tools[tool] ?? '')) throw new Trouble(`${tool}.exe was not found for ${format}. Give it with --${tool}, or leave ${format} out of --formats`);
+  for (const [format, tool] of [['dxil', 'dxc'], ['dxbc', 'fxc']]) if (asked.includes(format) && !existsSync(tools[tool] ?? '')) throw new Trouble(`${tool}.exe was not found for ${format}. Give it with --${tool}, or leave ${format} out of --formats`);
   if (o['spirv-opt'] && o['no-spirv-opt']) throw new Trouble('--spirv-opt and --no-spirv-opt contradict each other');
   /** Which spirv-opt it is, for the map. `null` when naga's SPIR-V stays as it is. */
   let optimizer = null;
-  if (formats.includes('spv') && !o['no-spirv-opt']) {
+  if (asked.includes('spv') && !o['no-spirv-opt']) {
     if (!existsSync(tools.opt ?? '')) throw new Trouble(`spirv-opt was not found${tools.opt ? ` at ${tools.opt}` : ''}, and naga's SPIR-V can be slower without it. It is part of the Vulkan SDK (https://vulkan.lunarg.com/sdk/home), and of the package spirv-tools on Linux. Install one, or give the program with --spirv-opt. To do without: --no-spirv-opt`);
     const r = await run(tools.opt, ['--version'], '.', 20);
     optimizer = r.ok ? /^SPIRV-Tools (\S+)/.exec(r.text)?.[1] : undefined;
@@ -318,13 +321,16 @@ async function main() {
     try { list = JSON.parse(readFileSync(p, 'utf8')); } catch (e) { throw new Trouble(`${p}: ${e.message}`); }
     if (!Array.isArray(list.shaders)) throw new Trouble(`${p}: has no list "shaders"`);
     for (const s of list.shaders) {
-      const odd = Object.keys(s).find((k) => !['file', 'name', 'instead', 'entries', 'constants', 'keepLoopCounters', 'keepLoadChecks', 'mergeReturn', 'noContraction'].includes(k));
+      const odd = Object.keys(s).find((k) => !['file', 'name', 'instead', 'entries', 'constants', 'formats', 'keepLoopCounters', 'keepLoadChecks', 'mergeReturn', 'noContraction'].includes(k));
       if (!s.file || odd) throw new Trouble(`${p}: ${s.file ? `${s.file} has "${odd}", which means nothing` : 'a shader without "file"'}`);
       for (const k of ['keepLoopCounters', 'keepLoadChecks', 'mergeReturn']) if (![undefined, true, false].includes(s[k])) throw new Trouble(`${p}: "${k}" of ${s.file} must be true or false`);
+      if (s.formats !== undefined && !(Array.isArray(s.formats) && s.formats.length)) throw new Trouble(`${p}: "formats" of ${s.file} must be a list of formats`);
       const exact = s.noContraction;
       if (![undefined, true, false].includes(exact) && !(Array.isArray(exact) && exact.length)) throw new Trouble(`${p}: "noContraction" of ${s.file} must be true, false or a list of formats`);
-      const unknown = Array.isArray(exact) ? exact.find((f) => !FORMATS.includes(f)) : undefined;
-      if (unknown !== undefined) throw new Trouble(`${p}: "noContraction" of ${s.file}: there is no format ${JSON.stringify(unknown)}, only ${FORMATS.join(', ')}`);
+      for (const [k, some] of [['formats', s.formats], ['noContraction', exact]]) {
+        const unknown = Array.isArray(some) ? some.find((f) => !FORMATS.includes(f)) : undefined;
+        if (unknown !== undefined) throw new Trouble(`${p}: "${k}" of ${s.file}: there is no format ${JSON.stringify(unknown)}, only ${FORMATS.join(', ')}`);
+      }
       wanted.push({ ...s, folders: [folder, ...(list.include ?? []).map((i) => resolve(folder, i)), ...o.include] });
     }
   }
@@ -338,7 +344,7 @@ async function main() {
   const tell = (row, r) => { report.push({ ...row, ok: r.ok, seconds: Number((r.seconds ?? 0).toFixed(2)), ...(!r.ok && { error: r.text }) }); };
 
   async function build(shader) {
-    const { name, folders, instead = {}, constants = [{}] } = shader, counted = o['keep-loop-counters'] || shader.keepLoopCounters, guarded = o['keep-load-checks'] || shader.keepLoadChecks, exact = FORMATS.filter((f) => shader.noContraction === true || (shader.noContraction || []).includes(f)), own = join(scratch, name);
+    const { name, folders, instead = {}, constants = [{}] } = shader, formats = asked.filter((f) => !shader.formats || shader.formats.includes(f)), guarded = o['keep-load-checks'] || shader.keepLoadChecks, exact = FORMATS.filter((f) => shader.noContraction === true || (shader.noContraction || []).includes(f)), own = join(scratch, name);
     mkdirSync(own);
     const took = new Set(), pieces = assemble(shader.file, folders, instead, took), code = pieces.map((p) => p.text).join(''), lines = linesOf(pieces), wgsl = `${name}.wgsl`;
     const idle = Object.keys(instead).find((k) => !took.has(k));
@@ -379,6 +385,16 @@ async function main() {
       if (r.ok) e.seen = reflect(readFileSync(join(own, `${e.id}.g.spv`)), globals); else fails(e, 'reflection', r);
     }));
     if (failed) return;
+    for (const e of entries) {
+      e.rays = e.seen.capabilities.includes('RayQuery') || e.seen.bindings.some((b) => b.kind === 'rayScene');
+      // The driver may unroll a loop of ray queries that has no counter, and carry all of them at once: 1.8 times slower where it was measured.
+      e.counted = o['keep-loop-counters'] || (shader.keepLoopCounters ?? e.rays);
+      for (const f of formats) if (e.rays && !WITH_RAYS.includes(f)) fails(e, f, { text: `${f === 'dxbc' ? 'Direct3D 11' : 'OpenGL'} has no ray queries. Say "formats": ${JSON.stringify(WITH_RAYS)} for this shader in the list, and it gets no ${f}` });
+    }
+    // For such a file naga writes no GLSL, and puts types into the HLSL that fxc doesn't know, whatever the entry point does.
+    const lacks = /\benable\s[^;]*\bwgpu_ray_query\b/.test(bare) ? formats.find((f) => !WITH_RAYS.includes(f)) : undefined;
+    if (!failed && lacks) fails(entries[0], lacks, { text: `a file that enables ray queries gives no ${lacks}, not even for an entry point without them. Put that one into a file of its own` });
+    if (failed) return;
     const map = bindingMap(entries), deep = formats.includes('glsl') && /texture_depth_/.test(code);
     if (deep) {
       const r = await naga(wgsl, 'plain.wgsl');
@@ -395,16 +411,16 @@ async function main() {
     const put = (e, format, bytes) => { writeFileSync(join(out, `${name}.${e.id}.${format}`), bytes); (e.files ??= {})[format] = `${name}.${e.id}.${format}`; };
     const direct = async (e, format) => {
       if (e.seen.countsGroups) throw new Trouble('@builtin(num_workgroups) has no counterpart in Direct3D. Pass the number in a uniform');
-      const eleven = format === 'dxbc', to = `${e.id}.${eleven ? '50' : '60'}.hlsl`, r = await naga(wgsl, to, ...e.args, '--shader-model', eleven ? '50' : '60');
+      const eleven = format === 'dxbc', model = eleven ? '50' : e.rays ? '65' : '60', to = `${e.id}.${model}.hlsl`, r = await naga(wgsl, to, ...e.args, '--shader-model', model);
       if (!r.ok) return r;
       if (eleven) {
         const over = Object.entries(D3D11).find(([letter, many]) => map.counts[letter] + 1 > many);
         if (over) throw new Trouble(`Direct3D 11 has ${over[1]} ${over[0]} registers, and this shader needs ${map.counts[over[0]] + 1}. List fewer entry points together`);
         if (e.stage === 'fragment' && e.seen.bindings.some((b) => letterOf(b) === 'u')) throw new Trouble('Direct3D 11 counts what a fragment shader writes together with its targets. Write in a compute shader');
       }
-      const written = readFileSync(join(own, to), 'utf8'), { code: text, main } = hlsl(counted ? written : uncountedHlsl(written), map, e.stage, eleven);
+      const written = readFileSync(join(own, to), 'utf8'), { code: text, main } = hlsl(e.counted ? written : uncountedHlsl(written), map, e.stage, eleven);
       writeFileSync(join(own, to), text);
-      const file = `${e.id}.${format}`, profile = `${PROFILES[e.stage]}_${eleven ? '5_0' : '6_0'}`;
+      const file = `${e.id}.${format}`, profile = `${PROFILES[e.stage]}_${[...model].join('_')}`;
       const strict = exact.includes(format) ? ['-Gis'] : [];
       const c = await (eleven ? compiled(tools.fxc, ['-nologo', '-T', profile, '-E', main, ...strict, '-Qstrip_debug'], to, '-Fo', file, own) : compiled(tools.dxc, ['-HV', '2018', '-no-warnings', '-T', profile, '-E', main, ...strict, '-Qstrip_debug'], to, '-Fo', file, own));
       if (c.ok) { put(e, format, readFileSync(join(own, file))); if (o.keep) put(e, eleven ? 'dxbc.hlsl' : 'dxil.hlsl', text); }
@@ -415,7 +431,7 @@ async function main() {
       async spv(e) {
         const passes = optimizer && passesFor(e.stage, shader.mergeReturn), from = `${e.id}.naga.spv`, to = passes ? `${e.id}.spv` : from;
         let r = await naga(wgsl, from, ...e.args, ...safe, '--spirv-version', '1.3');
-        if (r.ok && !counted) writeFileSync(join(own, from), uncountedSpirv(readFileSync(join(own, from))));
+        if (r.ok && !e.counted) writeFileSync(join(own, from), uncountedSpirv(readFileSync(join(own, from))));
         if (r.ok && !guarded) writeFileSync(join(own, from), checkedMips(readFileSync(join(own, from))));
         // Before `spirv-opt`, so that it puts no steps together either, and behind it for what it made anew.
         if (r.ok && exact.includes('spv')) writeFileSync(join(own, from), exactSpirv(readFileSync(join(own, from))));
