@@ -1,0 +1,332 @@
+/// From messages to events. Pure, so that every order of messages can be tried without a window.
+namespace bgame_windows.window
+
+/// So many events wait for `InputEvents.next` at most. A program that takes none of them loses them all.
+priv const INPUT_ROOM: u64 = 4096
+priv const PADS: u64 = 4
+
+/// What the messages ask of the one who read them.
+@derive(Copy, Eq, Show)
+priv struct Chores {
+    /// A window over the whole screen has to be fitted to it again.
+    priv refit: bool = false
+    /// The cursor got out of the middle, or the middle moved.
+    priv hold: bool = false
+    /// The capture is over.
+    priv let_go: bool = false
+}
+
+@derive(Copy)
+priv struct Pad {
+    priv here: bool = false
+    /// As it was last seen. A button that was down before anybody listened isn't `told`, and has no `Up`.
+    priv buttons: u16 = 0
+    priv told: u16 = 0
+    /// As it was last told.
+    priv sticks: [i16; 4] = [0; 4]
+    priv triggers: [u8; 2] = [0; 2]
+}
+
+priv struct Reader {
+    priv focused: bool = false
+    priv captured: bool = false
+    priv width: u32 = 0
+    priv height: u32 = 0
+    /// Dots an inch.
+    priv dpi: u32 = 96
+    /// By the number of its place.
+    priv held: [bool; 512] = [false; 512]
+    /// A bit for each button that is down, in the order of `bgame.MouseButton`.
+    priv buttons: u32 = 0
+    /// The message of the click that brings the focus.
+    priv click: u32 = 0
+    /// When the left Control went down.
+    priv control_at: u32 = 0
+    priv typed: Joiner = Joiner {}
+    priv pointer: Option<Point> = .None
+    /// Where a mouse was that only knows places, such as the one of a remote desktop.
+    priv spot: Option<Point> = .None
+    /// Pixels of the first screen, and of all together.
+    priv main: Point = Point {}
+    priv all: Point = Point {}
+    priv pads: [Pad; 4] = [Pad {}; 4]
+    priv chores: Chores = Chores {}
+    priv events: std.VecDeque<bgame.WindowEvent>
+    priv inputs: std.VecDeque<bgame.InputEvent>
+}
+
+priv fn reader_new() -> Reader {
+    Reader { events: std.VecDeque.with_capacity<bgame.WindowEvent>(64), inputs: std.VecDeque.with_capacity<bgame.InputEvent>(INPUT_ROOM + 1) }
+}
+
+@inline
+priv fn low(x: u64) -> u32 { (x & 0xFFFF).to_u32() }
+@inline
+priv fn high_half(x: u64) -> u32 { ((x >> 16) & 0xFFFF).to_u32() }
+/// A half with its sign, for places and notches.
+@inline
+priv fn signed(x: u32) -> i32 requires x <= 0xFFFF { if x >= 0x8000 { x.to_i32() - 0x10000 } else { x.to_i32() } }
+@inline
+priv fn bits_of(l: i64) -> u64 { l.cast_unsigned() }
+
+/// Nothing is held any more, and nobody needs to be told.
+priv fn forget(mut r: Reader) {
+    r.held = [false; 512]
+    r.buttons = 0
+    r.click = 0
+    r.typed = Joiner {}
+    r.spot = .None
+    for p in mut r.pads {
+        p.told = 0
+        p.sticks = [0; 4]
+        p.triggers = [0; 2]
+    }
+}
+
+priv fn say(mut r: Reader, e: bgame.InputEvent) {
+    if r.inputs.len() >= INPUT_ROOM {
+        r.inputs.clear()
+        forget(mut r)
+        r.inputs.push_back(.AllReleased)
+        return
+    }
+    r.inputs.push_back(e)
+}
+
+priv fn move_on(mut r: Reader, x: f32, y: f32) {
+    if x == 0.0 && y == 0.0 { return }
+    let before = (0.0f32, 0.0f32)
+    if r.inputs.back() is .Some(e) { if e is .Motion { x: a, y: b } { before = (a, b) } }
+    if before != (0.0, 0.0) { let _ = r.inputs.pop_back() }
+    say(mut r, .Motion { x: before.0 + x, y: before.1 + y })
+}
+
+/// Only the last place counts of several in a row.
+priv fn point_at(mut r: Reader, p: Point) {
+    let again = if r.inputs.back() is .Some(e) { e is .Pointer { .. } } else { false }
+    if again { let _ = r.inputs.pop_back() }
+    say(mut r, .Pointer { x: p.x.to_f32(), y: p.y.to_f32() })
+}
+
+priv fn resized(mut r: Reader, width: u32, height: u32) {
+    // A window that is only its title has nothing to draw either.
+    let (w, h) = if width == 0 || height == 0 { (0u32, 0u32) } else { (width, height) }
+    if r.width == w && r.height == h { return }
+    r.width = w
+    r.height = h
+    let again = if r.events.back() is .Some(e) { e is .Resized { .. } } else { false }
+    if again { let _ = r.events.pop_back() }
+    r.events.push_back(.Resized { width: w, height: h })
+}
+
+priv fn scaled(mut r: Reader, dpi: u32) {
+    if r.dpi == dpi || dpi == 0 { return }
+    r.dpi = dpi
+    r.events.push_back(.Scaled { scale: dpi.to_f32() / 96.0 })
+}
+
+priv fn focus(mut r: Reader, on: bool) {
+    if r.focused == on { return }
+    r.focused = on
+    if on {
+        r.events.push_back(.FocusGained)
+        if r.pointer is .Some(p) { point_at(mut r, p) }
+        return
+    }
+    if r.captured { r.chores.let_go = true }
+    r.captured = false
+    forget(mut r)
+    r.events.push_back(.FocusLost)
+    say(mut r, .AllReleased)
+}
+
+priv fn key_down(mut r: Reader, scan: u64, again: bool, time: u32) {
+    let .Some(key) = key_at(scan) else { return }
+    if r.held[scan] {
+        say(mut r, .KeyDown { key, repeat: true })
+        return
+    }
+    // Held since before the window had the focus.
+    if again { return }
+    // AltGr comes as Control and Alt, both at the same time. By its place it's one key.
+    if scan == ALT_RIGHT && r.held[CONTROL_LEFT] && r.control_at == time {
+        r.held[CONTROL_LEFT] = false
+        let last = if r.inputs.back() is .Some(e) { e == .KeyDown { key: .ControlLeft } } else { false }
+        if last { let _ = r.inputs.pop_back() } else { say(mut r, .KeyUp { key: .ControlLeft }) }
+    }
+    if scan == CONTROL_LEFT { r.control_at = time }
+    r.held[scan] = true
+    say(mut r, .KeyDown { key })
+}
+
+priv fn key_up(mut r: Reader, scan: u64) {
+    let .Some(key) = key_at(scan) else { return }
+    // Windows only tells when this one is let go.
+    if scan == PRINT_SCREEN && !r.held[scan] { say(mut r, .KeyDown { key }) }
+    else if !r.held[scan] { return }
+    r.held[scan] = false
+    say(mut r, .KeyUp { key })
+}
+
+/// While both are down, Windows doesn't tell which one goes up first. Whoever reads asks for them then.
+@inline
+priv fn both_shifts(r: Reader) -> bool { r.held[SHIFT_LEFT] && r.held[SHIFT_RIGHT] }
+
+@inline
+priv fn button_at(i: u32) -> bgame.MouseButton {
+    match i {
+        0 => .Left
+        1 => .Right
+        2 => .Middle
+        3 => .Back
+        _ => .Forward
+    }
+}
+
+priv fn button_down(mut r: Reader, i: u32, message: u32) {
+    let mine = r.click == message
+    r.click = 0
+    if mine || !r.focused || (r.buttons >> i) & 1 == 1 { return }
+    r.buttons |= 1 << i
+    say(mut r, .ButtonDown { button: button_at(i) })
+}
+
+priv fn button_up(mut r: Reader, i: u32) {
+    if (r.buttons >> i) & 1 == 0 { return }
+    r.buttons &= ~(1 << i)
+    say(mut r, .ButtonUp { button: button_at(i) })
+}
+
+priv fn mouse_went(mut r: Reader, flags: u64, far: u64) {
+    let (x, y) = ((far & 0xFFFF_FFFF).to_u32().cast_signed(), (far >> 32).to_u32().cast_signed())
+    if !r.captured { return }
+    if flags & 1 == 0 {
+        move_on(mut r, x.to_f32(), y.to_f32())
+        return
+    }
+    // MOUSE_MOVE_ABSOLUTE: 0 to 65535 over the first screen, or with MOUSE_VIRTUAL_DESKTOP over all of them.
+    let over = if flags & 2 != 0 { r.all } else { r.main }
+    let before = r.spot
+    r.spot = .Some(Point { x, y })
+    if before is .Some(b) {
+        move_on(mut r, (x.to_f32() - b.x.to_f32()) * over.x.to_f32() / 65535.0, (y.to_f32() - b.y.to_f32()) * over.y.to_f32() / 65535.0)
+    }
+}
+
+/// Everything that is held is let go, one after the other: messages were lost, and an `Up` may be among them.
+priv fn let_all_go(mut r: Reader) {
+    for scan in 0..SCANS { if r.held[scan] { key_up(mut r, scan) } }
+    for i in 0u32..5 { button_up(mut r, i) }
+}
+
+/// The scan code of a key's message.
+@inline
+priv fn scan_in(m: Message) -> u64 { (bits_of(m.l) >> 16) & 0x1FF }
+
+priv fn read(mut r: Reader, m: Message) {
+    let l = bits_of(m.l)
+    match m.id {
+        // WM_MOVE
+        0x0003 => if r.captured { r.chores.hold = true }
+        // WM_SIZE, and SIZE_MINIMIZED
+        0x0005 => {
+            if m.w == 1 { resized(mut r, 0, 0) } else { resized(mut r, low(l), high_half(l)) }
+            if r.captured { r.chores.hold = true }
+        }
+        // WM_SETFOCUS, WM_KILLFOCUS
+        0x0007 => focus(mut r, true)
+        0x0008 => focus(mut r, false)
+        // WM_CLOSE
+        0x0010 => r.events.push_back(.CloseAsked)
+        // WM_MOUSEACTIVATE, over HTCLIENT
+        0x0021 => if !r.focused && low(l) == 1 { r.click = high_half(l) }
+        // WM_DISPLAYCHANGE
+        0x007E => r.chores.refit = true
+        // WM_INPUT
+        0x00FF => mouse_went(mut r, m.w, l)
+        // WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP
+        0x0100 | 0x0104 => if r.focused { key_down(mut r, scan_plain(scan_in(m)), (l >> 30) & 1 == 1, m.time) }
+        0x0101 | 0x0105 => if r.focused { key_up(mut r, scan_plain(scan_in(m))) }
+        // WM_CHAR
+        0x0102 => if joined(mut r.typed, low(m.w)) is .Some(c) {
+            if r.focused && c >= 32 && !(c >= 127 && c < 160) { say(mut r, .Typed { character: c }) }
+        }
+        // WM_MOUSEMOVE
+        0x0200 => {
+            let p = Point { x: signed(low(l)), y: signed(high_half(l)) }
+            if r.captured {
+                if p.x != (r.width / 2).to_i32() || p.y != (r.height / 2).to_i32() { r.chores.hold = true }
+                return
+            }
+            if r.pointer == .Some(p) { return }
+            r.pointer = .Some(p)
+            if r.focused { point_at(mut r, p) }
+        }
+        // WM_LBUTTONDOWN and the others
+        0x0201 => button_down(mut r, 0, m.id)
+        0x0202 => button_up(mut r, 0)
+        0x0204 => button_down(mut r, 1, m.id)
+        0x0205 => button_up(mut r, 1)
+        0x0207 => button_down(mut r, 2, m.id)
+        0x0208 => button_up(mut r, 2)
+        0x020B => button_down(mut r, if high_half(m.w) == 1 { 3 } else { 4 }, m.id)
+        0x020C => button_up(mut r, if high_half(m.w) == 1 { 3 } else { 4 })
+        // WM_MOUSEWHEEL, WM_MOUSEHWHEEL: 120 to a notch
+        0x020A => if r.focused { say(mut r, .Wheel { x: 0.0, y: signed(high_half(m.w)).to_f32() / 120.0 }) }
+        0x020E => if r.focused { say(mut r, .Wheel { x: signed(high_half(m.w)).to_f32() / 120.0, y: 0.0 }) }
+        // WM_CAPTURECHANGED: something else gets the mouse now, and with it the `Up`s
+        0x0215 => for i in 0u32..5 { button_up(mut r, i) }
+        // WM_DPICHANGED
+        0x02E0 => {
+            scaled(mut r, low(m.w))
+            r.chores.refit = true
+        }
+        _ => {}
+    }
+}
+
+/// The bits of XINPUT_GAMEPAD, in the order of `bgame.PadButton`.
+priv const PAD_BITS: [u16; 14] = [0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200, 0x0020, 0x0010, 0x0040, 0x0080, 0x0001, 0x0002, 0x0004, 0x0008]
+priv const PAD_BUTTONS: [bgame.PadButton; 14] = [.South, .East, .West, .North, .ShoulderLeft, .ShoulderRight, .Select, .Start, .StickLeft, .StickRight, .Up, .Down, .Left, .Right]
+priv const STICKS: [bgame.PadAxis; 4] = [.LeftX, .LeftY, .RightX, .RightY]
+priv const TRIGGERS: [bgame.PadAxis; 2] = [.TriggerLeft, .TriggerRight]
+
+/// -32768 to 32767, so that both ends are whole.
+priv fn stick(v: i16) -> f32 { v.to_f32() / (if v < 0 { 32768.0f32 } else { 32767.0f32 }) }
+
+priv fn pad_gone(mut r: Reader, slot: u32) requires slot.to_u64() < PADS {
+    let i = slot.to_u64()
+    if !r.pads[i].here { return }
+    r.pads[i] = Pad {}
+    say(mut r, .PadGone { pad: slot })
+}
+
+/// What a pad that is there says about itself.
+priv fn pad_seen(mut r: Reader, slot: u32, s: PadState) requires slot.to_u64() < PADS {
+    let i = slot.to_u64()
+    let p = r.pads[i]
+    if !p.here {
+        p = Pad { here: true, buttons: s.buttons }
+        say(mut r, .PadConnected { pad: slot })
+    }
+    let before = p
+    p.buttons = s.buttons
+    if !r.focused {
+        r.pads[i] = p
+        return
+    }
+    let sticks: [i16; 4] = [s.left_x, s.left_y, s.right_x, s.right_y]
+    let triggers: [u8; 2] = [s.trigger_left, s.trigger_right]
+    p.sticks = sticks
+    p.triggers = triggers
+    p.told = (before.told | (s.buttons & ~before.buttons)) & s.buttons
+    // First all is kept, then told: telling may be what makes the reader forget.
+    r.pads[i] = p
+    for n in 0..14 {
+        let bit = PAD_BITS[n]
+        if p.told & ~before.told & bit != 0 { say(mut r, .PadDown { pad: slot, button: PAD_BUTTONS[n] }) }
+        if before.told & ~p.told & bit != 0 { say(mut r, .PadUp { pad: slot, button: PAD_BUTTONS[n] }) }
+    }
+    for n in 0..4 { if sticks[n] != before.sticks[n] { say(mut r, .PadMoved { pad: slot, axis: STICKS[n], value: stick(sticks[n]) }) } }
+    for n in 0..2 { if triggers[n] != before.triggers[n] { say(mut r, .PadMoved { pad: slot, axis: TRIGGERS[n], value: triggers[n].to_f32() / 255.0 }) } }
+}
