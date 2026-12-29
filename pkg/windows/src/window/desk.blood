@@ -185,8 +185,8 @@ priv fn uncover(w: Native, style: u32, before: Placement, mut f: Fault) needs { 
 priv fn placement_of(w: Native, mut f: Fault) -> Placement needs { Win } fails { bgame.WindowError } {
     let p = Placement {}
     must(mut f, .AskPlace, Win.placement(w, mut p))?
-    // SW_SHOWNORMAL would take the focus, SW_SHOWNOACTIVATE is the same without that.
-    if p.show == 1 { p.show = 4 }
+    // SW_SHOWNORMAL would take the focus, and so would SW_SHOWNOACTIVATE. SW_SHOWNA doesn't.
+    if p.show == 1 { p.show = 8 }
     p
 }
 
@@ -334,8 +334,8 @@ priv fn take_in(v: Live, k: Kept, mut r: Reader, mut f: Fault, mut probed: u64) 
 /// A key that a program sent instead of a keyboard may have no place, only a name.
 priv fn by_place(m: Message) -> Message needs { Win } {
     let is_key = m.id == 0x100 || m.id == 0x101 || m.id == 0x104 || m.id == 0x105
-    if !is_key || scan_in(m) != 0 { return m }
-    Message { l: m.l | (scan_mapped(Win.scan_of(m.w.to_u32())) << 16).to_i64(), ..m }
+    if !is_key || scan_in(m) & 0xFF != 0 { return m }
+    Message { l: m.l | (scan_named(m.w & 0xFF, Win.scan_of((m.w & 0xFF).to_u32())) << 16).to_i64(), ..m }
 }
 
 priv fn whole_screen(v: Live, mut k: Kept, on: bool, mut f: Fault) needs { Win } fails { bgame.WindowError } {
