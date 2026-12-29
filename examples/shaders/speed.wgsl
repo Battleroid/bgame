@@ -6,6 +6,8 @@ struct Hit { at: vec3f, normal: vec3f, far: f32, kind: u32 }
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<storage, read> heights: array<f32>;
 @group(0) @binding(2) var<storage, read> blobs: array<vec4f>;
+@group(0) @binding(3) var maps: texture_depth_2d_array;
+@group(0) @binding(4) var nearer: sampler_comparison;
 @group(1) @binding(0) var<storage, read_write> lit: array<vec4f>;
 
 const SIDE = 64;
@@ -209,4 +211,31 @@ fn color_sum(pixel: vec2f) -> vec3f {
     let size = vec2u(view.size);
     if (any(id.xy >= size)) { return; }
     lit[id.y * size.x + id.x] = vec4f(color_sum(vec2f(id.xy) + 0.5), 1.0);
+}
+
+/// What the maps hold: squares here and there, each at a depth of its own.
+@vertex fn block(@builtin(vertex_index) i: u32, @builtin(instance_index) n: u32) -> @builtin(position) vec4f {
+    let corner = vec2f(f32((0x32u >> i) & 1u), f32((0x2cu >> i) & 1u));
+    let place = fract(vec3f(0.6180340, 0.7548777, 0.5698403) * f32(n));
+    return vec4f(place.xy * 2.0 - 1.0 + (corner - 0.5) * 0.15, place.z, 1.0);
+}
+
+/// Shadow maps: 32 looks at a list of depths, which is `textureSampleCompareLevel` and nothing else.
+fn color_shadow(pixel: vec2f) -> vec3f {
+    let at = pixel / view.size;
+    var sum = vec3f(0.0);
+    for (var i = 0u; i < 32u; i++) {
+        let turn = f32(i) * 2.4;
+        let off = vec2f(cos(turn), sin(turn)) * f32(i) * 0.0004;
+        sum[i % 3u] += textureSampleCompareLevel(maps, nearer, at + off, i % 4u, 0.5);
+    }
+    return sum / 11.0;
+}
+@fragment fn paint_shadow(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return vec4f(color_shadow(at.xy), 1.0);
+}
+@compute @workgroup_size(8, 8) fn fill_shadow(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2u(view.size);
+    if (any(id.xy >= size)) { return; }
+    lit[id.y * size.x + id.x] = vec4f(color_shadow(vec2f(id.xy) + 0.5), 1.0);
 }
