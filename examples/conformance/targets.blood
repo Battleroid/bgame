@@ -92,7 +92,7 @@ priv fn eighth(mut t: Trial, of: bgame.Texture, n: u32) needs { bgame.Gpu } fail
     picture(mut t, "target $n, $format", of, bgame.TextureOrigin {}, within, .Drawing) { _, _ => .Some(stored(format, [part, 1.0 - part, 0.25, 0.75])) }?
 }
 
-/// Only the channels in the mask change, by their names and not by their place in memory. The mask doesn't stop a clear.
+/// Only the channels in the mask change, by their names and not by their place in memory, with blending and without. The mask doesn't stop a clear.
 priv fn target_mask(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     let s = shader(t, .Rects)?
     defer bgame.Gpu.destroy_shader(move s)
@@ -104,21 +104,25 @@ priv fn target_mask(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
         let to = target(format)?
         defer bgame.Gpu.destroy_texture(move to)
         for mask in [bgame.WRITE_RED, bgame.WRITE_GREEN, bgame.WRITE_BLUE, bgame.WRITE_ALPHA, bgame.WRITE_RED | bgame.WRITE_BLUE, 0] {
-            let p = rects(s, Rects { target: bgame.ColorTarget { format, write: mask } })?
-            defer bgame.Gpu.destroy_render_pipeline(move p)
-            let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(WHITE))
-            pass.set_pipeline(p.id())
-            pass.set_vertex_buffer(0, corners.whole())
-            pass.draw(6, 1, 0, 0)
-            run(pass.end())?
-            picture(mut t, "$format, mask $mask", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ =>
-                let left = WHITE
-                for i in 0..4u64 { if mask & (1u32 << i.to_u32()) != 0 { left[i] = 0.0 } }
-                .Some(left)
-            }?
+            for blend in [Option<bgame.Blend>.None, .Some(bgame.Blend { color: REPLACE, alpha: REPLACE })] {
+                let p = rects(s, Rects { target: bgame.ColorTarget { format, write: mask, blend } })?
+                defer bgame.Gpu.destroy_render_pipeline(move p)
+                let pass = onto(bgame.Gpu.begin_encoder(), to.view(), clear_to(WHITE))
+                pass.set_pipeline(p.id())
+                pass.set_vertex_buffer(0, corners.whole())
+                pass.draw(6, 1, 0, 0)
+                run(pass.end())?
+                picture(mut t, "$format, mask $mask${if blend is .None { "" } else { ", blended" }}", to, bgame.TextureOrigin {}, EXACT, .Drawing) { _, _ =>
+                    let left = WHITE
+                    for i in 0..4u64 { if mask & (1u32 << i.to_u32()) != 0 { left[i] = 0.0 } }
+                    .Some(left)
+                }?
+            }
         }
     }
 }
+/// Blending that leaves nothing of what is there, so that it shows as if there were none.
+priv const REPLACE: bgame.BlendPart = bgame.BlendPart { src: .One, dst: .Zero }
 
 /// Every mip is made from the one before in a pass of its own, all in one list: two mips of one texture at once, one to read and
 /// one to draw to.

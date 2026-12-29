@@ -4,6 +4,7 @@ namespace conformance
 priv fn compute_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if wants(mut r, "compute.shape") { took(mut r, try compute_shape(mut r.trial))? }
     if wants(mut r, "compute.order") { took(mut r, try compute_order(mut r.trial))? }
+    if wants(mut r, "compute.again") { took(mut r, try compute_again(mut r.trial))? }
     if wants(mut r, "compute.indirect") { took(mut r, try compute_indirect(mut r.trial))? }
     if wants(mut r, "compute.lengths") { took(mut r, try compute_lengths(mut r.trial))? }
     if wants(mut r, "compute.past_end") { took(mut r, try compute_past_end(mut r.trial))? }
@@ -136,6 +137,39 @@ priv fn compute_order(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError }
     run(move e)?
     words(mut t, "the first list", a, .Drawing) { i => .Some(mine[0][i]) }?
     words(mut t, "the second list", b, .Drawing) { i => .Some(mine[1][i]) }?
+}
+
+/// One pipeline, and only the group or only its offset changes between dispatches. What was read is written next.
+priv fn compute_again(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Steps)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = steps_layout()?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let pass_on = compute(s, "pass_on", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move pass_on)
+    let uniform = steps_buffer([(3, 1), (2, 7)])?
+    defer bgame.Gpu.destroy_buffer(move uniform)
+    let a = filled(counted(1, 4), STORED)?
+    defer bgame.Gpu.destroy_buffer(move a)
+    let b = buffer(16, STORED)?
+    defer bgame.Gpu.destroy_buffer(move b)
+    let step = uniform.slice(0, 8)?
+    let to_a = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, a.whole().bound()), bgame.bind(2, b.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move to_a)
+    let to_b = bgame.Gpu.create_bind_group(l, [bgame.bind(0, step.bound()), bgame.bind(1, b.whole().bound()), bgame.bind(2, a.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move to_b)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(pass_on.id())
+    c.set_bind_group(0, to_b.id(), [0])
+    c.dispatch(1, 1, 1)
+    c.set_bind_group(0, to_a.id(), [0])
+    c.dispatch(1, 1, 1)
+    c.set_bind_group(0, to_a.id(), [256])
+    c.dispatch(1, 1, 1)
+    run(c.end())?
+    // `b` is 3 n + 1. `a` was made from it twice, and the second time with the other numbers.
+    words(mut t, "the first list", a, .Drawing) { i => .Some((3 * (i.to_u32() + 1) + 1) * 2 + 7) }?
+    words(mut t, "the second list", b, .Drawing) { i => .Some(3 * (i.to_u32() + 1) + 1) }?
 }
 
 /// The number of groups from a buffer, that the program wrote and that a dispatch wrote.

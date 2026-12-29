@@ -11,12 +11,15 @@ priv fn drawing_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs }
     if wants(mut r, "draw.lines") { took(mut r, try draw_lines(mut r.trial))? }
     if wants(mut r, "draw.viewport") { took(mut r, try draw_viewport(mut r.trial))? }
     if wants(mut r, "draw.scissor") { took(mut r, try draw_scissor(mut r.trial))? }
+    if wants(mut r, "draw.sizes") { took(mut r, try draw_sizes(mut r.trial))? }
     if wants(mut r, "draw.count") { took(mut r, try draw_count(mut r.trial))? }
     if wants(mut r, "draw.none") { took(mut r, try draw_none(mut r.trial))? }
     if wants(mut r, "draw.instances") { took(mut r, try draw_instances(mut r.trial))? }
     if wants(mut r, "draw.slots") { took(mut r, try draw_slots(mut r.trial))? }
+    if wants(mut r, "draw.rebind") { took(mut r, try draw_rebind(mut r.trial))? }
     if wants(mut r, "draw.vertex_formats") { took(mut r, try draw_vertex_formats(mut r.trial))? }
     if wants(mut r, "draw.indexed") { took(mut r, try draw_indexed(mut r.trial))? }
+    if wants(mut r, "draw.indexed_count") { took(mut r, try draw_indexed_count(mut r.trial))? }
     if wants(mut r, "draw.indirect") { took(mut r, try draw_indirect(mut r.trial))? }
     if wants(mut r, "draw.from_compute") { took(mut r, try draw_from_compute(mut r.trial))? }
 }
@@ -295,6 +298,46 @@ priv fn draw_scissor(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } 
     }?
 }
 
+/// A pass begins with a viewport and a scissor as large as what it draws to: a wide target after a small one in the same list,
+/// and then a mip of the wide one.
+priv fn draw_sizes(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let small = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move small)
+    let wide = bgame.Gpu.create_texture(bgame.TextureDesc { width: 64, height: 32, mips: 2, format: .Rgba8Unorm, usage: usage_of(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC) })?
+    defer bgame.Gpu.destroy_texture(move wide)
+    let v: Vec<f32> = []
+    // An eighth and a quarter of the target, whatever its size, and all of it from the middle on.
+    rect(mut v, area(2, 4, 8, 6), 0.0, ink(RED))
+    rect(mut v, area(8, 8, 16, 16), 0.0, ink(GREEN))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let (all, half) = (wide.mip_view(0, 0)?, wide.mip_view(1, 0)?)
+    let e = bgame.Gpu.begin_encoder()
+    for view in [small.view(), all, half] {
+        let pass = onto(move e, view, BLACK)
+        pass.set_pipeline(p.id())
+        pass.set_vertex_buffer(0, corners.whole())
+        pass.draw(12, 1, 0, 0)
+        e = pass.end()
+    }
+    run(move e)?
+    sized(mut t, "16 by 16", small, 0, 1, 1)?
+    sized(mut t, "64 by 32", wide, 0, 4, 2)?
+    sized(mut t, "its mip of 32 by 16", wide, 1, 2, 1)?
+}
+
+/// What `draw_sizes` leaves in a mip that is `across` times 16 wide and `down` times 16 high.
+priv fn sized(mut t: Trial, label: str, of: bgame.Texture, mip: u32, across: u32, down: u32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    picture(mut t, label, of, bgame.TextureOrigin { mip }, EXACT, .Drawing) { x, y =>
+        let (x, y) = (x / across, y / down)
+        .Some(if inside(area(2, 4, 8, 6), x, y) { RED } else if inside(area(8, 8, 16, 16), x, y) { GREEN } else { DARK })
+    }?
+}
+
 /// A pipeline of `count.wgsl`.
 priv fn counting(s: bgame.Shader, vertex: str, buffers: [bgame.VertexLayout], format: bgame.TextureFormat) -> bgame.RenderPipeline needs { bgame.Gpu } fails { bgame.GpuError } {
     bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex, fragment: .Some("tell"), buffers, targets: [bgame.ColorTarget { format }] })?
@@ -405,6 +448,45 @@ priv fn draw_slots(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     picture(mut t, "left and right", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some(if x < 8 { RED } else { GREEN }) }?
 }
 
+/// Another vertex buffer, another part of one, and another index buffer, each between two draws with one pipeline.
+priv fn draw_rebind(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let places = [area(0, 0, 4, 4), area(6, 2, 9, 9), area(11, 5, 15, 16), area(1, 10, 5, 14)]
+    let inks = [RED, GREEN, BLUE, WHITE]
+    let (one, two): (Vec<f32>, Vec<f32>) = ([], [])
+    rect(mut one, places[0], 0.0, ink(inks[0]))
+    rect(mut two, places[1], 0.0, ink(inks[1]))
+    rect(mut two, places[2], 0.0, ink(inks[2]))
+    rect(mut two, places[3], 0.0, ink(inks[3]))
+    let first = filled_f32(one, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move first)
+    let second = filled_f32(two, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move second)
+    let in_order = filled_u32([0, 1, 2, 3, 4, 5], bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move in_order)
+    let six_on = filled_u32([6, 7, 8, 9, 10, 11], bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move six_on)
+    let later = second.slice(192, 384)?
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), BLACK)
+    pass.set_pipeline(p.id())
+    pass.set_vertex_buffer(0, first.whole())
+    pass.draw(6, 1, 0, 0)
+    pass.set_vertex_buffer(0, second.whole())
+    pass.draw(6, 1, 0, 0)
+    pass.set_vertex_buffer(0, later)
+    pass.set_index_buffer(in_order.whole(), .U32)
+    pass.draw_indexed(6, 1, 0, 0, 0)
+    pass.set_index_buffer(six_on.whole(), .U32)
+    pass.draw_indexed(6, 1, 0, 0, 0)
+    run(pass.end())?
+    picture(mut t, "four rectangles", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(color_in(places, inks, x, y)) }?
+}
+
 /// Every vertex format, all in one vertex. What a format doesn't have is 0, and 1 for the last.
 priv fn draw_vertex_formats(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     let s = shader(t, .Attributes)?
@@ -503,6 +585,43 @@ priv fn draw_indexed(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } 
     pass.draw_indexed(6, 1, 0, 8, 0)
     run(pass.end())?
     picture(mut t, "four rectangles", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y => .Some(color_in(places, inks, x, y)) }?
+}
+
+/// With indices `vertex_index` is the index and the base vertex on top, and `instance_index` and the buffers that move on per
+/// instance begin at the first instance.
+priv fn draw_indexed_count(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .Count)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = counting(s, "count", [], .Rgba32Uint)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let q = counting(s, "cells", [bgame.VertexLayout { stride: 16, step: .Instance, attributes: [bgame.VertexAttribute { location: 0, format: .Uint32x4, offset: 0 }] }], .Rgba32Uint)?
+    defer bgame.Gpu.destroy_render_pipeline(move q)
+    let to = target(.Rgba32Uint)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let order = filled_u32([i for i in 0..12u32], bgame.BUF_INDEX)?
+    defer bgame.Gpu.destroy_buffer(move order)
+    // Cell `n` is at column 8 + n in the last row, and shows 100 + n and 9.
+    let cells: Vec<u32> = []
+    for n in 0..4u32 { for w in [8 + n, 15, 100 + n, 9] { cells.push(w) } }
+    let all = filled_u32(cells, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move all)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_index_buffer(order.whole(), .U32)
+    pass.set_vertex_buffer(0, all.whole())
+    pass.set_pipeline(p.id())
+    // Indices 6 to 11 with 18 on top: the fifth column.
+    pass.draw_indexed(6, 2, 6, 18, 5)
+    pass.draw_indexed(6, 1, 0, 0, 0)
+    // And with 6 less: the first column again.
+    pass.draw_indexed(6, 1, 6, -6, 3)
+    pass.set_pipeline(q.id())
+    pass.draw_indexed(6, 2, 0, 0, 2)
+    run(pass.end())?
+    picture(mut t, "vertex by 6, and instance", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
+        .Some(if (x == 4 && (y == 5 || y == 6)) || (x == 0 && (y == 0 || y == 3)) { [x.to_f64(), y.to_f64(), 7.0, 1.0] }
+            else if y == 15 && (x == 10 || x == 11) { [92.0 + x.to_f64(), x.to_f64() - 8.0, 9.0, 1.0] }
+            else { NOTHING })
+    }?
 }
 
 /// The color of the last area that a pixel is in.

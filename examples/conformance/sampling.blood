@@ -6,6 +6,7 @@ priv fn sampling_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs 
     if wants(mut r, "sampler.filter") { took(mut r, try sampler_filter(mut r.trial))? }
     if wants(mut r, "sampler.mips") { took(mut r, try sampler_mips(mut r.trial))? }
     if wants(mut r, "sampler.by_itself") { took(mut r, try sampler_by_itself(mut r.trial))? }
+    if wants(mut r, "sampler.slanted") { took(mut r, try sampler_slanted(mut r.trial))? }
     if wants(mut r, "sampler.both_ways") { took(mut r, try sampler_both_ways(mut r.trial))? }
     if wants(mut r, "load.formats") { took(mut r, try load_formats(mut r.trial))? }
     if wants(mut r, "load.views") { took(mut r, try load_views(mut r.trial))? }
@@ -159,6 +160,18 @@ priv fn sampler_by_itself(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuErr
         show_look(mut t, "$texels texels for a pixel", "by_itself", from.view(), look, how, EXACT) { _, _ => .Some([10.0 * mip, 1.0, 0.0, 1.0]) }?
         show_look(mut t, "$texels texels for a pixel, anisotropic", "by_itself", from.view(), look, smooth, near) { _, _ => .Some([10.0 * mip, 1.0, 0.0, 1.0]) }?
     }
+}
+
+/// Four texels across and one down between two pixels. Without anisotropy the longer way picks the mip, which is 2. With it the
+/// card looks several times along that way, in the mip of the shorter one, which is 0.
+priv fn sampler_slanted(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let from = numbered_mips()?
+    defer bgame.Gpu.destroy_texture(move from)
+    let how = bgame.SamplerDesc { address_u: .Repeat, address_v: .Repeat, mag: .Linear, min: .Linear, mip: .Linear }
+    let look = Look { scale: [4.0 / 16.0, 1.0 / 16.0] }
+    let near = Tolerance { by: 5.0, why: "half a mip: how a card looks along the longer way is its own affair" }
+    show_look(mut t, "without", "by_itself", from.view(), look, how, near) { _, _ => .Some([20.0, 1.0, 0.0, 1.0]) }?
+    show_look(mut t, "with up to 8 looks", "by_itself", from.view(), look, bgame.SamplerDesc { anisotropy: 8, ..how }, near) { _, _ => .Some([0.0, 1.0, 0.0, 1.0]) }?
 }
 
 /// One texture in one draw with a sampler and without: in OpenGL those are two units.
