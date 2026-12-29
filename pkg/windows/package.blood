@@ -12,6 +12,44 @@ Package {
             // window
 
             // audio
+            "bgame_wasapi_class_enter"
+            "bgame_wasapi_class_leave"
+            "bgame_wasapi_client_event"
+            "bgame_wasapi_client_init"
+            "bgame_wasapi_client_new"
+            "bgame_wasapi_client_size"
+            "bgame_wasapi_client_start"
+            "bgame_wasapi_client_stop"
+            "bgame_wasapi_client_waiting"
+            "bgame_wasapi_clock_at"
+            "bgame_wasapi_clock_new"
+            "bgame_wasapi_clock_rate"
+            "bgame_wasapi_com_enter"
+            "bgame_wasapi_com_leave"
+            "bgame_wasapi_device_default"
+            "bgame_wasapi_device_id"
+            "bgame_wasapi_device_named"
+            "bgame_wasapi_enumerator_new"
+            "bgame_wasapi_event_new"
+            "bgame_wasapi_event_set"
+            "bgame_wasapi_handle_close"
+            "bgame_wasapi_id_compare"
+            "bgame_wasapi_id_free"
+            "bgame_wasapi_last_error"
+            "bgame_wasapi_listen"
+            "bgame_wasapi_listener_free"
+            "bgame_wasapi_listener_new"
+            "bgame_wasapi_listener_set"
+            "bgame_wasapi_release"
+            "bgame_wasapi_render_fill"
+            "bgame_wasapi_render_give"
+            "bgame_wasapi_render_new"
+            "bgame_wasapi_render_take"
+            "bgame_wasapi_thread"
+            "bgame_wasapi_thread_new"
+            "bgame_wasapi_unlisten"
+            "bgame_wasapi_wait_one"
+            "bgame_wasapi_wait_three"
 
             // d3d12
 
@@ -26,6 +64,7 @@ Package {
                 // window
 
                 // audio
+                "src/audio/wasapi.c"
 
                 // d3d12
 
@@ -38,6 +77,8 @@ Package {
                 // window
 
                 // audio
+                "ole32"
+                "avrt"
 
                 // d3d12
 

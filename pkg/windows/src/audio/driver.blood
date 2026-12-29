@@ -1,0 +1,207 @@
+/// `bgame.AudioDriver` through WASAPI, in shared mode.
+///
+///     provide { bgame_windows.audio.Wasapi } {
+///         provide { bgame_windows.audio.Driver, bgame.Audio.Hosted } { game() }
+///     }
+namespace bgame_windows.audio
+
+/// How the sound gets on. For a log, or a line of numbers in a corner of the picture.
+@derive(Copy, Eq, Show)
+pub struct SoundReport {
+    /// How many times a device was opened: 1, and one more for every change
+    pub opened: u32
+    /// Frames in the device's own buffer, behind the ring
+    pub buffer: u32
+    /// From a frame that is taken from the ring until the device plays it, as Windows counts it
+    pub ahead_us: u32
+    /// Times that the device was filled
+    pub blocks: u64
+    /// Times that the device ran dry before the sound thread got to it. What the *game* missed is `AudioFeed.starved`.
+    pub gaps: u64
+    /// The longest time between two fillings
+    pub longest_us: u32
+    /// Whether the thread is in the multimedia class for sound. If not, `message` says why.
+    pub first: bool
+    /// Allocations on the sound thread while it played: none
+    pub allocs: u64
+}
+
+/// What only Windows' driver can do.
+pub service WasapiSound {
+    /// `None` when no stream is open.
+    fn report() -> Option<SoundReport>
+    /// Plays on the device with this ID, as `IMMDevice.GetId` gives it, or on the default one again. For the stream that
+    /// is open and those after it.
+    fn choose(device: Option<str>)
+}
+
+/// The events between a stream's two threads. The game's side makes them, and closes them when the other has ended.
+priv linear struct Events { bells: Bells, opened: Event }
+
+/// A sound thread that runs.
+priv linear struct Running { link: std.sync.Shared<Link>, thread: Thread, events: Events }
+
+priv linear struct Host {
+    now: Option<Running>
+    /// UTF-16 with a 0 at its end, or empty for the default device
+    name: Vec<u16>
+    /// Why the last `open` failed
+    said: str
+}
+
+priv fn host_new() -> std.sync.Mutex<Host> { std.sync.Mutex.new(Host { now: .None, name: [], said: "" }) }
+priv fn host_end(move st: std.sync.Mutex<Host>) needs { Wasapi } {
+    let Host { now, .. } = std.sync.Mutex.into_inner(move st)
+    match move now { .Some(r) => finish(move r), .None => {} }
+}
+
+priv fn event_new() -> Event needs { Wasapi } fails { Fault } {
+    let .Some(e) = Wasapi.event_new() else { fail Fault { call: .CreateEvent, code: Wasapi.last_error() } }
+    e
+}
+/// It only fails for an event that isn't open.
+priv fn event_close(e: Event) needs { Wasapi } { assert Wasapi.event_close(e) != 0 }
+
+priv fn events_new() -> Events needs { Wasapi } fails { Fault } {
+    let asked = event_new()?
+    errdefer event_close(asked)
+    let changed = event_new()?
+    errdefer event_close(changed)
+    let ready = event_new()?
+    errdefer event_close(ready)
+    let opened = event_new()?
+    Events { bells: Bells { asked, changed, ready }, opened }
+}
+priv fn events_close(move e: Events) needs { Wasapi } {
+    let Events { bells, opened } = move e
+    for it in [bells.asked, bells.changed, bells.ready, opened] { event_close(it) }
+}
+
+/// Gives the job to a new thread. Without one the tap is closed here.
+priv fn start_thread(move job: Job) -> Thread needs { Wasapi } fails { Fault } {
+    match move std.hot.try_box_new_shared(move job) {
+        .Ok(box) => {
+            if Wasapi.thread_new(box) is .Some(t) { return t }
+            let code = Wasapi.last_error()
+            match move std.hot.try_box_into_inner<Job>(box) { .Some(back) => job_drop(move back), .None => {} }
+            fail Fault { call: .StartThread, code }
+        }
+        // Blood has room for so many boxes at a time and no more.
+        .Err(back) => {
+            job_drop(move back)
+            fail Fault { call: .StartThread, code: 0x8007_000E }
+        }
+    }
+}
+
+/// Starts the sound thread and waits until it has a device, or knows that there is none. `tap` is closed when this fails.
+priv fn launch(desc: bgame.AudioDesc, name: [u16], move tap: bgame.AudioTap) -> Running needs { Wasapi } fails { Fault } {
+    let events = try { events_new()? } catch { e => {
+        tap.close()
+        fail e
+    } }
+    let link = link_new()
+    if name.len() > 0 { link.with { k => link_choose(k, name) } }
+    let shape = Shape { rate: desc.rate, channels: desc.channels }
+    let job = Job { tap: move tap, link: link.share(), bells: events.bells, opened: events.opened, shape }
+    let thread = try { start_thread(move job)? } catch { e => {
+        link_drop(move link)
+        events_close(move events)
+        fail e
+    } }
+    await(events.opened)
+    let (devices, fault) = link.with { k => (k.opened.load(.Acquire), link_fault(k)) }
+    let running = Running { link, thread, events }
+    if devices == 0 {
+        finish(move running)
+        fail fault ?? Fault { call: .FindDevice, code: 0 }
+    }
+    running
+}
+priv fn await(e: Event) needs { Wasapi } { assert Wasapi.wait_event(e, FOR_EVER) == 0 }
+
+/// Ends the thread and waits for it, so the tap is closed when this comes back.
+priv fn finish(move r: Running) needs { Wasapi } {
+    let Running { link, thread, events } = move r
+    link.with { k => k.want.store(CLOSED, .Release) }
+    ring(events.bells.asked)
+    assert Wasapi.wait_thread(thread, FOR_EVER) == 0
+    assert Wasapi.thread_close(thread) != 0
+    events_close(move events)
+    link_drop(move link)
+}
+
+priv fn link_drop(move link: std.sync.Shared<Link>) {
+    // A name that nobody took.
+    link.with { k => { let _ = link_name(k) } }
+    std.sync.Shared.release(move link)
+}
+
+priv fn want(h: Host, to: u32) needs { Wasapi } {
+    if h.now is .Some(r) {
+        r.link.with { k => k.want.store(to, .Release) }
+        ring(r.events.bells.asked)
+    }
+}
+
+/// The stream's own trouble if it had any, or else why the last one didn't open.
+priv fn host_said(h: Host) -> str {
+    let .Some(r) = h.now else { return h.said.clone() }
+    let fault = r.link.with { k => link_fault(k) }
+    if fault is .Some(f) { fault_text(f) } else { h.said.clone() }
+}
+
+pub layer Driver: bgame.AudioDriver, WasapiSound needs { Wasapi } {
+    let st: std.sync.Mutex<Host> = host_new()
+    defer host_end(move st)
+
+    fn message() -> str { st.with { mut h => host_said(h) } }
+
+    fn open(id: bgame.AudioId, desc: bgame.AudioDesc, move tap: bgame.AudioTap) fails { bgame.AudioError } {
+        let (busy, name) = st.with { mut h => (h.now is .Some(_), h.name.clone()) }
+        if busy {
+            tap.close()
+            st.with { mut h => h.said = "a stream is open already" }
+            fail .Refused
+        }
+        match move (try launch(desc, name, move tap)) {
+            .Ok(r) => st.with { mut h => {
+                let none = std.mem.replace(mut h.now, .Some(move r))
+                assert none is .None
+                match move none { .Some(old) => finish(move old), .None => {} }
+            } }
+            .Err(f) => {
+                st.with { mut h => h.said = fault_text(f) }
+                if is_no_device(f) { fail .NoDevice } else { fail .Refused }
+            }
+        }
+    }
+    fn close(id: bgame.AudioId) {
+        let now = st.with { mut h => std.mem.replace(mut h.now, .None) }
+        match move now { .Some(r) => finish(move r), .None => {} }
+    }
+    /// Only says what is wanted: the sound thread does it. If the device goes at that moment, `state` says so.
+    fn start(id: bgame.AudioId) fails { bgame.AudioError } { st.with { mut h => want(h, PLAYING) } }
+    fn pause(id: bgame.AudioId) fails { bgame.AudioError } { st.with { mut h => want(h, PAUSED) } }
+    fn state(id: bgame.AudioId) -> bgame.AudioState {
+        st.with { mut h =>
+            if h.now is .Some(r) {
+                r.link.with { k => if k.lost.load(.Acquire) { .Lost } else if k.want.load(.Acquire) == PLAYING { .Playing } else { .Paused } }
+            } else { .Paused }
+        }
+    }
+
+    fn report() -> Option<SoundReport> {
+        st.with { mut h => if h.now is .Some(r) { .Some(r.link.with { k => link_report(k) }) } else { .None } }
+    }
+    fn choose(device: Option<str>) {
+        let name: Vec<u16> = if device is .Some(d) { std.sys.utf8_to_utf16_nul(d) } else { [] }
+        st.with { mut h =>
+            if h.now is .Some(r) {
+                r.link.with { k => link_choose(k, name) }
+                ring(r.events.bells.changed)
+            }
+            h.name = name
+        }
+    }
+}
