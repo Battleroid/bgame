@@ -66,6 +66,7 @@ priv fn check_particles_allocate_nothing(mut p: Pool, mut r: Rng) -> u64 {
     p.step(DT)
     let seen: u64 = 0
     p.each_alive { _ => seen += 1 }
+    assert p.get(0).life == 0.5 && p.size() == 100
     seen + p.alive()
 }
 
