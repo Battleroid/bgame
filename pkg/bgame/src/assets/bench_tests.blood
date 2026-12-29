@@ -80,3 +80,41 @@ pub fn bench_text_draw(mut b: std.perf.Bencher) -> u64 {
     }
     sum
 }
+
+priv fn bench_atlas(font: Typeface, sizes: [f32]) -> FontAtlas fails { AtlasError } { FontAtlas.bake(font, " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~", sizes, AtlasOptions {})? }
+
+/// 95 letters in one size of 24 pixels, four times each.
+pub fn bench_text_atlas(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(font) = try test_font(false) else { return 0 }
+    let sum: u64 = 0
+    while b.step() { if (try bench_atlas(font, [24.0])) is .Ok(a) { sum += a.height.to_u64() } }
+    sum
+}
+
+priv const SENTENCE: str = "The quick brown fox, AVATAR, jumps over 13 lazy dogs."
+
+/// 53 letters into quads.
+pub fn bench_text_line(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(font) = try test_font(false) else { return 0 }
+    let .Ok(a) = try bench_atlas(font, [24.0]) else { return 0 }
+    let quads: Vec<TextQuad> = []
+    let sum: u64 = 0
+    while b.step() {
+        quads.clear()
+        sum += a.line(SENTENCE, FontSizeId { i: 0 }, 10.3, 40.0, mut quads).to_u64()
+    }
+    sum
+}
+
+/// The same measured, and broken into three lines.
+pub fn bench_text_break(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(font) = try test_font(false) else { return 0 }
+    let .Ok(a) = try bench_atlas(font, [24.0]) else { return 0 }
+    let sum: u64 = 0
+    while b.step() {
+        let at: u64 = 0
+        while at < SENTENCE.len() { at += a.break_line(SENTENCE[at..], FontSizeId { i: 0 }, 300.0).next }
+        sum += at
+    }
+    sum
+}

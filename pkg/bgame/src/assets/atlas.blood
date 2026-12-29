@@ -1,0 +1,206 @@
+/// The letters a game needs, in the sizes it needs, drawn into one picture. It has all that lines of text ask for, so the
+/// font can go once this is baked.
+namespace bgame
+
+@derive(Eq, Show)
+pub enum AtlasError {
+    /// The font's pairs can't be read
+    Font { why: FontError }
+    /// The font doesn't have it. `Typeface.has` says so beforehand.
+    NoLetter { letter: u32 }
+    /// Neither 0, nor below it, nor more than `AtlasOptions.most_side` or 8192 pixels
+    BadSize { px: f32 }
+    /// It would be wider or higher than `AtlasOptions.most_side`
+    Full { most_side: u32 }
+}
+
+/// How many places within a pixel a letter can begin at, from left to right.
+pub type PixelSteps = u32 where self >= 1 && self <= 8
+
+/// In pixels. Cards take up to 16384 a side.
+pub type AtlasSide = u32 where self >= 1 && self <= 32768
+
+@derive(Copy, Eq, Show)
+pub struct AtlasOptions {
+    /// Each letter is drawn this often, a part of a pixel further each time. 4 is what Chrome does. With 1 letters stand on
+    /// whole pixels, so the gaps between them are uneven at small sizes.
+    pub steps: PixelSteps = 4
+    pub most_side: AtlasSide = 4096
+}
+
+/// One of the sizes that an atlas was baked with, and good for that atlas alone.
+@derive(Copy, Eq, Show)
+pub struct FontSizeId { priv i: u32 }
+
+/// Heights in pixels, as a browser rounds them for lines of text.
+@derive(Copy, Eq, Show)
+pub struct LineHeights {
+    /// Above the baseline
+    pub ascent: f32
+    /// Below it, as a positive number
+    pub descent: f32
+    /// From one baseline to the next, as CSS has it for `line-height: normal`
+    pub line: f32
+}
+
+pub struct FontAtlas {
+    pub width: u32
+    pub height: u32
+    /// 0 to 255 for each pixel, top row first, no gaps: for a texture of `R8Unorm`
+    pub coverage: Vec<u8>
+    priv metrics: FontMetrics
+    /// In order, but for the first, which stands for all that aren't there
+    priv letters: Vec<AtlasLetter>
+    /// Places in `letters` of the first 128, which are most of any text
+    priv ascii: [u32; 128]
+    priv sizes: Vec<f32>
+    priv steps: u32
+    /// For each size, each step and each letter
+    priv spots: Vec<AtlasSpot>
+    /// Pairs whose distance isn't 0, in order of the right letter. Those of letter i are `pair_rows[i]..pair_rows[i + 1]`.
+    priv pairs: Vec<AtlasPair>
+    priv pair_rows: Vec<u32>
+}
+
+/// Widths in font units: they are the same for every size, and whole numbers add up without error.
+@derive(Copy)
+priv struct AtlasLetter { letter: u32, advance: u32, ink: Option<InkBox> }
+
+/// Where a letter is in the picture, and where it goes from the pen.
+@derive(Copy)
+priv struct AtlasSpot { u: u32 = 0, v: u32 = 0, pixels: GlyphBox }
+
+@derive(Copy)
+priv struct AtlasPair { right: u32, by: i32 }
+
+/// `letters` in any order, and as often as they come: whole texts will do, with their tabs and ends of lines. A space is
+/// always added if the font has it. `sizes` are ems in pixels, as in CSS.
+pub fn FontAtlas.bake(face: Typeface, letters: str, sizes: [f32], options: AtlasOptions) -> FontAtlas fails { AtlasError } {
+    let side: u32 = options.most_side
+    for px in sizes { if !(px > 0.0 && px <= std.f32.min(side.to_f32(), 8192.0)) { fail .BadSize { px } } }
+    let all = baked_letters(face, letters)?
+    let glyphs: Vec<u16> = [glyph_of(face, letter) for letter in all]
+    // The first is the sign for missing letters, whatever the font has for the letter 0.
+    glyphs[0] = 0
+    let outlines: Vec<GlyphOutline> = [glyph_at(face, g) for g in glyphs]
+    let list: Vec<AtlasLetter> = [AtlasLetter { letter: all[i], advance: outlines[i].advance, ink: outlines[i].ink } for i in 0..all.len()]
+    let steps: u32 = options.steps
+    let places: Vec<Placing> = []
+    for px in sizes { for step in 0..steps { places.push(placing(face, px, step.to_f64() / steps.to_f64())) } }
+    let spots: Vec<AtlasSpot> = Vec.with_capacity(places.len() * all.len())
+    let area: u64 = 0
+    for place in places {
+        for g in outlines {
+            let pixels = glyph_box(g, place)
+            if pixels.width > 0 { area += (pixels.width.to_u64() + 1) * (pixels.height.to_u64() + 1) }
+            if pixels.width > side || pixels.height > side || area > (side.to_u64() + 1) * (side.to_u64() + 1) { fail .Full { most_side: side } }
+            spots.push(AtlasSpot { pixels })
+        }
+    }
+    let (width, height) = place_spots(mut spots, area, side)?
+    let coverage: Vec<u8> = Vec.zeroed_u8(width.to_u64() * height.to_u64())
+    for i in 0..spots.len() {
+        let s = spots[i]
+        if s.pixels.width == 0 { continue }
+        draw_placed(face, outlines[i % all.len()], places[i / all.len()], mut coverage[s.v.to_u64() * width.to_u64() + s.u.to_u64()..], width.to_u64())
+    }
+    let ascii: [u32; 128] = [0; 128]
+    for i in 1..list.len() { if list[i].letter < 128 { ascii[list[i].letter] = i.to_u32() } }
+    let (pairs, pair_rows) = baked_pairs(face, all, glyphs) catch { why => fail .Font { why } }
+    FontAtlas { width, height, coverage, metrics: face.metrics, letters: list, ascii, sizes: sizes.to_vec(), steps, spots, pairs, pair_rows }
+}
+
+/// Each letter once, in order, behind a 0 that stands for missing letters.
+priv fn baked_letters(face: Typeface, letters: str) -> Vec<u32> fails { AtlasError } {
+    let wanted: Vec<u32> = []
+    for c in letters.chars() {
+        let letter: u32 = c
+        if !blank(letter) { wanted.push(letter) }
+    }
+    if face.has(' ') { wanted.push(' ') }
+    wanted.sort_unstable()
+    wanted.dedup()
+    let all: Vec<u32> = [0]
+    for letter in wanted {
+        if !face.has(letter) { fail .NoLetter { letter } }
+        all.push(letter)
+    }
+    all
+}
+
+/// Tabs and ends of lines, which canvas draws as spaces.
+@inline
+priv fn blank(letter: u32) -> bool { letter == 9 || letter == 10 || letter == 12 || letter == 13 }
+
+priv fn baked_pairs(face: Typeface, letters: [u32], glyphs: [u16]) -> (Vec<AtlasPair>, Vec<u32>) fails { FontError } {
+    let kerning = read_kerning(face)?
+    let (pairs, rows): (Vec<AtlasPair>, Vec<u32>) = ([], [0, 0])
+    let row: Vec<i32> = Vec.filled(glyphs.len(), 0)
+    for left in 1..glyphs.len() {
+        for x in mut row { x = 0 }
+        kern_row(face, kerning, letters, glyphs, left, mut row)?
+        // The first stands for any letter, so it has no pairs.
+        for right in 1..row.len() { if row[right] != 0 { pairs.push(AtlasPair { right: right.to_u32(), by: row[right] }) } }
+        rows.push(pairs.len().to_u32())
+    }
+    (pairs, rows)
+}
+
+/// Gives every spot its place, the high ones first, in rows from left to right. A pixel stays free around each, so that a
+/// filter doesn't reach into the next.
+priv fn place_spots(mut spots: Vec<AtlasSpot>, area: u64, side: u32) -> (u32, u32) fails { AtlasError } {
+    let order: Vec<u32> = [i.to_u32() for i in 0..spots.len()]
+    order.sort_by { a, b => spots[b].pixels.height.cmp(spots[a].pixels.height).then(a.cmp(b)) }
+    let widest: u32 = 0
+    for s in spots { widest = std.num.max(widest, s.pixels.width) }
+    let width: u32 = 64
+    while width < side && (width < widest + 1 || width.to_u64() * width.to_u64() < area) { width *= 2 }
+    loop {
+        width = std.num.min(width, side)
+        let height = fill_rows(mut spots, order, width)
+        if height <= side.to_u64() && widest <= width { return (width, height.to_u32()) }
+        if width == side { fail .Full { most_side: side } }
+        width *= 2
+    }
+}
+
+/// How high it gets.
+priv fn fill_rows(mut spots: Vec<AtlasSpot>, order: [u32], width: u32) -> u64 {
+    let (u, v, row): (u32, u64, u32) = (0, 0, 0)
+    for i in order {
+        let s = spots[i].pixels
+        if s.width == 0 { continue }
+        if u > 0 && u + s.width > width {
+            v += row.to_u64() + 1
+            u = 0
+            row = 0
+        }
+        spots[i].u = u
+        spots[i].v = v.to_u32()
+        u += s.width + 1
+        row = std.num.max(row, s.height)
+    }
+    std.num.max(v + row.to_u64(), 1)
+}
+
+/// The one of `sizes` that is exactly this.
+pub fn FontAtlas.size(a: FontAtlas, px: f32) -> Option<FontSizeId> {
+    let .Some(i) = a.sizes.find_index({ s => s == px }) else { return .None }
+    .Some(FontSizeId { i: i.to_u32() })
+}
+
+pub fn FontAtlas.heights(a: FontAtlas, size: FontSizeId) -> LineHeights requires size.i.to_u64() < a.sizes.len() {
+    let (ascent, descent, gap) = (std.f64.round(atlas_pixels(a, size, a.metrics.ascent.to_f64())), std.f64.round(-atlas_pixels(a, size, a.metrics.descent.to_f64())), std.f64.round(atlas_pixels(a, size, a.metrics.line_gap.to_f64())))
+    LineHeights { ascent: ascent.to_f32(), descent: descent.to_f32(), line: (ascent + descent + gap).to_f32() }
+}
+
+/// White, as see-through as each pixel is uncovered: to look at, to save, or for a renderer that has only colors.
+pub fn FontAtlas.image(a: FontAtlas) -> image.Image {
+    let pixels: Vec<u8> = Vec.filled(a.coverage.len() * 4, 255)
+    for i in 0..a.coverage.len() { pixels[i * 4 + 3] = a.coverage[i] }
+    image.Image { w: a.width, h: a.height, pixels }
+}
+
+/// From font units to pixels.
+@inline
+priv fn atlas_pixels(a: FontAtlas, size: FontSizeId, units: f64) -> f64 { units * a.sizes[size.i].to_f64() / a.metrics.units_per_em.to_f64() }

@@ -7,10 +7,10 @@ namespace bgame
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
-pub enum FontTable { File, Cmap, Glyf, Head, Hhea, Hmtx, Loca, Maxp, Os2 }
+pub enum FontTable { File, Cmap, Glyf, Gpos, Head, Hhea, Hmtx, Kern, Loca, Maxp, Os2 }
 
 @derive(Copy, Eq, Show)
-pub enum FontPart { Byte, GlyphPoint, FontPoint, Component }
+pub enum FontPart { Byte, GlyphPoint, FontPoint, Component, KernTable }
 
 @derive(Eq, Show)
 pub enum FontError {
@@ -38,6 +38,8 @@ pub struct FontLimits {
     pub points: u32 = 16_000_000
     /// Of one glyph, those inside of others counted too
     pub components: u32 = 256
+    /// How many tables of pairs a script may have. `FontAtlas.bake` looks through them for each letter.
+    pub kern_tables: u32 = 1024
 }
 
 // ---------------------------------------------------------------------------
@@ -58,6 +60,10 @@ pub struct Typeface {
     /// By glyph. Those that no letter has are empty.
     priv glyphs: Vec<GlyphOutline>
     priv points: Vec<OutlinePoint>
+    /// `GPOS` and `kern` as they are in the file, read when an atlas is baked
+    priv gpos: Vec<u8>
+    priv kern: Vec<u8>
+    priv kern_tables: u32
 }
 
 /// Its points are `count` from `first` on.
@@ -111,7 +117,7 @@ pub fn Typeface.from_ttf(file: [u8], limits: FontLimits) -> Typeface fails { Fon
     let f = FontFile { file, glyphs, hmtx, wide_metrics, loca: table_of(file, b"loca", .Loca)? ?? fail .NoTable { table: .Loca }, long_loca, glyf: glyf ?? fail .NoTable { table: .Glyf }, limits }
     let listed: Vec<u16> = []
     let ranges = read_letters(file, cmap, mut listed)?
-    let face = Typeface { metrics: font_metrics(file, hhea, em)?, ranges, listed, glyphs: Vec.filled(glyphs.to_u64(), GlyphOutline {}), points: [] }
+    let face = Typeface { metrics: font_metrics(file, hhea, em)?, ranges, listed, glyphs: Vec.filled(glyphs.to_u64(), GlyphOutline {}), points: [], gpos: bytes_of(file, b"GPOS", .Gpos)?, kern: bytes_of(file, b"kern", .Kern)?, kern_tables: limits.kern_tables }
     let work = FontWork {}
     let read: Vec<bool> = Vec.filled(glyphs.to_u64(), false)
     // The first is the sign for missing letters.
@@ -140,6 +146,10 @@ priv fn in_pixels(f: Typeface, units: f64, size: f32) -> f32 { (units * size.to_
 
 /// The letter's glyph.
 priv fn outline_of(f: Typeface, letter: u32) -> GlyphOutline { f.glyphs[f.find(letter)] }
+
+priv fn glyph_at(f: Typeface, glyph: u16) -> GlyphOutline { f.glyphs[glyph] }
+
+priv fn glyph_of(f: Typeface, letter: u32) -> u16 { f.find(letter).to_u16() }
 
 /// The place of the letter's glyph in `glyphs`, 0 when the font lacks it.
 priv fn Typeface.find(f: Typeface, letter: u32) -> u64 {
@@ -209,6 +219,12 @@ priv fn table_of(file: [u8], tag: [u8], table: FontTable) -> Option<FontSpan> fa
         return .Some(FontSpan { table, from: begin, len })
     }
     .None
+}
+
+/// A copy of a table, empty when the font doesn't have it.
+priv fn bytes_of(file: [u8], tag: [u8], table: FontTable) -> Vec<u8> fails { FontError } {
+    let .Some(s) = table_of(file, tag, table)? else { return [] }
+    file[s.from..s.from + s.len].to_vec()
 }
 
 priv fn font_u16(file: [u8], s: FontSpan, at: u64) -> u16 fails { FontError } {
