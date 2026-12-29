@@ -223,6 +223,7 @@ test "a window manager is asked for fullscreen, and one that can't do it is a fa
         assert (try bgame.Window.set_fullscreen(w, true)) == .Err(.Unsupported)
         assert bgame.Window.message() == "the window manager has no fullscreen"
         bgame.Window.close(move w)
+        assert why_not_window(bgame.WindowDesc { fullscreen: true, ..small("a") }) == .Some(.Unsupported)
 
         let _ = hand_manages(mut h, true)
         let full = bgame.Window.open(small("a"))?
@@ -240,6 +241,39 @@ test "a window manager is asked for fullscreen, and one that can't do it is a fa
             let _ = Kernel.sleep_until(Kernel.now() + 1_000_000)
         }
         assert asked
+    }
+}
+
+priv fn why_not_window(desc: bgame.WindowDesc) -> Option<bgame.WindowError> needs { bgame.Window } {
+    match move try bgame.Window.open(desc) {
+        .Ok(w) => {
+            bgame.Window.close(move w)
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+@target(os: "linux") @tag("desktop")
+test "a window with one size has that one again after fullscreen" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        let _ = hand_manages(mut h, true)
+        let w = bgame.Window.open(bgame.WindowDesc { resizable: false, ..small("a") })?
+        defer bgame.Window.close(move w)
+        assert heard(w, .Resized { width: 640, height: 480 })
+        let window = hand_window(mut h)
+        // The smallest and the largest size, as a window manager reads them.
+        let limits = hand_property(mut h, window, WM_NORMAL_HINTS)
+        assert u32_at(limits, 0) == 0x30 && u32_at(limits, 20) == 640 && u32_at(limits, 32) == 480
+        bgame.Window.set_fullscreen(w, true)?
+        assert u32_at(hand_property(mut h, window, WM_NORMAL_HINTS), 0) == 0
+        put_place(mut h.out, window, 0, 0, h.link.screen.width, h.link.screen.height)
+        hand_do(mut h)
+        assert heard(w, .Resized { width: h.link.screen.width, height: h.link.screen.height })
+        bgame.Window.set_fullscreen(w, false)?
+        assert hand_property(mut h, window, WM_NORMAL_HINTS) == limits
     }
 }
 

@@ -19,7 +19,7 @@ priv fn room_close(move st: std.sync.Mutex<Room>) needs { X11, Kernel } {
 priv fn desks_close(move desks: Vec<Desk>) needs { X11, Kernel } { Vec.drain_with(move desks) { move d => desk_close(move d) } }
 priv fn room_empty(mut r: Room) -> Vec<Desk> { std.mem.replace(mut r.desks, Vec.new_linear<Desk>()) }
 
-/// Keeps the words of a failure for `message`.
+/// Keeps the words of a failure for `message`, until the next call that may fail.
 priv fn room_fails(mut r: Room, move t: Trouble) -> bgame.WindowError {
     let Trouble { error, words } = move t
     r.words = move words
@@ -27,10 +27,12 @@ priv fn room_fails(mut r: Room, move t: Trouble) -> bgame.WindowError {
 }
 
 priv fn room_fill(mut r: Room, on: bool) needs { X11 } fails { bgame.WindowError } {
+    r.words = ""
     if r.desks.is_empty() { return }
     match try desk_fill(mut r.desks[0], on) { .Ok(_) => {}, .Err(t) => fail room_fails(mut r, move t) }
 }
 priv fn room_capture(mut r: Room, on: bool) needs { X11, Kernel } fails { bgame.WindowError } {
+    r.words = ""
     if r.desks.is_empty() { return }
     match try desk_capture(mut r.desks[0], on) { .Ok(_) => {}, .Err(t) => fail room_fails(mut r, move t) }
 }
@@ -43,6 +45,7 @@ pub layer Desktop: bgame.WindowDriver, bgame.InputEvents, bgame.VkPlatform needs
     // --- WindowDriver ---
     fn message() -> str { st.with { mut r => room_words(r) } }
     fn open(id: bgame.WindowId, desc: bgame.WindowDesc) fails { bgame.WindowError } {
+        st.with { mut r => r.words = "" }
         let made = try desk_open(places(), id, desc)
         match move made {
             .Ok(d) => st.with { mut r => r.desks.push_linear(move d) }
@@ -71,10 +74,18 @@ pub layer Desktop: bgame.WindowDriver, bgame.InputEvents, bgame.VkPlatform needs
     }
 
     // --- VkPlatform ---
-    fn loader() -> bgame.VkLoader fails { bgame.VkPlatformError } { st.with { mut r => room_loader(mut r, c"libvulkan.so.1")? } }
+    fn loader() -> bgame.VkLoader fails { bgame.VkPlatformError } {
+        st.with { mut r =>
+            r.words = ""
+            room_loader(mut r, c"libvulkan.so.1")?
+        }
+    }
     fn instance_extensions() -> Vec<str> { ["VK_KHR_surface", "VK_KHR_xcb_surface"] }
     fn create_surface(instance: bgame.VkInstance, window: bgame.WindowId) -> bgame.VkSurface fails { bgame.VkPlatformError } {
-        st.with { mut r => room_surface(mut r, instance, window)? }
+        st.with { mut r =>
+            r.words = ""
+            room_surface(mut r, instance, window)?
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 // What the kernel and the C library give: time, a wake-up for a thread, the files of gamepads, and Vulkan's loader. Each
-// function makes one call.
+// function is there for one call: what comes with it only opens it or puts its arguments together.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <dlfcn.h>

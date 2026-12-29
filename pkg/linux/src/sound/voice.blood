@@ -77,8 +77,9 @@ priv linear struct Voice {
     priv given: u64
     priv filled: u64
     priv running: bool
-    /// Since when it runs, and how many frames went out since: a device that takes them faster than it plays, as ALSA's
-    /// "null" does, would otherwise eat the ring and a whole processor.
+    /// Since when the device never made the thread wait, and how many frames went out since: one that takes them faster than
+    /// it plays, as ALSA's "null" does, would otherwise eat the ring and a whole processor. A real one makes it wait for
+    /// each period, so its clock may go another way than the kernel's for as long as it likes.
     priv since: u64
     priv frames: u64
 }
@@ -105,10 +106,11 @@ priv fn voice_run(move v: Voice) needs { Alsa, Kernel } {
     loop {
         match voice_want(v) {
             ENDED => break
-            PLAYING => if v.device.is_empty() {
+            _ if v.device.is_empty() => {
                 voice_wait(v, AGAIN_MS)
-                if voice_want(v) == PLAYING { voice_again(mut v) }
-            } else {
+                if voice_want(v) != ENDED { voice_again(mut v) }
+            }
+            PLAYING => {
                 if !v.running { voice_start(mut v) }
                 voice_step(mut v)
             }
@@ -189,6 +191,8 @@ priv fn voice_step(mut v: Voice) needs { Alsa, Kernel } {
         return
     }
     if room.to_u64() < period {
+        v.since = Kernel.now()
+        v.frames = 0
         let ready = Alsa.wait(v.lib, pcm, LOOK_MS)
         if ready < 0 { voice_mend(mut v, ready.to_i64()) }
         if ready == 0 && Alsa.state(v.lib, pcm) == STATE_DISCONNECTED { voice_loses(mut v, ENODEV) }

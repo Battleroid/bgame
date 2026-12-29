@@ -9,12 +9,15 @@ priv linear struct Desk {
     priv text: Option<Text>
     priv pads: Pads
     priv no_cursor: u32
-    priv resizable: bool
+    /// The one size it has when it doesn't fill the screen, if the person can't change it.
+    priv fixed: Option<(u32, u32)>
     /// Whether the window manager can do fullscreen. Without one the window does it itself.
     priv can_fill: bool
     /// Its place and size from before it filled the screen, where there is no window manager.
     priv before: Option<(i32, i32, u32, u32)>
 }
+
+const NO_FULLSCREEN: str = "the window manager has no fullscreen"
 
 priv fn refused(words: str) -> Trouble { Trouble { error: .Refused, words: words.clone() } }
 priv fn unsupported(words: str) -> Trouble { Trouble { error: .Unsupported, words: words.clone() } }
@@ -27,6 +30,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
     let atoms = find_atoms(mut link, mut out)?
     let root = link.screen.root
     let (managed, can_fill) = find_manager(mut link, mut out, atoms)
+    if desc.fullscreen && !can_fill { fail unsupported(NO_FULLSCREEN) }
 
     // Before the first look, so that no change gets lost.
     put_events(mut out, root, PROPERTY_CHANGE)
@@ -61,7 +65,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
     front.events.items.push(.Scaled { scale })
     front.events.items.push(.Resized { width: size.0, height: size.1 })
     let text = text_open(at, link)
-    put_ask_extension(mut out, "XKEYBOARD")
+    if text is .Some(_) { put_ask_extension(mut out, "XKEYBOARD") }
     if text is .Some(_) && link_wait(mut link, mut out) && link_said(link)[8] == 1 {
         front.xkb = link_said(link)[10]
         put_xkb_events(mut out, link_said(link)[9])
@@ -70,7 +74,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
     }
     Desk {
         id, front: move front, out: move out, text: move text, pads: pads_open(at.pads), no_cursor
-        resizable: desc.resizable, can_fill
+        fixed: if desc.resizable { .None } else { .Some(wanted) }, can_fill
         before: if fills { .Some((0, 0, wanted.0, wanted.1)) } else { .None }
         link: move link
     }
@@ -86,7 +90,7 @@ priv fn find_xinput(mut link: Link, mut out: Outbox) -> u8 needs { X11 } fails {
     if !link_wait(mut link, mut out) || link_said(link)[8] == 0 { fail unsupported("the X server has no XInput") }
     let xi = link_said(link)[9]
     put_ask_xi_version(mut out, xi)
-    if !link_wait(mut link, mut out) || u16_at(link_said(link), 8) < 2 { fail unsupported("the X server has no XInput 2") }
+    if !link_wait(mut link, mut out) || (u16_at(link_said(link), 8), u16_at(link_said(link), 10)) < (2, 2) { fail unsupported("the X server has no XInput 2.2") }
     xi
 }
 
@@ -198,11 +202,11 @@ priv fn desk_name(mut d: Desk, title: str) needs { X11 } {
 }
 
 priv fn desk_fill(mut d: Desk, on: bool) needs { X11 } fails { Trouble } {
-    if !d.can_fill { fail unsupported("the window manager has no fullscreen") }
+    if !d.can_fill { fail unsupported(NO_FULLSCREEN) }
     let f = d.front.window
     if d.front.managed {
         // Some refuse to make a window larger that says it can't be.
-        if !d.resizable { put_limits(mut d.out, f, d.front.size, !on) }
+        if d.fixed is .Some(size) { put_limits(mut d.out, f, size, !on) }
         let data: [u32; 5] = [if on { 1 } else { 0 }, d.front.atoms.fullscreen, 0, 1, 0]
         put_message(mut d.out, d.front.screen.root, SUBSTRUCTURE_BOTH, f, d.front.atoms.state, data)
         desk_send(mut d)
@@ -246,9 +250,7 @@ priv fn desk_capture(mut d: Desk, on: bool) needs { X11, Kernel } fails { Troubl
         if i > 0 { let _ = Kernel.sleep_until(Kernel.now() + GRAB_PAUSE_NS) }
         put_ask_grab(mut d.out, window, d.no_cursor)
         if link_wait(mut d.link, mut d.out) && link_said(d.link)[1] == 0 {
-            d.front.captured = .Some(from)
-            d.front.pointer = .None
-            d.front.twins.first = .None
+            front_hold_pointer(mut d.front, from)
             put_xi_events(mut d.out, d.front.xi, root, [XI_RAW_MOTION])
             // Away from the edge, where a click could still reach something else.
             put_warp(mut d.out, window, (d.front.size.0 / 2).to_i32(), (d.front.size.1 / 2).to_i32())

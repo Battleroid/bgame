@@ -1,4 +1,5 @@
-// The speakers through libasound. Each function makes one call; when to make which is decided in Blood (src/sound/).
+// The speakers through libasound. Each function is there for one call; when to make which is
+// decided in Blood (src/sound/).
 // The declarations are ours, so that a build doesn't need ALSA's headers. With BGAME_SYSTEM_HEADERS the real ones come
 // first, and then one that differs is an error (proof/headers.sh).
 #include <dlfcn.h>

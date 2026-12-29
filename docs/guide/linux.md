@@ -10,7 +10,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 
 | Where | What |
 |---|---|
-| `c/` | one short function for each call, and the tables of the opened libraries. A new one goes into `symbols` in `package.blood`, too |
+| `c/` | one short function for each call into a library or the kernel, and the tables of the opened libraries. A new one goes into `symbols` in `package.blood`, too |
 | `src/x11/wire.blood`, `front.blood` | bytes to and from the server, and what they mean for the game. Pure, tested without a server |
 | `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
 | `src/pads/` | `pad.blood` turns the kernel's events into the contract's, `pads.blood` reads them |
@@ -24,7 +24,8 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 - **Text needs libxkbcommon and libxkbcommon-x11.** Without them, keys work and `Typed` never comes. Accents that wait for the next letter work; input methods, as for Chinese or Japanese, don't.
 - **The server sends raw motion twice** while the pointer is held. `Twins` drops the second copy.
 - **The click that brings the focus** isn't told to the game.
-- **Fullscreen** asks the window manager, or fills the screen itself where there is none. When a window manager changes it by itself, the game sees only `Resized`: the contract has no event for it.
+- **Fullscreen** asks the window manager, or fills the screen itself where there is none. When a window manager changes it by itself, the game sees only `Resized`: the contract has no event for it. One that can't do it makes `open` with `fullscreen` and `set_fullscreen` fail `Unsupported`.
+- **A game that takes no input** for 4096 events gets `AllReleased` instead, and events whose other half is gone are dropped. Moves of a stick are put together, those of a trigger aren't.
 - **Scale** is `Xft.dpi` divided by 96.
 - **Gamepads** are read from `/dev/input/event*` where the person may, and found when plugged in. X and Y are swapped for all but Sony's and Nintendo's, since the kernel's names for them don't agree with where they lie. Only made-up events have tested this, never a real gamepad.
 
@@ -33,7 +34,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 - **A `std.sys.Thread`, not a task of `std.tasks`,** which ends with the block that started it. While it plays it only looks at atomic numbers and asks ALSA. While it is paused it sleeps on an eventfd.
 - 40 ms lie in the device, in periods of about 10 ms. The ring of `bgame.Audio` comes on top.
 - After an underrun it goes on and counts it. When the device goes, the state is `Lost`, the ring is kept, and it looks for a device twice a second.
-- ALSA's `null` takes everything at once, so the thread also goes by the clock, or it would eat the ring and a whole processor.
+- ALSA's `null` takes everything at once, so there the thread goes by the clock, or it would eat the ring and a whole processor. A real device makes the thread wait, and that counts alone.
 
 ## The clock
 

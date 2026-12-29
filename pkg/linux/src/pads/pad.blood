@@ -50,10 +50,14 @@ priv struct Pad {
     /// Which of the kernel's axes moves which of `PAD_AXES`.
     priv axes: [Option<u32>; 6]
     priv spans: [Span; 18]
+    /// A bit for each of the kernel's axes it has. The kernel answers for the others, too: with 0.
+    priv has: u32
     priv now: [f32; 6] = [0.0; 6]
     /// What the game was told.
     priv told: [f32; 6] = [0.0; 6]
     priv held: u32 = 0
+    /// `Front.releases` when it was looked at last.
+    priv releases: u64 = 0
     /// Events were lost: nothing counts until the next report, and then everything is asked for.
     priv lost: bool = false
     priv ask: bool = false
@@ -72,7 +76,7 @@ priv fn pad_new(slot: u32, maker: u32, keys: [u8], axes: [u8], spans: [Span; 18]
     let (left, right) = if pedals { (axis_in(axes, ABS_BRAKE), axis_in(axes, ABS_GAS)) } else { (axis_in(axes, ABS_Z), axis_in(axes, ABS_RZ)) }
     // Sony's and Nintendo's drivers go by place, all others by the letter on it.
     let lettered = maker != 0x054c && maker != 0x057e
-    .Some(Pad { slot, lettered, crossed: bit_in(keys, 0x220), axes: [axis_in(axes, ABS_X), axis_in(axes, ABS_Y), right_x, right_y, left, right], spans })
+    .Some(Pad { slot, lettered, crossed: bit_in(keys, 0x220), axes: [axis_in(axes, ABS_X), axis_in(axes, ABS_Y), right_x, right_y, left, right], spans, has: u32_at(axes, 0) })
 }
 
 /// The bit of a button. The kernel says "north" for the place, but its drivers for Xbox pads give that number to the
@@ -113,6 +117,7 @@ priv fn pad_value(s: Span, value: i32, trigger: bool) -> f32 {
 /// then never counts as pressed.
 priv fn pad_press(mut p: Pad, bit: u32, down: bool, awake: bool, mut f: Front) {
     let mask = 1u32 << bit
+    pad_keep_up(mut p, f)
     if !awake || down == (p.held & mask != 0) { return }
     let button = PAD_BUTTONS[bit.to_u64()]
     if down {
@@ -126,17 +131,29 @@ priv fn pad_press(mut p: Pad, bit: u32, down: bool, awake: bool, mut f: Front) {
 
 /// Says where the sticks and triggers are, as far as the game doesn't know it.
 priv fn pad_tell(mut p: Pad, mut f: Front) {
-    for i in 0..6u64 {
-        if p.now[i] == p.told[i] { continue }
-        p.told[i] = p.now[i]
-        front_say(mut f, .PadMoved { pad: p.slot, axis: PAD_AXES[i], value: p.now[i] })
+    pad_keep_up(mut p, f)
+    let i: u64 = 0
+    while i < 6 {
+        if p.now[i] != p.told[i] {
+            p.told[i] = p.now[i]
+            front_say(mut f, .PadMoved { pad: p.slot, axis: PAD_AXES[i], value: p.now[i] })
+            // The line was full, and has room again: once more from the start.
+            if pad_keep_up(mut p, f) {
+                i = 0
+                continue
+            }
+        }
+        i += 1
     }
 }
 
-/// `AllReleased` was said, which counts for this, too.
-priv fn pad_let_go(mut p: Pad) {
+/// Whether `AllReleased` was said since the last time, which counts for this, too.
+priv fn pad_keep_up(mut p: Pad, f: Front) -> bool {
+    if p.releases == f.releases { return false }
+    p.releases = f.releases
     p.held = 0
     p.told = [0.0; 6]
+    true
 }
 
 priv fn pad_key(mut p: Pad, code: u32, down: bool, awake: bool, mut f: Front) {

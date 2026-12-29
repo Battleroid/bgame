@@ -282,13 +282,20 @@ priv fn scale_of(text: [u8]) -> f32 {
 
 /// A wheel's place, which only grows or shrinks; `step` of it is a notch.
 @derive(Copy)
-priv struct Wheel { priv number: u32, priv across: bool, priv step: f64, priv at: f64 = 0.0 }
+priv struct Wheel { priv number: u32, priv across: bool, priv step: f64, priv at: f64 = 0.0, priv known: bool = true }
 
 /// How a device tells its motion. A tablet, or the mouse of a virtual machine, says where it is and not how far it went.
 @derive(Copy)
 priv struct Along { priv absolute: bool = false, priv span: f64 = 1.0, priv last: Option<f64> = .None }
 
 priv struct Mouse { priv x: Along = Along {}, priv y: Along = Along {}, priv wheels: Vec<Wheel> = [] }
+
+/// It moved where nobody here saw it: the next place is only a place.
+priv fn mouse_forget(mut m: Mouse) {
+    m.x.last = .None
+    m.y.last = .None
+    for i in 0..m.wheels.len() { m.wheels[i].known = false }
+}
 
 /// Takes in the classes of a device from `at` on. Wheels come first or last, so where they stand is looked up at the end.
 priv fn mouse_learn(mut m: Mouse, b: [u8], from: u64, count: u32) {

@@ -143,6 +143,13 @@ test "where the wheel stands is asked for when the pointer comes back" {
     let _ = takes(mut f, xi_event(XI_MOTION, 1002, 0, 0, [(3, 1020.0)]))
     let all = said(mut f)
     assert all[all.len() - 1] == .Wheel { x: 0.0, y: -1.0 }
+    // It turned elsewhere, and moves here before the answer is there.
+    let _ = takes(mut f, xi_event(XI_ENTER, 1003, 0, 0, []))
+    let _ = takes(mut f, xi_event(XI_MOTION, 1004, 0, 0, [(3, 4620.0)]))
+    let _ = takes(mut f, xi_event(XI_MOTION, 1005, 0, 0, [(3, 4740.0)]))
+    let after = said(mut f)
+    after.retain { e => e is .Wheel { .. } }
+    assert after == [bgame.InputEvent.Wheel { x: 0.0, y: -1.0 }]
 }
 
 priv fn raw_event(time: u32, x: f64, y: f64) -> Vec<u8> {
@@ -157,8 +164,11 @@ test "steps of the mouse add up, and the server's twins count once" {
     let f = focused()
     let _ = takes(mut f, raw_event(1001, 5.0, 5.0))
     assert said(mut f) == []
-    f.captured = .Some((0, 0))
-    f.twins = Twins {}
+    // Steps that come after the pointer was let go once, each once, say nothing about the server.
+    front_hold_pointer(mut f, (0, 0))
+    front_free_pointer(mut f, mut Outbox {})
+    for time in [1001u32, 1002, 1003] { let _ = takes(mut f, raw_event(time, 1.0, 1.0)) }
+    front_hold_pointer(mut f, (0, 0))
     for (time, x) in [(1002u32, 1.5f64), (1002, 1.5), (1002, 1.5), (1002, 1.5), (1003, -4.0), (1003, -4.0)] { let _ = takes(mut f, raw_event(time, x, 2.0)) }
     assert said(mut f) == [bgame.InputEvent.Motion { x: -1.0, y: 6.0 }]
     // Another server tells each once.
@@ -216,6 +226,35 @@ test "a game that takes no input is told that everything is let go, once in a wh
     assert all.len() <= PATIENCE + 1
     assert all[0] == .AllReleased
     assert !all.contains(.KeyUp { key: .W })
+    let down: Vec<bgame.InputEvent> = []
+    for e in all { check_pairs(mut down, e) }
+    assert down.is_empty()
+}
+
+/// Fills the line with what nothing is held for, but for `left` places.
+priv fn fills(mut f: Front, left: u64) {
+    while f.input.items.len() - f.input.at < PATIENCE - left { front_say(mut f, .Typed { character: 'a' }) }
+}
+
+test "what no longer fits in the line is no half of a pair" {
+    let f = focused()
+    front_say(mut f, .PadConnected { pad: 1 })
+    fills(mut f, 0)
+    let _ = takes(mut f, xi_event(XI_KEY_PRESS, 1001, 25, 0, []))
+    let _ = takes(mut f, xi_event(XI_KEY_RELEASE, 1002, 25, 0, []))
+    assert said(mut f) == [bgame.InputEvent.PadConnected { pad: 1 }, .AllReleased]
+    fills(mut f, 0)
+    let _ = takes(mut f, plain(FOCUS_OUT, 3, [7, 0]))
+    assert said(mut f) == [bgame.InputEvent.AllReleased]
+}
+
+test "clicks still count after weeks with the focus" {
+    let f = focused()
+    for time in [1010u32, 0x8000_1000, 5] {
+        let _ = takes(mut f, xi_event(XI_BUTTON_PRESS, time, 1, 0, []))
+        let _ = takes(mut f, xi_event(XI_BUTTON_RELEASE, time, 1, 0, []))
+        assert said(mut f) == [bgame.InputEvent.ButtonDown { button: .Left }, .ButtonUp { button: .Left }]
+    }
 }
 
 test "every key has one place" {

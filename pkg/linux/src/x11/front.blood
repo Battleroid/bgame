@@ -44,9 +44,10 @@ priv fn atoms_of(a: [u32; 12]) -> Atoms {
 }
 
 /// Which clicks only give the window the focus: those from before the server's time at which it had it. That time is
-/// asked for, and what comes before the answer is from before it.
+/// asked for, and what comes before the answer is from before it. After the first click that counts all do: the server's
+/// time starts again every 49 days, and an old one would be ahead of it some day.
 @derive(Copy, Eq, Show)
-priv enum Focus { None, New, Since(u32) }
+priv enum Focus { None, New, Since(u32), Settled }
 
 /// A key that went down, for `Text`: with the modifiers and layouts as XInput 2 gives them.
 @derive(Copy)
@@ -96,7 +97,32 @@ priv struct Front {
 
 priv fn front_focused(f: Front) -> bool { f.focus != .None }
 
-/// Puts an event in the line. One step of the mouse after another becomes one.
+/// What the game only understands together with what came before.
+priv fn is_part(e: bgame.InputEvent) -> bool {
+    match e {
+        .KeyDown { .. } | .KeyUp { .. } | .ButtonDown { .. } | .ButtonUp { .. } | .PadDown { .. } | .PadUp { .. } | .PadMoved { .. } => true
+        _ => false
+    }
+}
+/// Puts a stick's new place over the last one, if nothing but other moves of pads came since. Not a trigger's: somebody may
+/// have pulled it and let go.
+priv fn front_moves(mut f: Front, e: bgame.InputEvent) -> bool {
+    let .PadMoved { pad, axis, .. } = e else { return false }
+    if axis == .TriggerLeft || axis == .TriggerRight { return false }
+    let i = f.input.items.len()
+    while i > f.input.at {
+        i -= 1
+        let .PadMoved { pad: before, axis: moved, .. } = f.input.items[i] else { return false }
+        if before == pad && moved == axis {
+            f.input.items[i] = e
+            return true
+        }
+    }
+    false
+}
+
+/// Puts an event in the line. One step of the mouse after another becomes one. When the line is full, all that was held is
+/// let go and `releases` grows: an event about something held is dropped then, too, for its other half is gone.
 priv fn front_say(mut f: Front, e: bgame.InputEvent) {
     let n = f.input.items.len()
     if n > f.input.at {
@@ -111,12 +137,22 @@ priv fn front_say(mut f: Front, e: bgame.InputEvent) {
             }
             _ => {}
         }
+        if front_moves(mut f, e) { return }
     }
     if n - f.input.at >= PATIENCE {
-        // Losing one of them could leave a key down for good.
-        line_clear(mut f.input)
+        // Which pads there are is still worth knowing.
+        let kept: u64 = 0
+        for i in f.input.at..n {
+            if f.input.items[i] is .PadConnected { .. } | .PadGone { .. } {
+                f.input.items[kept] = f.input.items[i]
+                kept += 1
+            }
+        }
+        f.input.items.truncate(kept)
+        f.input.at = 0
         front_let_go(mut f)
         f.input.items.push(.AllReleased)
+        if is_part(e) || e == .AllReleased { return }
     } else if f.input.at > 0 && n >= PATIENCE {
         // A game that takes a few each time never gets to the end.
         for i in f.input.at..n { f.input.items[i - f.input.at] = f.input.items[i] }
@@ -140,6 +176,15 @@ priv fn front_tell_size(mut f: Front) {
     let e = bgame.WindowEvent.Resized { width: now.0, height: now.1 }
     let n = f.events.items.len()
     if n > f.events.at && f.events.items[n - 1] is .Resized { .. } { f.events.items[n - 1] = e } else { f.events.items.push(e) }
+}
+
+/// The pointer is held from now on. It was at `from` on the screen.
+priv fn front_hold_pointer(mut f: Front, from: (i32, i32)) {
+    f.captured = .Some(from)
+    f.pointer = .None
+    f.twins = Twins {}
+    f.mouse.x.last = .None
+    f.mouse.y.last = .None
 }
 
 /// Lets go of the pointer, and puts it back to where it was.
@@ -279,6 +324,7 @@ priv fn front_xi(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> {
     }
     // While the pointer was elsewhere the wheels turned for others.
     if kind == XI_ENTER {
+        mouse_forget(mut f.mouse)
         put_ask_pointer(mut out, f.xi, .Some(.Pointer))
         return .None
     }
@@ -316,8 +362,12 @@ priv fn front_key(mut f: Front, b: [u8], detail: u32, flags: u32) -> Option<Pres
 }
 
 priv fn front_button(mut f: Front, time: u32, detail: u32, flags: u32) {
-    let since = match f.focus { .Since(t) => t, .None | .New => return }
-    if not_before(since, time) || detail >= 32 { return }
+    match f.focus {
+        .None | .New => return
+        .Since(since) => if not_before(since, time) { return } else { f.focus = .Settled }
+        .Settled => {}
+    }
+    if detail >= 32 { return }
     if button_of(detail) is .Some(button) {
         if (f.buttons >> detail) & 1 == 1 { return }
         f.buttons |= 1u32 << detail
@@ -349,8 +399,9 @@ priv fn front_motion(mut f: Front, b: [u8]) {
         let w = f.mouse.wheels[i]
         let .Some(now) = value_at(b, mask, mask_len, mask + mask_len * 4, w.number) else { continue }
         f.mouse.wheels[i].at = now
+        f.mouse.wheels[i].known = true
         let turned = ((now - w.at) / w.step).to_f32()
-        if !focused || turned == 0.0 { continue }
+        if !focused || !w.known || turned == 0.0 { continue }
         // Its place grows down and to the right.
         front_say(mut f, if w.across { .Wheel { x: turned, y: 0.0 } } else { .Wheel { x: 0.0, y: -turned } })
     }
@@ -379,6 +430,8 @@ priv fn is_twin(mut t: Twins, step: RawStep) -> bool {
 
 /// How far the mouse went, before the server made it faster.
 priv fn front_raw(mut f: Front, b: [u8]) {
+    // What was on its way when the pointer was let go says nothing about twins.
+    if f.captured is .None { return }
     let mask_len = u16_at(b, 22).to_u64()
     if !fits(b, 32, mask_len * 4) { return }
     let count: u64 = 0
@@ -389,7 +442,7 @@ priv fn front_raw(mut f: Front, b: [u8]) {
     if is_twin(mut f.twins, step) { return }
     let x = along_step(mut f.mouse.x, step.x, f.screen.width)
     let y = along_step(mut f.mouse.y, step.y, f.screen.height)
-    if f.captured is .Some(_) && (x != 0.0 || y != 0.0) { front_say(mut f, .Motion { x, y }) }
+    if x != 0.0 || y != 0.0 { front_say(mut f, .Motion { x, y }) }
 }
 
 /// Whether the classes of a changed device have a place or a wheel among them.

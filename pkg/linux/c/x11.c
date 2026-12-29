@@ -1,4 +1,4 @@
-// The X server through libxcb, and what a key writes through libxkbcommon. Each function makes one call. What the
+// The X server through libxcb, and what a key writes through libxkbcommon. Each function is there for one call. What the
 // requests, replies and events say is put together and taken apart in Blood (src/x11/wire.blood).
 #include "x11.h"
 

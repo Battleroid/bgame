@@ -67,7 +67,6 @@ priv fn pads_pump(mut p: Pads, mut f: Front) needs { Kernel } {
     if p.releases != f.releases {
         p.releases = f.releases
         p.awake = false
-        for i in 0..p.open.len() { pad_let_go(mut p.open[i].pad) }
     }
     let woke = awake && !p.awake
     p.awake = awake
@@ -108,7 +107,7 @@ priv fn pads_read(mut p: Pads, i: u64, mut f: Front) -> bool needs { Kernel } {
 priv fn pad_ask(mut p: Pad, file: i32, awake: bool, mut f: Front) needs { Kernel } {
     for code in 0..AXES {
         let info: [u8; 24] = [0; 24]
-        if Kernel.ask(file, request(ASK_AXIS + code, 24), mut info) >= 0 { pad_move(mut p, code, std.bytes.load_i32_le(info, 0), awake, mut f) }
+        if (p.has >> code) & 1 == 1 && Kernel.ask(file, request(ASK_AXIS + code, 24), mut info) >= 0 { pad_move(mut p, code, std.bytes.load_i32_le(info, 0), awake, mut f) }
     }
     let down: [u8; 96] = [0; 96]
     if Kernel.ask(file, request(ASK_DOWN, 96), mut down) >= 0 {
