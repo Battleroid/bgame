@@ -234,6 +234,7 @@ priv layer OnWindows: Endpoint needs { Wasapi, bgame_windows.thread.Threads } {
 }
 
 /// Where Windows starts the sound thread, with the box that holds its `Job`.
+@target(os: "windows")
 @c_fn("bgame_wasapi_thread")
 pub fn thread(raw: u64) -> u32 needs { Wasapi, bgame_windows.thread.Threads } {
     let .Some(job) = std.hot.try_box_into_inner<Job>(raw) else { return 1 }
