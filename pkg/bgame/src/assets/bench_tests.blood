@@ -58,3 +58,25 @@ pub fn bench_assets_voice(mut b: std.perf.Bencher) -> u64 {
     }
     out[100].to_bits().to_u64()
 }
+
+/// A font with 129 letters, read.
+pub fn bench_text_font(mut b: std.perf.Bencher) -> u64 {
+    let file = fixture(LETTERS)
+    let sum: u64 = 0
+    while b.step() { if (try Typeface.from_ttf(file, FontLimits {})) is .Ok(f) { sum += f.metrics.units_per_em.to_u64() } }
+    sum
+}
+
+/// The 95 letters of ASCII at 24 pixels.
+pub fn bench_text_draw(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(f) = try test_font(false) else { return 0 }
+    let out: Vec<u8> = Vec.zeroed_u8(4096)
+    let sum: u64 = 0
+    while b.step() {
+        for letter in 32..127u32 {
+            f.draw(letter, 24.0, mut out, f.cover(letter, 24.0).width.to_u64())
+            sum += out[0].to_u64()
+        }
+    }
+    sum
+}

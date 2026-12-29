@@ -1,0 +1,489 @@
+/// A TrueType font: which letters it has, how wide they are, and their outlines. Nothing in the file is trusted, and
+/// everything about its letters is read and checked at once, so that nothing can fail afterwards.
+namespace bgame
+
+// ---------------------------------------------------------------------------
+// What can be wrong
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum FontTable { File, Cmap, Glyf, Head, Hhea, Hmtx, Loca, Maxp, Os2 }
+
+@derive(Copy, Eq, Show)
+pub enum FontPart { Byte, GlyphPoint, FontPoint, Component }
+
+@derive(Eq, Show)
+pub enum FontError {
+    /// It doesn't begin like a font
+    NotFont
+    /// A font, but of a kind that this can't read
+    Unsupported { feature: str }
+    /// It lacks a table that has to be there
+    NoTable { table: FontTable }
+    /// The table ends before byte `at`, counted from its start, and what should stand there
+    Truncated { table: FontTable, at: u64 }
+    /// What stands at byte `at` of the table can't be right
+    Invalid { table: FontTable, at: u64, expected: str }
+    /// More than the caller's limits allow
+    TooMuch { of: FontPart, limit: u64 }
+}
+
+/// How much a file may ask for.
+@derive(Copy, Eq, Show)
+pub struct FontLimits {
+    pub file_bytes: u64 = 67_108_864
+    /// Of one glyph with all its components
+    pub glyph_points: u32 = 10_000
+    /// Of all glyphs that letters have. Each takes 12 bytes for as long as the font is there.
+    pub points: u32 = 16_000_000
+    /// Of one glyph, those inside of others counted too
+    pub components: u32 = 256
+}
+
+// ---------------------------------------------------------------------------
+// The font
+// ---------------------------------------------------------------------------
+
+/// Heights in font units, `units_per_em` of which are the size in pixels. Up is positive, so `descent` is mostly below 0.
+@derive(Copy, Eq, Show)
+pub struct FontMetrics { pub units_per_em: u32, pub ascent: i32, pub descent: i32, pub line_gap: i32 }
+
+/// Sizes are pixels an em, as in CSS: a `size` of 16 is `font-size: 16px`. A letter that the font lacks is shown as the
+/// font's sign for that, mostly an empty box, which `has` tells beforehand.
+pub struct Typeface {
+    pub metrics: FontMetrics
+    priv ranges: Vec<LetterRange>
+    /// The glyphs of ranges that list them
+    priv listed: Vec<u16>
+    /// By glyph. Those that no letter has are empty.
+    priv glyphs: Vec<GlyphOutline>
+    priv points: Vec<OutlinePoint>
+}
+
+/// Its points are `count` from `first` on.
+@derive(Copy)
+priv struct GlyphOutline { advance: u32 = 0, first: u32 = 0, count: u32 = 0, ink: Option<InkBox> = .None }
+
+/// The file while it is read.
+priv struct FontFile { file: view [u8], glyphs: u32, hmtx: FontSpan, wide_metrics: u32, loca: FontSpan, long_loca: bool, glyf: FontSpan, limits: FontLimits }
+
+/// Where a table lies in the file. Every read says which byte of the table it wants.
+@derive(Copy)
+priv struct FontSpan { table: FontTable, from: u64, len: u64 }
+
+/// Letters `first` to `last`. Without `list` their glyphs follow each other, and `add` is what to add to the letter, modulo
+/// 65536. With one, the glyph of `first` stands at that place of `listed`.
+@derive(Copy)
+priv struct LetterRange { first: u32, last: u32, add: u32, list: Option<u64> }
+
+/// Takes the bytes of a `.ttf`. WOFF is packed and has to be unpacked before, and collections (`.ttc`) taken apart. Of a
+/// variable font it reads the one that it is by default.
+pub fn Typeface.from_ttf(file: [u8], limits: FontLimits) -> Typeface fails { FontError } {
+    if file.len() > limits.file_bytes { fail .TooMuch { of: .Byte, limit: limits.file_bytes } }
+    if file.len() < 12 { fail .NotFont }
+    match std.bytes.load_u32_be(file, 0) {
+        0x0001_0000 | 0x7472_7565 => {}
+        0x4F54_544F => fail .Unsupported { feature: "outlines in a CFF table" }
+        0x7474_6366 => fail .Unsupported { feature: "a collection of fonts" }
+        0x774F_4646 | 0x774F_4632 => fail .Unsupported { feature: "a font packed as WOFF" }
+        _ => fail .NotFont
+    }
+    let head = table_of(file, b"head", .Head)? ?? fail .NoTable { table: .Head }
+    let magic = font_u32(file, head, 12)?
+    if magic != 0x5F0F_3CF5 { fail .Invalid { table: .Head, at: 12, expected: "0x5F0F3CF5" } }
+    let em = font_u16(file, head, 18)?.to_u32()
+    if em < 16 || em > 16_384 { fail .Invalid { table: .Head, at: 18, expected: "16 to 16384 units" } }
+    let long_loca = match font_u16(file, head, 50)? {
+        0 => false
+        1 => true
+        _ => fail .Invalid { table: .Head, at: 50, expected: "0 or 1" }
+    }
+    let maxp = table_of(file, b"maxp", .Maxp)? ?? fail .NoTable { table: .Maxp }
+    let glyphs = font_u16(file, maxp, 4)?.to_u32()
+    if glyphs == 0 { fail .Invalid { table: .Maxp, at: 4, expected: "a glyph" } }
+    let hhea = table_of(file, b"hhea", .Hhea)? ?? fail .NoTable { table: .Hhea }
+    let wide_metrics = font_u16(file, hhea, 34)?.to_u32()
+    if wide_metrics == 0 || wide_metrics > glyphs { fail .Invalid { table: .Hhea, at: 34, expected: "1 to $glyphs advances" } }
+    let hmtx = table_of(file, b"hmtx", .Hmtx)? ?? fail .NoTable { table: .Hmtx }
+    let glyf = table_of(file, b"glyf", .Glyf)?
+    if glyf is .None && table_of(file, b"CFF ", .File)?.is_some() { fail .Unsupported { feature: "outlines in a CFF table" } }
+    let cmap = table_of(file, b"cmap", .Cmap)? ?? fail .NoTable { table: .Cmap }
+    let f = FontFile { file, glyphs, hmtx, wide_metrics, loca: table_of(file, b"loca", .Loca)? ?? fail .NoTable { table: .Loca }, long_loca, glyf: glyf ?? fail .NoTable { table: .Glyf }, limits }
+    let listed: Vec<u16> = []
+    let ranges = read_letters(file, cmap, mut listed)?
+    let face = Typeface { metrics: font_metrics(file, hhea, em)?, ranges, listed, glyphs: Vec.filled(glyphs.to_u64(), GlyphOutline {}), points: [] }
+    let read: Vec<bool> = Vec.filled(glyphs.to_u64(), false)
+    // The first is the sign for missing letters.
+    add_outline(f, 0, mut read, mut face)?
+    for i in 0..face.ranges.len() {
+        let range = face.ranges[i]
+        for letter in range.first..=range.last { add_outline(f, face.find(letter), mut read, mut face)? }
+    }
+    face
+}
+
+pub fn Typeface.has(f: Typeface, letter: u32) -> bool { f.find(letter) != 0 }
+
+/// From this letter to the next, without rounding, as canvas has it in `measureText(letter).width`.
+pub fn Typeface.advance(f: Typeface, letter: u32, size: f32) -> f32 {
+    (f.glyphs[f.find(letter)].advance.to_f64() * font_scale(f, size)).to_f32()
+}
+
+/// How far the font says that letters go up from the baseline, without rounding. Browsers round it to whole pixels.
+pub fn Typeface.ascent(f: Typeface, size: f32) -> f32 { (f.metrics.ascent.to_f64() * font_scale(f, size)).to_f32() }
+
+/// How far down, as a positive number, without rounding.
+pub fn Typeface.descent(f: Typeface, size: f32) -> f32 { (0.0 - f.metrics.descent.to_f64() * font_scale(f, size)).to_f32() }
+
+priv fn font_scale(f: Typeface, size: f32) -> f64 { size.to_f64() / f.metrics.units_per_em.to_f64() }
+
+/// The letter's glyph.
+priv fn outline_of(f: Typeface, letter: u32) -> GlyphOutline { f.glyphs[f.find(letter)] }
+
+/// The place of the letter's glyph in `glyphs`, 0 when the font lacks it.
+priv fn Typeface.find(f: Typeface, letter: u32) -> u64 {
+    let at = f.ranges.view_of().partition_point({ r => r.last < letter })
+    let .Some(r) = f.ranges.get_view(at) else { return 0 }
+    if letter < r.first { return 0 }
+    let glyph = match r.list {
+        .None => letter.wrapping_add(r.add) & 0xFFFF
+        .Some(list) => match f.listed[list + (letter - r.first).to_u64()] {
+            0 => 0
+            g => g.to_u32().wrapping_add(r.add) & 0xFFFF
+        }
+    }
+    if glyph.to_u64() >= f.glyphs.len() { 0 } else { glyph.to_u64() }
+}
+
+/// Reads a glyph once.
+priv fn add_outline(f: FontFile, glyph: u64, mut read: Vec<bool>, mut face: Typeface) fails { FontError } {
+    if read[glyph] { return }
+    read[glyph] = true
+    // The last advance goes for all glyphs behind it.
+    let advance = font_u16(f.file, f.hmtx, std.num.min(glyph, f.wide_metrics.to_u64() - 1) * 4)?.to_u32()
+    let first = face.points.len()
+    let components: u32 = 0
+    let by = add_glyph(f, glyph.to_u32(), 0, first, mut face.points, mut components)?
+    if face.points.len() > f.limits.points.to_u64() { fail .TooMuch { of: .FontPoint, limit: f.limits.points.to_u64() } }
+    // Only now, since components may be put together by them.
+    drop_anchors(mut face.points, first)
+    for i in first..face.points.len() {
+        face.points[i].x += by
+        let p = face.points[i]
+        // Components can push each other away. Whole pixels have to stay whole numbers.
+        if !(std.f32.abs(p.x) <= FURTHEST && std.f32.abs(p.y) <= FURTHEST) { fail .Invalid { table: .Loca, at: glyph * (if f.long_loca { 4 } else { 2 }), expected: "a glyph with points at most 131072 units away" } }
+    }
+    let ink = ink_box(face.points.view_of()[first..])
+    face.glyphs[glyph] = GlyphOutline { advance, first: first.to_u32(), count: (face.points.len() - first).to_u32(), ink }
+}
+
+/// Takes out contours of one point. Many fonts have some to put marks on, far from the ink, and they draw nothing.
+priv fn drop_anchors(mut points: Vec<OutlinePoint>, first: u64) {
+    let (kept, alone) = (first, true)
+    for i in first..points.len() {
+        let p = points[i]
+        if !(alone && p.last) {
+            points[kept] = p
+            kept += 1
+        }
+        alone = p.last
+    }
+    points.truncate(kept)
+}
+
+priv const FURTHEST: f32 = 131_072.0
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+priv fn table_of(file: [u8], tag: [u8], table: FontTable) -> Option<FontSpan> fails { FontError } {
+    let all = FontSpan { table: .File, from: 0, len: file.len() }
+    for i in 0..font_u16(file, all, 4)?.to_u64() {
+        let at = 12 + i * 16
+        // The whole entry has to be there.
+        let len = font_u32(file, all, at + 12)?.to_u64()
+        if !file[at..at + 4].eq(tag) { continue }
+        let begin = font_u32(file, all, at + 8)?.to_u64()
+        if begin + len > file.len() { fail .Truncated { table, at: if begin < file.len() { file.len() - begin } else { 0 } } }
+        return .Some(FontSpan { table, from: begin, len })
+    }
+    .None
+}
+
+priv fn font_u16(file: [u8], s: FontSpan, at: u64) -> u16 fails { FontError } {
+    if at + 2 > s.len { fail .Truncated { table: s.table, at } }
+    std.bytes.load_u16_be(file, s.from + at)
+}
+
+priv fn font_i16(file: [u8], s: FontSpan, at: u64) -> i16 fails { FontError } { font_u16(file, s, at)?.to_i16() }
+
+priv fn font_u32(file: [u8], s: FontSpan, at: u64) -> u32 fails { FontError } {
+    if at + 4 > s.len { fail .Truncated { table: s.table, at } }
+    std.bytes.load_u32_be(file, s.from + at)
+}
+
+/// Those of `hhea`, unless the font says that the "typographic" ones of `OS/2` count or `hhea` has none.
+priv fn font_metrics(file: [u8], hhea: FontSpan, units_per_em: u32) -> FontMetrics fails { FontError } {
+    let m = FontMetrics {
+        units_per_em
+        ascent: font_i16(file, hhea, 4)?.to_i32()
+        descent: font_i16(file, hhea, 6)?.to_i32()
+        line_gap: font_i16(file, hhea, 8)?.to_i32()
+    }
+    let .Some(os2) = table_of(file, b"OS/2", .Os2)? else { return m }
+    // Nobody else minds one that is too short.
+    if os2.len < 74 { return m }
+    let use_typo = font_u16(file, os2, 62)? & 128 != 0
+    if !use_typo && (m.ascent != 0 || m.descent != 0) { return m }
+    FontMetrics {
+        units_per_em
+        ascent: font_i16(file, os2, 68)?.to_i32()
+        descent: font_i16(file, os2, 70)?.to_i32()
+        line_gap: font_i16(file, os2, 72)?.to_i32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Letters
+// ---------------------------------------------------------------------------
+
+/// From the best table of `cmap`: one with all of Unicode (format 12), else one with its first 65536 letters (format 4).
+priv fn read_letters(file: [u8], s: FontSpan, mut listed: Vec<u16>) -> Vec<LetterRange> fails { FontError } {
+    let (best, chosen): (u32, u64) = (0, 0)
+    for i in 0..font_u16(file, s, 2)?.to_u64() {
+        let platform = font_u16(file, s, 4 + i * 8)?
+        let encoding = font_u16(file, s, 6 + i * 8)?
+        let at = font_u32(file, s, 8 + i * 8)?.to_u64()
+        let unicode = platform == 0 || platform == 3 && (encoding == 1 || encoding == 10)
+        if !unicode { continue }
+        let rank: u32 = match font_u16(file, s, at)? {
+            12 => 2
+            4 => 1
+            _ => 0
+        }
+        if rank <= best { continue }
+        best = rank
+        chosen = at
+    }
+    match best {
+        2 => read_long_letters(file, s, chosen)?
+        1 => read_short_letters(file, s, chosen, mut listed)?
+        _ => fail .Unsupported { feature: "a cmap without Unicode in format 4 or 12" }
+    }
+}
+
+priv fn read_long_letters(file: [u8], s: FontSpan, at: u64) -> Vec<LetterRange> fails { FontError } {
+    let count = font_u32(file, s, at + 12)?.to_u64()
+    if count > (s.len - at - 16) / 12 { fail .Truncated { table: .Cmap, at: s.len } }
+    let out: Vec<LetterRange> = Vec.with_capacity(count)
+    for i in 0..count {
+        let entry = at + 16 + i * 12
+        let (first, last, glyph) = (font_u32(file, s, entry)?, font_u32(file, s, entry + 4)?, font_u32(file, s, entry + 8)?)
+        if last < first || last > 0x10_FFFF || (i > 0 && first <= out[i - 1].last) { fail .Invalid { table: .Cmap, at: entry, expected: "groups of letters in order" } }
+        // Past the last glyph there is none, so nothing may come around to a small number again.
+        if glyph.to_u64() + (last - first).to_u64() > 0xFFFF { fail .Invalid { table: .Cmap, at: entry + 8, expected: "glyphs up to 65535" } }
+        out.push(LetterRange { first, last, add: glyph.wrapping_sub(first), list: .None })
+    }
+    out
+}
+
+priv fn read_short_letters(file: [u8], s: FontSpan, at: u64, mut listed: Vec<u16>) -> Vec<LetterRange> fails { FontError } {
+    let count = font_u16(file, s, at + 6)?.to_u64() / 2
+    // Four lists of that length: last letters, first letters, what to add, and where the glyphs stand.
+    let (lasts, firsts, adds, lists) = (at + 14, at + 16 + count * 2, at + 16 + count * 4, at + 16 + count * 6)
+    let out: Vec<LetterRange> = Vec.with_capacity(count)
+    for i in 0..count {
+        let last = font_u16(file, s, lasts + i * 2)?.to_u32()
+        let first = font_u16(file, s, firsts + i * 2)?.to_u32()
+        let add = font_u16(file, s, adds + i * 2)?.to_u32()
+        let list_at = lists + i * 2
+        let offset = font_u16(file, s, list_at)?.to_u64()
+        if last < first || (i > 0 && first <= out[i - 1].last) { fail .Invalid { table: .Cmap, at: lasts + i * 2, expected: "segments of letters in order" } }
+        // The last segment is there for 0xFFFF alone, which is no letter, and some fonts let it point anywhere.
+        if offset == 0 || first == 0xFFFF {
+            out.push(LetterRange { first, last, add, list: .None })
+            continue
+        }
+        let list = list_at + offset
+        out.push(LetterRange { first, last, add, list: .Some(listed.len()) })
+        for k in 0..=(last - first).to_u64() { listed.push(font_u16(file, s, list + k * 2)?) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Outlines
+// ---------------------------------------------------------------------------
+
+/// In font units, up is positive. Contours follow each other, and `last` ends one. A point that isn't `on` pulls the curve
+/// between its neighbors, and between two of those lies one that is.
+@derive(Copy)
+priv struct OutlinePoint { x: f32, y: f32, on: bool, last: bool }
+
+/// How deep components may lie in each other. Fonts that are made well stay below 3.
+priv const MOST_NESTED: u32 = 8
+
+/// Adds the points of a glyph, and gives how far they have to go to the right. Those of the glyph that it is a part of begin at
+/// `whole`.
+priv fn add_glyph(f: FontFile, glyph: u32, depth: u32, whole: u64, mut out: Vec<OutlinePoint>, mut components: u32) -> f32 fails { FontError } {
+    let at = glyph.to_u64()
+    let (begin, end) = if f.long_loca {
+        (font_u32(f.file, f.loca, at * 4)?.to_u64(), font_u32(f.file, f.loca, at * 4 + 4)?.to_u64())
+    } else {
+        (font_u16(f.file, f.loca, at * 2)?.to_u64() * 2, font_u16(f.file, f.loca, at * 2 + 2)?.to_u64() * 2)
+    }
+    if begin == end { return 0.0 }
+    if begin > end || end > f.glyf.len { fail .Invalid { table: .Loca, at: at * (if f.long_loca { 4 } else { 2 }), expected: "a place in glyf" } }
+    let contours = font_i16(f.file, f.glyf, begin)?
+    let left = font_i16(f.file, f.glyf, begin + 2)?
+    if contours >= 0 {
+        add_contours(f, begin, contours.to_u64(), whole, mut out)?
+    } else {
+        // One of them may say where all of it goes.
+        if add_components(f, begin + 10, depth, whole, mut out, mut components)? is .Some(by) { return by }
+    }
+    // Where the ink begins is said twice. `hmtx` counts, if it goes that far.
+    let wide = f.wide_metrics.to_u64()
+    let bearing = if at < wide { at * 4 + 2 } else { wide * 4 + (at - wide) * 2 }
+    if bearing + 2 > f.hmtx.len { 0.0 } else { (font_i16(f.file, f.hmtx, bearing)?.to_i32() - left.to_i32()).to_f32() }
+}
+
+priv const ON_CURVE: u8 = 1
+priv const SHORT_X: u8 = 2
+priv const SHORT_Y: u8 = 4
+priv const REPEAT: u8 = 8
+/// Of a short step the sign, and else that there is no step.
+priv const SAME_X: u8 = 16
+priv const SAME_Y: u8 = 32
+
+priv fn add_contours(f: FontFile, begin: u64, contours: u64, whole: u64, mut out: Vec<OutlinePoint>) fails { FontError } {
+    if contours == 0 { return }
+    let base = out.len()
+    let (count, ends) = (font_u16(f.file, f.glyf, begin + 8 + contours * 2)?.to_u64() + 1, begin + 10)
+    if base - whole + count > f.limits.glyph_points.to_u64() { fail .TooMuch { of: .GlyphPoint, limit: f.limits.glyph_points.to_u64() } }
+    let at = ends + contours * 2
+    at += 2 + font_u16(f.file, f.glyf, at)?.to_u64()
+    let flags: Vec<u8> = Vec.with_capacity(count)
+    while flags.len() < count {
+        let flag = font_u8(f, at)?
+        at += 1
+        flags.push(flag)
+        if flag & REPEAT == 0 { continue }
+        let more = font_u8(f, at)?.to_u64()
+        if flags.len() + more > count { fail .Invalid { table: .Glyf, at, expected: "flags for $count points" } }
+        at += 1
+        for _ in 0..more { flags.push(flag) }
+    }
+    let x: i64 = 0
+    for flag in flags {
+        x += read_step(f, mut at, flag & SHORT_X != 0, flag & SAME_X != 0)?
+        out.push(OutlinePoint { x: x.to_f32(), y: 0.0, on: flag & ON_CURVE != 0, last: false })
+    }
+    let y: i64 = 0
+    for i in 0..count {
+        y += read_step(f, mut at, flags[i] & SHORT_Y != 0, flags[i] & SAME_Y != 0)?
+        out[base + i].y = y.to_f32()
+    }
+    let next: u64 = 0
+    for i in 0..contours {
+        let end = font_u16(f.file, f.glyf, ends + i * 2)?.to_u64()
+        if end < next || end >= count { fail .Invalid { table: .Glyf, at: ends + i * 2, expected: "contours in order, with a point each" } }
+        out[base + end].last = true
+        next = end + 1
+    }
+}
+
+priv fn font_u8(f: FontFile, at: u64) -> u8 fails { FontError } {
+    if at >= f.glyf.len { fail .Truncated { table: .Glyf, at } }
+    f.file[f.glyf.from + at]
+}
+
+priv fn read_step(f: FontFile, mut at: u64, short: bool, same: bool) -> i64 fails { FontError } {
+    if short {
+        let by = font_u8(f, at)?.to_i64()
+        at += 1
+        return if same { by } else { -by }
+    }
+    if same { return 0 }
+    let by = font_i16(f.file, f.glyf, at)?.to_i64()
+    at += 2
+    by
+}
+
+priv const WORDS: u16 = 0x0001
+priv const OFFSETS: u16 = 0x0002
+priv const ONE_SCALE: u16 = 0x0008
+priv const MORE: u16 = 0x0020
+/// The letter stands where this component would by itself.
+priv const OWN_METRICS: u16 = 0x0200
+priv const TWO_SCALES: u16 = 0x0040
+priv const FOUR_SCALES: u16 = 0x0080
+priv const SCALED_OFFSET: u16 = 0x0800
+
+/// `.Some`: how far to the right the whole has to go, because a component says so.
+priv fn add_components(f: FontFile, begin: u64, depth: u32, whole: u64, mut out: Vec<OutlinePoint>, mut components: u32) -> Option<f32> fails { FontError } {
+    if depth >= MOST_NESTED { fail .Invalid { table: .Glyf, at: begin, expected: "glyphs no more than $MOST_NESTED deep in each other" } }
+    let base = out.len()
+    let at = begin
+    let by: Option<f32> = .None
+    loop {
+        components += 1
+        if components > f.limits.components { fail .TooMuch { of: .Component, limit: f.limits.components.to_u64() } }
+        let flags = font_u16(f.file, f.glyf, at)?
+        let glyph = font_u16(f.file, f.glyf, at + 2)?.to_u32()
+        if glyph >= f.glyphs { fail .Invalid { table: .Glyf, at: at + 2, expected: "a glyph of the font" } }
+        let arguments = at + 4
+        at = arguments + if flags & WORDS != 0 { 4 } else { 2 }
+        // How much of x and y goes into the new x, and the same for y.
+        let (xx, yx, xy, yy): (f32, f32, f32, f32) = (1.0, 0.0, 0.0, 1.0)
+        if flags & ONE_SCALE != 0 {
+            xx = font_part(f, mut at)?
+            yy = xx
+        } else if flags & TWO_SCALES != 0 {
+            xx = font_part(f, mut at)?
+            yy = font_part(f, mut at)?
+        } else if flags & FOUR_SCALES != 0 {
+            xx = font_part(f, mut at)?
+            yx = font_part(f, mut at)?
+            xy = font_part(f, mut at)?
+            yy = font_part(f, mut at)?
+        }
+        let own = out.len()
+        let alone = add_glyph(f, glyph, depth + 1, whole, mut out, mut components)?
+        if flags & OWN_METRICS != 0 { by = .Some(alone) }
+        for i in own..out.len() {
+            let p = out[i]
+            out[i].x = xx * p.x + xy * p.y
+            out[i].y = yx * p.x + yy * p.y
+        }
+        let (dx, dy) = component_offset(f, arguments, flags, base, own, out)?
+        let (dx, dy) = if flags & OFFSETS != 0 && flags & SCALED_OFFSET != 0 { (dx * std.f32.hypot(xx, xy), dy * std.f32.hypot(yy, yx)) } else { (dx, dy) }
+        for i in own..out.len() {
+            out[i].x += dx
+            out[i].y += dy
+        }
+        if flags & MORE == 0 { return by }
+    }
+}
+
+/// A number with 14 bits behind the point.
+priv fn font_part(f: FontFile, mut at: u64) -> f32 fails { FontError } {
+    let x = font_i16(f.file, f.glyf, at)?
+    at += 2
+    x.to_f32() / 16_384.0
+}
+
+/// How far to move a component whose points begin at `own`: said outright, or by two points that have to meet, one of what
+/// the glyph has so far and one of the component.
+priv fn component_offset(f: FontFile, at: u64, flags: u16, base: u64, own: u64, points: [OutlinePoint]) -> (f32, f32) fails { FontError } {
+    let words = flags & WORDS != 0
+    if flags & OFFSETS != 0 {
+        if words { return (font_i16(f.file, f.glyf, at)?.to_f32(), font_i16(f.file, f.glyf, at + 2)?.to_f32()) }
+        return (font_u8(f, at)?.to_i8().to_f32(), font_u8(f, at + 1)?.to_i8().to_f32())
+    }
+    let (to, which) = if words { (font_u16(f.file, f.glyf, at)?.to_u64(), font_u16(f.file, f.glyf, at + 2)?.to_u64()) } else { (font_u8(f, at)?.to_u64(), font_u8(f, at + 1)?.to_u64()) }
+    if base + to >= own || own + which >= points.len() { fail .Invalid { table: .Glyf, at, expected: "two points to put on each other" } }
+    let (a, b) = (points[base + to], points[own + which])
+    (a.x - b.x, a.y - b.y)
+}

@@ -1,0 +1,247 @@
+/// Fonts and drawings of letters. `fixtures/font.py` has what they are compared with.
+namespace bgame
+
+@derive(Copy)
+priv struct KnownGlyph { odd: bool, letter: u32, px: f32, shift: f32, exact: KnownDrawing, freetype: KnownDrawing }
+@derive(Copy)
+priv struct KnownDrawing { left: i32, top: i32, width: u32, height: u32, at: u64 }
+
+priv fn test_font(odd: bool) -> Typeface fails { FontError } { Typeface.from_ttf(fixture(if odd { ODD } else { LETTERS }), FontLimits {})? }
+
+/// Finds the entry of a table in the font's list.
+priv fn entry_of(file: [u8], tag: [u8]) -> u64 {
+    let at: u64 = 12
+    while !file[at..at + 4].eq(tag) { at += 16 }
+    at
+}
+
+/// Where a table begins.
+priv fn place_in(file: [u8], tag: [u8]) -> u64 { std.bytes.load_u32_be(file, entry_of(file, tag) + 8).to_u64() }
+
+/// The same font as if it had no such table.
+priv fn without(file: [u8], tag: [u8]) -> Vec<u8> {
+    let out = file.to_vec()
+    out[entry_of(file, tag)] = 'X'
+    out
+}
+
+priv fn put_u16(mut file: Vec<u8>, at: u64, x: u16) {
+    file[at] = (x >> 8).to_u8()
+    file[at + 1] = x.to_u8()
+}
+
+/// The letter drawn into bytes that fit it.
+priv fn drawn(f: Typeface, letter: u32, size: f32, shift: f32) -> Vec<u8> {
+    let place = Placing { scale: font_scale(f, size), shift: shift.to_f64() }
+    let b = glyph_box(outline_of(f, letter), place)
+    let out: Vec<u8> = Vec.filled(b.width.to_u64() * b.height.to_u64(), 77)
+    draw_placed(f, letter, place, mut out, b.width.to_u64())
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------------
+
+test "letters, advances and heights of a font" {
+    let f = test_font(false)?
+    assert f.metrics == FontMetrics { units_per_em: 2048, ascent: 1901, descent: -483, line_gap: 0 }
+    assert f.has('A') && f.has(' ') && f.has(0x20AC) && !f.has(0x4E00) && !f.has(0xFFFF) && !f.has(std.u32.MAX)
+    assert f.advance('A', 2048.0) == 1401.0 && f.advance(' ', 1024.0) == 325.5 && f.advance(0x20AC, 2048.0) == 1303.0
+    assert f.ascent(24.0) == 22.277344 && f.descent(24.0) == 5.6601562
+    let odd = test_font(true)?
+    // A letter behind the first 65536, and the Cyrillic one before it.
+    assert odd.has(0x1F600) && odd.has(0x416) && !odd.has(0x417)
+    // Advances that end early: the last one goes for the rest.
+    assert odd.advance(0x1F600, 1000.0) == 600.0 && odd.advance(0x416, 1000.0) == 600.0
+    // What the font lacks is as wide as the box that it shows.
+    assert odd.advance('x', 1000.0) == 500.0 && odd.cover('x', 100.0) == GlyphBox { left: 5, top: -70, width: 40, height: 70 }
+    // `OS/2` has other heights, but doesn't say that they count.
+    assert odd.metrics == FontMetrics { units_per_em: 1000, ascent: 910, descent: -240, line_gap: 33 }
+    let file = fixture(ODD)
+    put_u16(mut file, place_in(file, b"OS/2") + 62, 128)
+    assert Typeface.from_ttf(file, FontLimits {})?.metrics == FontMetrics { units_per_em: 1000, ascent: 800, descent: -200, line_gap: 90 }
+}
+
+test "fonts that can't be read say why" {
+    let limits = FontLimits {}
+    assert (try Typeface.from_ttf([], limits)) is .Err(.NotFont)
+    assert (try Typeface.from_ttf(b"GIF89a000000", limits)) is .Err(.NotFont)
+    assert (try Typeface.from_ttf(b"OTTO00000000", limits)) is .Err(.Unsupported { .. })
+    assert (try Typeface.from_ttf(b"wOF200000000", limits)) is .Err(.Unsupported { .. })
+    assert (try Typeface.from_ttf(b"ttcf00000000", limits)) is .Err(.Unsupported { .. })
+    let file = fixture(ODD)
+    assert (try Typeface.from_ttf(file, FontLimits { file_bytes: 100 })) is .Err(.TooMuch { of: .Byte, limit: 100 })
+    for (tag, table) in [(b"head", FontTable.Head), (b"maxp", .Maxp), (b"hhea", .Hhea), (b"hmtx", .Hmtx), (b"cmap", .Cmap), (b"loca", .Loca), (b"glyf", .Glyf)] {
+        assert (try Typeface.from_ttf(without(file, tag), limits)) is .Err(.NoTable(t)) && t == table
+    }
+    // This one doesn't have to be there.
+    assert (try Typeface.from_ttf(without(file, b"OS/2"), limits)).is_ok()
+    for (tag, at, wrong, table) in [(b"head", 18u64, 8u16, FontTable.Head), (b"head", 12, 0, .Head), (b"head", 50, 2, .Head), (b"maxp", 4, 0, .Maxp), (b"hhea", 34, 0, .Hhea), (b"hhea", 34, 999, .Hhea)] {
+        let bad = file.clone()
+        put_u16(mut bad, place_in(file, tag) + at, wrong)
+        assert (try Typeface.from_ttf(bad, limits)) is .Err(.Invalid { table: t, at: a, .. }) && t == table && a == at
+    }
+    // Cut off anywhere, something is missing that has to be there.
+    let hmtx = place_in(file, b"hmtx")
+    assert (try Typeface.from_ttf(file[..hmtx], limits)) is .Err(.Truncated { .. })
+    for n in 12..200u64 { assert (try Typeface.from_ttf(file[..n], limits)) is .Err(.Truncated { .. }) }
+}
+
+test "components that lie in themselves, or are too many, end" {
+    let file = fixture(ODD)
+    // Glyph 7, `nested`, gets itself as its first component.
+    let nested: u64 = 7
+    let (loca, glyf) = (place_in(file, b"loca"), place_in(file, b"glyf"))
+    let begin = std.bytes.load_u16_be(file, loca + nested * 2).to_u64() * 2
+    let loops = file.clone()
+    put_u16(mut loops, glyf + begin + 12, nested.to_u16())
+    assert (try Typeface.from_ttf(loops, FontLimits {})) is .Err(.Invalid { table: .Glyf, .. })
+    assert (try Typeface.from_ttf(file, FontLimits { components: 3 })) is .Err(.TooMuch { of: .Component, limit: 3 })
+    assert (try Typeface.from_ttf(file, FontLimits { glyph_points: 11 })) is .Err(.TooMuch { of: .GlyphPoint, limit: 11 })
+    assert (try Typeface.from_ttf(file, FontLimits { points: 20 })) is .Err(.TooMuch { of: .FontPoint, limit: 20 })
+}
+
+// ---------------------------------------------------------------------------
+// Drawings
+// ---------------------------------------------------------------------------
+
+test "letters are as gray as exact areas say, and as FreeType draws them" {
+    let grays = fixture(KNOWN_GRAYS)
+    let fonts = [test_font(false)?, test_font(true)?]
+    let (off, pixels): (u64, u64) = (0, 0)
+    for k in KNOWN_GLYPHS {
+        let f: view Typeface = fonts[if k.odd { 1u64 } else { 0 }]
+        let g = glyph_box(outline_of(f, k.letter), Placing { scale: font_scale(f, k.px), shift: k.shift.to_f64() })
+        let mine = drawn(f, k.letter, k.px, k.shift)
+        if k.shift == 0.0 { assert g == f.cover(k.letter, k.px) }
+        let e = k.exact
+        assert g.left == e.left && g.top == -e.top && g.width == e.width && g.height == e.height
+        // Pixels cut out of the outline in doubles. One step is rounding.
+        assert byte_error(mine, grays.view_of()[e.at..e.at + mine.len()]) <= 1
+        // FreeType's are the means of drawings 16 times as large, where what it rounds no longer counts. The box may be off by that.
+        // Two contours of E and F lie over each other. Where both their edges cross one pixel, the sum of both isn't what they
+        // cover together, and the larger drawing comes closer to that.
+        let most: u64 = if k.odd && (k.letter == 'E' || k.letter == 'F') { 20 } else { 2 }
+        let t = k.freetype
+        for y in std.num.min(g.top, -t.top)..std.num.max(g.top + g.height.to_i32(), -t.top + t.height.to_i32()) {
+            for x in std.num.min(g.left, t.left)..std.num.max(g.left + g.width.to_i32(), t.left + t.width.to_i32()) {
+                let ours = gray_at(mine, g.left, -g.top, g.width, g.height, x, y)
+                let theirs = gray_at(grays.view_of()[t.at..t.at + t.width.to_u64() * t.height.to_u64()], t.left, t.top, t.width, t.height, x, y)
+                let by = if ours > theirs { ours - theirs } else { theirs - ours }
+                assert by <= most
+                off += by
+                pixels += 1
+            }
+        }
+    }
+    assert pixels > 10_000 && off * 4 < pixels
+}
+
+priv fn gray_at(grays: [u8], left: i32, top: i32, width: u32, height: u32, x: i32, y: i32) -> u64 {
+    let (column, row) = (x - left, y + top)
+    if column < 0 || row < 0 || column >= width.to_i32() || row >= height.to_i32() { return 0 }
+    grays[row.to_u64() * width.to_u64() + column.to_u64()].to_u64()
+}
+
+test "a letter without ink has no pixels" {
+    let f = test_font(false)?
+    assert f.cover(' ', 20.0) == GlyphBox { left: 0, top: 0, width: 0, height: 0 }
+    let out: Vec<u8> = []
+    f.draw(' ', 20.0, mut out, 0)
+}
+
+test "a letter in a larger picture touches only its own pixels" {
+    let f = test_font(false)?
+    let b = f.cover('g', 30.0)
+    let (width, height) = (b.width.to_u64(), b.height.to_u64())
+    let alone = drawn(f, 'g', 30.0, 0.0)
+    // The last row needn't be as long as the others.
+    let picture: Vec<u8> = Vec.filled(50 * (height - 1) + width, 99)
+    f.draw('g', 30.0, mut picture, 50)
+    for i in 0..picture.len() {
+        let (x, y) = (i % 50, i / 50)
+        assert picture[i] == (if x < width { alone[y * width + x] } else { 99 })
+    }
+}
+
+test "letters larger than what is worked on at once have no seams" {
+    let f = test_font(true)?
+    // A square and a diamond of many pieces above each other.
+    for (letter, size) in [(0x41u32, 1000.0f32), (0x44, 1501.0)] {
+        let b = f.cover(letter, size)
+        let grays = drawn(f, letter, size, 0.0)
+        let sum: u64 = 0
+        for g in grays { sum += g.to_u64() }
+        let units: f64 = if letter == 0x41 { 250_000.0 } else { 180_000.0 }
+        let area = units * (size.to_f64() / 1000.0) * (size.to_f64() / 1000.0)
+        assert b.height >= 500 && std.f64.abs(sum.to_f64() / 255.0 - area) < area * 0.000_01
+    }
+    // The same again across the end of a piece, 8190 pixels from the left.
+    let points = f.points.view_of()
+    let g = outline_of(f, 0x44)
+    let own = points[g.first.to_u64()..(g.first + g.count).to_u64()]
+    let one_to_one = Placing { scale: 1.0, shift: 0.3 }
+    let (near, far): (Vec<u8>, Vec<u8>) = (Vec.zeroed_u8(601 * 100), Vec.zeroed_u8(8601 * 100))
+    draw_outline(own, one_to_one, GlyphBox { left: 0, top: -250, width: 601, height: 100 }, mut near, 601)
+    draw_outline(own, one_to_one, GlyphBox { left: -8000, top: -250, width: 8601, height: 100 }, mut far, 8601)
+    for y in 0..100u64 {
+        for g in far.view_of()[y * 8601..y * 8601 + 8000] { assert g == 0 }
+        assert byte_error(far.view_of()[y * 8601 + 8000..(y + 1) * 8601], near.view_of()[y * 601..(y + 1) * 601]) <= 1
+    }
+}
+
+priv fn draw_some(f: Typeface, mut out: [u8]) -> f32 {
+    let sum: f32 = 0.0
+    for letter in [0x67u32, 0x40, 0xC4, 0x20, 0x4E00] {
+        let b = f.cover(letter, 40.0)
+        f.draw(letter, 40.0, mut out, b.width.to_u64())
+        sum += f.advance(letter, 40.0) + out[0].to_f32()
+    }
+    sum
+}
+
+@budget(max_heap_allocs: 0)
+priv fn draw_without_heap(f: Typeface, mut out: [u8]) -> f32 { draw_some(f, mut out) }
+
+test "drawing takes no memory" {
+    let f = test_font(false)?
+    let (a, b): (Vec<u8>, Vec<u8>) = (Vec.zeroed_u8(4000), Vec.zeroed_u8(4000))
+    assert draw_some(f, mut a) == draw_without_heap(f, mut b) && a == b
+}
+
+// ---------------------------------------------------------------------------
+// Bytes from outside
+// ---------------------------------------------------------------------------
+
+test "a mangled font is a font or a typed failure" (seed: u64, mut t: std.Tape) {
+    let limits = FontLimits { glyph_points: 500, points: 20_000, components: 20 }
+    let file = fixture(if t.bool() { ODD } else { LETTERS })
+    assert (try Typeface.from_ttf(file, limits)).is_ok()
+    // The list of tables is short, and what is in them matters more than the outlines.
+    let tags: [[u8]; 8] = [b"head", b"maxp", b"hhea", b"hmtx", b"cmap", b"loca", b"glyf", b"OS/2"]
+    for _ in 0..t.pick(4) + 1 {
+        let at = if t.pick(8) == 0 { t.pick(200) } else { begin_of(file, tags[t.pick(8)]) + t.pick(if t.bool() { 120 } else { 1500 }) }
+        if at >= file.len() { continue }
+        file[at] = match t.pick(4) {
+            0 => 0
+            1 => 255
+            2 => file[at] ^ (1u8 << t.pick(8).to_u8())
+            _ => t.pick(256).to_u8()
+        }
+    }
+    if t.pick(4) == 0 { file.truncate(t.pick(file.len() + 1)) }
+    let .Ok(f) = try Typeface.from_ttf(file, limits) else { return }
+    for letter in [0x20u32, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x56, 0xC4, 0x416, 0x1F600] {
+        let b = f.cover(letter, 13.0)
+        // Points far away make a large box.
+        if b.width.to_u64() * b.height.to_u64() < 100_000 { assert drawn(f, letter, 13.0, 0.5).len() < 110_000 }
+        assert f.advance(letter, 13.0) >= 0.0
+    }
+}
+
+/// 12 for a table that isn't there: tags may have been mangled before.
+priv fn begin_of(file: [u8], tag: [u8]) -> u64 {
+    for i in 0..20u64 { if file.len() >= 28 + i * 16 && file[12 + i * 16..16 + i * 16].eq(tag) { return std.bytes.load_u32_be(file, 20 + i * 16).to_u64() } }
+    12
+}
