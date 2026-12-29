@@ -42,6 +42,10 @@ priv linear struct Landing {
     priv format: u32
 }
 
+/// More landings than this in one buffer are laid into the buffer itself when it is read. Pictures of ever other sizes
+/// would pile up otherwise.
+priv const LANDINGS: u64 = 8
+
 priv linear struct BufferObj {
     priv it: Option<Own<Buffer>> = .None
     /// As the program knows it. A uniform buffer has more on the card: up to a multiple of 256.
@@ -240,7 +244,21 @@ priv fn read_bytes(mut c: Card, index: u32, offset: u64, size: u64) -> Vec<u8> n
     let bytes = std.mem.replace(mut c.read, [])
     bytes.resize_u8(size, 0)
     read_buffer(mut c, index, offset, mut bytes)?
+    if c.buffers[index].landings.len() > LANDINGS { settle(mut c, index)? }
     bytes
+}
+
+/// Puts all that landed into the buffer, and frees the textures.
+priv fn settle(mut c: Card, index: u32) needs { D3d11 } fails { bgame.GpuError } {
+    let all = std.mem.replace(mut c.padded, [])
+    all.resize_u8(c.buffers[index].size, 0)
+    read_buffer(mut c, index, 0, mut all)?
+    // `UpdateSubresource` leaves such a buffer as it is, and says nothing.
+    let way = memory(scratch(mut c, all.len())?)
+    D3d11.update_bytes(c.context.it, way, 0, all)
+    D3d11.copy_bytes(c.context.it, memory(held(c.buffers[index].it)), 0, way, 0, all.len().to_u32())
+    c.padded = move all
+    while c.buffers[index].landings.try_pop() is .Some(l) { drop_landing(move l) }
 }
 
 // --- Textures --------------------------------------------------------------------------------

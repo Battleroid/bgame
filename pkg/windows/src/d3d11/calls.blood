@@ -119,6 +119,7 @@ pub extern service D3d11 {
     fn messages(q: Com<InfoQueue>) -> u64 = "bgame_d3d11_messages"
     fn clear_messages(q: Com<InfoQueue>) = "bgame_d3d11_clear_messages"
     fn message(q: Com<InfoQueue>, at: u64, mut severity: u32, mut text: [u8], mut length: u64) -> i32 = "bgame_d3d11_message"
+    fn deny(q: Com<InfoQueue>, ids: [u32]) -> i32 = "bgame_d3d11_deny"
 
     fn create_buffer(d: Com<Device>, size: u32, usage: u32, bind: u32, cpu: u32, misc: u32, mut hr: i32) -> Option<Com<Buffer>> = "bgame_d3d11_create_buffer"
     fn create_texture(d: Com<Device>, width: u32, height: u32, mips: u32, layers: u32, format: u32, usage: u32, bind: u32, cpu: u32, mut hr: i32) -> Option<Com<Texture>> = "bgame_d3d11_create_texture"
@@ -205,6 +206,9 @@ pub extern service D3d11 {
     fn wait_event(e: Event, milliseconds: u32) -> u32 = "bgame_d3d11_wait_event"
     fn enqueue_event(d: Com<DxgiDevice>, e: Event) -> i32 = "bgame_d3d11_enqueue_event"
 
+    /// How the window sees its pixels, and how the thread does. Setting gives what was before.
+    fn window_scale(w: bgame.Win32Window) -> i64 = "bgame_d3d11_window_scale"
+    fn set_scale(scale: i64) -> i64 = "bgame_d3d11_set_scale"
     fn window_size(w: bgame.Win32Window, mut width: u32, mut height: u32) -> u32 = "bgame_d3d11_window_size"
     fn create_swapchain(f: Com<Factory>, d: Com<Unknown>, w: bgame.Win32Window, width: u32, height: u32, format: u32, pictures: u32, flags: u32, mut hr: i32) -> Option<Com<Swapchain>> = "bgame_d3d11_create_swapchain"
     fn leave_keys_alone(f: Com<Factory>, w: bgame.Win32Window) -> i32 = "bgame_d3d11_leave_keys_alone"
@@ -287,6 +291,8 @@ priv const DRIVER_HARDWARE: u32 = 1
 priv const DRIVER_WARP: u32 = 5
 priv const DEVICE_SINGLETHREADED: u32 = 0x1
 priv const DEVICE_DEBUG: u32 = 0x2
+/// `DEVICE_DRAW_VIEW_DIMENSION_MISMATCH` and `DEVICE_UNORDEREDACCESSVIEW_DIMENSION_MISMATCH`.
+priv const OTHER_DIMENSION: [u32; 2] = [354, 2_097_375]
 
 priv const USAGE_DEFAULT: u32 = 0
 priv const USAGE_STAGING: u32 = 3

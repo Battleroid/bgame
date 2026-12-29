@@ -62,12 +62,22 @@ priv fn configure(mut c: Card, desc: bgame.SurfaceDesc) needs { D3d11 } fails { 
     }
 }
 
+/// The window's inside in its own pixels: Windows gives a thread with another awareness of scale other numbers.
+/// `None` when there is no such window any more.
+priv fn inside(w: bgame.Win32Window) -> Option<bgame.SurfaceSize> needs { D3d11 } {
+    let before = D3d11.set_scale(D3d11.window_scale(w))
+    let (width, height) = (0u32, 0u32)
+    let there = D3d11.window_size(w, mut width, mut height) != 0
+    let _ = D3d11.set_scale(before)
+    if there { .Some(bgame.SurfaceSize { width, height }) } else { .None }
+}
+
 priv fn acquire(mut c: Card, index: u32) -> Option<bgame.SurfaceSize> needs { D3d11 } fails { bgame.GpuError } {
     let .Some(window) = c.window else { fail .NoSurface }
     let size = if c.chain is .Some(k) { k.size } else { return .None }
-    let (width, height) = (0u32, 0u32)
     // Minimized, or of another size, for which `Resized` is on its way.
-    if D3d11.window_size(window, mut width, mut height) == 0 || width != size.width || height != size.height { return .None }
+    let .Some(now) = inside(window) else { return .None }
+    if now.width != size.width || now.height != size.height { return .None }
     c.frame = .Some(index)
     .Some(size)
 }

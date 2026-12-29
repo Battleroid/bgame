@@ -1,8 +1,15 @@
 /// Opening and closing, times, failures, and that a frame allocates nothing.
 namespace bgame_windows.d3d11
 
-/// The clock runs on from the start of a pass to its end, from pass to pass and from list to list.
+/// A clock that ran unevenly gives 0, and that isn't wrong. But it can't always be so.
 priv fn times() needs { bgame.Gpu } {
+    for _ in 0..20u32 { if times_once() { return } }
+    never<()>("no list has all its times")
+}
+
+/// The clock runs on from the start of a pass to its end, from pass to pass and from list to list. Whether it gave all times.
+priv fn times_once() -> bool needs { bgame.Gpu } {
+    let all = true
     let set = must(try bgame.Gpu.create_timestamps(6))
     let t = target(64, 64, .Rgba8Unorm)
     let before: [u64; 6] = [0; 6]
@@ -19,7 +26,7 @@ priv fn times() needs { bgame.Gpu } {
         finish(move e)
         let now: [u64; 6] = [0; 6]
         must(try bgame.Gpu.read_timestamps(set, 0, mut now))
-        // A clock that ran unevenly gives 0, and that isn't wrong.
+        all = all && now[first] > 0 && now[first + 1] > 0 && (round == 0 || (now[0] > 0 && now[2] > 0))
         if now[first] > 0 && now[first + 1] > 0 {
             assert now[first] <= now[first + 1]
             // Less than a minute after the last list.
@@ -32,6 +39,7 @@ priv fn times() needs { bgame.Gpu } {
     }
     bgame.Gpu.destroy_texture(move t)
     bgame.Gpu.destroy_timestamps(move set)
+    all
 }
 
 /// Fences count up, are done in order, and are done in the end.
@@ -61,6 +69,7 @@ priv fn refusals() needs { bgame.Gpu } {
     assert refused(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "junk" })) == .ShaderRefused(0)
     assert bgame.Gpu.message() == "CreateComputeShader: 0x80070057"
     assert refused(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "other" })) == .MissingBlob(1)
+    assert bgame.Gpu.message() == "other has no code for D3D11"
     let r = try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: shader.id(), vertex: "corner", depth: .Some(bgame.DepthState {}) })
     match move r {
         .Ok(p) => { bgame.Gpu.destroy_render_pipeline(move p); never<()>("junk is a shader") }

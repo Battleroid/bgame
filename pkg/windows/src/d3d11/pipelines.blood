@@ -76,18 +76,22 @@ priv fn drop_compute(move p: ComputeObj) needs { D3d11 } {
 }
 
 /// The place of an entry point that has code for D3D11.
-priv fn entry_of(c: Card, shader: u32, name: str, stage: bgame.ShaderStage) -> u32 fails { bgame.GpuError } {
+priv fn entry_of(mut c: Card, shader: u32, name: str, stage: bgame.ShaderStage) -> u32 fails { bgame.GpuError } {
     for i in 0..c.shaders[shader].entries.len() {
         let e = c.shaders[shader].entries[i]
         if e.name != name || e.stage != stage { continue }
-        if e.code.is_empty() { fail .MissingBlob(i.to_u32()) }
+        if e.code.is_empty() {
+            c.words = "$name has no code for D3D11"
+            fail .MissingBlob(i.to_u32())
+        }
         return i.to_u32()
     }
+    c.words = "the shader has no $name"
     fail .PipelineRefused
 }
 
 /// Where each binding that the entry point uses is found in the groups, and its slot.
-priv fn binds_of(c: Card, shader: u32, entry: u32, groups: [bgame.BindGroupLayoutId]) -> Vec<Bind> fails { bgame.GpuError } {
+priv fn binds_of(mut c: Card, shader: u32, entry: u32, groups: [bgame.BindGroupLayoutId]) -> Vec<Bind> fails { bgame.GpuError } {
     let out: Vec<Bind> = []
     let s = c.shaders[shader]
     for u in s.entries[entry].uses {
@@ -98,8 +102,14 @@ priv fn binds_of(c: Card, shader: u32, entry: u32, groups: [bgame.BindGroupLayou
             .Storage | .StorageTexture { .. } => (SlotKind.Write, WRITE_SLOTS)
             .Sampler(_) => (SlotKind.Sampler, SAMPLER_SLOTS)
         }
-        if slot.d3d11_register >= most { fail .Unsupported }
-        let .Some(item) = c.layouts[groups[slot.group].index()].find_index({ e => e.binding == slot.binding }) else { fail .PipelineRefused }
+        if slot.d3d11_register >= most {
+            c.words = "binding ${slot.binding} of group ${slot.group} is in register ${slot.d3d11_register}, and D3D11 has $most of that kind"
+            fail .Unsupported
+        }
+        let .Some(item) = c.layouts[groups[slot.group].index()].find_index({ e => e.binding == slot.binding }) else {
+            c.words = "no group has binding ${slot.binding} of group ${slot.group}"
+            fail .PipelineRefused
+        }
         out.push(Bind { group: slot.group, item: item.to_u32(), at: slot.d3d11_register, kind })
     }
     out
@@ -112,8 +122,8 @@ priv fn create_render(mut c: Card, index: u32, desc: bgame.RenderPipelineDesc) n
     let shader = desc.shader.index()
     let hr: i32 = 0
 
-    let at = entry_of(c, shader, desc.vertex, .Vertex)?
-    p.vertex_binds = binds_of(c, shader, at, desc.groups)?
+    let at = entry_of(mut c, shader, desc.vertex, .Vertex)?
+    p.vertex_binds = binds_of(mut c, shader, at, desc.groups)?
     p.reads_first = c.shaders[shader].entries[at].reads_first
     let vertex = D3d11.create_vertex_shader(d, c.shaders[shader].entries[at].code, mut hr)
     drop_some(std.mem.replace(mut p.vertex, .Some(made(mut c, "CreateVertexShader", vertex, hr, .ShaderRefused(at))?)))
@@ -132,8 +142,8 @@ priv fn create_render(mut c: Card, index: u32, desc: bgame.RenderPipelineDesc) n
         drop_some(std.mem.replace(mut p.inputs, .Some(made(mut c, "CreateInputLayout", got, hr, .PipelineRefused)?)))
     }
     if desc.fragment is .Some(name) {
-        let at = entry_of(c, shader, name, .Fragment)?
-        p.fragment_binds = binds_of(c, shader, at, desc.groups)?
+        let at = entry_of(mut c, shader, name, .Fragment)?
+        p.fragment_binds = binds_of(mut c, shader, at, desc.groups)?
         let fragment = D3d11.create_pixel_shader(d, c.shaders[shader].entries[at].code, mut hr)
         drop_some(std.mem.replace(mut p.fragment, .Some(made(mut c, "CreatePixelShader", fragment, hr, .ShaderRefused(at))?)))
     }
@@ -174,8 +184,8 @@ priv fn destroy_render(mut c: Card, index: u32) needs { D3d11 } { drop_render(st
 
 priv fn create_compute(mut c: Card, index: u32, desc: bgame.ComputePipelineDesc) needs { D3d11 } fails { bgame.GpuError } {
     let shader = desc.shader.index()
-    let at = entry_of(c, shader, desc.entry, .Compute)?
-    let binds = binds_of(c, shader, at, desc.groups)?
+    let at = entry_of(mut c, shader, desc.entry, .Compute)?
+    let binds = binds_of(mut c, shader, at, desc.groups)?
     let hr: i32 = 0
     let got = D3d11.create_compute_shader(c.device.it, c.shaders[shader].entries[at].code, mut hr)
     let it = made(mut c, "CreateComputeShader", got, hr, .ShaderRefused(at))?

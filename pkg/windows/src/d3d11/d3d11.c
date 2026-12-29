@@ -1,4 +1,5 @@
-// Each function is one call to the system. All logic, all lifetimes and all checks are in Blood, beside this file.
+// Each function is one call to the system, with what that call wants filled in and what it gives taken apart. All
+// logic, all lifetimes and all checks are in Blood, beside this file.
 // A downloaded package can't call a COM method itself: docs/guide/packages.md.
 #define COBJMACROS
 #define INITGUID
@@ -65,6 +66,11 @@ HRESULT bgame_d3d11_message(ID3D11InfoQueue* q, uint64_t at, uint32_t* severity,
     *length = min(m->DescriptionByteLength, room);
     memcpy(text, m->pDescription, *length);
     return hr;
+}
+
+HRESULT bgame_d3d11_deny(ID3D11InfoQueue* q, const uint32_t* ids, size_t count) {
+    D3D11_INFO_QUEUE_FILTER f = { .DenyList = { .NumIDs = (UINT)count, .pIDList = (D3D11_MESSAGE_ID*)ids } };
+    return ID3D11InfoQueue_AddStorageFilterEntries(q, &f);
 }
 
 // --- Things ---
@@ -332,12 +338,11 @@ HRESULT bgame_d3d11_enqueue_event(IDXGIDevice2* d, void* e) { return IDXGIDevice
 
 // --- The window ---
 
-// In the window's own pixels: Windows gives a thread with another awareness of scale other numbers.
+int64_t bgame_d3d11_window_scale(HWND w) { return (int64_t)GetWindowDpiAwarenessContext(w); }
+int64_t bgame_d3d11_set_scale(int64_t scale) { return (int64_t)SetThreadDpiAwarenessContext((DPI_AWARENESS_CONTEXT)scale); }
 uint32_t bgame_d3d11_window_size(HWND w, uint32_t* width, uint32_t* height) {
     RECT r = { 0 };
-    DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(w));
     BOOL ok = GetClientRect(w, &r);
-    SetThreadDpiAwarenessContext(before);
     *width = (uint32_t)r.right;
     *height = (uint32_t)r.bottom;
     return (uint32_t)ok;

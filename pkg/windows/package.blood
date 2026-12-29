@@ -93,6 +93,7 @@ Package {
             "bgame_d3d11_create_swapchain",
             "bgame_d3d11_create_texture",
             "bgame_d3d11_create_vertex_shader",
+            "bgame_d3d11_deny",
             "bgame_d3d11_depth_flat",
             "bgame_d3d11_depth_layer",
             "bgame_d3d11_discard_color",
@@ -131,6 +132,7 @@ Package {
             "bgame_d3d11_set_latency",
             "bgame_d3d11_set_pixel_shader",
             "bgame_d3d11_set_raster",
+            "bgame_d3d11_set_scale",
             "bgame_d3d11_set_scissor",
             "bgame_d3d11_set_targets",
             "bgame_d3d11_set_topology",
@@ -151,7 +153,12 @@ Package {
             "bgame_d3d11_view_layers",
             "bgame_d3d11_view_words",
             "bgame_d3d11_wait_event",
+            "bgame_d3d11_window_scale",
             "bgame_d3d11_window_size",
+            "bgame_d3d11_write_flat",
+            "bgame_d3d11_write_layers",
+            "bgame_d3d11_write_words",
+            // d3d11, for its tests: moving a window and looking at the screen
             "GetDC",
             "GetPixel",
             "ReleaseDC",
@@ -160,9 +167,6 @@ Package {
             "SetThreadDpiAwarenessContext",
             "ShowWindowAsync",
             "Sleep",
-            "bgame_d3d11_write_flat",
-            "bgame_d3d11_write_layers",
-            "bgame_d3d11_write_words",
 
             // gl
 
