@@ -85,6 +85,7 @@ priv linear struct Rays {
 
 /// Which builds can run beside each other, and when rays have to wait. It goes on from one submission to the next, for the
 /// card may run those into each other, too.
+@derive(Copy)
 priv struct RayOrder {
     /// One more after each wait. What was built in this turn may not be done.
     priv turn: u64 = 1
@@ -294,7 +295,10 @@ priv fn write_ray_scene(mut c: Card, index: u32, all: [RayPlace]) needs { Dx12 }
     let size = count * INSTANCE
     let (chunk, from) = take_room(mut c, size)?
     let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
-    while c.rays.bytes.len() < size { c.rays.bytes.push(0) }
+    if c.rays.bytes.len() < size {
+        c.rays.bytes.reserve(size - c.rays.bytes.len())
+        while c.rays.bytes.len() < size { c.rays.bytes.push(0) }
+    }
     if all.is_empty() { bgame.put_u32s(mut c.rays.bytes, 0, place_words(RayPlace { mesh: 0, place: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], number: 0, mask: 0 }, c.rays.nobody.address)) }
     for i in 0..all.len() { bgame.put_u32s(mut c.rays.bytes, i * INSTANCE, place_words(all[i], c.rays.meshes[all[i].mesh].address)) }
     Dx12.put(m, from, c.rays.bytes[0..size])

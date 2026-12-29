@@ -166,24 +166,21 @@ priv fn results(mut c: Card, which: u64) -> Vec<u32> needs { Dx12 } fails { bgam
     out
 }
 
-@target(os: "windows")
-@tag("gpu")
-test "card: rays" { provide { Dx12 } { if has_rays(ON_CARD)? { verify_rays(ON_CARD)? } } }
-@target(os: "windows")
-test "warp: rays" { provide { Dx12 } { verify_rays(ON_WARP)? } }
-@target(os: "windows")
-test "life: debug layer with rays" { provide { Dx12 } { if has_debug_layer() { verify_rays(Options { debug: true, ..ON_WARP })? } } }
-@target(os: "windows")
-@tag("gpu")
-test "life: debug layer with rays on the card" { provide { Dx12 } { if has_debug_layer() && has_rays(ON_CARD)? { verify_rays(Options { debug: true, ..ON_CARD })? } } }
-
-/// WARP always has them, and a card may not.
-priv fn has_rays(o: Options) -> bool needs { Dx12 } fails { bgame.GpuError } {
+/// Under the debug layer, too, where that is installed. WARP always has rays, and a card may not.
+priv fn verify_rays_on(o: Options) needs { Dx12 } fails { bgame.GpuError } {
     let m = open_card(.None, o)?
     let has = m.with { mut c => c.rays.device is .Some(_) }
     let _ = close_card(move m)
-    has
+    assert has || o.renderer is .Card
+    if !has { return }
+    verify_rays(o)?
+    if has_debug_layer() { verify_rays(Options { debug: true, ..o })? }
 }
+@target(os: "windows")
+@tag("gpu")
+test "card: rays" { provide { Dx12 } { verify_rays_on(ON_CARD)? } }
+@target(os: "windows")
+test "warp: rays" { provide { Dx12 } { verify_rays_on(ON_WARP)? } }
 
 /// Smaller ones never need more than what was asked for at first, whatever kind of index they have.
 @target(os: "windows")
