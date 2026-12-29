@@ -1,0 +1,569 @@
+/// Sound from a microphone. A stream has two ends, as `Audio` has: the platform keeps the `MicFeed`, and its thread
+/// writes in what was heard; the game keeps the `MicTap`, which can go to a task of its own, and takes pieces out. Between
+/// the two is a ring without a lock: neither ever waits for the other, and neither allocates.
+///
+///     let (mic, tap) = Mic.open(MicDesc {})?
+///     Mic.start(mic)                                           // it listens as soon as `Mic.state` is `Hearing`
+///     while tap.read(mut piece) is .Some(heard) { … }          // 480 samples for 10 ms, now and then, in a task
+///     Mic.stop(mic)                                            // and from here on nobody does
+namespace bgame
+
+/// Every stream is mono and has so many samples in a second, whatever the device has.
+pub const MIC_RATE: u32 = 48_000
+
+@derive(Copy, Eq, Show)
+pub enum MicError {
+    /// The one that was asked for isn't there, or there is none at all.
+    NoDevice
+    /// The person's privacy settings keep programs from listening.
+    Blocked
+    /// Another program has it for itself.
+    Busy
+    /// The system said no. `Mic.message()` has its words.
+    Refused
+    /// A room that no stream can have.
+    BadDesc
+}
+
+/// The system's own name for a microphone, which stays the same when the computer starts again.
+@derive(Eq, Show)
+pub struct MicId { priv raw: str }
+/// For a game's settings.
+pub fn MicId.text(id: MicId) -> str { id.raw.clone() }
+/// One from the settings. Whether it is there is found by `Mic.start`.
+pub fn MicId.from_text(text: str) -> MicId { MicId { raw: text.clone() } }
+
+@derive(Eq, Show)
+pub struct MicInfo {
+    pub id: MicId
+    /// For the person to choose by.
+    pub name: str
+    /// The one that `MicDesc.mic: None` takes right now.
+    pub is_default: bool
+}
+
+@derive(Eq, Show)
+pub struct MicDesc {
+    /// `None`: the system's default for calls, and another one when that changes. A chosen one is never replaced.
+    pub mic: Option<MicId> = .None
+    /// Samples that can wait in the ring, a power of 2: 8192 are 171 ms.
+    pub room: u32 = 8192
+    /// What the system should do with the sound where it can. `Mic.effects` says what it does.
+    /// Take out what the game itself plays.
+    pub echo: bool = true
+    /// Take out what isn't speech.
+    pub noise: bool = true
+    /// Bring speech to an even level. Off, for a game that does this by itself.
+    pub gain: bool = false
+}
+
+pub fn MicDesc.validate(d: MicDesc) fails { MicError } {
+    if d.room < 1024 || d.room > 65_536 || !gpu.is_pow2_u32(d.room) { fail .BadDesc }
+}
+
+/// Why nothing is heard though the game wants to. The platform goes on by itself when it can.
+@derive(Copy, Eq, Show)
+pub enum MicLoss {
+    /// It was pulled out, or switched off in the system.
+    Unplugged
+    /// The person's privacy settings keep programs from listening now.
+    Blocked
+    /// Something else. `Mic.message()` has the system's words.
+    Failed
+}
+
+@derive(Copy, Eq, Show)
+pub enum MicState {
+    Stopped
+    /// The system was asked, and hasn't answered yet.
+    Starting
+    Hearing
+    /// It was heard before, and the platform looks for it.
+    Lost(MicLoss)
+    /// `start` found none, for this reason. Nobody looks for one until the next `start`.
+    Failed(MicError)
+}
+
+@derive(Eq, Show)
+pub enum MicEvent {
+    Lost(MicLoss)
+    /// It began, or came back, or is another one now.
+    Hearing(MicId)
+    /// The answer to `start`, as in `MicState`.
+    Failed(MicError)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    On
+    Off
+    /// This microphone or system doesn't have it.
+    Missing
+    /// The system can't say.
+    Unknown
+}
+
+/// What is done to the sound before the game gets it.
+@derive(Copy, Eq, Show)
+pub struct MicEffects { pub echo: Effect = .Unknown, pub noise: Effect = .Unknown, pub gain: Effect = .Unknown }
+
+/// When a piece was heard.
+@derive(Copy, Eq, Show)
+pub struct Heard {
+    /// When its first sample reached the microphone, as the system has it, in the time of `Clock.now`.
+    pub at: std.time.Instant
+    /// Samples lost just before it, because the game or the system came too late. `at` jumps over them, as it does over
+    /// the time in which nobody listened.
+    pub missed: u64
+}
+
+// --- The ring --------------------------------------------------------------------------------
+
+/// A mark says when a sample was heard, and whether something is missing before it. Those after it follow on, until the
+/// next mark. Its three words: which sample since the start, when in nanoseconds, and 0 or 1 more than how many are missing.
+priv const MARK: u64 = 3
+
+/// `written` and `taken` count samples since the start, `marked` and `passed` marks. The feed alone writes the first of
+/// each pair, the tap alone the second.
+priv struct MicRing {
+    priv data: Vec<std.sync.Atomic<u32>>
+    priv marks: Vec<std.sync.Atomic<u64>>
+    priv written: std.sync.Atomic<u64>
+    priv taken: std.sync.Atomic<u64>
+    priv marked: std.sync.Atomic<u64>
+    priv passed: std.sync.Atomic<u64>
+    /// The stream is closed: what is in it is the last.
+    priv over: std.sync.Atomic<bool>
+    /// One more for each `start` and `stop`, and two for a `start` after another: odd while the game wants to hear. Only its
+    /// side writes it.
+    priv turn: std.sync.Atomic<u64>
+    /// The last `MicEvent` as a number, and the effects as another, each behind the turn that it was told for. The feed
+    /// alone writes them.
+    priv state: std.sync.Atomic<u64>
+    priv effects: std.sync.Atomic<u64>
+}
+
+/// Events that `Mic.poll` hasn't given yet.
+priv linear struct MicNews { priv line: std.sync.Shared<std.sync.Mutex<Vec<MicEvent>>> }
+priv fn MicNews.end(move n: MicNews) {
+    let MicNews { line } = move n
+    std.sync.Shared.release_mutex(move line)
+}
+
+/// The end that is written to. For platform packages.
+pub linear struct MicFeed {
+    priv ring: std.sync.Shared<MicRing>
+    priv news: MicNews
+    priv size: u64
+    priv marks: u64
+    /// Samples that found no room since the last mark.
+    priv missed: u64 = 0
+    /// What comes next doesn't follow on what came before.
+    priv cut: bool = true
+    /// Which `start` it listens for.
+    priv turn: u64 = 0
+}
+
+/// The end that is read from. A task gets it through a `std.sync.Channel`, and must close it.
+pub linear struct MicTap {
+    priv ring: std.sync.Shared<MicRing>
+    priv size: u64
+    priv marks: u64
+    /// The mark that holds for the next sample.
+    priv from: u64 = 0
+    priv at: u64 = 0
+    /// Samples lost since the last piece.
+    priv missed: u64 = 0
+}
+
+/// What `Mic.Hosted` keeps of a stream.
+priv linear struct MicHeld { priv ring: std.sync.Shared<MicRing>, priv news: MicNews }
+priv fn held_end(move h: MicHeld) {
+    let MicHeld { ring, news } = move h
+    news.end()
+    std.sync.Shared.release(move ring)
+}
+
+priv fn mic_ring(room: u32) -> (MicFeed, MicTap, MicHeld) {
+    let size = room.to_u64()
+    // One for every 32 samples. No system hands over less than that at once.
+    let marks = size / 32
+    let ring = std.sync.Shared.new(MicRing {
+        data: Vec.zeroed_atomic_u32(size), marks: Vec.zeroed_atomic_u64(marks * MARK)
+        written: std.sync.Atomic.new(0u64), taken: std.sync.Atomic.new(0u64), marked: std.sync.Atomic.new(0u64), passed: std.sync.Atomic.new(0u64)
+        over: std.sync.Atomic.new(false), turn: std.sync.Atomic.new(0u64), state: std.sync.Atomic.new(0u64), effects: std.sync.Atomic.new(0u64)
+    })
+    let line = std.sync.Shared.new_mutex<Vec<MicEvent>>([])
+    let (tap, host) = (ring.share(), MicHeld { ring: ring.share(), news: MicNews { line: line.share() } })
+    (MicFeed { ring, news: MicNews { line }, size, marks }, MicTap { ring: tap, size, marks }, host)
+}
+
+/// Looks what the game wants now, and whether that is to listen. What is heard and told from here on is for this wish: once
+/// there is another it goes nowhere, until the next `begin`.
+pub fn MicFeed.begin(mut f: MicFeed) -> bool {
+    f.turn = f.ring.with { r => r.turn.load(.Acquire) }
+    f.cut = true
+    f.turn % 2 == 1
+}
+/// The game still wants to listen, and hasn't stopped since `begin`.
+pub fn MicFeed.is_wanted(f: MicFeed) -> bool {
+    let turn = f.turn
+    turn % 2 == 1 && f.ring.with { r => r.turn.load(.Acquire) == turn }
+}
+
+/// Puts in what was heard, the first of it at `at`, after the system itself lost `missed` samples. What finds no room is
+/// counted as missed. It never waits, locks or allocates.
+pub fn MicFeed.hear(mut f: MicFeed, samples: [f32], at: std.time.Instant, missed: u64) {
+    if !f.is_wanted() { return }
+    f.missed += missed
+    let (size, marks, lost, cut) = (f.size, f.marks, f.missed, f.cut || f.missed > 0)
+    let kept = f.ring.with { r =>
+        let to = r.written.load(.Relaxed)
+        let mark = r.marked.load(.Relaxed)
+        let free = if mark - r.passed.load(.Acquire) == marks { 0 } else { size - (to - r.taken.load(.Acquire)) }
+        let count = std.num.min<u64>(free, samples.len())
+        if count > 0 {
+            let place = to % size
+            for i in 0..count {
+                r.data[place].store(std.f32.to_bits(samples[i]), .Relaxed)
+                place += 1
+                if place == size { place = 0 }
+            }
+            let m = mark % marks * MARK
+            r.marks[m].store(to, .Relaxed)
+            r.marks[m + 1].store(at.ns, .Relaxed)
+            r.marks[m + 2].store(if cut { lost + 1 } else { 0 }, .Relaxed)
+            // The mark is there before the tap can see its samples, and both before their counts.
+            r.marked.store(mark + 1, .Release)
+            r.written.store(to + count, .Release)
+        }
+        count
+    }
+    if kept > 0 {
+        f.missed = 0
+        f.cut = false
+    }
+    f.missed += samples.len() - kept
+}
+
+/// What happened to the microphone. After `Lost` or `Hearing` the sound begins anew; what found no room before still counts
+/// as missed. It locks and allocates, so never
+/// between two blocks of a device that goes on.
+pub fn MicFeed.tell(mut f: MicFeed, move event: MicEvent) {
+    f.cut = true
+    let turn = f.turn
+    if !f.is_wanted() { return }
+    let word = turn << 8 | mic_number(event)
+    // One that keeps failing for the same reason is told once.
+    let old = f.ring.with { r => r.state.swap(word, .AcqRel) }
+    if old == word && event is .Lost(_) { return }
+    f.news.line.with_mutex { mut n =>
+        // The game may have stopped just now, and emptied it.
+        if !f.is_wanted() { return }
+        // A game that never asks finds the last ones.
+        if n.len() >= 16 { let _ = first(mut n) }
+        n.push(event.clone())
+    }
+}
+priv fn mic_number(event: MicEvent) -> u64 {
+    match event {
+        .Hearing(_) => 1
+        .Lost(.Unplugged) => 2
+        .Lost(.Blocked) => 3
+        .Lost(.Failed) => 4
+        .Failed(.NoDevice) => 5
+        .Failed(.Blocked) => 6
+        .Failed(.Busy) => 7
+        .Failed(.Refused) => 8
+        .Failed(.BadDesc) => 9
+    }
+}
+priv fn state_of(n: u64) -> MicState {
+    match n {
+        1 => .Hearing
+        2 => .Lost(.Unplugged)
+        3 => .Lost(.Blocked)
+        4 => .Lost(.Failed)
+        5 => .Failed(.NoDevice)
+        6 => .Failed(.Blocked)
+        7 => .Failed(.Busy)
+        8 => .Failed(.Refused)
+        _ => .Failed(.BadDesc)
+    }
+}
+
+/// What is on, whenever that is found out.
+pub fn MicFeed.tell_effects(mut f: MicFeed, e: MicEffects) {
+    let turn = f.turn
+    f.ring.with { r => r.effects.store(turn << 24 | effect_number(e.echo) | effect_number(e.noise) << 8 | effect_number(e.gain) << 16, .Release) }
+}
+priv fn effect_number(e: Effect) -> u64 { match e { .Unknown => 0, .On => 1, .Off => 2, .Missing => 3 } }
+priv fn effect_of(n: u64) -> Effect { match n & 255 { 1 => .On, 2 => .Off, 3 => .Missing, _ => .Unknown } }
+
+/// What was written can still be read.
+pub fn MicFeed.close(move f: MicFeed) {
+    let MicFeed { ring, news, .. } = move f
+    ring.with { r => r.over.store(true, .Release) }
+    news.end()
+    std.sync.Shared.release(move ring)
+}
+
+/// Fills `piece` with what was heard next, or gives `None` and leaves it as it is while less than that waits. A piece has
+/// no hole in it: what is left before one is too short to use, and counts as missed. It never waits, locks or allocates.
+/// `piece` may be as long as the ring at most.
+pub fn MicTap.read(mut t: MicTap, mut piece: [f32]) -> Option<Heard> {
+    let want = piece.len()
+    assert want > 0 && want <= t.size
+    let (size, marks) = (t.size, t.marks)
+    let (from, at, missed) = (t.from, t.at, t.missed)
+    let got = t.ring.with { r =>
+        // Before the marks: those of all these samples are there then.
+        let end = r.written.load(.Acquire)
+        let marked = r.marked.load(.Acquire)
+        let next = r.taken.load(.Relaxed)
+        let mark = r.passed.load(.Relaxed)
+        // To the last start before `want` samples that follow on each other.
+        let ahead = mark
+        while ahead < marked {
+            let m = ahead % marks * MARK
+            let (place, gap) = (r.marks[m].load(.Relaxed), r.marks[m + 2].load(.Relaxed))
+            if place >= next + want || place > end { break }
+            if place > next && gap == 0 {
+                ahead += 1
+                continue
+            }
+            if gap > 0 {
+                missed += place - next + (gap - 1)
+                next = place
+            }
+            from = place
+            at = r.marks[m + 1].load(.Relaxed)
+            ahead += 1
+            mark = ahead
+        }
+        let there = end - next >= want
+        if there {
+            let place = next % size
+            for i in 0..want {
+                piece[i] = std.f32.from_bits(r.data[place].load(.Relaxed))
+                place += 1
+                if place == size { place = 0 }
+            }
+        }
+        r.passed.store(mark, .Release)
+        r.taken.store(if there { next + want } else { next }, .Release)
+        if there { Option<u64>.Some(at + (next - from) * 1_000_000_000 / MIC_RATE.to_u64()) } else { Option<u64>.None }
+    }
+    t.from = from
+    t.at = at
+    let .Some(ns) = got else {
+        t.missed = missed
+        return .None
+    }
+    t.missed = 0
+    .Some(Heard { at: std.time.Instant { ns }, missed })
+}
+
+/// Drops all that waits, for a game that came too late and wants to hear what is said now. That doesn't count as missed.
+pub fn MicTap.skip(mut t: MicTap) {
+    let (marks, from, at) = (t.marks, t.from, t.at)
+    t.ring.with { r =>
+        let end = r.written.load(.Acquire)
+        let marked = r.marked.load(.Acquire)
+        let mark = r.passed.load(.Relaxed)
+        while mark < marked {
+            let m = mark % marks * MARK
+            if r.marks[m].load(.Relaxed) >= end { break }
+            from = r.marks[m].load(.Relaxed)
+            at = r.marks[m + 1].load(.Relaxed)
+            mark += 1
+        }
+        r.passed.store(mark, .Release)
+        r.taken.store(end, .Release)
+    }
+    t.from = from
+    t.at = at
+    t.missed = 0
+}
+
+/// Samples that wait.
+pub fn MicTap.waiting(t: MicTap) -> u64 { t.ring.with { r => r.written.load(.Acquire) - r.taken.load(.Relaxed) } }
+
+/// The stream is closed, and what may still wait is the last. For the task that reads to end by.
+pub fn MicTap.is_over(t: MicTap) -> bool { t.ring.with { r => r.over.load(.Acquire) } }
+
+pub fn MicTap.close(move t: MicTap) {
+    let MicTap { ring, .. } = move t
+    std.sync.Shared.release(move ring)
+}
+
+// --- The services ----------------------------------------------------------------------------
+
+/// Closing it ends the listening.
+pub linear struct MicStream { priv id: ObjectId }
+
+/// None of these waits for a device or a thread, so a game may call them between two pictures; only `list` asks the system,
+/// for some milliseconds.
+pub service Mic {
+    /// Those that are there. Nothing is listened to for it.
+    fn list() -> Vec<MicInfo> fails { MicError }
+    /// Goes up each time a microphone comes or goes, by one or more, and once when the system is watched for that, soon after
+    /// the first call. So a game that lists them whenever this isn't what it was before the last list misses none.
+    fn changes() -> u64
+    /// Stopped: no microphone is touched before `start`, so one that isn't there is found then. One stream at a time:
+    /// `Refused` while another is open, or when several before it still hold on to a device that doesn't answer. The two are
+    /// closed apart from each other, in any order.
+    fn open(desc: MicDesc) -> (MicStream, MicTap) fails { MicError }
+    /// Nothing reaches the tap any more. The system may take a moment longer to let go of the microphone.
+    fn close(move s: MicStream)
+    /// What the system said about the last failure, for a log.
+    fn message() -> str
+    /// Asks for the microphone. `state` is `Starting` until there is an answer. Asks again after it `Failed`.
+    fn start(s: MicStream)
+    /// The game hears nothing from here on, and the microphone is let go of as soon as it answers. What was heard before can
+    /// still be read.
+    fn stop(s: MicStream)
+    /// What happened since the last `start`, in order, or `None`.
+    fn poll(s: MicStream) -> Option<MicEvent>
+    fn state(s: MicStream) -> MicState
+    /// What is really done to the sound right now. `Unknown` while nothing is heard.
+    fn effects(s: MicStream) -> MicEffects
+}
+
+/// A platform's microphones. `Mic.Hosted` calls `wake` and `close` only while a stream is open. Only `list` may take longer
+/// than a moment: whatever waits for a device does so on a thread of the driver's, and the last of them ends before the
+/// layer does.
+pub service MicDriver {
+    fn list() -> Vec<MicInfo> fails { MicError }
+    fn changes() -> u64
+    fn message() -> str
+    /// `feed` goes to the thread that listens, and is closed there at the end, or here when this fails.
+    fn open(desc: MicDesc, move feed: MicFeed) fails { MicError }
+    fn close()
+    /// The game wants something else than before: `MicFeed.begin` says what. When it wants to listen the feed is told
+    /// the effects and then `Hearing`, in this order, or `Failed`. After `Hearing` the driver looks for the microphone by
+    /// itself when it goes. Before it moves to another one it tells effects that are `Unknown`.
+    fn wake()
+}
+
+priv linear struct MicOpen { priv id: ObjectId, priv held: MicHeld }
+priv linear struct MicHost { priv scope: u64, priv slots: Slots = Slots {}, priv open: Option<MicOpen> }
+priv fn mic_host() -> std.sync.Mutex<MicHost> { std.sync.Mutex.new(MicHost { scope: std.sync.next_unique_id(), open: .None }) }
+/// The stream is linear, so nothing is open any more.
+priv fn mic_host_end(move st: std.sync.Mutex<MicHost>) {
+    let MicHost { open, .. } = std.sync.Mutex.into_inner(move st)
+    assert open is .None
+    mic_open_end(move open)
+}
+priv fn mic_open_end(move open: Option<MicOpen>) {
+    match move open {
+        .Some(o) => {
+            let MicOpen { held, .. } = move o
+            held_end(move held)
+        }
+        .None => {}
+    }
+}
+/// The stream that is open. That of another `Mic` traps.
+priv fn mic_mine(h: MicHost, s: MicStream) { same_gpu(h.open is .Some(o) && o.id == s.id) }
+priv fn host_state(h: MicHost, s: MicStream) -> MicState {
+    mic_mine(h, s)
+    if h.open is .Some(o) { held_state(o.held) } else { .Stopped }
+}
+/// Whether the driver has to know of it.
+priv fn host_turn(h: MicHost, s: MicStream, on: bool) -> bool {
+    let now = host_state(h, s)
+    let asks = if on { now is .Stopped | .Failed(_) } else { !(now is .Stopped) }
+    if !asks { return false }
+    if h.open is .Some(o) { held_turn(o.held, on) }
+    true
+}
+/// Begins another turn, for which nothing was told yet.
+priv fn held_turn(h: MicHeld, on: bool) {
+    h.ring.with { r =>
+        let turn = r.turn.load(.Relaxed)
+        r.turn.store(turn + if (turn % 2 == 1) == on { 2 } else { 1 }, .Release)
+    }
+    // After the turn: who tells looks at that under the same lock.
+    h.news.line.with_mutex { mut n => n.clear() }
+}
+priv fn held_state(h: MicHeld) -> MicState {
+    h.ring.with { r =>
+        let turn = r.turn.load(.Relaxed)
+        if turn % 2 == 0 { return .Stopped }
+        let word = r.state.load(.Acquire)
+        if word >> 8 != turn { .Starting } else { state_of(word & 255) }
+    }
+}
+
+pub layer Mic.Hosted: Mic needs { MicDriver } {
+    let st: std.sync.Mutex<MicHost> = mic_host()
+    defer mic_host_end(move st)
+
+    fn list() -> Vec<MicInfo> fails { MicError } { MicDriver.list()? }
+    fn changes() -> u64 { MicDriver.changes() }
+    fn message() -> str { MicDriver.message() }
+
+    fn open(desc: MicDesc) -> (MicStream, MicTap) fails { MicError } {
+        desc.validate()?
+        if (st.with { mut h => h.open is .Some(_) }) { fail .Refused }
+        let (feed, tap, held) = mic_ring(desc.room)
+        try { MicDriver.open(desc, move feed)? } catch { e => {
+            tap.close()
+            held_end(move held)
+            fail e
+        } }
+        let (id, none) = st.with { mut h =>
+            let id = slots_add(mut h.slots, h.scope)
+            (id, std.mem.replace(mut h.open, .Some(MicOpen { id, held: move held })))
+        }
+        mic_open_end(move none)
+        (MicStream { id }, tap)
+    }
+    fn close(move s: MicStream) {
+        st.with { mut h =>
+            mic_mine(h, s)
+            if h.open is .Some(o) {
+                held_turn(o.held, false)
+                // The thread may close its feed much later.
+                o.held.ring.with { r => r.over.store(true, .Release) }
+            }
+        }
+        let MicStream { id } = move s
+        MicDriver.close()
+        let open = st.with { mut h =>
+            slots_free(mut h.slots, id.index)
+            std.mem.replace(mut h.open, .None)
+        }
+        mic_open_end(move open)
+    }
+    fn start(s: MicStream) {
+        let asks = st.with { mut h => host_turn(h, s, true) }
+        if asks { MicDriver.wake() }
+    }
+    fn stop(s: MicStream) {
+        let was = st.with { mut h => host_turn(h, s, false) }
+        if was { MicDriver.wake() }
+    }
+    fn poll(s: MicStream) -> Option<MicEvent> {
+        st.with { mut h =>
+            mic_mine(h, s)
+            let .Some(o) = h.open else { return .None }
+            o.held.news.line.with_mutex { mut n => if n.is_empty() { Option<MicEvent>.None } else { first(mut n) } }
+        }
+    }
+    fn state(s: MicStream) -> MicState { st.with { mut h => host_state(h, s) } }
+    fn effects(s: MicStream) -> MicEffects {
+        st.with { mut h =>
+            if !(host_state(h, s) is .Hearing) { return MicEffects {} }
+            if h.open is .Some(o) { held_effects(o.held) } else { MicEffects {} }
+        }
+    }
+}
+priv fn held_effects(h: MicHeld) -> MicEffects {
+    h.ring.with { r =>
+        let e = r.effects.load(.Acquire)
+        if e >> 24 != r.turn.load(.Relaxed) { return MicEffects {} }
+        MicEffects { echo: effect_of(e), noise: effect_of(e >> 8), gain: effect_of(e >> 16) }
+    }
+}

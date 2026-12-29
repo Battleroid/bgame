@@ -1,0 +1,24 @@
+/// Words for somebody who doesn't see the screen. `Window.Hosted` gives it, together with the window.
+namespace bgame
+
+/// What is longer is cut off, in bytes of UTF-8.
+pub const SENTENCE_BYTES: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum ReaderError {
+    /// No window is open.
+    NoWindow
+    /// This system has no way to do it yet.
+    Unsupported
+}
+
+pub service ScreenReader {
+    /// One sentence, such as the entry of a menu that was just chosen. The latest counts: it takes the place of one that
+    /// still waits, and asks the reader to stop with what it says. Never waits, and whether somebody listens
+    /// isn't told. `Window.poll` passes it on, so what is said right before the window closes may not be heard.
+    fn say(sentence: str) fails { ReaderError }
+}
+
+priv fn sentence_cut(sentence: str) -> str {
+    sentence[0..sentence.floor_char_boundary(std.num.min<u64>(sentence.len(), SENTENCE_BYTES))].clone()
+}

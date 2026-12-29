@@ -52,14 +52,19 @@ priv struct SampleRing {
     priv taken: std.sync.Atomic<u64>
     /// Frames that were silent because nothing was there.
     priv starved: std.sync.Atomic<u64>
+    /// Frames from one that is taken until it is heard, less those that had been taken when that was measured. So added to
+    /// `written` it is how long the next one takes, and one number is enough for both sides. Or `UNTOLD`.
+    priv ahead: std.sync.Atomic<u64>
     /// The feed is closed: what is in it is the last.
     priv over: std.sync.Atomic<bool>
 }
 
+priv const UNTOLD: u64 = 1 << 63
+
 /// The end that is written to. A worker gets it through a `std.sync.Channel`, and must close it.
-pub linear struct AudioFeed { priv ring: std.sync.Shared<SampleRing>, priv channels: u64, priv size: u64 }
+pub linear struct AudioFeed { priv ring: std.sync.Shared<SampleRing>, priv channels: u64, priv size: u64, priv rate: u64 }
 /// The end that is played from. For platform packages.
-pub linear struct AudioTap { priv ring: std.sync.Shared<SampleRing>, priv channels: u64, priv size: u64 }
+pub linear struct AudioTap { priv ring: std.sync.Shared<SampleRing>, priv channels: u64, priv size: u64, priv rate: u64 }
 
 priv fn audio_ring(d: AudioDesc) -> (AudioFeed, AudioTap) {
     let channels = d.channels.to_u64()
@@ -69,10 +74,11 @@ priv fn audio_ring(d: AudioDesc) -> (AudioFeed, AudioTap) {
         written: std.sync.Atomic.new(0u64)
         taken: std.sync.Atomic.new(0u64)
         starved: std.sync.Atomic.new(0u64)
+        ahead: std.sync.Atomic.new(UNTOLD)
         over: std.sync.Atomic.new(false)
     })
-    let other = ring.share()
-    (AudioFeed { ring, channels, size }, AudioTap { ring: other, channels, size })
+    let (other, rate) = (ring.share(), d.rate.to_u64())
+    (AudioFeed { ring, channels, size, rate }, AudioTap { ring: other, channels, size, rate })
 }
 
 /// Frames that fit in right now.
@@ -105,6 +111,15 @@ pub fn AudioFeed.played(f: AudioFeed) -> u64 { f.ring.with { r => r.taken.load(.
 /// Frames of silence there were because the game came too late.
 pub fn AudioFeed.starved(f: AudioFeed) -> u64 { f.ring.with { r => r.starved.load(.Relaxed) } }
 
+/// How long from now until a sample that is written now is heard, as the system has it: what waits in the ring, what it holds
+/// itself, and what it knows of the device. It is measured at each block, so it is off by up to one, 10 ms on most systems.
+/// `None` when the system can't say, and while nothing is played.
+pub fn AudioFeed.delay(f: AudioFeed) -> Option<std.time.Duration> {
+    let (ahead, written) = f.ring.with { r => (r.ahead.load(.Acquire), r.written.load(.Relaxed)) }
+    if ahead == UNTOLD { return .None }
+    .Some(std.time.Duration { ns: ((written / f.channels).wrapping_add(ahead) * 1_000_000_000 / f.rate).to_i64() })
+}
+
 /// What was written is still played.
 pub fn AudioFeed.close(move f: AudioFeed) {
     let AudioFeed { ring, .. } = move f
@@ -136,6 +151,18 @@ pub fn AudioTap.read(mut t: AudioTap, mut out: [f32]) -> u64 {
     }
 }
 
+/// How long from now until the next sample that is read would be heard, or `None` when the system can't say or plays nothing.
+/// It never waits, locks or allocates.
+pub fn AudioTap.tell_ahead(mut t: AudioTap, ahead: Option<std.time.Duration>) {
+    let (rate, channels) = (t.rate, t.channels)
+    t.ring.with { r =>
+        let word = if ahead is .Some(d) {
+            (std.num.max(d.ns, 0).to_u64() * rate / 1_000_000_000).wrapping_sub(r.taken.load(.Relaxed) / channels)
+        } else { UNTOLD }
+        r.ahead.store(word, .Release)
+    }
+}
+
 /// The feed is closed and all that was in it has been read.
 pub fn AudioTap.is_over(t: AudioTap) -> bool {
     t.ring.with { r => r.over.load(.Acquire) && r.written.load(.Acquire) == r.taken.load(.Relaxed) }
@@ -143,6 +170,8 @@ pub fn AudioTap.is_over(t: AudioTap) -> bool {
 
 pub fn AudioTap.close(move t: AudioTap) {
     let AudioTap { ring, .. } = move t
+    // Nothing plays any more, and the feed may live on.
+    ring.with { r => r.ahead.store(UNTOLD, .Release) }
     std.sync.Shared.release(move ring)
 }
 

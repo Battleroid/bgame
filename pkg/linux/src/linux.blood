@@ -1,4 +1,4 @@
-/// Layers for `bgame.WindowDriver`, `InputEvents`, `VkPlatform`, `AudioDriver` and `Clock` on Linux. A game's `main`
+/// Layers for `bgame.WindowDriver`, `InputEvents`, `VkPlatform`, `AudioDriver`, `MicDriver` and `Clock` on Linux. A game's `main`
 /// provides them:
 ///
 ///     provide { bgame_linux.System, bgame_linux.Desktop, bgame.Window.Hosted } { game() }
@@ -72,6 +72,25 @@ pub layer Desktop: bgame.WindowDriver, bgame.InputEvents, bgame.VkPlatform needs
             if !r.desks.is_empty() { desk_hide(mut r.desks[0], on) }
         }
     }
+    fn set_cursor(id: bgame.WindowId, shape: bgame.CursorShape) {
+        st.with { mut r =>
+            if !r.desks.is_empty() { desk_shape(mut r.desks[0], shape) }
+        }
+    }
+    fn clipboard_put(id: bgame.WindowId, text: str) {
+        st.with { mut r =>
+            if !r.desks.is_empty() { desk_board(mut r.desks[0], .Some(std.bytes.of_str(text).clone())) }
+        }
+    }
+    fn clipboard_get(id: bgame.WindowId) {
+        st.with { mut r =>
+            if !r.desks.is_empty() { desk_board(mut r.desks[0], .None) }
+        }
+    }
+    fn clipboard_next(id: bgame.WindowId) -> Option<bgame.ClipboardDone> {
+        st.with { mut r => if r.desks.is_empty() { .None } else { std.mem.replace(mut r.desks[0].front.board.done, .None) } }
+    }
+    fn say(id: bgame.WindowId, sentence: str) fails { bgame.ReaderError } { fail .Unsupported }
 
     // --- InputEvents ---
     fn next() -> Option<bgame.InputEvent> {

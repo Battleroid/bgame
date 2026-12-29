@@ -8,8 +8,10 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { agree } from './agree.mjs';
+import { OddStep, exactGlsl, exactSpirv } from './exact.mjs';
 import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { globalsOf } from './module.mjs';
+import { SHARED, sharedGlsl } from './own.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
 import { OddShadow, shadowGlsl } from './shadow.mjs';
 import { reflect } from './spirv.mjs';
@@ -415,6 +417,249 @@ test('loops in GLSL count as before', () => {
   const [was, is] = [load(glsl), load(plain)];
   assert.deepEqual(Object.keys(is), ['plain', 'nested', 'picked', 'last', 'until']);
   for (const name of Object.keys(is)) { const all = (f) => Array.from({ length: 70 }, (_, n) => f[name](n)); assert.deepEqual(all(is), all(was), name); assert.ok(new Set(all(is)).size > 1, name); }
+});
+
+/** Steps with floats in every place where one can stand. */
+const STEPS = `struct V { a: f32, m: mat3x3f }
+struct B { k: f32, l: array<vec4f> }
+@group(0) @binding(0) var<storage, read_write> b: B;
+@group(0) @binding(1) var picture: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> u: V;
+@group(0) @binding(3) var t: texture_2d<f32>;
+@group(0) @binding(4) var s: sampler;
+@group(0) @binding(5) var<storage, read> from_: array<f32>;
+@group(0) @binding(6) var<storage, read_write> turns: atomic<u32>;
+@group(0) @binding(7) var<storage, read_write> whole: array<i32>;
+var<private> p: vec3f = vec3f(1, 2, 3);
+var<private> z: V;
+var<workgroup> sum: f32;
+const TABLE = array<f32, 3>(1, 2, 3);
+fn hash(x: f32) -> f32 { return fract(sin(x * 12.9898 + 4.1414) * 43758.5453); }
+fn three(x: f32) -> array<f32, 3> { let y = x * 1.7 + 0.5; return array<f32, 3>(y * y + x, y * 3.0 + x, 1.0); }
+fn keep(x: f32) { p.y = x; }
+fn both(x: f32, o: ptr<function, f32>) -> V { *o = x * 3.0 + 1.0; return V(x * x + 1.0, u.m); }
+fn look(at: texture_2d<f32>, how: sampler, x: vec2f) -> vec4f { return textureSampleLevel(at, how, x * 2.0 + 1.0, 0); }
+@compute @workgroup_size(8) fn go(@builtin(global_invocation_id) id: vec3u) {
+  let x = f32(id.x) + from_[id.x];
+  var o: f32;
+  let v = both(x, &o);
+  var all = array<vec2f, 3>();
+  all[id.x % 3u] = vec2f(x * 0.3 + 1.0);
+  all[id.x % 3u].y = x * 0.2 + 1.0;
+  if (x * 1.3 + 2.0 < hash(x)) { p.x += 1.0; } else if (x * 1.1 + 2.0 > 3.0) { p = p * x + 1.0; }
+  switch i32(x * 1.7 + 0.5) { case 1: { p.y = 1.0; } default: {} }
+  switch u32(x * 1.7 + 0.5) { case 1: { p.z = 1.0; } default: {} }
+  z.a = x * 1.5 + 1.0;
+  for (var i = 0; i < 4; i++) { z.a = z.a * x + f32(i); }
+  if (id.x == 0u) { sum = x * 1.5 + 1.0; }
+  workgroupBarrier();
+  textureStore(picture, id.xy, vec4f(p * x + 1.0, 1.0));
+  textureStore(picture, vec2i(vec2f(id.xy) * x + 0.5), vec4f(x));
+  whole[u32(x * 1.9 + 0.5)] = whole[u32(x * 2.1 + 0.125)];
+  whole[id.x + select(0u, 1u, id.x == 3u)] = 2;
+  whole[bitcast<u32>(x * 2.7 + 1.0) % 4u] = i32(select(x, o, x * 1.7 + 0.5 < o));
+  atomicStore(&turns, u32(x * 1.5 + 0.9));
+  let was = atomicCompareExchangeWeak(&turns, 1u, u32(x * 2.0 + 1.0));
+  keep(three(x * 0.7 + 0.1)[1] * 1.7 + f32(was.old_value));
+  textureStore(picture, id.yx, look(t, s, vec2f(id.xy)));
+  b.l[id.x] = vec4f(p, hash(x)) * 2.0 + vec4f(all[id.x % 3u], TABLE[id.x % 3u], z.a + sum + mix(x, o, 0.3) + v.a + modf(x * 1.3 + 1.0).fract + frexp(x).fract);
+}
+struct I { @builtin(position) at: vec4f, @location(0) c: vec3f, @location(1) @interpolate(flat) n: u32 }
+@vertex fn place(@location(0) a: vec4f, @builtin(vertex_index) i: u32) -> I { return I(u.m[0].xyzz * a + 1.0, a.xyz * 2.0 + 1.0, i); }
+struct F { @location(0) a: vec4f, @location(1) n: vec2u, @builtin(frag_depth) d: f32 }
+@fragment fn paint(i: I) -> F { if (hash(i.c.x) < 0.1) { discard; } return F(vec4f(i.c * 2.0 + 1.0, 1.0), vec2u(i.c.xy * 3.0 + 1.0), i.c.x * 0.5 + 0.1); }
+`;
+
+/** The steps with floats in SPIR-V, and what has `NoContraction`. */
+function stepsOf(bytes) {
+  const marked = [], steps = [];
+  for (let i = 20; i < bytes.length; i += 4 * bytes.readUInt16LE(i + 2)) {
+    const op = bytes.readUInt16LE(i);
+    if (op === 71 && bytes.readUInt32LE(i + 8) === 42) marked.push(bytes.readUInt32LE(i + 4));
+    if ([127, 129, 131, 133, 136, 140, 141, 142, 143, 144, 145, 146, 147, 148].includes(op)) steps.push(bytes.readUInt32LE(i + 8));
+  }
+  return { marked, steps };
+}
+
+/** The steps in the GLSL of an entry point, as Khronos' own compiler understands them. */
+function khronos(folder, id, stage) {
+  const to = join(folder, `s.${id}.glsl.tmp`);
+  execFileSync(spirvTool('glslangValidator'), ['-G', '--auto-map-locations', '-S', stage, '-o', to, join(folder, `s.${id}.glsl`)], { stdio: 'pipe' });
+  const seen = stepsOf(readFileSync(to));
+  rmSync(to);
+  return seen;
+}
+
+test('noContraction reaches every step in every format, and nothing else changes', () => {
+  const on = works(listed(STEPS, { noContraction: true })), off = works(listed(STEPS, { noContraction: false })), plain = works(one(STEPS));
+  for (const f of readdirSync(plain.out)) assert.ok(readFileSync(join(plain.out, f)).equals(readFileSync(join(off.out, f))), f);
+  const { noContraction, ...map } = on.map('s');
+  assert.equal(noContraction, true);
+  assert.deepEqual(map, off.map('s'));
+  for (const id of ['go', 'place', 'paint']) {
+    const bytes = readFileSync(join(on.out, `s.${id}.spv`)), count = counted(bytes), { steps, marked } = stepsOf(bytes);
+    assert.ok(steps.length >= 4 && steps.every((x) => marked.includes(x)), id);
+    assert.equal(new Set(marked).size, marked.length);
+    assert.ok(exactSpirv(bytes).equals(bytes), 'a second time changes nothing');
+    assert.ok(count[71] > counted(readFileSync(join(off.out, `s.${id}.spv`)))[71]);
+    if (windows) for (const format of ['dxil', 'dxbc']) {
+      assert.ok(!readFileSync(join(on.out, `s.${id}.${format}`)).equals(readFileSync(join(off.out, `s.${id}.${format}`))), format);
+      assert.equal(on.text(`s.${id}.${format}.hlsl`), off.text(`s.${id}.${format}.hlsl`));
+    }
+    // As Khronos' own compiler understands the GLSL, no step is left that a driver may put together with another.
+    const seen = khronos(on.out, id, { go: 'comp', place: 'vert', paint: 'frag' }[id]);
+    assert.ok(seen.steps.length >= 4, id);
+    assert.deepEqual(seen.steps.filter((x) => !seen.marked.includes(x)), [], id);
+    // Mesa 26 forgets `precise` at a block's member, so no step may stand in what goes there.
+    const members = on.text(`s.${id}.glsl`).split('\n').filter((l) => /^\s*(?:_group_\w+|_fs2p\w+|_vs2fs\w+)[^=]* = /.test(l));
+    assert.ok(members.length, id);
+    for (const l of members) assert.doesNotMatch(l.slice(l.indexOf(' = ') + 3), / [*+-] /, l);
+    // Without the word and the variables between, it is the GLSL it was.
+    const glsl = on.text(`s.${id}.glsl`), values = new Map();
+    const lines = glsl.replaceAll('precise ', '').split('\n').filter((l) => { const m = /^\s*\S+ (bgame_exact_\d+) = (.*);$/.exec(l); if (m) values.set(m[1], m[2]); return !m; });
+    let back = lines.join('\n');
+    while (/bgame_exact_\d+/.test(back)) back = back.replace(/bgame_exact_\d+/g, (x) => values.get(x));
+    assert.equal(back, off.text(`s.${id}.glsl`).replace(/^(\s*)(\w+ \w+;) (\w+\.old_value = )/gm, '$1$2\n$1$3'));
+  }
+  const glsl = on.text('s.go.glsl');
+  assert.match(glsl, /float hash\(float \w+\)/);
+  assert.match(glsl, /V both\(float \w+, precise inout float \w+\)/);
+  assert.match(glsl, /precise float k;\n\s*precise vec4 l\[\];/);
+  assert.match(glsl, /precise shared float/);
+  assert.match(glsl, /precise int bgame_exact_\d+ = int\(/);
+  assert.match(glsl, /precise uint bgame_exact_\d+ = uint\(/);
+  assert.match(glsl, /float\[3\] three\(float/);
+  assert.match(glsl, /\n +int \w+ = 0;/, 'what counts turns is left alone');
+  assert.doesNotMatch(glsl, /precise readonly|readonly precise|readonly buffer \w+ \{ precise/);
+});
+
+test('noContraction writes GLSL that every compiler takes', () => {
+  const HEAD = `@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+@group(0) @binding(1) var<storage, read> i: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> a: array<atomic<u32>>;
+@group(0) @binding(3) var t: texture_2d<f32>;
+@group(0) @binding(4) var s: sampler;
+@group(0) @binding(5) var pic: texture_storage_2d<rgba8unorm, write>;
+struct Held { n: f32, v: array<f32> }
+var<private> n: i32 = 1;
+@group(0) @binding(9) var<storage, read_write> held: Held;
+struct packed_one { a: f32, b: f32 }
+fn atomic_mix(a: f32, b: vec2u) -> f32 { return a * 2.0 + f32(b.x); }
+`;
+  const inside = {
+    // naga numbers the second of a name, too.
+    names: 'var c = v.x; { let bgame_exact = v.x; c += bgame_exact; } let bgame_exact = v.y * w.x; if (id.z > 3u) { o[u32(v.x * w.z + w.y)] = 1.0; o[u32(v.x * w.z + w.w)] = bgame_exact + c; }',
+    whole: 'o[min(bitcast<u32>(v.x * w.x + w.y), 63u)] = 1.0; atomicStore(&a[id.x], max(bitcast<u32>(v.x * w.x + w.y), 5u));',
+    vectors: 'o[bitcast<vec2u>(v.xy * 2.0 + w.xy).y & 63u] = 1.0; o[(bitcast<vec4u>(v * w + v) & vec4u(7u))[id.x]] = 2.0;',
+    widths: 'let f = frexp(v.x * w.x + w.y); let g = frexp(v.xy * w.xy + w.zw); o[id.x] = f.fract + g.fract.y;',
+    alike: 'var p = array<packed_one, 2>(packed_one(v.x * w.x + w.y, 1.0), packed_one(v.y, 2.0)); o[id.x] = p[id.y & 1u].a + atomic_mix(v.x, bitcast<vec2u>(v.xy * w.xy + w.zw));',
+    chosen: 'switch u32(v.x * w.x + w.y) { default: { switch i32(id.x) { case 1: { o[id.x] = 1.0; } default: { o[id.x] = 2.0; } } } case 1u, 2u: { o[id.x] = 3.0; } }',
+    parts: 'let m = mat4x3f(v.xyz, w.xyz, v.yzw, w.yzw); o[id.x] = (v * w + v).y + (v * 2.0 + w)[id.y & 3u] + (m * (v * w + 1.0)).z + normalize(v.xyz * 2.0 + 1.0).x;',
+    held: 'n = i32(held.v[0] * 2.0 + 1.0) + 1; held.v[id.x] = f32(n);',
+    sizes: 'for (var level = 1; level < 4; level++) { o[id.x] = f32(textureDimensions(t, level - 1).x) * v.x + 1.0; }',
+    places: 'textureStore(pic, bitcast<vec2i>(v.xy), v); textureStore(pic, bitcast<vec2i>(v.xy * w.xy + v.zw), v);',
+  };
+  const code = `${HEAD}${Object.entries(inside).map(([n, x]) => `@compute @workgroup_size(1) fn in_${n}(@builtin(global_invocation_id) id: vec3u) { let v = i[id.x]; let w = i[id.y]; ${x} }`).join('\n')}
+struct Deep { @location(0) c: vec4f, @builtin(frag_depth) d: f32 }
+@fragment @early_depth_test(greater_equal) fn deep(@builtin(position) p: vec4f) -> Deep { return Deep(p * 0.1 + 0.2, p.x * 0.1 + 0.2); }
+@group(0) @binding(6) var ds: texture_depth_2d_array;
+@group(0) @binding(7) var dc: texture_depth_cube;
+@group(0) @binding(8) var sc: sampler_comparison;
+@fragment fn shaded(@location(0) p: vec2f) -> @location(0) vec4f { return vec4f(textureSampleCompareLevel(ds, sc, p * 2.0 + 1.0, i32(p.x * 3.0 + 0.5), p.y * 0.5 + 0.1), textureSampleCompareLevel(dc, sc, vec3f(p * 2.0 + 1.0, 1.0), p.y * 0.5 + 0.1), 0.0, 1.0); }
+@fragment fn offset(@location(0) p: vec2f) -> @location(0) vec4f { return textureSample(t, s, p * 2.0 + 1.0, vec2i(1, -1)); }
+@vertex fn same(@location(0) p: vec4f) -> @invariant @builtin(position) vec4f { return p * 2.0 + 1.0; }`;
+  const on = works(listed(code, { noContraction: ['glsl'] }, '--formats', 'glsl'));
+  for (const id of [...Object.keys(inside).map((n) => `in_${n}`), 'deep', 'offset', 'shaded', 'same']) {
+    const seen = khronos(on.out, id, id.startsWith('in_') ? 'comp' : id === 'same' ? 'vert' : 'frag');
+    assert.deepEqual(seen.steps.filter((x) => !seen.marked.includes(x)), [], id);
+  }
+  const names = on.text('s.in_names.glsl').match(/ (\w+) = (?=.*;$)/gm).map((x) => x.trim()).filter((x) => x.startsWith('bgame_exact'));
+  assert.equal(new Set(names).size, names.length);
+});
+
+test('noContraction for some formats leaves the others alone', () => {
+  const formats = ['spv', 'dxil', 'dxbc', 'glsl'], of = (x) => { const r = works(listed(STEPS, { noContraction: x })); return { r, files: Object.fromEntries(formats.map((f) => [f, readdirSync(r.out).filter((n) => n.endsWith(`.${f}`)).map((n) => readFileSync(join(r.out, n)).toString('hex'))])) }; };
+  const on = of(true), off = of(false), built = formats.filter((f) => on.files[f].length);
+  assert.ok(built.includes('spv') && built.includes('glsl'));
+  for (const some of [['spv', 'dxil'], ['glsl'], ['dxbc']]) {
+    const { r, files } = of(some);
+    assert.deepEqual(r.map('s').noContraction, some);
+    for (const f of built) {
+      assert.deepEqual(files[f], (some.includes(f) ? on : off).files[f], `${some}: ${f}`);
+      assert.notDeepEqual(on.files[f], off.files[f], f);
+    }
+  }
+  assert.equal(of(['glsl', 'dxbc', 'dxil', 'spv']).r.map('s').noContraction, true);
+});
+
+test('what noContraction can not do is refused', () => {
+  fails(listed(STEPS, { noContraction: ['spv', 'spirv'] }), /"noContraction" of s\.wgsl: there is no format "spirv", only spv, dxil, dxbc, glsl/);
+  fails(listed(STEPS, { noContraction: [] }), /"noContraction" of s\.wgsl must be true, false or a list of formats/);
+  fails(listed(STEPS, { noContraction: 'yes' }), /"noContraction" of s\.wgsl must be true, false or a list of formats/);
+  for (const line of ['unheard.of = a * b + c;', 'a * b + c;', 'while(a * b + c < 1.0) {']) assert.throws(() => exactGlsl(`#version 460 core\nvoid main() {\n    ${line}\n}\n`), OddStep, line);
+  assert.throws(() => exactGlsl('#version 460 core\nunheard {\n'), OddStep);
+  assert.throws(() => exactGlsl('#version 460 core\nvoid main() {\n    float a = unheard(b * c + d);\n}\n'), /does not know: unheard\(/);
+});
+
+test('in GLSL, an array of an invocation\'s own lies in shared memory in a compute shader', () => {
+  const code = `struct Node { at: vec3f, k: u32, on: bool, m: array<vec2f, 2> }
+var<private> list: array<u32, 16>;
+var<private> nodes: array<Node, 8>;
+var<private> grid: array<array<f32, 3>, 4>;
+var<private> begun: array<f32, 4> = array<f32, 4>(2.5, 2.5, 2.5, 2.5);
+var<private> several: array<f32, 2> = array<f32, 2>(1.0, 2.0);
+var<private> large: array<vec4f, 64>;
+var<private> whole: array<f32, 4>;
+var<private> known: array<f32, 4>;
+var<workgroup> turns: atomic<u32>;
+@group(0) @binding(0) var<storage, read_write> o: array<vec4f>;
+fn sum(a: array<f32, 4>) -> f32 { return a[0] + a[3]; }
+fn walk(i: u32, k: u32) -> f32 {
+  list[i % 16u] = k; list[list[i % 16u] % 16u] += 2u;
+  nodes[i % 8u].at = vec3f(f32(i)); nodes[i32(i) % 8].m[i % 2u].y = 3.0; grid[i % 4u][list[i % 16u] % 3u] = f32(i) * 1.5 + 0.25;
+  whole[i % 4u] = 1.0; known[1] = 2.0; large[i % 64u] = vec4f(1.0);
+  if (nodes[(i + 3u) % 8u].on) { return 9.0; }
+  return nodes[i % 8u].at.x + grid[i % 4u][1] + begun[i % 4u] + several[i % 2u] + sum(whole) + known[1] + large[i % 7u].x + f32(list[(i + 1u) % 16u]);
+}
+@compute @workgroup_size(8, 4) fn go(@builtin(global_invocation_id) id: vec3u) { atomicAdd(&turns, 1u); o[id.x] = vec4f(walk(id.x, id.y)); }
+@fragment fn paint(@builtin(position) p: vec4f) -> @location(0) vec4f { return vec4f(walk(u32(p.x), 1u)); }`;
+  for (const noContraction of [false, true]) {
+    const r = works(listed(code, { noContraction })), glsl = r.text('s.go.glsl');
+    for (const line of ['shared uint list[512];', 'shared Node nodes[256];', 'shared float grid[128][3];', 'shared float begun[128];']) assert.ok(glsl.includes(`\n${noContraction ? 'precise ' : ''}${line}\n`), line);
+    assert.match(glsl, /\nvoid main\(\) \{\n    for \(uint own_place = 0u; own_place < 16u; own_place\+\+\) list\[own_place \* 32u \+ gl_LocalInvocationIndex\] = 0u;\n/);
+    assert.match(glsl, / begun\[own_place \* 32u \+ gl_LocalInvocationIndex\] = 2\.5;/);
+    assert.match(glsl, /    several\[|= several\[\(/);
+    // The places in the list that name others.
+    assert.equal(many(glsl, /\blist\[(?!512\])/g), many(glsl, /\blist\[[^\]]* \* 32u \+ gl_LocalInvocationIndex\]/g));
+    for (const [name, why] of [['large', `takes 32768 bytes for a group, and OpenGL promises ${SHARED} of shared memory, of which 16400 are taken`], ['several', 'begins with several values'], ['whole', 'is used as a whole']]) {
+      assert.ok(r.stdout.includes(`s, go, glsl: ${name} stays an array of each invocation's own, which can be slow in OpenGL: it ${why}`), `${name}: ${r.stdout}`);
+      assert.doesNotMatch(glsl, new RegExp(`shared \\w+ ${name}\\b`));
+    }
+    assert.doesNotMatch(glsl, /shared \w+ known/);
+    assert.doesNotMatch(r.text('s.paint.glsl'), /shared|own_place/);
+    assert.doesNotMatch(r.stdout, /paint|known/);
+  }
+  // Counted as std430 has it, with every index looked at.
+  const held = works(one(`enable wgpu_f64;
+struct Q { a: f32, b: f32, c: u32, d: u32 }
+struct D { f: f32, d: vec3<f64> }
+struct Held { list: array<u32, 32>, top: u32 }
+var<private> small: array<Q, 16>;
+var<private> wide: array<D, 160>;
+var<private> inner: array<array<f32, 32>, 2>;
+var<private> held: Held;
+var<private> given: array<f32, 8>;
+@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+fn push(q: ptr<private, array<f32, 8>>, i: u32) { (*q)[i & 7u] = 3.0; }
+@compute @workgroup_size(8, 8) fn quads(@builtin(global_invocation_id) id: vec3u) { small[id.x & 15u].a = 3.0; o[id.x] = small[id.y & 15u].a; }
+@compute @workgroup_size(4) fn doubles(@builtin(global_invocation_id) id: vec3u) { wide[id.x % 160u].f = 3.0; o[id.x] = wide[id.y % 160u].f; }
+@compute @workgroup_size(4) fn others(@builtin(global_invocation_id) id: vec3u) { inner[1][id.x & 31u] = 1.0; held.list[id.x & 31u] = 2u; push(&given, id.x); o[id.x] = inner[1][id.y & 31u] + f32(held.list[3]) + given[2]; }`, '--formats', 'glsl'));
+  assert.match(held.text('s.quads.glsl'), /\nshared Q small\[1024\];\n/);
+  assert.match(held.text('s.others.glsl'), /\nshared float inner\[8\]\[32\];\n/);
+  assert.match(held.text('s.others.glsl'), /inner\[1 \* 4u \+ gl_LocalInvocationIndex\]\[\(/);
+  for (const line of ['doubles, glsl: wide stays an array of each invocation\'s own, which can be slow in OpenGL: it takes 40960 bytes', 'others, glsl: the array in held stays an array of each invocation\'s own, which can be slow in OpenGL: it lies in a struct', 'others, glsl: given stays an array of each invocation\'s own, which can be slow in OpenGL: it is used as a whole']) assert.ok(held.stdout.includes(line), `${line}\n${held.stdout}`);
+  const plain = '#version 460 core\nlayout(local_size_x = 8, local_size_y = 1, local_size_z = 1) in;\n\nvoid main() {\n    return;\n}\n';
+  assert.deepEqual(sharedGlsl(plain), { text: plain, left: [] });
 });
 
 test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says', async () => {

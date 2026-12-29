@@ -17,7 +17,7 @@ test "opens, plays, pauses and closes, and nothing reads the ring after that" {
                 match move (try bgame.Audio.open(bgame.AudioDesc {})) {
                     .Err(e) => {
                         assert e is .NoDevice
-                        assert bgame.Audio.message().contains("no device")
+                        assert bgame.Audio.message().contains("no such device")
                     }
                     .Ok((stream, feed)) => {
                         assert bgame.Audio.state(stream) is .Paused

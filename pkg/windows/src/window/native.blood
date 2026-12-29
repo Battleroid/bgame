@@ -32,6 +32,14 @@ priv struct TimerHandle { priv raw: u64 }
 @repr(transparent)
 @derive(Copy)
 priv struct Handle { priv raw: u64 }
+/// `HGLOBAL`: memory that goes to the clipboard, or belongs to it.
+@repr(transparent)
+@derive(Copy)
+priv struct Memory { priv raw: u64 }
+/// `HWINSTA`
+@repr(transparent)
+@derive(Copy)
+priv struct StationHandle { priv raw: u64 }
 /// `WaitForSingleObject`: WAIT_TIMEOUT, and INFINITE.
 priv const STILL_CLOSED: u32 = 258
 priv const FOR_EVER: u32 = 0xFFFF_FFFF
@@ -115,9 +123,36 @@ pub extern service Win {
     priv fn set_title(w: Native, @ptr title: [u16]) -> u32 = "bgame_win_set_title"
     /// What the procedure answers. Waits for the window's thread, which never waits for this one.
     priv fn send(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_send"
+    /// The same for so many milliseconds at most. False: it isn't done yet.
+    priv fn send_for(w: Native, id: u32, ms: u32) -> bool = "bgame_win_send_for"
     priv fn post(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_post"
     /// Says how the window should be, from `GONE` to `LARGE`, and which capture is over, and has another thread post `TURN`.
     priv fn turn(w: Native, shown: u32, ended: u32) -> bool = "bgame_win_turn"
+    /// How the cursor looks over the window from now on: 0 an arrow, 1 a hand, 2 for text. Posts `TURN`, too.
+    priv fn shape(w: Native, shape: u32) -> bool = "bgame_win_shape"
+    /// Only one program at a time may have the clipboard open. The others get an error at once.
+    priv fn board_open(w: bgame.Win32Window) -> u32 = "bgame_win_board_open"
+    priv fn board_close() -> bool = "bgame_win_board_close"
+    /// Waits up to 5 seconds for a program that hangs, if what is there came from it.
+    priv fn board_empty() -> u32 = "bgame_win_board_empty"
+    priv fn board_has_text() -> bool = "bgame_win_board_has_text"
+    /// It belongs to the clipboard. Waits, for as long as it takes, for a program that only promised its text.
+    priv fn board_text() -> Option<Memory> = "bgame_win_board_text"
+    /// It belongs to the clipboard if that worked.
+    priv fn board_set(m: Memory) -> u32 = "bgame_win_board_set"
+    priv fn memory(bytes: u64) -> Option<Memory> = "bgame_win_memory"
+    priv fn memory_free(m: Memory) = "bgame_win_memory_free"
+    priv fn memory_size(m: Memory) -> u64 = "bgame_win_memory_size"
+    /// There has to be room for all of it. 0: the memory can't be reached.
+    priv fn memory_write(m: Memory, from: [u16]) -> u64 = "bgame_win_memory_write"
+    priv fn memory_read(m: Memory, mut to: [u16]) -> u64 = "bgame_win_memory_read"
+    /// Whether some program listens to what others say. It may say yes without one.
+    priv fn say_heard() -> bool = "bgame_win_say_heard"
+    /// These two answer an `HRESULT`, and wait for whoever listens. What still holds the window's object lets go of it.
+    priv fn say(@ptr text: [u16]) -> i32 = "bgame_win_say"
+    priv fn say_end() -> i32 = "bgame_win_say_end"
+    /// Whose the object is from here on.
+    priv fn say_for(window: Option<bgame.Win32Window>) = "bgame_win_say_for"
     priv fn cursor(mut p: Point) -> u32 = "bgame_win_cursor"
     priv fn clip(mut r: Rect) -> u32 = "bgame_win_clip"
     priv fn metric(which: i32) -> i32 = "bgame_win_metric"
@@ -143,6 +178,15 @@ pub extern service Win {
     priv fn desktop_new() -> Option<DesktopHandle> = "bgame_win_desktop_new"
     priv fn desktop_use(d: DesktopHandle) -> u32 = "bgame_win_desktop_use"
     priv fn desktop_close(d: DesktopHandle) -> u32 = "bgame_win_desktop_close"
+    /// These six, too: a clipboard that nobody uses.
+    priv fn station() -> Option<StationHandle> = "bgame_win_station"
+    priv fn station_new() -> Option<StationHandle> = "bgame_win_station_new"
+    priv fn station_use(s: StationHandle) -> u32 = "bgame_win_station_use"
+    priv fn station_close(s: StationHandle) -> bool = "bgame_win_station_close"
+    /// As another program would.
+    priv fn board_open_none() -> u32 = "bgame_win_board_open_none"
+    /// Whoever waited for it has the turn, until `event_set`.
+    priv fn station_turn() -> Option<Handle> = "bgame_win_station_turn"
     /// When somebody last touched the keyboard or the mouse, in the lower half of `milliseconds`. Only a test asks.
     priv fn last_touch() -> u32 = "bgame_win_last_touch"
     /// How many it wrote.

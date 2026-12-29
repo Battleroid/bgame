@@ -2,7 +2,7 @@
 
     python pkg/bgame/src/assets/fixtures/font.py DejaVuSans.ttf [FOLDER]
 
-Needs fontTools, and on Linux (or in WSL) FreeType, for font_known.py. FOLDER gets the fonts as files.
+Needs fontTools, and on Linux (or in WSL) FreeType and HarfBuzz, for font_known.py. FOLDER gets the fonts as files.
 
 LETTERS is a part of DejaVu Sans, whose license is in font-license.txt. ODD is ours, with one of everything that fonts do rarely.
 """
@@ -83,7 +83,8 @@ def odd():
     }
     fb = FontBuilder(1000, isTTF=True); fb.setupGlyphOrder(order)
     names = dict(zip([32, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x416, 0x1F600], order[1:]))
-    fb.setupCharacterMap(names); fb.setupGlyf(glyphs)
+    # Two more letters for glyphs: one that all scripts share, and a Cyrillic one that looks like the Latin.
+    fb.setupCharacterMap(names | {0x21: 'ring', 0x410: 'square'}); fb.setupGlyf(glyphs)
     glyf = fb.font['glyf']
     fb.setupHorizontalMetrics({n: ([500, 250, 550, 650, 700, 600, 1100, 900, 900, 600, 600][i], getattr(glyf[n], 'xMin', 0) if n not in ('far', 'met') else 20) for i, n in enumerate(order)})
     fb.setupHorizontalHeader(ascent=910, descent=-240, lineGap=33); fb.setupNameTable({'familyName': 'bgame test odd', 'styleName': 'Regular'})
@@ -159,13 +160,14 @@ def main():
     folder = sys.argv[2] if len(sys.argv) > 2 else tempfile.mkdtemp()
     for n, b in fonts.items(): open(os.path.join(folder, f'{n.lower()}.ttf'), 'wb').write(b)
     drawings = [(n, c, px, shift) for n, all, sizes in (('LETTERS', 'aAgS&@Äi%€У', ((12, 0), (16, 0.25), (33, 0.5))), ('ODD', 'ABCDEFG😀', ((10, 0), (16, 0.75), (37, 0)))) for c in all for px, shift in sizes]
-    job = {'folder': folder, 'drawings': drawings}
+    lines = {'LETTERS': ['AVATAR To. Ty, "LT" W.', 'We’ll “Try” 11 fl.', 'Äußerst: ÖV, ÜA', 'ГА, ТАТУ. АВ', '“АУ”', 'ΑΥΤο', 'P.A.V-A/V 0123'], 'ODD': ['AB AC AD', 'BA CA BD CD', '!A!D!', '!А!', 'ЖА', 'GG  GA😀']}
+    job = {'folder': folder, 'drawings': drawings, 'lines': lines}
     linux = lambda p: subprocess.run(['wsl', 'wslpath', p.replace('\\', '/')], capture_output=True, text=True).stdout.strip() if os.name == 'nt' else p
     job['folder'] = linux(folder)
     r = subprocess.run([*(['wsl'] if os.name == 'nt' else []), 'python3', linux(os.path.join(here, 'font_known.py'))], input=json.dumps(job), capture_output=True, text=True, encoding='utf8')
     if r.returncode: sys.exit(r.stderr)
     known = json.loads(r.stdout)
-    out = ["/// Made by `python pkg/bgame/src/assets/fixtures/font.py`: don't edit. Two small fonts as Base64, and what has to come out of them:\n/// drawings by FreeType and by cutting pixels out of the outlines in doubles.\n///\n/// `LETTERS` is a part of DejaVu Sans, changed and renamed. Its copyright and license are in `fixtures/font-license.txt`.\nnamespace bgame\n"]
+    out = ["/// Made by `python pkg/bgame/src/assets/fixtures/font.py`: don't edit. Two small fonts as Base64, and what has to come out of them:\n/// drawings by FreeType and by cutting pixels out of the outlines in doubles, and places by HarfBuzz.\n///\n/// `LETTERS` is a part of DejaVu Sans, changed and renamed. Its copyright and license are in `fixtures/font-license.txt`.\nnamespace bgame\n"]
     for n, b in fonts.items(): out.append(f'priv const {n}: str = "{base64.b64encode(b).decode()}"\n')
     pool, rows = [], []
     for d, (box, gray) in zip(drawings, known['drawings']):
@@ -175,6 +177,8 @@ def main():
         pool += exactly + gray
     out.append(f'priv const KNOWN_GLYPHS: [KnownGlyph; {len(rows)}] = [\n' + '\n'.join(rows) + '\n]\n')
     out.append(f'/// The grays of all drawings.\npriv const KNOWN_GRAYS: str = "{base64.b64encode(bytes(pool)).decode()}"\n')
+    rows = [f"    KnownLine {{ odd: {'true' if n == 'ODD' else 'false'}, gpos: {'true' if gpos else 'false'}, text: {json.dumps(t, ensure_ascii=False)}, places: \"{' '.join(map(str, p))}\" }}" for n, gpos, t, p in known['lines']]
+    out.append(f'/// Where each letter begins and the last one ends, in font units.\npriv const KNOWN_LINES: [KnownLine; {len(rows)}] = [\n' + '\n'.join(rows) + '\n]')
     path = os.path.join(here, '..', 'fonts_tests.blood')
     open(path, 'w', newline='\n', encoding='utf8').write('\n'.join(out) + '\n')
     print({n: len(b) for n, b in fonts.items()}, len(pool), 'grays,', os.path.getsize(path), 'bytes in all')

@@ -2,7 +2,7 @@
 /// provides the ones it wants:
 ///
 /// - `bgame_windows.window`: `WindowDriver`, `InputEvents`, `Win32Platform`, `VkPlatform` and `Clock`
-/// - `bgame_windows.audio`: `AudioDriver`, through WASAPI
+/// - `bgame_windows.audio`: `AudioDriver` and `MicDriver`, through WASAPI
 /// - `bgame_windows.thread`: `ThreadPlaceDriver`, for threads that go before those of other programs
 /// - `bgame_windows.d3d12`, `bgame_windows.d3d11`, `bgame_windows.gl`: `GpuDriver`
 namespace bgame_windows

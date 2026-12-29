@@ -16,6 +16,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
 const good = join(root, 'build/shaders/conformance');
 
+// In place of what stands there: this option of the list is left out.
+const WITHOUT = Symbol('without');
 // File, what stands there once, what stands there instead, and every case that has to fail.
 const MISTAKES = [
   ['arguments', 'words[1] = 1u', 'words[1] = 0u', 'draw.from_compute'],
@@ -31,6 +33,13 @@ const MISTAKES = [
   ['depth', 'vec4f(textureSampleCompareLevel(depth, how, at.xy * look.scale + look.shift, look.compare), 0.0', 'vec4f(1.0 - textureSampleCompareLevel(depth, how, at.xy * look.scale + look.shift, look.compare), 0.0', 'depth.compared depth.smooth'],
   ['groups', 'return second_too.color;', 'return second.color;', 'bind.groups'],
   ['groups', 'return third[1];', 'return third[0];', 'bind.groups'],
+  ['hash', 'n * 12.9898 + 4.1414', 'n * 12.9898 + 4.1415', 'compute.rounding'],
+  ['hash', 'fract(wave * 43758.5453)', 'fract(wave * 43758.55)', 'compute.rounding'],
+  ['hash', WITHOUT, 'noContraction', 'compute.rounding'],
+  ['hash', 'n * 0.1 * 0.3 * 0.7', 'n * (0.1 * 0.3 * 0.7)', 'compute.rounding'],
+  ['own', 'array<u32, 4>(5u, 5u, 5u, 5u)', 'array<u32, 4>(5u, 5u, 6u, 5u)', 'compute.own'],
+  ['own', '= n * 16u + i;', '= n * 16u + i + 1u;', 'compute.own'],
+  ['own', 'before += place.far', 'before += place.far + 1u', 'compute.own'],
   ['load', 'load.layer, load.level);', 'load.layer, 0);', 'load.views'],
   ['load', 'textureLoad(numbers, vec2i(at.xy)', 'textureLoad(numbers, vec2i(at.yx)', 'load.formats'],
   ['load', 'f32(textureNumLayers(layers))', 'f32(textureNumLayers(layers)) + 1.0', 'load.views'],
@@ -79,10 +88,12 @@ async function failures(shaders) {
 
 async function prove([file, from, to, expected], folder) {
   const text = readFileSync(join(here, `shaders/${file}.wgsl`), 'utf8').replaceAll('\r\n', '\n');
-  if (text.split(from).length !== 2) throw new Error(`"${from}" has to stand once in ${file}.wgsl`);
+  if (from !== WITHOUT && text.split(from).length !== 2) throw new Error(`"${from}" has to stand once in ${file}.wgsl`);
   cpSync(good, folder, { recursive: true });
-  const source = join(folder, `${file}.wgsl`);
-  writeFileSync(source, text.replace(from, () => to));
+  writeFileSync(join(folder, `${file}.wgsl`), from === WITHOUT ? text : text.replace(from, () => to));
+  // With all that the list says about it, and as often as it stands there.
+  const source = join(folder, 'spoiled.list.json');
+  writeFileSync(source, JSON.stringify({ shaders: JSON.parse(readFileSync(join(here, 'shaders/shaders.json'), 'utf8')).shaders.filter((s) => s.file === `${file}.wgsl`).map((s) => (from === WITHOUT ? { ...s, [to]: undefined } : s)) }));
   const built = await run(process.execPath, [join(root, 'tools/shaders/build.mjs'), '--out', folder, '--formats', formats, '--jobs', '2', source]);
   if (built.code) throw new Error(`the spoiled shader doesn't build: ${built.err || built.out}`);
   const noticed = (await failures(folder)).join(' ');
@@ -99,7 +110,7 @@ try {
     while (next < MISTAKES.length) {
       const n = next++;
       const [file, from, to, expected] = MISTAKES[n];
-      const what = `${file}: ${from.replaceAll('\n', ' ')} -> ${to.replaceAll('\n', ' ')}`;
+      const what = from === WITHOUT ? `${file}: without ${to}` : `${file}: ${from.replaceAll('\n', ' ')} -> ${to.replaceAll('\n', ' ')}`;
       try {
         const { fine, noticed } = await prove(MISTAKES[n], join(work, `${n}`));
         console.log(`${fine ? 'seen  ' : 'WRONG '}  ${what}: ${noticed || 'nobody noticed'}${fine ? '' : `, wanted ${expected}`}`);

@@ -3,13 +3,16 @@
 ///     window.exe                    until it's closed
 ///     window.exe --seconds 5        that long, and then says how the frames went
 ///     window.exe --hidden           a second before it's shown
+///     window.exe --say              for a screen reader, or pkg/windows/proof/hear.c
 ///     window.exe --capture          asks for the cursor as soon as it has the focus
 ///
 /// C holds the cursor, Escape gives it back, F11 goes over the whole screen, T changes the title, H hides it for a second.
+/// 1, 2 and 3 are the shapes of the cursor. X puts text on the clipboard, in place of what is there, and V shows what it holds.
+/// R says a sentence to a screen reader, and `--say` one each second.
 namespace window
 
 @derive(Copy)
-struct Wish { seconds: Option<u64> = .None, capture: bool = false, hidden: bool = false }
+struct Wish { seconds: Option<u64> = .None, capture: bool = false, say: bool = false, hidden: bool = false }
 
 fn wish(args: [str]) -> Option<Wish> {
     let w = Wish {}
@@ -17,6 +20,8 @@ fn wish(args: [str]) -> Option<Wish> {
     while i < args.len() {
         if args[i] == "--capture" {
             w.capture = true
+        } else if args[i] == "--say" {
+            w.say = true
         } else if args[i] == "--hidden" {
             w.hidden = true
         } else if args[i] == "--seconds" && i + 1 < args.len() {
@@ -49,13 +54,27 @@ fn hold(w: bgame.OpenWindow, on: bool) needs { bgame.Window, std.sys.Stdio } fai
     }
 }
 
-fn act(w: bgame.OpenWindow, e: bgame.InputEvent) needs { bgame.Window, std.sys.Stdio } fails { std.sys.IoError } {
+fn say(sentence: str) needs { bgame.ScreenReader, std.sys.Stdio } fails { std.sys.IoError } {
+    if (try bgame.ScreenReader.say(sentence)) is .Err(e) { line("say: $e")? }
+}
+
+fn asked(what: str, r: Result<(), bgame.ClipboardError>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if r is .Err(e) { line("$what: $e")? }
+}
+
+fn act(w: bgame.OpenWindow, e: bgame.InputEvent) needs { bgame.Window, bgame.Clipboard, bgame.ScreenReader, std.sys.Stdio } fails { std.sys.IoError } {
     let .KeyDown { key, repeat: false } = e else { return }
     match key {
         .C => hold(w, true)?
         .Escape => hold(w, false)?
         .H => bgame.Window.hide(w)
         .T => bgame.Window.set_title(w, "bgame: Größe, 日本語, 😀")
+        .Digit1 => bgame.Window.set_cursor(w, .Arrow)
+        .Digit2 => bgame.Window.set_cursor(w, .Hand)
+        .Digit3 => bgame.Window.set_cursor(w, .Text)
+        .X => asked("put", try bgame.Clipboard.put("bgame: Größe,\n日本語, 😀"))?
+        .V => asked("get", try bgame.Clipboard.get())?
+        .R => say("The letter R")?
         .F11 => match try bgame.Window.set_fullscreen(w, !bgame.Window.state(w).fullscreen) {
             .Ok(_) => {}
             .Err(why) => line("fullscreen: $why, ${bgame.Window.message()}")?
@@ -64,11 +83,12 @@ fn act(w: bgame.OpenWindow, e: bgame.InputEvent) needs { bgame.Window, std.sys.S
     }
 }
 
-fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.Clipboard, bgame.ScreenReader, bgame.InputEvents, bgame.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let s = Slowest {}
     let begin = bgame.Clock.now().ns
     let next = begin
     let hidden_at = begin
+    let said: u64 = 0
     loop {
         let at = bgame.Clock.now().ns
         if wish.seconds is .Some(n) && at - begin > n * 1_000_000_000 { break }
@@ -88,6 +108,11 @@ fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.I
             line("$e")?
             act(w, e)?
         }
+        if wish.say && (at - begin) / 1_000_000_000 > said {
+            said += 1
+            say("Größe, sentence $said")?
+        }
+        while bgame.Clipboard.next() is .Some(a) { line("clipboard: $a")? }
         if !bgame.Window.state(w).hidden { hidden_at = at } else if at - hidden_at > 1_000_000_000 { bgame.Window.show(w) }
         if closing { break }
         // Text on a slow terminal may take longer than a frame. The next one then begins at once.
@@ -101,7 +126,7 @@ fn run(w: bgame.OpenWindow, wish: Wish) -> Slowest needs { bgame.Window, bgame.I
     s
 }
 
-fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.Clipboard, bgame.ScreenReader, bgame.InputEvents, bgame.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     match try bgame.Window.open(bgame.WindowDesc { title: "bgame: a window", hidden: wish.hidden }) {
         .Err(e) => {
             line("no window: $e, ${bgame.Window.message()}")?
@@ -119,7 +144,7 @@ fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.InputEvents, bgame.Clock, 
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(wish) = wish(std.os.args()) else {
-        std.sys.Stdio.write_out("window.exe [--seconds N] [--hidden] [--capture]\n")?
+        std.sys.Stdio.write_out("window.exe [--seconds N] [--hidden] [--capture] [--say]\n")?
         return 64
     }
     provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {

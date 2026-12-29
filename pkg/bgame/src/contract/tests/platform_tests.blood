@@ -322,3 +322,38 @@ test "a stream that can't be is turned down, and a driver's no leaves nothing op
         assert !AudioTape.is_open()
     }
 }
+
+test "how late a sample is heard is what waits before it and what the system holds, if that can say" {
+    provide { Audio.Sim } {
+        let (s, feed) = Audio.open(AudioDesc { channels: 2 })?
+        defer Audio.close(move s)
+        defer feed.close()
+        let some: Vec<f32> = Vec.filled(960, 0.1f32)
+        assert feed.delay() is .None
+        Audio.start(s)?
+        // 10 ms wait in the ring, and the system has 30 before them.
+        assert feed.write(some) == 480
+        AudioTape.tell_ahead(.Some(std.time.Duration { ns: 30_000_000 }))
+        assert feed.delay() == .Some(std.time.Duration { ns: 40_000_000 })
+        // Whatever is taken isn't gone but on its way, so nothing changes until it is measured again.
+        let _ = AudioTape.play(240)
+        assert feed.delay() == .Some(std.time.Duration { ns: 40_000_000 })
+        AudioTape.tell_ahead(.Some(std.time.Duration { ns: 30_000_000 }))
+        assert feed.delay() == .Some(std.time.Duration { ns: 35_000_000 })
+        assert feed.write(some) == 480 && feed.delay() == .Some(std.time.Duration { ns: 45_000_000 })
+        AudioTape.tell_ahead(.None)
+        assert feed.delay() is .None
+    }
+}
+
+test "a feed that outlives its stream says that nothing plays" {
+    provide { Audio.Sim } {
+        let (s, feed) = Audio.open(AudioDesc {})?
+        defer feed.close()
+        assert (try Audio.start(s)) is .Ok(_)
+        AudioTape.tell_ahead(.Some(std.time.Duration { ns: 30_000_000 }))
+        assert feed.delay() is .Some(_)
+        Audio.close(move s)
+        assert feed.delay() is .None
+    }
+}

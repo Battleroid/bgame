@@ -1,0 +1,223 @@
+/// The microphone, as its thread sees it. The loop in `mic_thread.blood` needs only `Listening`, so tests give it one that
+/// hears and goes when they say so.
+namespace bgame_windows.audio
+
+/// What the game wishes to have done to the sound.
+@derive(Copy)
+priv struct Wish { echo: bool, noise: bool, gain: bool }
+
+/// A stream that is open on a microphone. Belongs to the thread that made it.
+priv linear struct Ear { id: DeviceText, client: Client, capturer: Capturer, frames: u32, echo: Option<Echo>, watched: Option<Watched> }
+/// Windows' list of what it does to the sound, and who hears of a change in it. Not before Windows 11.
+@derive(Copy)
+priv struct Watched { effects: Effects, noticer: Option<Noticer> }
+
+/// Sound that Windows has ready. It has to be given back before the next.
+@derive(Copy)
+priv struct Packet {
+    taken: Taken
+    frames: u32
+    /// Nanoseconds of the first sample, or `None` when Windows doesn't know
+    at: Option<u64>
+    /// Nothing but silence, whatever `taken` holds
+    silent: bool
+}
+
+priv service Listening {
+    // As in `Endpoint`.
+    fn enter() -> Entered fails { Fault }
+    /// Without the multimedia class, for a thread that nothing hurries.
+    fn enter_calm() -> Entered fails { Fault }
+    fn leave(e: Entered)
+    fn watch(bells: Bells) -> Watch fails { Fault }
+    fn unwatch(move w: Watch)
+    fn wait(bells: Bells, ms: u32) -> Bell
+    /// The IDs of all microphones that are there.
+    fn all(w: Watch) -> Vec<str> fails { Fault }
+
+    /// The microphone called `name`, or the default one for calls for an empty name, for a call if anything is
+    /// wished for. It listens from here on.
+    fn open(w: Watch, name: [u16], wish: Wish, bells: Bells) -> Ear fails { Fault }
+    /// Nobody listens after it.
+    fn close(move e: Ear)
+    /// The ID of it, with a 0 at its end.
+    fn name(e: Ear) -> Vec<u16>
+    fn is_other(w: Watch, name: [u16], e: Ear) -> bool fails { Fault }
+    /// Whose sound is taken out as echo: an ID with a 0 at its end, or empty for Windows' own choice. `false`: it can't be
+    /// chosen here.
+    fn echo_of(e: Ear, speaker: [u16]) -> bool fails { Fault }
+    /// Switches what of it Windows lets one choose.
+    fn wish(e: Ear, wish: Wish) fails { Fault }
+    fn effects(e: Ear) -> bgame.MicEffects fails { Fault }
+    fn take(e: Ear) -> Option<Packet> fails { Fault }
+    /// The part of a packet from `first` on, as long as `out`.
+    fn read(p: Packet, first: u32, mut out: [f32])
+    fn give(e: Ear, p: Packet) fails { Fault }
+}
+
+/// Windows' category for the sound of a call, and the one for anything else.
+priv const FOR_CALLS: u32 = 3
+priv const FOR_OTHERS: u32 = 0
+
+/// The four words of an effect's GUID: they differ in the first.
+priv const EFFECT_ECHO: u32 = 0x6F64_ADBE
+priv const EFFECT_NOISE: u32 = 0x6F64_ADBF
+priv const EFFECT_GAIN: u32 = 0x6F64_ADC0
+priv const EFFECT_REST: [u32; 3] = [0x11E2_8211, 0x272C_708C, 0xFA01_F0D7]
+
+priv fn mic_device(w: Watch, name: [u16]) -> Device needs { Wasapi, Capture } fails { Fault } {
+    if name.len() > 0 { return device(w, name)? }
+    let hr: u32 = 0
+    let found = Capture.usual(w.all, mut hr)
+    made(.FindDevice, found, hr)?
+}
+
+/// Goes through what Windows can do to this sound: each effect's six words.
+priv fn effects_of(e: Effects) -> Vec<[u32; 6]> needs { Capture } fails { Fault } {
+    let (count, hr) = (0u32, 0u32)
+    let list = Capture.effects_all(e, mut count, mut hr)
+    check(.GetEffects, hr)?
+    let .Some(all) = list else { return [] }
+    defer Capture.effects_all_free(all)
+    let out: Vec<[u32; 6]> = []
+    for i in 0..count {
+        let words: [u32; 6] = [0; 6]
+        Capture.effects_at(all, i, mut words)
+        out.push(words)
+    }
+    out
+}
+priv fn is_effect(words: [u32; 6], which: u32) -> bool {
+    words[0] == which && words[1] == EFFECT_REST[0] && words[2] == EFFECT_REST[1] && words[3] == EFFECT_REST[2]
+}
+priv fn effect_in(all: [[u32; 6]], which: u32) -> bgame.Effect {
+    for words in all { if is_effect(words, which) { return if words[5] != 0 { .On } else { .Off } } }
+    .Missing
+}
+/// Switches what may be switched and isn't as wished.
+priv fn effects_wish(e: Effects, wish: Wish) needs { Capture } fails { Fault } {
+    for words in effects_of(e)? {
+        for (which, on) in [(EFFECT_ECHO, wish.echo), (EFFECT_NOISE, wish.noise), (EFFECT_GAIN, wish.gain)] {
+            if is_effect(words, which) && words[4] != 0 && (words[5] != 0) != on {
+                check(.SetEffect, Capture.effects_set(e, words[0..4], if on { 1 } else { 0 }))?
+            }
+        }
+    }
+}
+/// `None` before Windows 11, which has nobody to ask. Without a noticer the game only knows what was on at the start.
+priv fn effects_watch(client: Client, bells: Bells) -> Option<Watched> needs { Capture } {
+    let hr: u32 = 0
+    let .Some(effects) = Capture.effects(client, mut hr) else { return .None }
+    let .Some(n) = Capture.noticer_new() else { return .Some(Watched { effects, noticer: .None }) }
+    Capture.noticer_set(n, bells.changed)
+    if Capture.notice(effects, n) >= FAILED {
+        Capture.noticer_free(n)
+        return .Some(Watched { effects, noticer: .None })
+    }
+    .Some(Watched { effects, noticer: .Some(n) })
+}
+priv fn effects_unwatch(w: Watched) needs { Capture } {
+    // As with `unwatch`: what Windows won't let go of is better lost than used after it is freed.
+    if w.noticer is .Some(n) && Capture.unnotice(w.effects, n) < FAILED { Capture.noticer_free(n) }
+    Capture.effects_free(w.effects)
+}
+
+priv layer OnMic: Listening needs { Wasapi, Capture, bgame_windows.thread.Threads } {
+    fn enter() -> Entered fails { Fault } { thread_enter()? }
+    fn enter_calm() -> Entered fails { Fault } {
+        check(.EnterCom, Wasapi.com_enter())?
+        Entered.Usual { code: 0 }
+    }
+    fn leave(e: Entered) { thread_leave(e) }
+    fn watch(bells: Bells) -> Watch fails { Fault } { devices_watch(bells)? }
+    fn unwatch(move w: Watch) { devices_unwatch(move w) }
+    fn wait(bells: Bells, ms: u32) -> Bell { bells_wait(bells, ms) }
+    fn all(w: Watch) -> Vec<str> fails { Fault } { [id.clone() for (id, _) in mics_all(w.all, false)?] }
+
+    fn open(w: Watch, name: [u16], wish: Wish, bells: Bells) -> Ear fails { Fault } {
+        let d = mic_device(w, name)?
+        defer Wasapi.device_free(d)
+        let id = device_text(d)?
+        errdefer Wasapi.id_free(id)
+        let hr: u32 = 0
+        let client = Wasapi.client_new(d, mut hr)
+        let client = made(.Activate, client, hr)?
+        errdefer Wasapi.client_free(client)
+        let client2 = Capture.client2(client, mut hr)
+        let client2 = made(.SetCategory, client2, hr)?
+        defer Capture.client2_free(client2)
+        check(.SetCategory, Capture.category(client2, if wish.echo || wish.noise || wish.gain { FOR_CALLS } else { FOR_OTHERS }))?
+        // Mono, for the speaker in the center. Windows mixes what the microphone has.
+        check(.Initialize, Wasapi.client_init(client, bgame.MIC_RATE, 1, 4))?
+        check(.SetEventHandle, Wasapi.client_event(client, bells.ready))?
+        let frames: u32 = 0
+        check(.GetBufferSize, Wasapi.client_size(client, mut frames))?
+        let capturer = Capture.capturer(client, mut hr)
+        let capturer = made(.GetCapturer, capturer, hr)?
+        errdefer Capture.capturer_free(capturer)
+        let watched = effects_watch(client, bells)
+        errdefer { if watched is .Some(x) { effects_unwatch(x) } }
+        // Not before Windows 11, and not with every microphone.
+        let echo = Capture.echo(client, mut hr)
+        errdefer { if echo is .Some(x) { Capture.echo_free(x) } }
+        check(.Start, Wasapi.client_start(client))?
+        Ear { id, client, capturer, frames, echo, watched }
+    }
+    fn close(move e: Ear) {
+        let Ear { id, client, capturer, echo, watched, .. } = move e
+        // One that is gone can't be stopped, and freeing the last reference ends it in any case.
+        let _ = Wasapi.client_stop(client)
+        if echo is .Some(x) { Capture.echo_free(x) }
+        if watched is .Some(x) { effects_unwatch(x) }
+        Capture.capturer_free(capturer)
+        Wasapi.client_free(client)
+        Wasapi.id_free(id)
+    }
+    fn name(e: Ear) -> Vec<u16> { text_of(e.id) }
+    fn is_other(w: Watch, name: [u16], e: Ear) -> bool fails { Fault } {
+        let d = mic_device(w, name)?
+        defer Wasapi.device_free(d)
+        let id = device_text(d)?
+        defer Wasapi.id_free(id)
+        Wasapi.id_compare(id, e.id) != 0
+    }
+    fn echo_of(e: Ear, speaker: [u16]) -> bool fails { Fault } {
+        let .Some(x) = e.echo else { return false }
+        check(.SetEchoReference, if speaker.len() > 0 { Capture.echo_of(x, speaker) } else { Capture.echo_of_any(x) })?
+        true
+    }
+    fn wish(e: Ear, wish: Wish) fails { Fault } { if e.watched is .Some(w) { effects_wish(w.effects, wish)? } }
+    fn effects(e: Ear) -> bgame.MicEffects fails { Fault } {
+        let .Some(w) = e.watched else { return bgame.MicEffects {} }
+        let all = effects_of(w.effects)?
+        bgame.MicEffects { echo: effect_in(all, EFFECT_ECHO), noise: effect_in(all, EFFECT_NOISE), gain: effect_in(all, EFFECT_GAIN) }
+    }
+    fn take(e: Ear) -> Option<Packet> fails { Fault } {
+        let frames: u32 = 0
+        check(.GetPacket, Capture.next(e.capturer, mut frames))?
+        if frames == 0 { return .None }
+        let (flags, at, hr) = (0u32, 0u64, 0u32)
+        let taken = Capture.take(e.capturer, mut frames, mut flags, mut at, mut hr)
+        let taken = made(.GetPacket, taken, hr)?
+        .Some(Packet { taken, frames, at: if flags & 4 != 0 { .None } else { .Some(at * 100) }, silent: flags & 2 != 0 })
+    }
+    fn read(p: Packet, first: u32, mut out: [f32]) { Capture.read(p.taken, first, mut out) }
+    fn give(e: Ear, p: Packet) fails { Fault } { check(.ReleasePacket, Capture.give(e.capturer, p.frames))? }
+}
+
+/// What a thread does that the microphone's driver starts.
+priv linear enum MicWork { Listen(MicJob), LookOut(LookJob) }
+
+/// Where Windows starts the threads of the microphone's driver, with the box that holds the `MicWork`.
+@target(os: "windows")
+@c_fn("bgame_wasapi_mic_thread")
+pub fn mic_thread(raw: u64) -> u32 needs { Wasapi, Capture, bgame_windows.thread.Threads } {
+    let .Some(job) = std.hot.try_box_into_inner<MicWork>(raw) else { return 1 }
+    provide { OnMic } {
+        match move job {
+            .Listen(j) => mic_sound(move j)
+            .LookOut(j) => look_out(move j)
+        }
+    }
+    0
+}

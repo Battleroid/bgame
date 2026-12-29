@@ -37,6 +37,7 @@ provide { bgame_windows.gl.Gl } {
 - **NVIDIA's `length()` is 0** for a storage buffer that the shader asks nothing else of. A read that really can happen, even behind a condition, is enough to get the right number. Seen with driver 610.88; `compute.lengths` of the conformance program fails for that.
 - **More of NVIDIA's messages about speed:** 131186, a buffer moves between memories, after `clear_buffer` on one that the program also writes; 131154, a large copy waits for drawing. Only the test that reads a whole window lets that pass.
 - **Mesa's llvmpipe** gives -1.0079 for -128 in a `Snorm8x4` attribute, where everybody else gives -1. Write -127.
+- **The end waits for a window that was just hidden,** or it would stay on the screen until all programs are compiled: `windows.md`, "Hidden".
 
 ## Tests
 

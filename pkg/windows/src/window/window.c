@@ -1,7 +1,7 @@
 // What only C can do for a window: its procedure, and the thread that Windows wants for it. The procedure puts
 // messages into a ring that Blood empties (`desk.blood`) and answers those that can't wait for that.
 // The program's own thread calls nothing of Windows in a frame: every such call can wait for a lock that a program without
-// its turn holds (`docs/guide/windows.md`). Below it, one short function for each call.
+// its turn holds (`docs/guide/windows.md`, which has the exceptions, too). Below it, one short function for each call.
 #define UNICODE
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
@@ -10,11 +10,12 @@
 #include <process.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 // The messages of our own: `desk.blood` has them too.
 enum { ROOM = 8192, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, TURN, END, NO_FOCUS = -1 };
 
-enum { GONE, FRONT, QUIET, LARGE };
+enum { GONE, FRONT, QUIET, LARGE, UNSAID };
 
 typedef struct { uint32_t id, time; uint64_t w; int64_t l; } Message;
 
@@ -34,9 +35,9 @@ typedef struct {
     BOOL fills;
     // Whether it was last seen to cover its screen, or -1: a minimized window doesn't say.
     int full;
-    // How the program wants it: `GONE`, `FRONT`, `LARGE` for maximized, or `QUIET`, which takes the focus from nobody.
-    // And the last capture that is over by that. `TURN` makes it so.
-    uint32_t shown, ended;
+    // How the program wants it: `GONE`, `FRONT`, `LARGE` for maximized, or `QUIET`, which takes the focus from nobody,
+    // or `UNSAID`. And the last capture that is over by that, and how the cursor looks. `TURN` makes it so.
+    uint32_t shown, ended, shape;
     // The ring: `head` is written by the window's thread, `tail` by the one that takes.
     _Alignas(64) uint32_t head;
     _Alignas(64) uint32_t tail;
@@ -58,10 +59,15 @@ static BOOL raw_mouse(HWND h, BOOL on) {
 }
 static void let_go(Window* w) { w->held = 0; ClipCursor(NULL); raw_mouse(w->hwnd, FALSE); }
 
+static HCURSOR shape_of(Window* w) {
+    uint32_t shape = __atomic_load_n(&w->shape, __ATOMIC_ACQUIRE);
+    return LoadCursorW(NULL, shape == 1 ? IDC_HAND : shape == 2 ? IDC_IBEAM : IDC_ARROW);
+}
+
 static void give_back(Window* w) {
     let_go(w);
     SetCursorPos(w->from.x, w->from.y);
-    SetCursor(LoadCursorW(NULL, IDC_ARROW));
+    SetCursor(shape_of(w));
 }
 
 // One pixel in the middle: from there no edge, corner or other window is in reach. The clip alone moves the cursor
@@ -168,8 +174,8 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         if (w->held) let_go(w);
         break;
     case WM_SETCURSOR:
-        if (!w->held || LOWORD(lp) != HTCLIENT) break;
-        SetCursor(NULL);
+        if (LOWORD(lp) != HTCLIENT) break;
+        SetCursor(w->held ? NULL : shape_of(w));
         return TRUE;
     case WM_INPUT: {
         RAWINPUT raw;
@@ -224,7 +230,10 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
     case TURN: {
         uint32_t shown = __atomic_load_n(&w->shown, __ATOMIC_ACQUIRE);
         if (w->held && w->held == __atomic_load_n(&w->ended, __ATOMIC_ACQUIRE)) give_back(w);
-        if ((shown != GONE) == (IsWindowVisible(h) != 0)) return 0;
+        POINT p;
+        // The mouse need not move for the cursor to change.
+        if (!w->held && GetCursorPos(&p) && WindowFromPoint(p) == h && DefWindowProcW(h, WM_NCHITTEST, 0, MAKELPARAM(p.x, p.y)) == HTCLIENT) SetCursor(shape_of(w));
+        if (shown == UNSAID || (shown != GONE) == (IsWindowVisible(h) != 0)) return 0;
         if (shown == GONE) ShowWindow(h, SW_HIDE);
         else if (shown == LARGE) ShowWindow(h, SW_MAXIMIZE);
         else if (IsIconic(h)) ShowWindow(h, shown == QUIET ? SW_SHOWNOACTIVATE : SW_RESTORE);
@@ -277,7 +286,7 @@ void bgame_win_finish(Window* w) {
 Window* bgame_win_start(const wchar_t* title, uint32_t style, uint32_t* error) {
     Window* w = _aligned_malloc(sizeof *w, _Alignof(Window));
     if (!w) { *error = ERROR_OUTOFMEMORY; return NULL; }
-    *w = (Window){ .title = title, .style = style, .desktop = GetThreadDesktop(GetCurrentThreadId()) };
+    *w = (Window){ .title = title, .style = style, .shown = UNSAID, .desktop = GetThreadDesktop(GetCurrentThreadId()) };
     if ((w->ready = CreateEventW(NULL, FALSE, FALSE, NULL)) && (w->thread = CreateThread(NULL, 0, run, w, 0, NULL))) WaitForSingleObject(w->ready, INFINITE);
     else w->error = GetLastError();
     if (w->hwnd && (w->turn = CreateEventW(NULL, FALSE, FALSE, NULL)) && RegisterWaitForSingleObject(&w->turns, w->turn, post_turn, w->hwnd, INFINITE, WT_EXECUTEINWAITTHREAD)) return w;
@@ -310,12 +319,41 @@ uint32_t bgame_win_set_placement(Window* w, const WINDOWPLACEMENT* p) { return f
 void bgame_win_restore(Window* w) { ShowWindow(w->hwnd, SW_RESTORE); }
 uint32_t bgame_win_set_title(Window* w, const wchar_t* title) { return failed(SetWindowTextW(w->hwnd, title)); }
 uint32_t bgame_win_send(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return (uint32_t)SendMessageW(w->hwnd, id, wp, lp); }
+bool bgame_win_send_for(Window* w, uint32_t id, uint32_t ms) { DWORD_PTR said; return SendMessageTimeoutW(w->hwnd, id, 0, 0, SMTO_NORMAL, ms, &said) != 0; }
 uint32_t bgame_win_post(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return failed(PostMessageW(w->hwnd, id, wp, lp)); }
 
 bool bgame_win_turn(Window* w, uint32_t shown, uint32_t ended) {
     __atomic_store_n(&w->ended, ended, __ATOMIC_RELEASE);
     __atomic_store_n(&w->shown, shown, __ATOMIC_RELEASE);
     return SetEvent(w->turn);
+}
+
+bool bgame_win_shape(Window* w, uint32_t shape) { __atomic_store_n(&w->shape, shape, __ATOMIC_RELEASE); return SetEvent(w->turn); }
+
+// The clipboard, from a thread that may wait.
+uint32_t bgame_win_board_open(HWND h) { return failed(OpenClipboard(h)); }
+bool bgame_win_board_close(void) { return CloseClipboard(); }
+uint32_t bgame_win_board_empty(void) { return failed(EmptyClipboard()); }
+bool bgame_win_board_has_text(void) { return IsClipboardFormatAvailable(CF_UNICODETEXT); }
+HGLOBAL bgame_win_board_text(void) { return GetClipboardData(CF_UNICODETEXT); }
+uint32_t bgame_win_board_set(HGLOBAL m) { return failed(SetClipboardData(CF_UNICODETEXT, m) != NULL); }
+HGLOBAL bgame_win_memory(size_t bytes) { return GlobalAlloc(GMEM_MOVEABLE, bytes); }
+void bgame_win_memory_free(HGLOBAL m) { GlobalFree(m); }
+size_t bgame_win_memory_size(HGLOBAL m) { return GlobalSize(m); }
+// Both say how many units they copied: none when the memory can't be reached.
+size_t bgame_win_memory_write(HGLOBAL m, const wchar_t* from, size_t n) {
+    void* to = GlobalLock(m);
+    if (!to) return 0;
+    memcpy(to, from, n * sizeof *from);
+    GlobalUnlock(m);
+    return n;
+}
+size_t bgame_win_memory_read(HGLOBAL m, wchar_t* to, size_t n) {
+    const void* from = GlobalLock(m);
+    if (!from) return 0;
+    memcpy(to, from, n * sizeof *to);
+    GlobalUnlock(m);
+    return n;
 }
 
 uint32_t bgame_win_cursor(POINT* p) { return failed(GetCursorPos(p)); }
@@ -341,6 +379,15 @@ HDESK bgame_win_desktop_new(void) {
 }
 uint32_t bgame_win_desktop_use(HDESK d) { return failed(SetThreadDesktop(d)); }
 uint32_t bgame_win_desktop_close(HDESK d) { return failed(CloseDesktop(d)); }
+
+// A window station of its own has a clipboard of its own, too. Also for tests: all programs of this person that ask for
+// it get the same, so they take turns with an event that has a name.
+HWINSTA bgame_win_station(void) { return GetProcessWindowStation(); }
+HWINSTA bgame_win_station_new(void) { return CreateWindowStationW(NULL, 0, GENERIC_ALL, NULL); }
+uint32_t bgame_win_station_use(HWINSTA s) { return failed(SetProcessWindowStation(s)); }
+bool bgame_win_station_close(HWINSTA s) { return CloseWindowStation(s); }
+uint32_t bgame_win_board_open_none(void) { return failed(OpenClipboard(NULL)); } // as another program
+HANDLE bgame_win_station_turn(void) { return CreateEventW(NULL, FALSE, TRUE, L"Local\\bgame tests a clipboard"); }
 
 uint32_t bgame_win_last_touch(void) { LASTINPUTINFO i = { .cbSize = sizeof i }; return GetLastInputInfo(&i) ? i.dwTime : 0; }
 uint64_t bgame_win_milliseconds(void) { return GetTickCount64(); }

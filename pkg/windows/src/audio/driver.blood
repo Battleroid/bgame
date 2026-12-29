@@ -31,6 +31,8 @@ pub service WasapiSound {
     /// Plays on the device with this ID, as `IMMDevice.GetId` gives it, or on the default one again. For the stream that
     /// is open and those after it. While that device is unknown to Windows the open stream stays where it is.
     fn choose(device: Option<str>)
+    /// For the microphone, which takes out what is played there.
+    priv fn speaker() -> std.sync.Shared<Speaker>
 }
 
 /// The events between a stream's two threads. The game's side makes them, and closes them when the other has ended.
@@ -45,12 +47,14 @@ priv linear struct Host {
     name: Vec<u16>
     /// The last trouble of a stream that is closed or didn't open
     said: str
+    speaker: std.sync.Shared<Speaker>
 }
 
-priv fn host_new() -> std.sync.Mutex<Host> { std.sync.Mutex.new(Host { now: .None, name: [], said: "" }) }
+priv fn host_new() -> std.sync.Mutex<Host> { std.sync.Mutex.new(Host { now: .None, name: [], said: "", speaker: speaker_new() }) }
 priv fn host_end(move st: std.sync.Mutex<Host>) needs { Wasapi } {
-    let Host { now, .. } = std.sync.Mutex.into_inner(move st)
+    let Host { now, speaker, .. } = std.sync.Mutex.into_inner(move st)
     match move now { .Some(r) => finish(move r), .None => {} }
+    std.sync.Shared.release(move speaker)
 }
 
 priv fn event_new() -> Event needs { Wasapi } fails { Fault } {
@@ -60,19 +64,25 @@ priv fn event_new() -> Event needs { Wasapi } fails { Fault } {
 /// It only fails for an event that isn't open.
 priv fn event_close(e: Event) needs { Wasapi } { assert Wasapi.event_close(e) != 0 }
 
-priv fn events_new() -> Events needs { Wasapi } fails { Fault } {
+priv fn bells_new() -> Bells needs { Wasapi } fails { Fault } {
     let asked = event_new()?
     errdefer event_close(asked)
     let changed = event_new()?
     errdefer event_close(changed)
     let ready = event_new()?
-    errdefer event_close(ready)
+    Bells { asked, changed, ready }
+}
+priv fn bells_close(b: Bells) needs { Wasapi } { for it in [b.asked, b.changed, b.ready] { event_close(it) } }
+priv fn events_new() -> Events needs { Wasapi } fails { Fault } {
+    let bells = bells_new()?
+    errdefer bells_close(bells)
     let opened = event_new()?
-    Events { bells: Bells { asked, changed, ready }, opened }
+    Events { bells, opened }
 }
 priv fn events_close(move e: Events) needs { Wasapi } {
     let Events { bells, opened } = move e
-    for it in [bells.asked, bells.changed, bells.ready, opened] { event_close(it) }
+    bells_close(bells)
+    event_close(opened)
 }
 
 /// Gives the job to a new thread. Without one the tap is closed here.
@@ -93,15 +103,16 @@ priv fn start_thread(move job: Job) -> Thread needs { Wasapi } fails { Fault } {
 }
 
 /// Starts the sound thread and waits until it has a device, or knows that there is none. `tap` is closed when this fails.
-priv fn launch(desc: bgame.AudioDesc, name: [u16], move tap: bgame.AudioTap) -> Running needs { Wasapi } fails { Fault } {
+priv fn launch(desc: bgame.AudioDesc, name: [u16], move speaker: std.sync.Shared<Speaker>, move tap: bgame.AudioTap) -> Running needs { Wasapi } fails { Fault } {
     let events = try { events_new()? } catch { e => {
         tap.close()
+        std.sync.Shared.release(move speaker)
         fail e
     } }
     let link = link_new()
     if name.len() > 0 { link.with { k => link_choose(k, name) } }
     let shape = Shape { rate: desc.rate, channels: desc.channels }
-    let job = Job { tap: move tap, link: link.share(), bells: events.bells, opened: events.opened, shape }
+    let job = Job { tap: move tap, speaker: move speaker, link: link.share(), bells: events.bells, opened: events.opened, shape }
     let thread = try { start_thread(move job)? } catch { e => {
         link_drop(move link)
         events_close(move events)
@@ -166,7 +177,7 @@ pub layer Driver: bgame.AudioDriver, WasapiSound needs { Wasapi } {
             }
             fail .Refused
         }
-        match move (try launch(desc, name, move tap)) {
+        match move (try launch(desc, name, st.with { mut h => h.speaker.share() }, move tap)) {
             .Ok(r) => st.with { mut h => {
                 let none = std.mem.replace(mut h.now, .Some(move r))
                 assert none is .None
@@ -199,6 +210,7 @@ pub layer Driver: bgame.AudioDriver, WasapiSound needs { Wasapi } {
     fn report() -> Option<SoundReport> {
         st.with { mut h => if h.now is .Some(r) { .Some(r.link.with { k => link_report(k) }) } else { .None } }
     }
+    fn speaker() -> std.sync.Shared<Speaker> { st.with { mut h => h.speaker.share() } }
     fn choose(device: Option<str>) {
         let name: Vec<u16> = if device is .Some(d) { std.sys.utf8_to_utf16_nul(d) } else { [] }
         st.with { mut h =>

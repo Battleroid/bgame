@@ -1,0 +1,448 @@
+/// The microphone through ALSA. Nothing takes out an echo or noise here, and `Mic.effects` says so. A sound server may do
+/// it before ALSA sees the sound, if the person set that up.
+///
+/// A thread of its own opens the microphone and listens, and sleeps while the stream is stopped. The game never waits for
+/// it: what is wanted is in the feed, and what became of that, too.
+namespace bgame_linux
+
+/// How much lies in the microphone's buffer at most, in microseconds. ALSA hands over a quarter of it at a time, and only
+/// that much makes the sound later: the rest is for a computer that lets the thread wait.
+const MIC_LATENCY_US: u32 = 40_000
+const STATE_RUNNING: i32 = 3
+const STATE_SUSPENDED: i32 = 7
+/// What `recover` wants to hear of a device that slept with the computer.
+const ESTRPIPE: i32 = -86
+const NS_IN_S: u64 = 1_000_000_000
+const SLEPT: u64 = 10 * NS_IN_S
+
+/// What both sides see.
+priv struct MicDesired {
+    /// The stream is closed, and the thread ends.
+    priv closed: std.sync.Atomic<bool>
+    /// How often the device ran over.
+    priv over: std.sync.Atomic<u64>
+}
+priv fn mic_desired() -> std.sync.Shared<MicDesired> {
+    std.sync.Shared.new(MicDesired { closed: std.sync.Atomic.new(false), over: std.sync.Atomic.new(0u64) })
+}
+/// The words for the last thing that went wrong. Never held while anybody waits.
+priv linear struct MicSaid { priv words: std.sync.Shared<std.sync.Mutex<str>> }
+priv fn said_new() -> MicSaid { MicSaid { words: std.sync.Shared.new_mutex<str>("") } }
+priv fn said_share(s: MicSaid) -> MicSaid { MicSaid { words: s.words.share() } }
+priv fn said_end(move s: MicSaid) {
+    let MicSaid { words } = move s
+    std.sync.Shared.release_mutex(move words)
+}
+priv fn said_put(s: MicSaid, words: str) { s.words.with_mutex { mut w => w = words.clone() } }
+priv fn said_get(s: MicSaid) -> str { s.words.with_mutex { mut w => w.clone() } }
+
+/// `name` ends with a 0. It listens when this comes back.
+priv fn mic_device(lib: AlsaLib, name: [u8]) -> Device needs { Alsa } fails { AlsaError } {
+    let error: i32 = 0
+    let .Some(pcm) = Alsa.listen(lib, name, mut error) else { fail AlsaError { code: error } }
+    let d = Device { lib, pcm, buffer: 0, period: 0 }
+    errdefer device_close(move d)
+    error = Alsa.set(lib, pcm, 1, bgame.MIC_RATE, MIC_LATENCY_US)
+    if error < 0 { fail AlsaError { code: error } }
+    let (buffer, period) = (0u64, 0u64)
+    error = Alsa.sizes(lib, pcm, mut buffer, mut period)
+    if error < 0 { fail AlsaError { code: error } }
+    error = Alsa.start(lib, pcm)
+    if error < 0 { fail AlsaError { code: error } }
+    d.buffer = buffer
+    d.period = period
+    d
+}
+
+priv linear struct Ear {
+    /// Loaded at the first start.
+    priv lib: Option<AlsaLib>
+    priv name: Vec<u8>
+    /// The device, or nothing while there is none.
+    priv device: Vec<Device>
+    priv feed: bgame.MicFeed
+    priv shared: std.sync.Shared<MicDesired>
+    priv said: MicSaid
+    priv bell: i32
+    priv block: Vec<f32>
+    /// When the next sample should have been heard, by those before, in nanoseconds. After the device ran over it says how
+    /// much is missing. `None` before the first.
+    priv due: Option<u64>
+    priv torn: bool
+    /// Samples since the device last had none, and when that was.
+    priv frames: u64
+    priv since: u64
+}
+
+priv fn ear_new(name: [u8], move feed: bgame.MicFeed, move shared: std.sync.Shared<MicDesired>, move said: MicSaid, bell: i32) -> Ear {
+    Ear { lib: .None, name: name.to_vec(), device: Vec.new_linear<Device>(), feed: move feed, shared: move shared, said: move said, bell, block: [], due: .None, torn: false, frames: 0, since: 0 }
+}
+priv fn ear_drop(mut e: Ear) needs { Alsa } { match move try e.device.pop_linear() { .Ok(d) => device_close(move d), .Err(_) => {} } }
+priv fn ear_close(move e: Ear) needs { Alsa } {
+    let Ear { device, feed, shared, said, .. } = move e
+    Vec.drain_with(move device) { move d => device_close(move d) }
+    feed.close()
+    std.sync.Shared.release(move shared)
+    said_end(move said)
+}
+priv fn ear_closed(e: Ear) -> bool { e.shared.with { s => s.closed.load(.Acquire) } }
+/// The game wants what it wanted at the last `begin`.
+priv fn ear_goes_on(e: Ear) -> bool { e.feed.is_wanted() && !ear_closed(e) }
+/// Nothing that nobody waits for: another stream may be open by now, and its words are what the game reads.
+priv fn ear_says(e: Ear, words: str) { if ear_goes_on(e) { said_put(e.said, words) } }
+/// Until the bell rings, or so long; below 0 for ever.
+priv fn ear_sleep(e: Ear, ms: i32) needs { Kernel } { if Kernel.bell_wait(e.bell, ms) > 0 { let _ = Kernel.bell_clear(e.bell) } }
+
+/// Until the game closes the stream.
+priv fn ear_run(move e: Ear) needs { Alsa, Kernel } {
+    while !ear_closed(e) {
+        if !e.feed.begin() {
+            ear_sleep(e, -1)
+            continue
+        }
+        match try ear_open(mut e) {
+            .Ok(_) => ear_listen(mut e)
+            .Err(x) => {
+                e.feed.tell(.Failed(x))
+                while ear_goes_on(e) { ear_sleep(e, -1) }
+            }
+        }
+    }
+    ear_close(move e)
+}
+/// Until the game wants something else.
+priv fn ear_listen(mut e: Ear) needs { Alsa, Kernel } {
+    while ear_goes_on(e) {
+        if e.device.is_empty() {
+            ear_sleep(e, AGAIN_MS)
+            if ear_goes_on(e) { ear_again(mut e) }
+        } else {
+            ear_step(mut e)
+        }
+    }
+    ear_drop(mut e)
+}
+
+/// Opens the microphone, and tells the game that it hears.
+priv fn ear_open(mut e: Ear) needs { Alsa, Kernel } fails { bgame.MicError } {
+    let lib = if e.lib is .Some(l) { l } else {
+        let .Some(l) = Alsa.load(speakers().alsa) else {
+            ear_says(e, library_words())
+            fail .NoDevice
+        }
+        Alsa.quiet(l)
+        l
+    }
+    e.lib = .Some(lib)
+    match move try mic_device(lib, e.name) {
+        .Ok(d) => {
+            if e.block.len() < d.period { e.block = Vec.filled(d.period, 0.0f32) }
+            e.device.push_linear(move d)
+        }
+        .Err(x) => {
+            ear_says(e, words_of(Alsa.words(lib, x.code)))
+            fail mic_error(x.code)
+        }
+    }
+    // Before the news, so that a game that hears of the microphone can ask for them at once.
+    e.feed.tell_effects(bgame.MicEffects { echo: .Missing, noise: .Missing, gain: .Missing })
+    e.feed.tell(.Hearing(bgame.MicId.from_text(name_text(e.name))))
+    e.torn = false
+    e.due = .None
+    e.frames = 0
+    e.since = Kernel.now()
+}
+priv fn name_text(name: [u8]) -> str { (try std.text.from_utf8(name[0..name.len() - 1].to_vec())).ok() ?? "" }
+
+priv fn mic_loss(e: bgame.MicError) -> bgame.MicLoss { match e { .NoDevice => .Unplugged, .Blocked => .Blocked, _ => .Failed } }
+/// EPERM and EACCES are the nearest to privacy settings: this person may not use the device.
+priv fn mic_error(code: i32) -> bgame.MicError {
+    if is_no_device(code) { .NoDevice } else if code == -1 || code == -13 { .Blocked } else if code == -16 { .Busy } else { .Refused }
+}
+
+priv fn ear_again(mut e: Ear) needs { Alsa, Kernel } {
+    match try ear_open(mut e) { .Ok(_) => {}, .Err(x) => e.feed.tell(.Lost(mic_loss(x))) }
+}
+priv fn ear_loses(mut e: Ear, code: i32) needs { Alsa } {
+    let lib = e.device[0].lib
+    ear_drop(mut e)
+    ear_says(e, words_of(Alsa.words(lib, code)))
+    e.feed.tell(.Lost(mic_loss(mic_error(code))))
+}
+
+/// Goes on after `code`, or gives the device up.
+priv fn ear_mend(mut e: Ear, code: i32) needs { Alsa } {
+    if code.to_i64() == EPIPE { e.shared.with { s => let _ = s.over.fetch_add(1, .Relaxed) } }
+    let (lib, pcm) = (e.device[0].lib, e.device[0].pcm)
+    let after = Alsa.recover(lib, pcm, code)
+    // One that only slept may hear already.
+    if after >= 0 && Alsa.state(lib, pcm) == STATE_PREPARED { after = Alsa.start(lib, pcm) }
+    if after < 0 { ear_loses(mut e, after) } else { e.torn = true }
+}
+
+/// Waits until a period was heard, and hands it over. Comes back sooner when something is amiss.
+priv fn ear_step(mut e: Ear) needs { Alsa, Kernel } {
+    let (lib, pcm, period, rate) = (e.device[0].lib, e.device[0].pcm, e.device[0].period, bgame.MIC_RATE.to_u64())
+    let (ready, delay) = (0i64, 0i64)
+    let error = Alsa.there(lib, pcm, mut ready, mut delay)
+    let now = Kernel.now()
+    if error < 0 {
+        ear_mend(mut e, error)
+        return
+    }
+    // `there` and `wait` may both answer well for a device that ran over or is gone, as often as they are asked.
+    let state = Alsa.state(lib, pcm)
+    if state == STATE_DISCONNECTED {
+        ear_loses(mut e, ENODEV)
+        return
+    }
+    if state != STATE_RUNNING {
+        ear_mend(mut e, if state == STATE_SUSPENDED { ESTRPIPE } else { EPIPE.to_i32() })
+        return
+    }
+    if ready < period.to_i64() {
+        e.since = now
+        e.frames = 0
+        let woken = Alsa.wait(lib, pcm, LOOK_MS)
+        if woken < 0 { ear_mend(mut e, woken) }
+        return
+    }
+    // ALSA's `null` always has more, and would fill the ring and a whole processor. A real one makes the thread wait.
+    let heard = now.saturating_sub(e.since) / 1000 * rate / 1_000_000
+    if e.frames > heard + e.device[0].buffer + rate / 10 {
+        let _ = Kernel.sleep_until(now + 10_000_000)
+        return
+    }
+    let got = Alsa.read(lib, pcm, mut e.block.items.slice_mut(0, period), period)
+    if got == EAGAIN { return }
+    if got < 0 {
+        ear_mend(mut e, got.to_i32())
+        return
+    }
+    // The oldest sample that waits has waited longest: `delay` counts those that wait, and those still on their way.
+    let at = now.saturating_sub(std.num.max(ready, delay).to_u64() * NS_IN_S / rate)
+    let hole = if e.torn && e.due is .Some(d) { at.saturating_sub(d) } else { 0 }
+    // More than that is the computer's sleep, in which nobody listened.
+    let missed: u64 = if hole < SLEPT { hole * rate / NS_IN_S } else { 0 }
+    e.torn = false
+    let count = got.to_u64()
+    e.due = .Some(at + count * NS_IN_S / rate)
+    e.frames += count
+    e.feed.hear(e.block[0..count], std.time.Instant { ns: at }, missed)
+}
+
+// --- The driver ----------------------------------------------------------------------------------
+
+priv linear struct Booth { priv thread: std.sys.Thread<()>, priv shared: std.sync.Shared<MicDesired>, priv bell: i32 }
+priv linear struct Booths {
+    /// The open stream, or nothing.
+    priv now: Vec<Booth>
+    /// Closed, and maybe still waiting for a device. The game never waits for these, only the end of the layer does.
+    priv ending: Vec<Booth>
+    priv lib: Option<AlsaLib>
+    priv said: MicSaid
+    priv ports: Ports
+}
+/// So many may wait for devices that don't answer before `open` refuses another.
+const ENDING: u64 = 4
+
+priv fn booths_new() -> std.sync.Mutex<Booths> {
+    std.sync.Mutex.new(Booths { now: Vec.new_linear<Booth>(), ending: Vec.new_linear<Booth>(), lib: .None, said: said_new(), ports: Ports {} })
+}
+priv fn booths_end(move st: std.sync.Mutex<Booths>) needs { Kernel } {
+    let Booths { now, ending, said, ports, .. } = std.sync.Mutex.into_inner(move st)
+    Vec.drain_with(move now) { move b =>
+        booth_ends(b)
+        booth_finish(move b)
+    }
+    Vec.drain_with(move ending) { move b => booth_finish(move b) }
+    said_end(move said)
+    ports_close(move ports)
+}
+/// Says that the stream is closed, and doesn't wait.
+priv fn booth_ends(b: Booth) needs { Kernel } {
+    b.shared.with { s => s.closed.store(true, .Release) }
+    let _ = Kernel.bell_ring(b.bell)
+}
+/// Waits for the end of a thread that was told to.
+priv fn booth_finish(move b: Booth) needs { Kernel } {
+    let Booth { thread, shared, bell } = move b
+    thread.join()
+    std.sync.Shared.release(move shared)
+    Kernel.close(bell)
+}
+/// Clears away the threads that have ended by now.
+priv fn booths_sweep(mut b: Booths) needs { Kernel } {
+    let i: u64 = 0
+    while i < b.ending.len() {
+        if !b.ending[i].thread.is_finished() {
+            i += 1
+            continue
+        }
+        b.ending.swap(i, b.ending.len() - 1)
+        match move try b.ending.pop_linear() { .Ok(x) => booth_finish(move x), .Err(_) => {} }
+    }
+}
+/// `feed` is closed when this fails.
+priv fn booth_open(name: [u8], move feed: bgame.MicFeed, said: MicSaid) -> Booth needs { Alsa, Kernel, std.sys.Threads } fails { bgame.MicError } {
+    let bell = Kernel.bell()
+    if bell < 0 {
+        feed.close()
+        said_put(said, "no more files can be opened")
+        fail .Refused
+    }
+    let shared = mic_desired()
+    let ear = ear_new(name, move feed, shared.share(), said_share(said), bell)
+    match move std.sys.Thread.spawn(move ear, std.sys.Thread.Options { name: .Some("bgame mic"), stack_bytes: .Some(262_144) }, { move e => ear_run(move e) }) {
+        .Ok(thread) => Booth { thread: move thread, shared: move shared, bell }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            ear_close(move arg)
+            std.sync.Shared.release(move shared)
+            Kernel.close(bell)
+            said_put(said, "no more threads can be started")
+            fail .Refused
+        }
+    }
+}
+
+// Where the kernel has a file for each sound device: `pcmC1D0c` is one that listens, and `controlC1` stands for its card.
+// ALSA lists the card only once it can open the second, which is made last, and either belongs to nobody but root until
+// udev has given it away. So each of these steps counts, and the last of them comes when a list shows the microphone.
+const SOUND_FOLDER: std.ffi.CStr = c"/dev/snd"
+const IN_DELETE: u32 = 0x200
+const IN_MOVED: u32 = 0xC0
+
+/// Looks out for microphones that come and go. No thread is needed for it: the kernel keeps what happened until it is read.
+priv linear struct Ports { priv watch: i32 = -1, priv on: bool = false, priv count: u64 = 0 }
+priv fn ports_close(move p: Ports) needs { Kernel } {
+    let Ports { watch, .. } = move p
+    if watch >= 0 { Kernel.close(watch) }
+}
+/// Goes up when one came or went, and once for the look that began it. The folder is there from the first device on, so it is
+/// asked for each time until it is.
+priv fn ports_count(mut p: Ports, folder: std.ffi.CStr) -> u64 needs { Kernel } {
+    if p.watch < 0 { p.watch = Kernel.watch() }
+    if p.watch < 0 { return p.count }
+    if !p.on && Kernel.watch_add(p.watch, folder, IN_CREATE | IN_ATTRIB | IN_DELETE | IN_MOVED) >= 0 {
+        p.on = true
+        p.count += 1
+    }
+    if !p.on { return p.count }
+    let bytes: [u8; 4096] = [0; 4096]
+    loop {
+        let got = Kernel.read(p.watch, mut bytes)
+        if got <= 0 { break }
+        p.count += ports_news(bytes[0..got.to_u64()], mut p.on)
+    }
+    p.count
+}
+/// What the kernel said, `struct inotify_event` after another: a number, what happened, another number, the length of a
+/// name, and the name. `on` is false after it when the folder itself has gone.
+priv fn ports_news(bytes: [u8], mut on: bool) -> u64 {
+    let (n, at) = (0u64, 0u64)
+    while at + 16 <= bytes.len() {
+        let (what, long) = (std.bytes.load_u32_le(bytes, at + 4), std.bytes.load_u32_le(bytes, at + 12).to_u64())
+        // IN_IGNORED; and IN_Q_OVERFLOW, after which nobody knows how many.
+        if what & 0x8000 != 0 { on = false }
+        if what & 0x4000 != 0 { n += 1 }
+        if at + 16 + long > bytes.len() { break }
+        if is_mic_file(bytes[at + 16..at + 16 + long]) { n += 1 }
+        at += 16 + long
+    }
+    n
+}
+/// A file that changes what can be listed. `name` is filled up with 0.
+priv fn is_mic_file(name: [u8]) -> bool {
+    let long: u64 = 0
+    while long < name.len() && name[long] != 0 { long += 1 }
+    // "pcmC" and the last "c", for capture; or "controlC".
+    long > 5 && name[0..4] == [112, 99, 109, 67] && name[long - 1] == 99 || long > 8 && name[0..8] == [99, 111, 110, 116, 114, 111, 108, 67]
+}
+
+/// What ALSA's settings have for a person to choose from that can listen.
+priv fn mic_list(lib: AlsaLib) -> Vec<bgame.MicInfo> needs { Alsa } fails { AlsaError } {
+    let error: i32 = 0
+    let hints = Alsa.hints(lib, mut error)
+    if error < 0 { fail AlsaError { code: error } }
+    let .Some(all) = hints else { return [] }
+    defer Alsa.hints_free(lib, all)
+    let out: Vec<bgame.MicInfo> = []
+    let i: u32 = 0
+    while Alsa.hint(all, i) is .Some(h) {
+        i += 1
+        let name = hint_text(lib, h, c"NAME")
+        // Nothing here means that it plays and listens.
+        if name.is_empty() || name == "null" || hint_text(lib, h, c"IOID") == "Output" { continue }
+        let words = hint_text(lib, h, c"DESC")
+        out.push(bgame.MicInfo {
+            id: bgame.MicId.from_text(name), is_default: name == "default"
+            name: if words.is_empty() { name.clone() } else { words.replace("\n", ", ") }
+        })
+    }
+    out
+}
+priv fn hint_text(lib: AlsaLib, h: Hint, which: std.ffi.CStr) -> str needs { Alsa } {
+    let .Some(t) = Alsa.hint_text(lib, h, which) else { return "" }
+    defer Alsa.hint_text_free(t)
+    (t.to_str() ?? "").clone()
+}
+
+/// The microphone: ALSA's `default` one, or one of `list`. ALSA doesn't say when another becomes the default; a sound
+/// server moves the open stream by itself.
+pub layer Microphone: bgame.MicDriver needs { Alsa, Kernel, std.sys.Threads } {
+    let st: std.sync.Mutex<Booths> = booths_new()
+    defer booths_end(move st)
+
+    fn list() -> Vec<bgame.MicInfo> fails { bgame.MicError } { st.with { mut b => booths_list(mut b)? } }
+    /// Of sound cards. Those of a sound server, such as headphones over Bluetooth, have no file in /dev/snd.
+    fn changes() -> u64 { st.with { mut b => ports_count(mut b.ports, SOUND_FOLDER) } }
+    fn message() -> str { st.with { mut b => said_get(b.said) } }
+    fn open(desc: bgame.MicDesc, move feed: bgame.MicFeed) fails { bgame.MicError } {
+        let name = std.bytes.of_str(if desc.mic is .Some(id) { id.text() } else { "default" })
+        name.push(0)
+        let (full, said) = st.with { mut b =>
+            booths_sweep(mut b)
+            (b.ending.len() >= ENDING, said_share(b.said))
+        }
+        defer said_end(move said)
+        if full {
+            feed.close()
+            said_put(said, "the microphones that were closed don't answer")
+            fail .Refused
+        }
+        let made = booth_open(name, move feed, said)?
+        st.with { mut b => b.now.push_linear(move made) }
+    }
+    fn close() {
+        st.with { mut b =>
+            match move try b.now.pop_linear() {
+                .Ok(x) => {
+                    booth_ends(x)
+                    b.ending.push_linear(move x)
+                }
+                .Err(_) => {}
+            }
+            booths_sweep(mut b)
+        }
+    }
+    fn wake() { st.with { mut b => if !b.now.is_empty() { let _ = Kernel.bell_ring(b.now[0].bell) } } }
+}
+priv fn booths_list(mut b: Booths) -> Vec<bgame.MicInfo> needs { Alsa, Kernel } fails { bgame.MicError } {
+    let lib = if b.lib is .Some(l) { l } else {
+        let .Some(l) = Alsa.load(speakers().alsa) else {
+            said_put(b.said, library_words())
+            fail .NoDevice
+        }
+        Alsa.quiet(l)
+        l
+    }
+    b.lib = .Some(lib)
+    match try mic_list(lib) {
+        .Ok(all) => all
+        .Err(e) => {
+            said_put(b.said, words_of(Alsa.words(lib, e.code)))
+            fail mic_error(e.code)
+        }
+    }
+}

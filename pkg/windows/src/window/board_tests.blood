@@ -1,0 +1,178 @@
+/// The clipboard. What the person at this PC has copied is never touched: these tests have a window station of their own,
+/// with a clipboard of its own. All programs of this person that ask for one get the same, so they take turns.
+namespace bgame_windows.window
+
+/// It has to be left: `station_end`.
+priv linear struct Station { priv own: StationHandle, priv before: StationHandle, priv turn: Handle }
+
+priv fn station_begin() -> Station needs { Win } fails { bgame.WindowError } {
+    let .Some(turn) = Win.station_turn() else { fail .Refused }
+    // Whoever had it and was killed never gives it back.
+    let _ = Win.wait(turn, 20_000)
+    let .Some(before) = Win.station() else { fail .NoDisplay }
+    let .Some(own) = Win.station_new() else { fail .NoDisplay }
+    if Win.station_use(own) != 0 { fail .Refused }
+    Station { own, before, turn }
+}
+priv fn station_end(move s: Station) needs { Win } {
+    let Station { own, before, turn } = move s
+    assert Win.station_use(before) == 0
+    let _ = Win.station_close(own)
+    assert Win.event_set(turn)
+    assert Win.handle_close(turn)
+}
+
+/// Polls as a game does, until there is an answer or 4 seconds are over.
+priv fn board_answer(w: bgame.OpenWindow) -> Option<bgame.ClipboardAnswer> needs { bgame.Window, bgame.Clipboard, Ticks } {
+    let timer = Ticks.timer()
+    defer { if timer is .Some(t) { Ticks.timer_close(t) } }
+    for _ in 0..4000 {
+        while bgame.Window.poll(w) is .Some(_) {}
+        if bgame.Clipboard.next() is .Some(a) { return .Some(a) }
+        if timer is .Some(t) { let _ = Ticks.timer_wait(t, 10_000) }
+    }
+    .None
+}
+
+@target(os: "windows")
+test "text goes to the clipboard and comes back" {
+    provide { Win, Ticks } {
+        let s = station_begin()?
+        defer station_end(move s)
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let long = std.bytes.to_str([120u8 for _ in 0..bgame.CLIPBOARD_BYTES])?
+            let lines = std.bytes.to_str([10u8 for _ in 0..bgame.CLIPBOARD_BYTES])?
+            let texts: [str; 5] = ["Größe\n日本語 😀\n", "", long, lines, "a"]
+            for text in texts {
+                bgame.Clipboard.put(text.clone())?
+                assert board_answer(w) == .Some(.Put)
+                bgame.Clipboard.get()?
+                assert board_answer(w) is .Some(.Text(back)) && back == text
+            }
+            // Something else than text.
+            assert Win.board_open_none() == 0
+            assert Win.board_empty() == 0
+            assert Win.board_close()
+            bgame.Clipboard.get()?
+            assert board_answer(w) == .Some(.Text(""))
+            // Another program has it, and lets go of it in time, or not.
+            assert Win.board_open_none() == 0
+            bgame.Clipboard.put("late")?
+            for _ in 0..50 { assert bgame.Clipboard.next() == .None }
+            assert Win.board_close()
+            assert board_answer(w) == .Some(.Put)
+            assert Win.board_open_none() == 0
+            bgame.Clipboard.get()?
+            assert board_answer(w) == .Some(.GetFailed(.Busy))
+            bgame.Clipboard.put("b")?
+            assert board_answer(w) == .Some(.PutFailed(.Busy))
+            assert Win.board_close()
+            bgame.Clipboard.get()?
+            assert board_answer(w) == .Some(.Text("late"))
+            // Closed while it is asked.
+            bgame.Clipboard.get()?
+        }
+    }
+}
+
+@target(os: "windows")
+test "the latest sentence is taken, and one that takes long doesn't hold up the end of the window" {
+    provide { Win } {
+        let st = station_begin()?
+        defer station_end(move st)
+        let room = room_new()?
+        defer room_end(move room)
+        for stuck in [false, true] {
+            let st = desk_new()
+            defer desk_end(move st)
+            let id = some_id()
+            st.with { mut d =>
+                desk_open(mut d, id, small(), .Behind)?
+                for s in ["one", "two", "three"] { desk_say(mut d, id, s) }
+                assert d.saying.next == .Some("three")
+                while desk_poll(mut d, id) is .Some(_) {}
+                assert d.saying.next is .None && d.saying.said && d.fault.what == .Nothing
+                if stuck {
+                    // One that waits for the clipboard stands in for a sentence that a program holds up.
+                    assert Win.board_open_none() == 0
+                    desk_board(mut d, id, .None)
+                    if std.mem.take(mut d.board) is .Some(b) { stand_in(mut d.saying, move b) }
+                    desk_say(mut d, id, "four")
+                    while desk_poll(mut d, id) is .Some(_) {}
+                    assert d.saying.next == .Some("four")
+                }
+                let from = Win.milliseconds()
+                desk_close(mut d, id)
+                // Twice 100 ms, and what a busy PC adds.
+                assert Win.milliseconds() - from < 2000
+                assert d.saying.next is .None && d.saying.thread is .None
+                if stuck { assert Win.board_close() }
+            }
+        }
+    }
+}
+priv fn stand_in(mut s: Saying, move b: Board) needs { Win } {
+    let Board { slot, thread } = move b
+    board_slot_drop(move slot)
+    let over = std.sync.Shared.new(SayOver { over: std.sync.Atomic.new(false) })
+    match move std.mem.replace(mut s.thread, .Some(SayThread { thread, over })) { .Some(old) => say_leave(move old), .None => {} }
+}
+
+test "UTF-16 as it comes becomes UTF-8, or something that isn't text" {
+    let good = board_wide("aé\n窓😀")
+    assert good == [97u16, 0xE9, 13, 10, 0x7A93, 0xD83D, 0xDE00, 0]
+    assert board_bytes(good) == std.bytes.of_str("aé\r\n窓😀").clone()
+    let halves: [[u16; 3]; 4] = [[0xD83D, 97, 0], [0xDE00, 97, 0], [97, 0xD83D, 0], [0xD83D, 0xD83D, 0]]
+    for half in halves { assert board_bytes(half).contains(0xFF) }
+}
+
+/// Only `bgame.Window` makes them.
+priv fn some_id() -> bgame.WindowId {
+    provide { bgame.Window.Sim } {
+        match move try bgame.Window.open(small()) {
+            .Ok(w) => {
+                let id = w.id()
+                bgame.Window.close(move w)
+                id
+            }
+            .Err(_) => {
+                assert false
+                some_id()
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+test "a program that never lets go of it: the answer comes in time, and nothing overtakes" {
+    provide { Win } {
+        let s = station_begin()?
+        defer station_end(move s)
+        let room = room_new()?
+        defer room_end(move room)
+        let st = desk_new()
+        defer desk_end(move st)
+        let id = some_id()
+        st.with { mut d => desk_open(mut d, id, small(), .Behind)? }
+        assert Win.board_open_none() == 0
+        st.with { mut d =>
+            desk_board(mut d, id, .Some("a"))
+            assert desk_board_next(mut d) is .None
+            // As if its time was over.
+            d.board_until = 0
+            assert desk_board_next(mut d) == .Some(.Failed(.Busy))
+            assert desk_board_next(mut d) is .None
+        }
+        assert Win.board_close()
+        st.with { mut d =>
+            if d.board is .Some(b) { assert Win.wait(b.thread, 2000) == 0 }
+            // What the late one found is nobody's answer.
+            assert desk_board_next(mut d) is .None
+            desk_board(mut d, id, .Some("b"))
+            if d.board is .Some(b) { assert Win.wait(b.thread, 2000) == 0 }
+            assert desk_board_next(mut d) == .Some(.Put)
+        }
+    }
+}

@@ -10,6 +10,7 @@ namespace bgame_windows.d3d11
 /// For a program that opens no window.
 pub layer NoWindow: bgame.Win32Platform {
     fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { .None }
+    fn settle(window: bgame.WindowId) {}
 }
 
 /// Fails `NoSurface` when `w` isn't open.

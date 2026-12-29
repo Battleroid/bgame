@@ -16,9 +16,14 @@ priv fn open(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mutex<Car
     open_card(.Some(window), o)?
 }
 
+/// NVIDIA's driver has a hook in the window's thread, which waits for a lock. The thread that ends the context holds that
+/// until the last program is compiled, so a window that is hidden meanwhile would stay on the screen for as long.
+priv fn settled(w: Option<view bgame.OpenWindow>) needs { bgame.Win32Platform } { if w is .Some(on) { bgame.Win32Platform.settle(on.id()) } }
+
 pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver, DebugLog needs { Gl, bgame.Win32Platform } fails { bgame.GpuError } {
     let st: std.sync.Mutex<Card> = open(w, o)?
     defer close_card(move st)
+    defer settled(w)
 
     fn limits() -> bgame.GpuLimits { st.with { mut c => c.can.limits } }
     fn message() -> str { st.with { mut c => c.words.clone() } }

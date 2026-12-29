@@ -1,4 +1,4 @@
-# Sound on Windows
+# Sound and the microphone on Windows
 
 `bgame_windows.audio.Driver` is a layer for `bgame.AudioDriver` through WASAPI. A program's `main` provides it:
 
@@ -15,13 +15,15 @@ A game that downloads the package also allows its callbacks, as [windows.md](win
 | `endpoint.blood` | `Endpoint`, the device as that thread sees it, and its layer on Windows. The start of the thread |
 | `fault.blood` | which call failed, and what `Audio.message()` says |
 | `wasapi.blood`, `wasapi.c` | one function for one call |
-| `thread_tests.blood` | a device that comes, goes and fails by script, on every system |
+| `mic_driver.blood`, `mic_thread.blood`, `mic_endpoint.blood`, `mic_calls.blood`, `mic.c` | the same five for the microphone |
+| `thread_tests.blood`, `mic_thread_tests.blood` | a device that comes, goes and fails by script, on every system |
 | `driver_tests.blood` | Windows itself, with silence. Without a device they only see `NoDevice` |
+| `mic_driver_tests.blood` | Windows itself, but they open no microphone, not even a virtual one |
 
 ## The sound thread
 
 - **Windows starts it, and it is Blood from its first line on.** `std.tasks` can't: its tasks end with the scope that started them, and that would have to be the whole game. Blood code runs on a foreign thread as on its own, with `@budget` and its own count of allocations. So C has no loop and no decision in it.
-- **Everything that belongs to COM is made, used and freed there,** between `Endpoint.enter` and `leave`. The game's thread never enters COM.
+- **Everything that belongs to COM is made, used and freed there,** between `Endpoint.enter` and `leave`. The game's thread enters COM only while it lists microphones.
 - **It gets the tap in a box and owns it** until it ends. `close` waits for the thread, so nothing reads the tap after that.
 - **Between it and the game there are only atomics and events.** `start` and `pause` say what is wanted and come back at once. If the device goes at that moment, `state` says `Lost`.
 - **From one block to the next it takes no lock and allocates nothing:** a test with `@budget(max_heap_allocs: 0)` around `serve`, and `SoundReport.allocs` for the real thread. Both count what Blood allocates. Windows itself allocates when a device is opened, when nothing plays, and when the thread asks for the default device after a change.
@@ -45,6 +47,7 @@ From `AudioFeed.write` until the sound is on its way to the device, measured wit
 | 1024 | 61 ms |
 | 2048, the default | 81 ms |
 
+- **`AudioFeed.delay` tells a game,** from what waits in the ring and what Windows says is before it. In the same measurement it said 49, 59 and 81 ms.
 - About 40 ms of it are behind the ring (Windows says 43): 22 in the device's buffer, which is always kept full, and the rest in Windows. The device's own electronics come on top, and only a microphone could tell how much.
 - **The ring is what a game can save.** It has to last from one picture to the next and a block of 10 ms: 1024 are 21 ms.
 - **`IAudioClient3` wouldn't help here:** every device of the PC this was tried on gives 480 frames as its shortest block, the same as without it.
@@ -99,6 +102,49 @@ Windows converts (`AUTOCONVERTPCM`, `SRC_DEFAULT_QUALITY`). A sine at -20 dB, re
 - **Channels** are in Windows' order: left, right, center, bass, then behind and beside. A single one comes out of both sides at full level.
 - **More than two on stereo speakers are turned down** so that all together can't clip: left and right by 11 dB from 5.1, by 14 dB from 7.1. A game that mixes for stereo anyway should ask for two.
 
+## The microphone
+
+`bgame_windows.audio.Microphone` is a layer for `bgame.MicDriver`. It needs the sound driver beside it, to know which device the game plays through:
+
+```blood
+provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Capture } {
+    provide { bgame_windows.audio.Driver, bgame.Audio.Hosted, bgame_windows.audio.Microphone, bgame.Mic.Hosted } { game() }
+}
+```
+
+- **A thread of its own,** built like the one for sound. It opens the microphone at `start` and lets go of it at `stop`: Windows then stops showing it as in use.
+- **The game never waits for it.** What it wants is a number in the ring, the turn: each `start` and `stop` makes another one, and what the thread hears or says for an earlier turn goes nowhere. A thread that is closed while its microphone doesn't answer is set aside. The end of the layer waits for those, and `open` refuses while there are four.
+- **`Mic.changes`** has a thread too, the lookout, from the first call to the end of the layer. When Windows reports any device, and every 10 seconds, it compares the list of microphones with the one before. It isn't in the multimedia class, for nothing hurries it. Both threads begin in `mic_thread`, so a game allows one callback for them.
+- **The default one is Windows' default for calls,** which may be another than its default for recording.
+- **Echo, noise and gain are Windows' work,** or the microphone's driver's. If the game wishes for any of them the stream is opened as one for calls (`AudioCategory_Communications`), and what may be switched is switched. `Mic.effects` tells what Windows says is on right now: `Missing` if this microphone doesn't have it, `Unknown` if Windows can't say, which it can from Windows 11 on.
+- **The echo is that of the device the game plays through,** also after a change of it: `Speaker` in `thread.blood` hands its ID over, and `MicReport.own_echo` says whether Windows took it. Where it doesn't let one choose, it takes the default device.
+- **During a call Windows turns other sound down,** if the person's settings say so. The game's own is left out of that with `SetDuckingPreference`. Nobody has seen the effect: the PC this was tried on is set to turn nothing down.
+- **Loss is found by the time of the samples,** not by Windows' flag for it. A virtual microphone set the flag on the packet before the hole, and on others that had none. A step of less than 1.5 ms isn't taken for one.
+- A bell may ring for nothing and then once for two packets, so an empty one isn't a failure.
+
+**How late:** from the time that Windows gives the last sample of a piece of 10 ms until a task that looks every millisecond has the piece (`mic late ID`, `mic late ID busy`). What the microphone takes before that, no program knows. In milliseconds, with Steam's virtual microphone, two runs of 7.5 seconds each:
+
+| | Half | 99 of 100 | Longest |
+|---|---|---|---|
+| task without a place | 13, 20 | 77, 50 | 96, 72 |
+| with `ThreadPlaces.take(.Sound)` | 11, 12 | 30, 22 | 31, 22 |
+| beside a busy thread for each of 32 cores, without | 23, 12 | 53, 23 | 64, 35 |
+| beside them, with it | 11, 11 | 22, 22 | 32, 32 |
+
+About 10 of these are Windows' block. That microphone hands over up to three at once and loses 1 to 25% of what it hears, also for a program that does nothing else, so a real one should do better.
+
+How long a game is held up by each call, twenty times with that microphone (`mic calls ID`), in milliseconds:
+
+| | Half | Longest |
+|---|---|---|
+| `Mic.open` | 0.11 | 0.17 |
+| `Mic.start`, `stop`, `close` | under 0.01 | 0.01 |
+| from `start` until it hears, which nobody waits for | 8 | 23 |
+| `Audio.open`, which waits for the device | 20 | 28 |
+| `Audio.close`, which waits for the thread | 3 | 7 |
+
 ## Trying it
 
 `blood build tone.main -o build/tone.exe`, then `tone` for two seconds of a quiet tone and `tone x` for the other commands. Recordings hear every program that plays on that device, so measure on one that nobody uses. `tone devices` shows the IDs.
+
+`blood build mic.main -o build/mic.exe`, then `mic` says what there is. `devices` and `changes` open no microphone, everything else names the one it opens. `mic round MIC SPEAKER` sends clicks through a cable, or a virtual pair. Nothing that is heard is written anywhere.
