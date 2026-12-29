@@ -80,6 +80,13 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver 
         for i in 0..out.len() { out[i] = st.with { mut c => c.stamps[id.index()].times[first.to_u64() + i] } }
     }
 
+    // `limits().rays` is `false`, so none of these comes.
+    fn create_ray_mesh(id: bgame.RayMeshId, desc: bgame.RayMeshDesc) fails { bgame.GpuError } { fail .Unsupported }
+    fn destroy_ray_mesh(id: bgame.RayMeshId) {}
+    fn create_ray_scene(id: bgame.RaySceneId, desc: bgame.RaySceneDesc) fails { bgame.GpuError } { fail .Unsupported }
+    fn destroy_ray_scene(id: bgame.RaySceneId) {}
+    fn write_ray_scene(id: bgame.RaySceneId, instances: [bgame.RayInstance]) fails { bgame.GpuError } { fail .Unsupported }
+
     fn submit(list: bgame.CommandList, fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => submit(mut c, list, fence.number())? } }
     fn completed() -> u64 { st.with { mut c => completed(mut c) } }
     fn wait(fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => land(mut c, fence.number())? } }

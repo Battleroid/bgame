@@ -56,7 +56,7 @@ test "bind group layouts" {
 
 /// Tries to make a group of one binding.
 priv fn group_rule(kind: BindingKind, resource: Binding) -> Option<Rule> needs { Gpu } {
-    let stages = if kind is .Storage | .StorageTexture { .. } { WORK } else { VERTEX_AND_FRAGMENT }
+    let stages = if kind is .Storage | .StorageTexture { .. } | .RayScene { WORK } else { VERTEX_AND_FRAGMENT }
     let layout = must(try Gpu.create_bind_group_layout([LayoutEntry { binding: 3, stages, kind }]))
     let made = try Gpu.create_bind_group(layout, [bind(3, resource)])
     let rule = rule_of(made)

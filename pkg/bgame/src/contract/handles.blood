@@ -137,6 +137,7 @@ pub enum Binding {
     Buffer(BufferSlice)
     Texture(TextureView)
     Sampler { id: SamplerId, kind: SamplerKind }
+    RayScene(RaySceneId)
 }
 
 @derive(Copy, Eq, Show)
@@ -178,6 +179,25 @@ pub fn TimestampSet.writes(t: TimestampSet, begin: u32, end: u32) -> TimestampWr
     if begin == end { fail misuse(.Duplicate) }
     TimestampWrites { set: t.id, begin, end }
 }
+
+/// Triangles as the card's units for rays want them. It holds none until `Encoder.build_ray_mesh`, and then needs the buffers
+/// they came from no more.
+pub linear struct RayMesh { priv id: RayMeshId, priv desc: RayMeshDesc }
+@inline
+pub fn RayMesh.id(m: RayMesh) -> RayMeshId { m.id }
+@inline
+pub fn RayMesh.desc(m: RayMesh) -> RayMeshDesc { m.desc }
+
+/// Meshes and where they stand, for a shader to send rays into. It doesn't own them: after one of those that it was built with
+/// is destroyed, it can't be used before it is built again without.
+pub linear struct RayScene { priv id: RaySceneId, priv desc: RaySceneDesc }
+@inline
+pub fn RayScene.id(s: RayScene) -> RaySceneId { s.id }
+@inline
+pub fn RayScene.desc(s: RayScene) -> RaySceneDesc { s.desc }
+/// A group with it stays good, however often the scene is built.
+@inline
+pub fn RayScene.bound(s: RayScene) -> Binding { .RayScene(s.id) }
 
 /// The window's next picture, from `Gpu.acquire` until `Gpu.present`. It can only be drawn to.
 pub linear struct SurfaceFrame { priv id: TextureId, priv desc: TextureDesc }

@@ -154,6 +154,8 @@ priv fn fill_group(mut s: State, id: u32, layout: u32, set: SetHandle, entries: 
                 let handle: Option<SamplerHandle> = if s.samplers[sampler.index()] is .Some(x) { .Some(x.handle) } else { .None }
                 Vk.set_image(t, h, set, shape.binding, kind, .None, VK_IMAGE_LAYOUT_UNDEFINED, handle)
             }
+            // Without `limits().rays` none comes.
+            .RayScene(_) => {}
         }
     }
 }
