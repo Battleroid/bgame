@@ -88,6 +88,21 @@ test "a task takes a place for itself and gives it back, and feeds without one t
     }
 }
 
+test "a thread has one place at a time, and the second doesn't end the first" {
+    provide { AudioPlaces.Sim } {
+        let first = AudioPlaces.take()
+        let second = AudioPlaces.take()
+        assert first.missing() is .None && second.missing() is .Some(.Refused(_))
+        AudioPlaces.leave(move second)
+        assert AudioPlaceTape.held() == 1
+        AudioPlaces.leave(move first)
+        let again = AudioPlaces.take()
+        assert again.missing() is .None
+        AudioPlaces.leave(move again)
+        assert AudioPlaceTape.held() == 0
+    }
+}
+
 test "two threads: all that is fed on the one is heard on the other, in order" {
     provide { std.tasks.PoolTasks } {
         let ends = std.sync.Channel.new<AudioFeed>(1)

@@ -37,7 +37,7 @@ provide { Gpu.Sim } { game_test()? }                          // memory
 - **Destroying waits by itself.** `Gpu.Hosted` holds back `destroy_*` until the last submission that uses the object is done. A backend can free at once.
 - `Window`, `Audio`, `AudioPlaces` and their drivers work the same way. `AudioPlaces` is `shareable`: a task that feeds an `AudioFeed` calls it on itself, to go before other threads (`docs/guide/windows-audio.md`).
 
-`node pkg/bgame/src/contract/refused/check.mjs` holds the "doesn't compile" part: 23 programs that must be refused, each beside one that differs only in the mistake and must not.
+`node pkg/bgame/src/contract/refused/check.mjs` holds the "doesn't compile" part: 24 programs that must be refused, each beside one that differs only in the mistake and must not.
 
 ## Decisions
 

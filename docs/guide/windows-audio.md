@@ -76,7 +76,9 @@ A task that looks at a ring of 1024 frames every 2 ms, with 7% load, beside a bu
 | without the place | 116 and 124 ms | 132,288 and 179,648 |
 | with it | 1.2 and 0.7 ms | 0 and 0 |
 
-- **It is about the thread that calls.** `AudioPlace` is `linear`, so forgetting to leave doesn't compile, and it holds a `std.Pinned`, so it goes into no `Channel` and no `fork`.
+Without the place it differs much from run to run: four more were 45 to 303 ms late and missed 5,312 to 96,704 frames. With it, four more stayed below 0.8 ms and missed none.
+
+- **It is about the thread that calls.** `AudioPlace` is `linear`, so forgetting to leave doesn't compile. It also holds a `std.Pinned`, so it goes to no other thread, neither through a `Channel` nor into a `fork` or out of one.
 - **Do little and often there.** The thread goes before the game's other threads and nearly every other program. A task that waits for others inside it may run their work in the meantime, with the same place.
 - A thread has one at a time: a second `take` is `Refused`, and leaving that one doesn't end the first.
 - `Avrt` is a service of its own because it is `shareable`, which `Wasapi` isn't: only one thread at a time may open and close streams.

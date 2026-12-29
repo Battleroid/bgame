@@ -1,7 +1,7 @@
 namespace bgame_windows.audio
 
 @target(os: "windows")
-test "a thread takes the place of a sound thread, gives it back and takes it again" {
+test "a thread takes the place of a sound thread again and again, or is told each time why not" {
     provide { Avrt, SoundPlaces, bgame.AudioPlaces.Hosted } {
         let had: Vec<Option<bgame.NoPlace>> = []
         for _ in 0..3 {

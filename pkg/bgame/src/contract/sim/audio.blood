@@ -98,8 +98,8 @@ pub shareable service AudioPlaceTape {
     fn held() -> u64
 }
 
-priv struct SimPlaces { priv why: Option<NoPlace>, priv notes: Vec<PlaceNote>, priv held: Vec<ThreadPlace>, priv next: u64 }
-priv fn places_new() -> std.sync.Mutex<SimPlaces> { std.sync.Mutex.new(SimPlaces { why: .None, notes: [], held: [], next: 1 }) }
+priv struct SimPlaces { priv why: Option<NoPlace>, priv notes: Vec<PlaceNote>, priv held: Vec<ThreadPlace> }
+priv fn places_new() -> std.sync.Mutex<SimPlaces> { std.sync.Mutex.new(SimPlaces { why: .None, notes: [], held: [] }) }
 
 pub layer AudioPlaceDriver.Sim: AudioPlaceDriver, AudioPlaceTape {
     let st: std.sync.Mutex<SimPlaces> = places_new()
@@ -110,8 +110,12 @@ pub layer AudioPlaceDriver.Sim: AudioPlaceDriver, AudioPlaceTape {
                 s.notes.push(.Missed(why))
                 fail why
             }
-            let place = ThreadPlace { raw: s.next }
-            s.next += 1
+            // One for a thread, as on Windows, and with Windows' number for it.
+            let place = ThreadPlace { raw: std.perf.thread_id() }
+            if s.held.contains(place) {
+                s.notes.push(.Missed(.Refused { code: 1552 }))
+                fail .Refused { code: 1552 }
+            }
             s.held.push(place)
             s.notes.push(.Taken)
             place

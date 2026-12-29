@@ -242,7 +242,7 @@ pub fn AudioPlace.missing(p: AudioPlace) -> Option<NoPlace> { if p.got is .Err(w
 
 /// Puts the thread that calls it before nearly all others, as the platform's own sound thread is. A task calls it on
 /// itself, and there does a little often: whatever it runs meanwhile goes before the rest of the game and every other
-/// program.
+/// program. A thread has one at a time: until it is given back, another `take` on that thread is `Refused`.
 ///
 ///     let place = AudioPlaces.take()
 ///     defer AudioPlaces.leave(move place)
