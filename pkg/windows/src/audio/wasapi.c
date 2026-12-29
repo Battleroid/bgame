@@ -5,7 +5,6 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
-#include <avrt.h>
 #include <process.h>
 #include <stdint.h>
 
@@ -28,9 +27,6 @@ uint32_t bgame_wasapi_last_error(void) { return GetLastError(); }
 
 unsigned __stdcall bgame_wasapi_thread(void* job); // in endpoint.blood
 HANDLE bgame_wasapi_thread_new(uint64_t job) { return (HANDLE)_beginthreadex(NULL, 0, bgame_wasapi_thread, (void*)job, 0, NULL); }
-
-HANDLE bgame_wasapi_class_enter(void) { return AvSetMmThreadCharacteristicsW(L"Pro Audio", &(DWORD){0}); }
-int32_t bgame_wasapi_class_leave(HANDLE class) { return AvRevertMmThreadCharacteristics(class); }
 
 HRESULT bgame_wasapi_com_enter(void) { return CoInitializeEx(NULL, COINIT_MULTITHREADED | COINIT_DISABLE_OLE1DDE); }
 void bgame_wasapi_com_leave(void) { CoUninitialize(); }

@@ -1,0 +1,52 @@
+/// Places for a game's own threads: `bgame.ThreadPlaces` on Windows.
+///
+///     provide { bgame_windows.thread.Threads, bgame_windows.thread.Places, bgame.ThreadPlaces.Hosted } { game() }
+namespace bgame_windows.thread
+
+/// A thread's place in the multimedia class "Pro Audio". Windows makes it.
+@repr(transparent) @derive(Copy) pub struct Class { priv raw: u64 }
+
+/// The calls to Windows. Each is about the thread that makes it, so any thread may.
+pub shareable extern service Threads {
+    fn enter_class() -> Option<Class> = "bgame_thread_class_enter"
+    fn leave_class(c: Class) -> i32 = "bgame_thread_class_leave"
+    priv fn priority() -> i32 = "bgame_thread_priority"
+    priv fn set_priority(priority: i32) -> i32 = "bgame_thread_set_priority"
+    fn why() -> u32 = "bgame_thread_last_error"
+}
+
+/// `THREAD_PRIORITY_ABOVE_NORMAL`. `docs/guide/windows.md` has the numbers of what else there is.
+priv const ABOVE_NORMAL: i32 = 1
+/// What Windows gives in place of a priority when it fails.
+priv const NO_PRIORITY: i32 = std.i32.MAX
+
+/// `THREAD_PRIORITY_IDLE`, so that a priority fits a `HeldPlace`, which has no sign. Those of a real-time process go on
+/// to 15 as well.
+priv const LEAST: i64 = -15
+
+/// Sound gets Windows' multimedia class "Pro Audio", a loop one step more than normal threads. Both last as long as the
+/// thread or until `leave`.
+pub layer Places: bgame.ThreadPlaceDriver needs { Threads } {
+    fn take(kind: bgame.PlaceKind) -> bgame.HeldPlace fails { bgame.NoPlace } {
+        match kind {
+            .Sound => {
+                let .Some(class) = Threads.enter_class() else { fail .Refused { code: Threads.why() } }
+                bgame.HeldPlace { kind, raw: class.raw }
+            }
+            .Loop => {
+                let before = Threads.priority()
+                if before == NO_PRIORITY { fail .Refused { code: Threads.why() } }
+                // One that somebody put higher stays there.
+                if before < ABOVE_NORMAL && Threads.set_priority(ABOVE_NORMAL) == 0 { fail .Refused { code: Threads.why() } }
+                bgame.HeldPlace { kind, raw: (before.to_i64() - LEAST).to_u64() }
+            }
+        }
+    }
+    /// It only fails for a place that this thread doesn't have.
+    fn leave(p: bgame.HeldPlace) {
+        match p.kind {
+            .Sound => assert Threads.leave_class(Class { raw: p.raw }) != 0
+            .Loop => assert Threads.set_priority((p.raw.to_i64() + LEAST).to_i32()) != 0
+        }
+    }
+}

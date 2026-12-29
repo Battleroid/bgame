@@ -1,0 +1,11 @@
+namespace bgame_linux
+
+test "Linux gives no place, and says so" {
+    provide { ThreadPlaces, bgame.ThreadPlaces.Hosted } {
+        for kind in [bgame.PlaceKind.Sound, .Loop] {
+            let place = bgame.ThreadPlaces.take(kind)
+            assert place.missing() == .Some(.Unsupported)
+            bgame.ThreadPlaces.leave(move place)
+        }
+    }
+}

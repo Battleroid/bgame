@@ -23,7 +23,7 @@ priv struct Bells { asked: Event, changed: Event, ready: Event }
 @derive(Copy)
 priv enum Entered {
     /// The multimedia class "Pro Audio", before nearly all others
-    First { class: bgame.ThreadPlace }
+    First { class: bgame_windows.thread.Class }
     /// That of any other thread: the service for multimedia classes said no
     Usual { code: u32 }
 }
@@ -98,14 +98,14 @@ priv fn device_text(d: Device) -> DeviceText needs { Wasapi } fails { Fault } {
     made(.GetDeviceId, id, hr)?
 }
 
-priv layer OnWindows: Endpoint needs { Wasapi, Avrt } {
+priv layer OnWindows: Endpoint needs { Wasapi, bgame_windows.thread.Threads } {
     fn enter() -> Entered fails { Fault } {
         check(.EnterCom, Wasapi.com_enter())?
-        if Avrt.enter() is .Some(class) { .First { class } } else { .Usual { code: Avrt.why() } }
+        if bgame_windows.thread.Threads.enter_class() is .Some(class) { .First { class } } else { .Usual { code: bgame_windows.thread.Threads.why() } }
     }
     fn leave(e: Entered) {
         // The thread ends after this, and its class with it, whatever Windows answers.
-        if e is .First(class) { let _ = Avrt.leave(class) }
+        if e is .First(class) { let _ = bgame_windows.thread.Threads.leave_class(class) }
         Wasapi.com_leave()
     }
     fn tell(e: Event) { ring(e) }
@@ -204,7 +204,7 @@ priv layer OnWindows: Endpoint needs { Wasapi, Avrt } {
 
 /// Where Windows starts the sound thread, with the box that holds its `Job`.
 @c_fn("bgame_wasapi_thread")
-pub fn thread(raw: u64) -> u32 needs { Wasapi, Avrt } {
+pub fn thread(raw: u64) -> u32 needs { Wasapi, bgame_windows.thread.Threads } {
     let .Some(job) = std.hot.try_box_into_inner<Job>(raw) else { return 1 }
     provide { OnWindows } { sound(move job) }
     0
