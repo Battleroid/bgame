@@ -15,6 +15,7 @@ Read what covers the area you touch before you start. This file is only the inde
 | `docs/guide/packages.md` | anything in a `package.blood`, native code, or a new package |
 | `docs/guide/bank.md` | the label on Blood Bank, or a failing `bank-check` |
 | `docs/guide/build-and-test.md` | building, running, testing, tools and their versions |
+| `docs/guide/ci.md` | anything in `.github/`, a red check, tests for one system or a graphics card |
 
 - **Growth rule:** new detail goes into a topic guide in `docs/guide/`, started by the session that owns the area and added to the table above. This file gets at most a one-line pointer. Keep guides short: what someone needs to change the thing, nothing else.
 
