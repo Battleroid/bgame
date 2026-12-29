@@ -1,0 +1,112 @@
+# Shaders
+
+WGSL is the only source. `tools/shaders/build.mjs` turns it into what each backend loads, before the program is built. Nothing is translated at run time.
+
+| Backend | Gets | By way of |
+|---|---|---|
+| Vulkan | `.spv`, SPIR-V 1.3 (Vulkan 1.1) | `naga` |
+| D3D12 | `.dxil`, shader model 6.0 | `naga` to HLSL, `dxc` |
+| D3D11 | `.dxbc`, shader model 5.0 (feature level 11.0) | `naga` to HLSL, `fxc` |
+| OpenGL | `.glsl`, 4.60 core, as text | `naga` |
+
+## Use
+
+```powershell
+cargo install naga-cli --version 31.0.1 --locked
+```
+
+```powershell
+node tools/shaders/build.mjs --out build/shaders shaders/shaders.json
+```
+
+It takes `.wgsl` files as they are, or a list:
+
+```json
+{ "include": ["common"],
+  "shaders": [
+    { "file": "mesh.wgsl", "entries": ["vertex_main", "fragment_main"] },
+    { "file": "mesh.wgsl", "name": "mesh_red", "instead": { "color.wgsl": "red.wgsl" } },
+    { "file": "blur.wgsl", "constants": [{ "VERTICAL": 0 }, { "VERTICAL": 1 }] } ] }
+```
+
+- A line `// include: name.wgsl` is replaced with that file, looked for beside the file it is in, then in `include`. `instead` takes another file in its place.
+- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own.
+- Results are `<name>.<id>.<format>`, where `id` is the entry point and its constants (`main.VERTICAL1`), and one `<name>.json`.
+- `--help` has the rest: `--formats`, `--only`, `--jobs`, `--keep` (the HLSL), `--report` (times), `--no-cache`.
+- `naga` must be **31.0.1**, exactly: the tool changes naga's HLSL and GLSL afterwards and knows how this version writes them. For another version, change `NAGA` in `build.mjs` and run every check below.
+- `dxc` and `fxc` come from the newest Windows SDK in its usual place, or `--dxc` and `--fxc`. The same tools and the same WGSL give the same bytes.
+- What `dxc` and `fxc` gave is kept in the system's temporary folder, by content, so only what has changed is compiled.
+- Errors name the WGSL file and line, through includes. If a compiler refuses naga's HLSL, the message has the entry point's line in WGSL, and the HLSL stays where the message says.
+
+## The binding map
+
+| | Vulkan | D3D12 | D3D11 | OpenGL |
+|---|---|---|---|---|
+| WGSL `@group(g) @binding(b)` | set `g`, binding `b` | register `b`, space `g` | counted from 0 for each letter | counted from 0 for each kind |
+| uniform buffer | uniform buffer | `b` | `b` | `uniform` |
+| storage buffer, `read` | storage buffer | `t`, raw | `t`, raw | `storage` |
+| storage buffer, `read_write` | storage buffer | `u`, raw | `u`, raw | `storage` |
+| texture | sampled image | `t` | `t` | texture units |
+| sampler | sampler | `s` | `s` | texture units |
+| storage texture | storage image | `u` | `u` | `image` |
+| first vertex and instance | - | root constants `b0, space15` | `b13` | - |
+
+- D3D11 and OpenGL have no groups. There the numbers are counted over all entry points of a shader that are built, in order of group and binding. **They change when a shader's bindings change: read them from the JSON, never write them down.** One slot is the same for all entry points of a shader.
+- So the vertex and the fragment shader of a pipeline must come from the same shader in the list.
+- **OpenGL texture units** stand for a texture with a sampler. `glUnits` lists them: `{ unit, texture: [g, b], sampler: [g, b] or null }`. Put the texture and its sampler object on that unit, or for `null` sampler object 0 and the texture's own compare mode off. One texture can be on two units.
+- **First vertex and instance:** D3D's own counts begin at 0 whatever the draw says. Where an entry point has `firstVertex` or `firstInstance`, set `{ u32 first_vertex, u32 first_instance }` before the draw.
+
+The JSON, `version` 1:
+
+| Field | What |
+|---|---|
+| `entries[]` | `name`, `id`, `stage`, `constants`, `workgroup`, `files` by format, `bindings` (places in the list below), `glUnits` (units it uses), `capabilities` (what a Vulkan device must be asked for) |
+| vertex entries | `inputs[]`: `location`, `name`, `type`; `firstVertex`, `firstInstance` |
+| fragment entries | `outputs[]`: `location`, `type` |
+| `bindings[]` | `group`, `binding`, `name`, `kind` (`uniform`, `storage`, `texture`, `sampler`, `storageTexture`), `stages` |
+| buffers | `size`: the least it must be bound with, a list without an end counted as one; `stride` of that list; `access` |
+| textures | `dimension`, `sample` (`float`, `depth`, `sint`, `uint`), `filtered`: used with a sampler; storage: `format`, `access` |
+| samplers | `comparison` |
+| each binding | `vulkan`, `d3d12`, `d3d11`, `gl`: where it goes |
+
+## What a backend must do
+
+- **Coordinates stay WebGPU's.** Vulkan: a viewport of negative height. OpenGL: `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`, and turn the picture over in the last blit.
+- **Entry points:** `main` in GLSL, the WGSL name in SPIR-V. D3D doesn't ask.
+- **D3D vertex inputs** have the semantic `LOC`, with the location as its index.
+- **Ends of buffers:** SPIR-V and GLSL don't check them. Turn on `robustBufferAccess`, and make a robust context. Loads outside a texture give 0 everywhere.
+
+## Traps
+
+- **`fxc` is slow with large shaders:** minutes for one that `dxc` does in seconds. It inlines every call, so a long function called from many places costs each time. `--formats spv,dxil,glsl` leaves it out while you work.
+- **`fxc` can't write `v[i] = x`** to a vector with an `i` it doesn't know (X3500). The tool writes it as a choice for each component. In a vector inside a struct it can't: copy it into a `var` first.
+- **GLSL can't load from a depth texture.** The tool gives it a second name as a plain texture, on a unit of its own. That works for globals, not for a depth texture that is a function's parameter.
+- **`@align` and `@size`** can't be said in GLSL. The tool compares every offset and refuses. Pad with members.
+- **A texture with two samplers** in one entry point doesn't exist in OpenGL, and naga refuses it.
+- **`vertex_index` and `instance_index`** must be parameters, not members of a struct. `num_workgroups` doesn't exist in D3D: pass it in a uniform.
+- **`unpack4xU8` and `unpack4xI8`** need `shaderInt8` in Vulkan. Shifts and masks don't.
+- **A fragment shader that writes** a buffer or a texture is refused for D3D11, where such slots are counted together with the targets.
+- naga ends every loop after 2^64 turns in SPIR-V and HLSL, which costs a little. Its command line can't turn that off.
+
+## Checks
+
+None of them uses the graphics card. The pairs are vertex and fragment shaders that belong together.
+
+```powershell
+node --test tools/shaders/build.test.mjs
+```
+
+```powershell
+python tools/shaders/check-d3d.py build/shaders mesh.vertex_main+mesh.fragment_main
+```
+
+```powershell
+python tools/shaders/check-vk.py build/shaders "C:\path\to\vk_swiftshader.dll" mesh.vertex_main+mesh.fragment_main
+```
+
+```powershell
+wsl python3 tools/shaders/check-gl.py build/shaders mesh.vertex_main+mesh.fragment_main
+```
+
+- `check-d3d.py` makes root signatures, input layouts and pipelines from the JSON on WARP. `check-vk.py` does the same on SwiftShader, which lies in Chrome's and Edge's folder; it is no validator, that would be `spirv-val`. `check-gl.py` compiles and links with Mesa's software driver.
+- That a pipeline can be made doesn't say that its picture is right. `examples/conformance` is for that.

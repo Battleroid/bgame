@@ -1,0 +1,338 @@
+// WGSL to what the four backends load, offline: SPIR-V (Vulkan), DXIL (D3D12), DXBC (D3D11), GLSL 4.60 (OpenGL), and a JSON for
+// each shader that says where everything is bound. How to use it, and the binding map: docs/guide/shaders.md.
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { availableParallelism, tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { reflect } from './spirv.mjs';
+
+/** What is done to naga's HLSL and GLSL below goes by how exactly this version writes them. */
+const NAGA = '31.0.1';
+const FORMATS = ['spv', 'dxil', 'dxbc', 'glsl'];
+const PROFILES = { vertex: 'vs', fragment: 'ps', compute: 'cs' };
+const EXTENSIONS = { vertex: 'vert', fragment: 'frag', compute: 'comp' };
+const KITS = 'C:/Program Files (x86)/Windows Kits/10/bin';
+/** Where first vertex and first instance are for D3D: a register space far from any group, and the last slot of D3D11. */
+const DRAW_SPACE = 15, DRAW_SLOT = 13;
+/** Direct3D 11.0 has so many of each for one stage. The last constant buffer is ours. */
+const D3D11 = { b: 13, t: 128, s: 16, u: 8 };
+/** A depth texture that is loaded from has a second name in GLSL, at this binding and up. WebGPU allows none so high. */
+const LOADED = 10000;
+
+class Trouble extends Error {}
+
+const HELP = `node tools/shaders/build.mjs --out <folder> [options] <shaders.json | file.wgsl ...>
+
+  --out <folder>       where the results go
+  --include <folder>   where else included files are looked for (repeatable)
+  --formats <list>     of ${FORMATS.join(',')}; all by default
+  --only <list>        only shaders of these names
+  --jobs <n>           so many compilers at once; as many as there are cores by default
+  --timeout <s>        how long one compiler may take; 900, as fxc needs minutes for the largest
+  --dxc, --fxc, --naga <file>   another compiler than the one that is found
+  --cache <folder>     what dxc and fxc gave for the same HLSL before; in the system's temporary folder by default
+  --no-cache           compile all anew
+  --keep               write the HLSL beside its results, too
+  --report <file>      what each step gave and how long it took, as JSON`;
+
+// --- WGSL ---------------------------------------------------------------------------------------------------------------
+
+/** A file with what it includes, and where each piece came from. `instead` puts other files in the place of some. */
+function assemble(file, folders, instead, parents = []) {
+  const path = folders.map((f) => resolve(f, file)).find(existsSync);
+  if (!path) throw new Trouble(`${parents.at(-1) ?? 'shaders'}: cannot find ${file} (looked in ${folders.join(', ')})`);
+  if (parents.includes(path)) throw new Trouble(`${parents.at(-1)}: ${file} includes itself`);
+  const pieces = [];
+  let line = 1;
+  readFileSync(path, 'utf8').split(/^\/\/ include: (\S+)\r?$/m).forEach((part, i) => {
+    if (i % 2) pieces.push(...assemble(instead[part] ?? part, [dirname(path), ...folders], instead, [...parents, path]));
+    else { pieces.push({ text: part, path, line }); line += part.split('\n').length - 1; }
+  });
+  return pieces;
+}
+/** Which file and line each line of the whole is. */
+function linesOf(pieces) {
+  const lines = [];
+  let fresh = true;
+  for (const { text, path, line } of pieces) text.split('\n').forEach((part, i, all) => {
+    if (fresh && (part || i < all.length - 1)) { lines.push(`${path}:${line + i}`); fresh = false; }
+    if (i < all.length - 1) fresh = true;
+  });
+  return lines;
+}
+
+/**
+ * GLSL can't load from a depth texture, and naga says so. So whatever loads or measures one gets a second name for it, as a texture
+ * of plain numbers, and only comparing keeps the first. In OpenGL both are the same texture, on two units.
+ */
+function loadsDepth(code) {
+  for (const [, group, binding, name, kind] of code.matchAll(/@group\((\d+)\)\s*@binding\((\d+)\)\s*var (\w+): texture_depth_(2d|2d_array|cube|cube_array);/g)) {
+    let used = false;
+    for (const [call, value] of [['textureLoad', '.x'], ['textureDimensions', ''], ['textureNumLayers', ''], ['textureNumLevels', '']]) {
+      const start = new RegExp(`\\b${call}\\(\\s*${name}\\b`, 'g');
+      for (let m; (m = start.exec(code));) {
+        let end = m.index + call.length + 1;
+        for (let deep = 1; deep; end++) deep += { '(': 1, ')': -1 }[code[end]] ?? 0;
+        code = `${code.slice(0, m.index)}${call}(${name}_loaded${code.slice(m.index + m[0].length, end)}${value}${code.slice(end)}`;
+        used = true;
+      }
+    }
+    if (used) code += `\n@group(${group}) @binding(${LOADED + Number(binding)}) var ${name}_loaded: texture_${kind}<f32>;\n`;
+  }
+  return code;
+}
+
+// --- Where things are bound -------------------------------------------------------------------------------------------
+
+const place = (b) => `${b.group} ${b.binding}`;
+const LETTER = { uniform: 'b', sampler: 's', texture: 't', storageTexture: 'u' };
+const letterOf = (b) => LETTER[b.kind] ?? (b.access === 'read' ? 't' : 'u');
+
+/** One map for all entry points of a shader. Vulkan and D3D12 keep group and binding; D3D11 and OpenGL count from 0, in order of group and binding. */
+function bindingMap(entries) {
+  const all = new Map(), units = new Map(), counts = {}, next = (what) => (counts[what] = (counts[what] ?? -1) + 1);
+  for (const { seen } of entries) {
+    for (const b of seen.bindings) {
+      const key = `${place(b)} ${b.name}`, known = all.get(key);
+      if (!known) all.set(key, { ...b, stages: [seen.stage] });
+      else { known.filtered ||= b.filtered; known.comparison ||= b.comparison; if (!known.stages.includes(seen.stage)) known.stages.push(seen.stage); }
+    }
+    for (const { texture, sampler } of seen.pairs) units.set(`${place(texture)} ${sampler ? place(sampler) : '-'}`, { texture: [texture.group, texture.binding], sampler: sampler ? [sampler.group, sampler.binding] : null });
+  }
+  const from = (a, b) => a[0] - b[0] || a[1] - b[1];
+  const glUnits = [...units.values()].sort((a, b) => from(a.texture, b.texture) || from(a.sampler ?? [-1, 0], b.sampler ?? [-1, 0])).map((u, unit) => ({ unit, ...u }));
+  const bindings = [...all.values()].sort((a, b) => a.group - b.group || a.binding - b.binding || (a.name < b.name ? -1 : 1)).map(({ filtered, comparison, glsl, stages, ...b }) => {
+    const letter = letterOf(b), kind = { uniform: 'uniform', storage: 'storage', storageTexture: 'image' }[b.kind];
+    return {
+      ...b, ...(b.kind === 'texture' && { filtered }), ...(b.kind === 'sampler' && { comparison }), stages: Object.values(PROFILES).map((p) => Object.keys(PROFILES).find((s) => PROFILES[s] === p)).filter((s) => stages.includes(s)),
+      vulkan: { set: b.group, binding: b.binding }, d3d12: { register: letter, index: b.binding, space: b.group }, d3d11: { register: letter, slot: next(letter) },
+      gl: kind ? { [kind]: next(kind) } : { units: glUnits.filter((u) => String(b.kind === 'sampler' ? u.sampler : u.texture) === String([b.group, b.binding])).map((u) => u.unit) },
+    };
+  });
+  return { bindings, glUnits, counts };
+}
+
+// --- What naga leaves open --------------------------------------------------------------------------------------------
+
+/**
+ * naga's HLSL for registers of our own. It reaches samplers through a heap and a list of numbers for each group, as wgpu needs it; here
+ * each is a register like all else. And D3D counts vertices and instances from 0 whatever a draw begins with, unlike WGSL.
+ */
+function hlsl(code, { bindings }, stage, eleven) {
+  const at = (letter, group, binding) => {
+    const b = bindings.find((x) => letterOf(x) === letter && x.group === group && x.binding === binding);
+    if (!b) throw new Trouble(`naga wrote a register that no binding has: ${letter}${binding}, space${group}`);
+    return eleven ? `register(${letter}${b.d3d11.slot})` : `register(${letter}${binding}, space${group})`;
+  };
+  if (/\bnum_?workgroups\b/i.test(code)) throw new Trouble('@builtin(num_workgroups) has no counterpart in Direct3D. Pass the number in a uniform');
+  code = code.replace(/^Sampler(Comparison)?State naga\w*SamplerHeap\[2048\].*\n/gm, '').replace(/^StructuredBuffer<uint> nagaGroup\d+SamplerIndexArray.*\n/gm, '')
+    .replace(/^static const (Sampler(?:Comparison)?State) (\w+) = naga\w*SamplerHeap\[nagaGroup(\d+)SamplerIndexArray\[(\d+)\]\];/gm, (_, type, own, group, binding) => `${type} ${own} : ${at('s', Number(group), Number(binding))};`)
+    .replace(/register\(([bt]|u)(\d+)(?:, space(\d+))?\)/g, (_, letter, binding, group) => at(letter, Number(group ?? 0), Number(binding)));
+  if (/nagaGroup\d+SamplerIndexArray|SamplerHeap/.test(code)) throw new Trouble('naga wrote a sampler in a way that this tool does not know');
+  // The entry point is the last function. Its name may not be the one it had: `turn_` becomes `turn`.
+  const head = [...code.matchAll(/^\w+ (\w+)\((.*)\)[^\n;]*\n\{\n/gm)].at(-1), main = head[1];
+  if (stage === 'vertex') {
+    const counted = [...code.matchAll(/(\w+) : SV_(VertexID|InstanceID)/g)];
+    let more = '', sign = head[0];
+    for (const [text, own, what] of counted) {
+      if (!head[2].includes(text)) throw new Trouble(`@builtin(${what === 'VertexID' ? 'vertex_index' : 'instance_index'}) must be a parameter of its own, not a member of a struct`);
+      const first = what === 'VertexID' ? 'first_vertex' : 'first_instance';
+      sign = sign.replace(text, `counted_${text}`);
+      more += `    uint ${own} = counted_${own} + bgame_${first};\n`;
+    }
+    if (more) code = code.replace(head[0], () => `cbuffer BgameDraw : register(b${eleven ? DRAW_SLOT : `0, space${DRAW_SPACE}`}) { uint bgame_first_vertex; uint bgame_first_instance; };\n\n${sign}${more}`);
+  }
+  return { code: eleven ? componentsWritten(code) : code, main };
+}
+
+/**
+ * fxc can't write to a component of a vector that it doesn't know beforehand, `v[axis] = x` (error X3500), and dxc can. So for fxc all
+ * components are written, each with a choice. Lists stay as they are: those it can do.
+ */
+function componentsWritten(code) {
+  const used = new Set(), parts = code.split(/^(?=[^\s}/#].*\)[^;\n]*\n\{\n)/m).map((part) => part.replace(/^(\s+)(\w+)\[((?!\d+u?\] = ).+?)\] = (.*);$/gm, (all, space, name, at, value) => {
+    const type = part.match(new RegExp(`\\b(float|int|uint)([234]) ${name}\\b(?!\\[)`));
+    if (!type) return all;
+    used.add(type[1] + type[2]);
+    return `${space}${name} = bgame_put(${name}, ${at}, ${value});`;
+  }));
+  const puts = [...used].sort().map((type) => { const many = Number(type.at(-1)); return `${type} bgame_put(${type} v, uint at, ${type.slice(0, -1)} x) { return ${type}(${[...'xyzw'].slice(0, many).map((c, i) => `at == ${i}u ? x : v.${c}`).join(', ')}); }\n`; }).join('');
+  return puts + parts.join('');
+}
+
+/** naga's GLSL, with its bindings written into it, and the first instance from OpenGL itself. */
+function glsl(code, { bindings, glUnits }, seen) {
+  code = code.replace(/^uniform uint naga_vs_first_instance;\n/m, '').replace(/\bnaga_vs_first_instance\b/g, 'uint(gl_BaseInstance)').replace(/^#extension GL_ARB_\w+ : require\n/gm, '');
+  const find = (group, binding) => bindings.find((b) => b.group === group && b.binding === binding && seen.bindings.some((s) => s.name === b.name));
+  code = code.replace(/^(?:layout\(([^)]*)\) )?((?:(?:readonly|writeonly|coherent) )*)(uniform|buffer) ((?:.*|\w+ \{\n[^}]*\} )_group_(\d+)_binding_(\d+)_(?:vs|fs|cs)\b.*;)$/gm, (_, had, access, what, rest, g, n) => {
+    const [group, number] = [Number(g), Number(n)], loaded = number >= LOADED, b = find(group, loaded ? number - LOADED : number);
+    if (!b) throw new Trouble(`naga wrote a binding that this shader does not have: group ${group}, binding ${number}`);
+    let to = b.gl.uniform ?? b.gl.storage ?? b.gl.image;
+    if (to === undefined) {
+      // The one that belongs to this entry point: with its sampler if it has one here, unless this is the name for loading.
+      const mine = seen.pairs.filter(({ texture }) => texture.group === group && texture.binding === b.binding), pair = loaded ? { sampler: null } : mine.find(({ sampler }) => sampler) ?? mine[0];
+      to = glUnits.find((u) => String(u.texture) === String([group, b.binding]) && String(u.sampler) === String(pair?.sampler ? [pair.sampler.group, pair.sampler.binding] : null))?.unit;
+      if (to === undefined) throw new Trouble(`no texture unit for ${b.name}`);
+    }
+    return `layout(${had ? `${had}, ` : ''}binding = ${to}) ${access}${what} ${rest}`;
+  });
+  const left = code.match(/^(?!.*binding = )(?:layout\([^)]*\) )?(?:(?:readonly|writeonly|coherent) )*(?:uniform|buffer) .*$/m);
+  if (left) throw new Trouble(`naga wrote a binding in a way that this tool does not know: ${left[0]}`);
+  return code;
+}
+
+// --- Compilers --------------------------------------------------------------------------------------------------------
+
+/** So many at once, first come first served. */
+function gate(many) {
+  const waiting = [];
+  return async (work) => {
+    if (many > 0) many--; else await new Promise((go) => waiting.push(go));
+    try { return await work(); } finally { const go = waiting.shift(); if (go) go(); else many++; }
+  };
+}
+const run = (file, args, cwd, seconds) => new Promise((done) => {
+  const from = performance.now();
+  execFile(file, args, { cwd, timeout: seconds * 1000, maxBuffer: 1 << 28, windowsHide: true }, (error, out, err) => done({ ok: !error, text: `${error?.killed ? `took longer than ${seconds} s\n` : ''}${err}${out}`.trim() || error?.message || '', seconds: (performance.now() - from) / 1000 }));
+});
+const kit = (tool) => (existsSync(KITS) ? readdirSync(KITS).filter((v) => /^10\./.test(v)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).reverse().map((v) => join(KITS, v, 'x64', tool)).find(existsSync) : undefined);
+
+async function main() {
+  const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' }, include: { type: 'string', multiple: true, default: [] }, formats: { type: 'string', default: FORMATS.join() }, only: { type: 'string' }, jobs: { type: 'string' }, timeout: { type: 'string', default: '900' }, dxc: { type: 'string' }, fxc: { type: 'string' }, naga: { type: 'string', default: 'naga' }, keep: { type: 'boolean' }, cache: { type: 'string', default: join(tmpdir(), 'bgame-shader-cache') }, 'no-cache': { type: 'boolean' }, report: { type: 'string' }, help: { type: 'boolean' } } });
+  if (o.help || !o.out || !positionals.length) { console.log(HELP); return o.help ? 0 : 2; }
+  const formats = o.formats.split(','), wrong = formats.find((f) => !FORMATS.includes(f)), out = resolve(o.out), jobs = Number(o.jobs ?? availableParallelism()), limit = Number(o.timeout);
+  if (wrong) throw new Trouble(`--formats: there is no ${wrong}, only ${FORMATS.join(', ')}`);
+  if (!(jobs >= 1) || !(limit > 0)) throw new Trouble('--jobs and --timeout must be numbers above 0');
+  const tools = { naga: o.naga, dxc: o.dxc ?? kit('dxc.exe'), fxc: o.fxc ?? kit('fxc.exe') }, version = await run(tools.naga, ['--version'], '.', 20);
+  if (!version.ok) throw new Trouble(`naga does not run: ${version.text}\nInstall it with: cargo install naga-cli --version ${NAGA} --locked`);
+  if (version.text !== NAGA) throw new Trouble(`this needs naga ${NAGA}, and here is ${version.text}. Install it with: cargo install naga-cli --version ${NAGA} --locked`);
+  for (const [format, tool] of [['dxil', 'dxc'], ['dxbc', 'fxc']]) if (formats.includes(format) && !existsSync(tools[tool] ?? '')) throw new Trouble(`${tool}.exe was not found for ${format}. Give it with --${tool}, or leave ${format} out of --formats`);
+
+  /** A compiler by its place, size and date, so that another one doesn't get this one's results. */
+  const mark = (tool) => { const { size, mtimeMs } = statSync(tool); return `${tool} ${size} ${mtimeMs}`; };
+  if (!o['no-cache']) mkdirSync(o.cache, { recursive: true });
+  /** Compiles `from` to `to` in `own`, or takes what came of the same text before. */
+  async function compiled(tool, args, from, to, own) {
+    const kept = join(o.cache, createHash('sha256').update([mark(tool), ...args, readFileSync(join(own, from), 'utf8')].join('\n')).digest('hex'));
+    if (!o['no-cache'] && existsSync(kept)) { writeFileSync(join(own, to), readFileSync(kept)); return { ok: true, seconds: 0, text: '' }; }
+    const r = await at(() => run(tool, [...args, '-Fo', to, from], own, limit));
+    // Written whole and then named, so that nobody finds half of it.
+    if (r.ok && !o['no-cache']) { const half = `${kept}.${process.pid}`; writeFileSync(half, readFileSync(join(own, to))); renameSync(half, kept); }
+    return r;
+  }
+
+  // What to build: a list, or files as they are.
+  const wanted = [];
+  for (const p of positionals) {
+    const folder = dirname(resolve(p));
+    if (!p.endsWith('.json')) { wanted.push({ file: basename(p), folders: [folder, ...o.include] }); continue; }
+    let list;
+    try { list = JSON.parse(readFileSync(p, 'utf8')); } catch (e) { throw new Trouble(`${p}: ${e.message}`); }
+    if (!Array.isArray(list.shaders)) throw new Trouble(`${p}: has no list "shaders"`);
+    for (const s of list.shaders) {
+      const odd = Object.keys(s).find((k) => !['file', 'name', 'instead', 'entries', 'constants'].includes(k));
+      if (!s.file || odd) throw new Trouble(`${p}: ${s.file ? `${s.file} has "${odd}", which means nothing` : 'a shader without "file"'}`);
+      wanted.push({ ...s, folders: [folder, ...(list.include ?? []).map((i) => resolve(folder, i)), ...o.include] });
+    }
+  }
+  for (const s of wanted) s.name ??= basename(s.file, '.wgsl');
+  const twice = wanted.find((s, i) => wanted.findIndex((t) => t.name === s.name) !== i), only = o.only?.split(',') ?? wanted.map((s) => s.name), missing = only.find((n) => !wanted.some((s) => s.name === n));
+  if (twice) throw new Trouble(`two shaders are called ${twice.name}`);
+  if (missing) throw new Trouble(`--only: there is no shader ${missing}`);
+
+  mkdirSync(out, { recursive: true });
+  const scratch = mkdtempSync(join(tmpdir(), 'bgame-shaders-')), at = gate(jobs), errors = [], report = [];
+  const tell = (row, r) => { report.push({ ...row, ok: r.ok, seconds: Number((r.seconds ?? 0).toFixed(2)), ...(!r.ok && { error: r.text }) }); };
+
+  async function build(shader) {
+    const { name, folders, instead = {}, constants = [{}] } = shader, own = join(scratch, name);
+    mkdirSync(own);
+    const pieces = assemble(shader.file, folders, instead), code = pieces.map((p) => p.text).join(''), lines = linesOf(pieces), wgsl = `${name}.wgsl`;
+    writeFileSync(join(own, wgsl), code);
+    /** naga's lines in the assembled text are lines of the files it came from. */
+    const placed = (text) => text.replaceAll(/([\w.-]+\.wgsl):(\d+):(\d+)/g, (all, file, line, column) => (file === wgsl && lines[line - 1] ? `${lines[line - 1]}:${column}` : all));
+    const naga = (from, to, ...more) => at(() => run(tools.naga, [from, ...(to ? [to] : []), '--keep-coordinate-space', ...more], own, limit));
+    const checked = await naga(wgsl);
+    if (!checked.ok) { tell({ shader: name, step: 'wgsl' }, checked); errors.push(`${name}: ${placed(checked.text)}`); return; }
+
+    const found = [...code.replace(/\/\/.*$/gm, '').matchAll(/@(vertex|fragment|compute)\b[^{};]*?\bfn\s+(\w+)/g)].map(([, stage, entry]) => ({ stage, entry })), names = shader.entries ?? found.map((f) => f.entry), lost = names.find((n) => !found.some((f) => f.entry === n));
+    if (lost || !names.length) throw new Trouble(`${pieces[0].path}: ${lost ? `has no entry point ${lost}` : 'has no entry points'}`);
+    const entries = names.flatMap((entry) => constants.map((given) => {
+      const id = [entry, ...Object.entries(given).map(([k, v]) => `${k}${Number(v)}`)].join('.'), line = code.slice(0, code.search(new RegExp(`\\bfn\\s+${entry}\\b`))).split('\n').length;
+      return { entry, constants: given, id, stage: found.find((f) => f.entry === entry).stage, from: lines[line - 1], args: ['--entry-point', entry, '--compact', ...Object.entries(given).flatMap(([k, v]) => ['--override', `${k}=${Number(v)}`])] };
+    }));
+    let failed = false;
+    const fails = (e, format, r) => { failed = true; tell({ shader: name, entry: e.id, stage: e.stage, step: format }, r); errors.push(`${e.from}: ${name}, ${e.id}, ${format}: ${placed(r.text).trim()}`); };
+    // Array indices stay inside, and loads outside a texture give 0, as WebGPU has it and Direct3D does by itself.
+    const safe = ['--index-bounds-check-policy', 'Restrict', '--buffer-bounds-check-policy', 'Unchecked', '--image-load-bounds-check-policy', 'ReadZeroSkipWrite'];
+    await Promise.all(entries.map(async (e) => {
+      const r = await naga(wgsl, `${e.id}.g.spv`, ...e.args, '-g', '--spirv-version', '1.3');
+      if (r.ok) e.seen = reflect(readFileSync(join(own, `${e.id}.g.spv`))); else fails(e, 'reflection', r);
+    }));
+    if (failed) return;
+    const map = bindingMap(entries), deep = formats.includes('glsl') && /texture_depth_/.test(code);
+    if (deep) {
+      const r = await naga(wgsl, 'plain.wgsl');
+      if (!r.ok) { fails(entries[0], 'glsl', r); return; }
+      writeFileSync(join(own, 'glsl.wgsl'), loadsDepth(readFileSync(join(own, 'plain.wgsl'), 'utf8')));
+    }
+    const put = (e, format, bytes) => { writeFileSync(join(out, `${name}.${e.id}.${format}`), bytes); (e.files ??= {})[format] = `${name}.${e.id}.${format}`; };
+    const direct = async (e, format) => {
+      const eleven = format === 'dxbc', to = `${e.id}.${eleven ? '50' : '60'}.hlsl`, r = await naga(wgsl, to, ...e.args, '--shader-model', eleven ? '50' : '60');
+      if (!r.ok) return r;
+      if (eleven) {
+        const over = Object.entries(D3D11).find(([letter, many]) => map.counts[letter] + 1 > many);
+        if (over) throw new Trouble(`Direct3D 11 has ${over[1]} ${over[0]} registers, and this shader needs ${map.counts[over[0]] + 1}. List fewer entry points together`);
+        if (e.stage === 'fragment' && e.seen.bindings.some((b) => letterOf(b) === 'u')) throw new Trouble('Direct3D 11 counts what a fragment shader writes together with its targets. Write in a compute shader');
+      }
+      const { code: text, main } = hlsl(readFileSync(join(own, to), 'utf8'), map, e.stage, eleven);
+      writeFileSync(join(own, to), text);
+      const file = `${e.id}.${format}`, profile = `${PROFILES[e.stage]}_${eleven ? '5_0' : '6_0'}`;
+      const c = await (eleven ? compiled(tools.fxc, ['-nologo', '-T', profile, '-E', main, '-Qstrip_debug'], to, file, own) : compiled(tools.dxc, ['-HV', '2018', '-no-warnings', '-T', profile, '-E', main, '-Qstrip_debug'], to, file, own));
+      if (c.ok) { put(e, format, readFileSync(join(own, file))); if (o.keep) put(e, eleven ? 'dxbc.hlsl' : 'dxil.hlsl', text); }
+      else c.text = `${c.text}\n(the HLSL: ${join(own, to)})`;
+      return c;
+    };
+    const steps = {
+      async spv(e) { const r = await naga(wgsl, `${e.id}.spv`, ...e.args, ...safe, '--spirv-version', '1.3'); if (r.ok) put(e, 'spv', readFileSync(join(own, `${e.id}.spv`))); return r; },
+      dxil: (e) => direct(e, 'dxil'), dxbc: (e) => direct(e, 'dxbc'),
+      async glsl(e) {
+        const bent = e.seen.bindings.find((b) => b.glsl);
+        if (bent) throw new Trouble(`${bent.name} would lie differently in memory: ${bent.glsl}. Leave out @align and @size, and pad with members`);
+        const file = `${e.id}.${EXTENSIONS[e.stage]}`, r = await naga(deep ? 'glsl.wgsl' : wgsl, file, ...e.args, '--profile', 'core460', '--index-bounds-check-policy', 'Unchecked', '--image-load-bounds-check-policy', 'ReadZeroSkipWrite');
+        if (r.ok) put(e, 'glsl', glsl(readFileSync(join(own, file), 'utf8'), map, e.seen));
+        else if (/textureLoad.*depth/.test(r.text)) r.text += '\nA depth texture that is a parameter of a function cannot be loaded from in GLSL. Name the global in its place';
+        return r;
+      },
+    };
+    await Promise.all(entries.flatMap((e) => formats.map(async (format) => {
+      let r;
+      try { r = await steps[format](e); } catch (x) { if (!(x instanceof Trouble)) throw x; r = { ok: false, text: x.message }; }
+      if (r.ok) tell({ shader: name, entry: e.id, stage: e.stage, step: format }, r); else fails(e, format, r);
+    })));
+    if (failed) return;
+    const { bindings, glUnits } = map;
+    writeFileSync(join(out, `${name}.json`), `${JSON.stringify({
+      version: 1, name, naga: NAGA,
+      entries: entries.map(({ entry, id, stage, constants: given, seen, files }) => ({
+        name: entry, id, stage, ...(Object.keys(given).length && { constants: given }), ...(seen.workgroup && { workgroup: seen.workgroup }), ...(seen.capabilities.length && { capabilities: seen.capabilities }), files: Object.fromEntries(formats.map((f) => [f, files[f]])),
+        bindings: seen.bindings.map((b) => bindings.findIndex((x) => x.name === b.name && place(x) === place(b))), glUnits: glUnits.filter((u) => seen.pairs.some(({ texture: t, sampler: s }) => String(u.texture) === String([t.group, t.binding]) && String(u.sampler) === String(s ? [s.group, s.binding] : null))).map((u) => u.unit),
+        ...(stage === 'vertex' && { inputs: seen.inputs, firstVertex: seen.firstVertex, firstInstance: seen.firstInstance }), ...(stage === 'fragment' && { outputs: seen.outputs.map(({ location, type }) => ({ location, type })) }),
+      })),
+      bindings, glUnits,
+    }, null, 2)}\n`);
+  }
+
+  await Promise.all(wanted.filter((s) => only.includes(s.name)).map((s) => build(s).catch((x) => { if (!(x instanceof Trouble)) throw x; tell({ shader: s.name, step: 'wgsl' }, { ok: false, text: x.message }); errors.push(x.message); })));
+  const order = (r) => `${r.shader} ${r.entry} ${r.step}`;
+  if (o.report) writeFileSync(o.report, JSON.stringify(report.sort((a, b) => (order(a) < order(b) ? -1 : 1)), null, 1));
+  // What failed stays, to be looked at.
+  if (errors.length) { console.error(errors.sort().join('\n\n')); console.error(`\n${errors.length} failed. What the compilers got is in ${scratch}`); return 1; }
+  rmSync(scratch, { recursive: true, force: true });
+  console.log(`${report.length} files and ${only.length} maps in ${out}`);
+  return 0;
+}
+
+main().then((code) => { process.exitCode = code; }, (x) => { console.error(x instanceof Trouble ? x.message : x); process.exitCode = 1; });
