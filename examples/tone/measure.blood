@@ -1,0 +1,222 @@
+/// What becomes of the sound between `AudioFeed.write` and the device.
+namespace tone
+
+priv const RATE: u64 = 48_000
+
+/// Opens a stream, lets `next` say every frame that is played for `ms`, and records it. `step` is how many of them the
+/// game sleeps between two looks at the ring. `next` gets the number of the
+/// frame and one place for each channel.
+priv struct Take { tape: Tape, report: bgame_windows.audio.SoundReport, starved: u64, message: str, late_us: u64 }
+
+priv fn take(device: Option<str>, desc: bgame.AudioDesc, ms: u64, step: u64, next: (u64, mut [f32]) -> ()) -> Take
+    needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Clock } fails { ToneError }
+{
+    let r = try { recorder(device)? } catch { e => fail .Recording(e) }
+    defer recorder_close(move r)
+    let (stream, feed) = try { bgame.Audio.open(desc)? } catch { e => fail .Sound(e) }
+    defer bgame.Audio.close(move stream)
+    defer feed.close()
+    let tape = Tape { samples: [], marks: [] }
+    let frame: Vec<f32> = Vec.filled(desc.channels.to_u64(), 0.0f32)
+    let sent: u64 = 0
+    let until = std.perf.now_ns() + ms * 1_000_000
+    let last = std.perf.now_ns()
+    let late: u64 = 0
+    loop {
+        for _ in 0..feed.room() {
+            next(sent, mut frame)
+            let _ = feed.write(frame)
+            sent += 1
+        }
+        if bgame.Audio.state(stream) is .Paused { try { bgame.Audio.start(stream)? } catch { e => fail .Sound(e) } }
+        try { record(mut r, mut tape)? } catch { e => fail .Recording(e) }
+        let now = std.perf.now_ns()
+        late = std.num.max(late, now - last)
+        last = now
+        if now >= until { break }
+        nap(step)
+    }
+    let .Some(report) = bgame_windows.audio.WasapiSound.report() else { fail .NotHeard }
+    Take { tape, report, starved: feed.starved(), message: bgame.Audio.message(), late_us: late / 1000 }
+}
+
+priv fn db(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64(mut s, if x > 0.0 { 20.0 * std.f64.log10(x) } else { -999.0 }, 1)
+    s
+}
+priv fn ms_text(ns: f64) -> str {
+    let s: str = ""
+    std.text.push_f64(mut s, ns / 1_000_000.0, 1)
+    s
+}
+
+/// How loud the sine of `hz` is in one channel of a recording, and what is left without it.
+@derive(Copy)
+priv struct Fit { level: f64, rest: f64 }
+
+/// Fits sine and cosine to half a second from the middle by least squares. Whole periods, so the two don't mix.
+priv fn fit(t: Tape, side: u64, hz: f64) -> Fit fails { ToneError } {
+    let n: u64 = RATE / 2
+    let have = t.samples.len() / 2
+    if have < n + RATE / 5 { fail .NotHeard }
+    let from = have - n
+    let w = 2.0f64 * 3.141592653589793 * hz / RATE.to_f64()
+    let (a, b): (f64, f64) = (0.0, 0.0)
+    for i in 0..n {
+        let x = t.samples[(from + i) * 2 + side].to_f64()
+        let (s, c) = std.f64.sin_cos(w * i.to_f64())
+        a += x * s
+        b += x * c
+    }
+    a *= 2.0 / n.to_f64()
+    b *= 2.0 / n.to_f64()
+    let rest: f64 = 0.0
+    for i in 0..n {
+        let (s, c) = std.f64.sin_cos(w * i.to_f64())
+        let d = t.samples[(from + i) * 2 + side].to_f64() - a * s - b * c
+        rest += d * d
+    }
+    Fit { level: std.f64.sqrt(a * a + b * b), rest: std.f64.sqrt(2.0 * rest / n.to_f64()) }
+}
+
+priv fn measure(device: Option<str>, part: str)
+    needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
+{
+    try { ok(Loop.enter())? } catch { e => fail .Recording(e) }
+    defer Loop.leave()
+    bgame_windows.audio.WasapiSound.choose(device)
+    let all = part == ""
+    if all || part == "start" { starts(device)? }
+    if all || part == "delay" { delays(device)? }
+    if all || part == "quality" { qualities(device)? }
+    if all || part == "channels" { channels(device)? }
+    if all || part == "gaps" { gaps(device)? }
+}
+
+/// Whether the sound is whole from its first frame on, in a game that draws 60 pictures a second.
+priv fn starts(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
+    for _ in 0..4 {
+        let t = take(device, bgame.AudioDesc {}, 400, 16) { _, mut f => for x in mut f { x = 0.002 } }?
+        let n = t.tape.samples.len() / 2
+        let (first, holes, silent): (Option<u64>, u64, u64) = (.None, 0, 0)
+        for i in 0..n {
+            if t.tape.samples[i * 2] > 0.001 {
+                if first is .None { first = .Some(i) }
+                holes += silent
+                silent = 0
+            } else if first is .Some(_) { silent += 1 }
+        }
+        if first is .None { fail .NotHeard }
+        say("start: $holes silent frames in the middle; the game missed ${t.starved}, device ran dry ${t.report.gaps}, ${t.report.ahead_us} us behind the ring")
+    }
+}
+
+/// A click every 50 ms or so, noted when it is written and looked for in the recording.
+priv fn delays(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
+    for room in [512u32, 1024, 2048] {
+        let written: Vec<u64> = []
+        let t = take(device, bgame.AudioDesc { room }, 2000, 2) { i, mut f =>
+            let click = i % 9600 == 4800
+            if click { written.push(std.perf.now_ns()) }
+            for x in mut f { x = if click { 0.01 } else { 0.0 } }
+        }?
+        let heard: Vec<u64> = []
+        for k in 0..t.tape.marks.len() {
+            let m = t.tape.marks[k]
+            let end = if k + 1 < t.tape.marks.len() { t.tape.marks[k + 1].frame } else { t.tape.samples.len() / 2 }
+            for i in m.frame..end { if t.tape.samples[i * 2] > 0.005 { heard.push(m.at_ns + (i - m.frame) * 1_000_000_000 / RATE) } }
+        }
+        let n = std.num.min(written.len(), heard.len())
+        if n < 4 { fail .NotHeard }
+        let (low, high, sum): (f64, f64, f64) = (1.0e18, -1.0e18, 0.0)
+        for i in 0..n {
+            let d = heard[i].to_f64() - written[i].to_f64()
+            low = std.num.min(low, d)
+            high = std.num.max(high, d)
+            sum += d
+        }
+        say("delay: ring $room, written to recorded ${ms_text(sum / n.to_f64())} ms (${ms_text(low)} to ${ms_text(high)}) in $n clicks of ${written.len()}; Windows says ${ms_text(t.report.ahead_us.to_f64() * 1000.0)} ms behind the ring; starved ${t.starved}, device ran dry ${t.report.gaps}")
+    }
+}
+
+priv fn qualities(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
+    for rate in [8000u32, 22_050, 44_100, 48_000, 96_000, 192_000] {
+        for hz in [1000u32, 10_000, 18_000] {
+            if hz * 2 >= rate { continue }
+            let w = 2.0f64 * 3.141592653589793 * hz.to_f64() / rate.to_f64()
+            // One second is a whole number of periods, so the angle stays small and exact.
+            let t = take(device, bgame.AudioDesc { rate, room: if rate > 96_000 { 8192 } else { 4096 } }, 900, 2) { i, mut f =>
+                let x = (0.1 * std.f64.sin(w * (i % rate.to_u64()).to_f64())).to_f32()
+                for y in mut f { y = x }
+            }?
+            let f = fit(t.tape, 0, hz.to_f64())?
+            say("quality: $rate Hz, sine of $hz Hz: level ${db(f.level / 0.1)} dB, everything else ${db(f.rest / f.level)} dB; starved ${t.starved}")
+        }
+    }
+    // Too high for a device at 48 kHz: it has to be gone, or it comes back as 18 kHz.
+    let t = take(device, bgame.AudioDesc { rate: 96_000, room: 4096 }, 900, 2) { i, mut f =>
+        let x = (0.1 * std.f64.sin(2.0 * 3.141592653589793 * (i * 30 % 96).to_f64() / 96.0)).to_f32()
+        for y in mut f { y = x }
+    }?
+    say("quality: 96000 Hz, sine of 30000 Hz: ${db(fit(t.tape, 0, 18_000.0)?.level / 0.1)} dB come back as 18000 Hz")
+}
+
+/// Every channel gets a sine of its own, so one recording shows where all of them went.
+priv fn channels(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
+    for count in 1u32..=8 {
+        let t = take(device, bgame.AudioDesc { channels: count, room: 4096 }, 900, 2) { i, mut f =>
+            for c in 0..f.len() {
+                f[c] = (0.02 * std.f64.sin(2.0 * 3.141592653589793 * ((c + 2) * 200 * i % RATE).to_f64() / RATE.to_f64())).to_f32()
+            }
+        }?
+        let line: str = "channels: $count, left/right in dB:"
+        for c in 0..count.to_u64() {
+            let hz = ((c + 2) * 200).to_f64()
+            line.push(" ${c + 1}: ${db(fit(t.tape, 0, hz)?.level / 0.02)}/${db(fit(t.tape, 1, hz)?.level / 0.02)}")
+        }
+        say(line)
+    }
+}
+
+/// Eight seconds each: with nothing else to do, and beside a busy thread for every core. The ring is the default one.
+priv fn gaps(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError } {
+    let ms: u64 = 8000
+    quiet(device, ms, "alone")?
+    let cores = std.tasks.Tasks.width()
+    let until = std.perf.now_ns() + (ms + 500) * 1_000_000
+    scope {
+        let hogs = fork { std.tasks.par_for([i for i in 0..cores], { _ => spin(until) }) }
+        let done = try quiet(device, ms, "beside $cores busy threads")
+        hogs.join_ok()
+        done?
+    }
+}
+priv fn quiet(device: Option<str>, ms: u64, how: str) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
+    let t = take(device, bgame.AudioDesc {}, ms, 2) { _, mut f => for x in mut f { x = 0.0 } }?
+    say("gaps, $how: the game missed ${t.starved} frames, the longest step of its loop took ${t.late_us} us; ${t.report}")
+}
+priv fn spin(until: u64) {
+    let n: u64 = 1
+    while std.perf.now_ns() < until { for _ in 0..10_000 { n = n.wrapping_mul(6364136223846793005).wrapping_add(1).black_box() } }
+}
+
+/// Plays on one device, goes to another as if it had become the default one, and records on that.
+priv fn switch(from: str, to: str) needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
+    try { ok(Loop.enter())? } catch { e => fail .Recording(e) }
+    defer Loop.leave()
+    bgame_windows.audio.WasapiSound.choose(.Some(from.clone()))
+    let gone = false
+    let began = std.perf.now_ns()
+    let t = take(.Some(to.clone()), bgame.AudioDesc {}, 2000, 2) { i, mut f =>
+        if !gone && std.perf.now_ns() - began > 700_000_000 {
+            gone = true
+            bgame_windows.audio.WasapiSound.choose(.Some(to.clone()))
+        }
+        let x = (0.02 * std.f64.sin(2.0 * 3.141592653589793 * (i % 48).to_f64() / 48.0)).to_f32()
+        for y in mut f { y = x }
+    }?
+    let f = fit(t.tape, 0, 1000.0)?
+    say("switch: level ${db(f.level / 0.02)} dB, everything else ${db(f.rest / f.level)} dB; the game missed ${t.starved} frames; ${t.report}")
+    if t.report.opened != 2 { fail .NotHeard }
+}

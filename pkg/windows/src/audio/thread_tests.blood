@@ -1,0 +1,433 @@
+/// The sound thread with a device that comes, goes and plays as a script says. Runs on every system.
+namespace bgame_windows.audio
+
+// --- The two ends of a stream, without a driver ------------------------------------------------
+
+priv service Caught { fn tap() -> Option<bgame.AudioTap> }
+priv linear struct Hand { tap: Option<bgame.AudioTap> }
+priv fn hand_new() -> std.sync.Mutex<Hand> { std.sync.Mutex.new(Hand { tap: .None }) }
+priv fn hand_drop(move h: std.sync.Mutex<Hand>) {
+    let Hand { tap } = std.sync.Mutex.into_inner(move h)
+    match move tap { .Some(t) => t.close(), .None => {} }
+}
+
+/// Keeps the tap for the test to take.
+priv layer Catch: bgame.AudioDriver, Caught {
+    let hand: std.sync.Mutex<Hand> = hand_new()
+    defer hand_drop(move hand)
+    fn message() -> str { "" }
+    fn open(id: bgame.AudioId, desc: bgame.AudioDesc, move tap: bgame.AudioTap) fails { bgame.AudioError } {
+        let old = hand.with { mut h => std.mem.replace(mut h.tap, .Some(move tap)) }
+        match move old { .Some(t) => t.close(), .None => {} }
+    }
+    fn close(id: bgame.AudioId) {}
+    fn start(id: bgame.AudioId) fails { bgame.AudioError } {}
+    fn pause(id: bgame.AudioId) fails { bgame.AudioError } {}
+    fn state(id: bgame.AudioId) -> bgame.AudioState { .Paused }
+    fn tap() -> Option<bgame.AudioTap> {
+        hand.with { mut h => std.mem.replace(mut h.tap, .None) }
+    }
+}
+priv fn both_ends() -> (bgame.AudioStream, bgame.AudioFeed, bgame.AudioTap) needs { bgame.Audio, Caught } fails { bgame.AudioError } {
+    let (stream, feed) = bgame.Audio.open(bgame.AudioDesc {})?
+    match move Caught.tap() {
+        .Some(tap) => (stream, feed, tap)
+        .None => {
+            feed.close()
+            bgame.Audio.close(move stream)
+            fail .NoDevice
+        }
+    }
+}
+
+// --- A device by script -------------------------------------------------------------------------
+
+/// What happens while the sound thread waits.
+@derive(Copy)
+priv enum Cue {
+    /// The device plays so many frames and asks for more
+    Plays(u32)
+    /// This one is the default device from here on. 0: there is none, and the one that plays is gone
+    Usual(u64)
+    /// The game wants something else
+    Wants(u32)
+    /// The game writes so many frames
+    Writes(u64)
+    /// Nothing at all for as long as the thread waits
+    Nothing
+    /// The next call of this kind fails
+    Breaks(Fault)
+    /// The state that the game sees has to be this
+    Sees(bgame.AudioState)
+}
+
+priv struct Desk {
+    cues: Vec<Cue>
+    at: u64
+    usual: u64
+    broken: Option<Fault>
+    /// Frames in the open line's buffer
+    waiting: u32
+    running: bool
+    /// Things made and not yet given back
+    entered: u64
+    watches: u64
+    lines: u64
+    told: u64
+    /// All that a device played or still held when it went
+    put: Vec<f32>
+    seen: u64
+}
+
+priv service Stage {
+    fn all() -> Vec<f32>
+    fn told() -> u64
+    /// Cues that came to their turn
+    fn turns() -> u64
+    /// Nothing is left open.
+    fn is_clean() -> bool
+}
+
+priv fn desk(move cues: Vec<Cue>, usual: u64) -> std.sync.Mutex<Desk> {
+    std.sync.Mutex.new(Desk {
+        cues, at: 0, usual, broken: .None, waiting: 0, running: false, entered: 0, watches: 0, lines: 0, told: 0
+        put: Vec.with_capacity(400_000), seen: 0
+    })
+}
+priv fn break_at(mut d: Desk, call: Call) fails { Fault } {
+    if d.broken is .Some(f) && f.call == call {
+        d.broken = .None
+        fail f
+    }
+}
+priv fn found(d: Desk) -> u64 fails { Fault } { if d.usual == 0 { fail Fault { call: .FindDevice, code: 0x8007_0490 } } else { d.usual } }
+/// A device that was pulled out says so at the next call.
+priv fn still_there(d: Desk, l: Line, call: Call) fails { Fault } { if d.usual == 0 { fail Fault { call, code: 0x8889_0004 } } }
+
+priv fn state_of(k: Link) -> bgame.AudioState {
+    if k.lost.load(.Acquire) { .Lost } else if k.want.load(.Acquire) == PLAYING { .Playing } else { .Paused }
+}
+
+/// Goes on in the script until something would wake the thread. After the last cue the game closes the stream.
+priv fn next_bell(mut d: Desk, k: Link, mut feed: bgame.AudioFeed, mut seen: u64, ms: u32) -> Bell {
+    loop {
+        if d.at >= d.cues.len() {
+            k.want.store(CLOSED, .Release)
+            return .Asked
+        }
+        let cue = d.cues[d.at]
+        d.at += 1
+        match cue {
+            .Plays(n) => if d.running && d.lines > 0 && d.usual != 0 {
+                d.waiting -= std.num.min(d.waiting, n)
+                return .Ready
+            }
+            .Usual(n) => {
+                d.usual = n
+                return .Changed
+            }
+            .Wants(w) => {
+                k.want.store(w, .Release)
+                return .Asked
+            }
+            .Writes(n) => for _ in 0..n {
+                let x = (seen + 1).to_f32()
+                if feed.write([x, x]) == 1 { seen += 1 }
+            }
+            .Nothing => {
+                // For ever is for ever: only a thread that would wait for nothing hangs here.
+                assert ms != FOR_EVER
+                return .Quiet
+            }
+            .Breaks(f) => d.broken = .Some(f)
+            .Sees(s) => assert state_of(k) == s
+        }
+    }
+}
+
+priv linear struct Pen { feed: bgame.AudioFeed, seen: u64 }
+priv fn pen(move feed: bgame.AudioFeed) -> std.sync.Mutex<Pen> { std.sync.Mutex.new(Pen { feed, seen: 0 }) }
+priv fn pen_drop(move p: std.sync.Mutex<Pen>) {
+    let Pen { feed, .. } = std.sync.Mutex.into_inner(move p)
+    feed.close()
+}
+
+priv layer Script(move cues: Vec<Cue>, usual: u64, link: view std.sync.Shared<Link>, move feed: bgame.AudioFeed): Endpoint, Stage {
+    let st: std.sync.Mutex<Desk> = desk(move cues, usual)
+    let writer: std.sync.Mutex<Pen> = pen(move feed)
+    defer pen_drop(move writer)
+
+    fn enter() -> Entered fails { Fault } {
+        st.with { mut d =>
+            break_at(mut d, .EnterCom)?
+            d.entered += 1
+            Entered.Usual { code: 5 }
+        }
+    }
+    fn leave(e: Entered) { st.with { mut d => d.entered -= 1 } }
+    fn tell(e: Event) { st.with { mut d => d.told += 1 } }
+    fn watch(bells: Bells) -> Watch fails { Fault } {
+        st.with { mut d =>
+            break_at(mut d, .Listen)?
+            d.watches += 1
+        }
+        Watch { all: Enumerator { raw: 1 }, listener: Listener { raw: 1 } }
+    }
+    fn unwatch(move w: Watch) {
+        let Watch { .. } = move w
+        st.with { mut d => d.watches -= 1 }
+    }
+    fn open(w: Watch, name: [u16], shape: Shape, bells: Bells) -> Line fails { Fault } {
+        let id = st.with { mut d =>
+            break_at(mut d, .Activate)?
+            let id = found(d)?
+            d.lines += 1
+            d.waiting = 0
+            d.running = false
+            id
+        }
+        Line { id: DeviceText { raw: id }, client: Client { raw: 1 }, render: Render { raw: 1 }, clock: Clock { raw: 1 }, clock_rate: 48_000, frames: 1056 }
+    }
+    fn close(move l: Line) {
+        let Line { .. } = move l
+        st.with { mut d => d.lines -= 1 }
+    }
+    fn is_other(w: Watch, name: [u16], l: Line) -> bool fails { Fault } { st.with { mut d => found(d)? != l.id.raw } }
+    fn start(l: Line) fails { Fault } {
+        st.with { mut d =>
+            break_at(mut d, .Start)?
+            still_there(d, l, .Start)?
+            assert !d.running && d.waiting > 0
+            d.running = true
+        }
+    }
+    fn stop(l: Line) fails { Fault } {
+        st.with { mut d =>
+            break_at(mut d, .Stop)?
+            still_there(d, l, .Stop)?
+            assert d.running
+            d.running = false
+        }
+    }
+    fn waiting(l: Line) -> u32 fails { Fault } {
+        st.with { mut d =>
+            break_at(mut d, .GetPadding)?
+            still_there(d, l, .GetPadding)?
+            d.waiting
+        }
+    }
+    fn put(l: Line, frames: u32, samples: [f32]) fails { Fault } {
+        st.with { mut d =>
+            break_at(mut d, .GetBuffer)?
+            still_there(d, l, .GetBuffer)?
+            assert frames > 0 && d.waiting + frames <= l.frames && samples.len() == frames.to_u64() * 2
+            d.waiting += frames
+            for x in samples { d.put.push(x) }
+        }
+    }
+    fn heard(l: Line) -> f64 fails { Fault } { st.with { mut d => break_at(mut d, .GetPosition)? }; 0.0 }
+    fn wait(bells: Bells, ms: u32) -> Bell fails { Fault } {
+        link.with { k => st.with { mut d => writer.with { mut p => next_bell(mut d, k, mut p.feed, mut p.seen, ms) } } }
+    }
+
+    fn all() -> Vec<f32> { st.with { mut d => d.put.clone() } }
+    fn told() -> u64 { st.with { mut d => d.told } }
+    fn turns() -> u64 { st.with { mut d => d.at } }
+    fn is_clean() -> bool { st.with { mut d => d.entered == 0 && d.watches == 0 && d.lines == 0 } }
+}
+
+// --- Tests ---------------------------------------------------------------------------------------
+
+priv struct Played { put: Vec<f32>, told: u64, clean: bool, opened: u32, gaps: u64, fault: Option<Fault> }
+
+/// Runs the sound thread's work on this one, through all cues, beginning with the default device `usual`.
+priv fn perform(move cues: Vec<Cue>, usual: u64) -> Played fails { bgame.AudioError } {
+    provide { Catch, bgame.Audio.Hosted } {
+        let (stream, feed, tap) = both_ends()?
+        defer bgame.Audio.close(move stream)
+        let link = link_new()
+        let e = Event { raw: 1 }
+        let played = provide { Script(move cues, usual, link, move feed) } {
+            link.with { k => sound_in(mut tap, k, Bells { asked: e, changed: e, ready: e }, e, Shape { rate: 48_000, channels: 2 }) }
+            let (opened, gaps, fault) = link.with { k => (k.opened.load(.Relaxed), k.gaps.load(.Relaxed), link_fault(k)) }
+            Played { put: Stage.all(), told: Stage.told(), clean: Stage.is_clean(), opened, gaps, fault }
+        }
+        tap.close()
+        link_drop(move link)
+        played
+    }
+}
+
+/// The left samples that aren't silence.
+priv fn sounds(p: Played) -> Vec<f32> { [p.put[i * 2] for i in 0..p.put.len() / 2 if p.put[i * 2] != 0.0] }
+priv fn is_count_up(xs: [f32]) -> bool {
+    for i in 1..xs.len() { if xs[i] != xs[i - 1] + 1.0 { return false } }
+    true
+}
+
+test "what the game writes is played in order, after a buffer of silence" {
+    let p = perform([.Writes(2048), .Sees(.Paused), .Wants(PLAYING), .Plays(480), .Sees(.Playing), .Plays(480), .Writes(960), .Plays(480)], 1)?
+    assert p.clean && p.told == 1 && p.opened == 1 && p.gaps == 0
+    assert p.put.len() == (1056 + 3 * 480) * 2
+    for i in 0..1056 { assert p.put[i * 2] == 0.0 }
+    let s = sounds(p)
+    assert s.len() == 1440 && s[0] == 1.0 && is_count_up(s)
+    // Both sides.
+    for i in 0..p.put.len() / 2 { assert p.put[i * 2] == p.put[i * 2 + 1] }
+}
+
+test "a game that writes nothing is silent and holds up nobody" {
+    let p = perform([.Wants(PLAYING), .Plays(480), .Plays(480), .Writes(100), .Plays(480)], 1)?
+    assert p.clean && p.put.len() == (1056 + 3 * 480) * 2 && sounds(p).len() == 100
+}
+
+test "a pause takes nothing from the ring, and what follows goes on where it stopped" {
+    let p = perform([.Writes(1000), .Wants(PLAYING), .Plays(480), .Wants(PAUSED), .Plays(480), .Sees(.Paused), .Plays(480), .Wants(PLAYING), .Plays(480)], 1)?
+    assert p.clean && p.opened == 1
+    let s = sounds(p)
+    assert s.len() == 960 && is_count_up(s)
+}
+
+test "a device that ran dry is counted, but not the first block that it swallows" {
+    let p = perform([.Wants(PLAYING), .Plays(1056), .Plays(480), .Plays(1056), .Plays(480)], 1)?
+    assert p.gaps == 1
+}
+
+test "without a device it fails, says why, and leaves nothing open" {
+    let p = perform([], 0)?
+    assert p.clean && p.told == 1 && p.opened == 0
+    assert p.fault is .Some(f) && is_no_device(f)
+}
+
+test "a start that fails halfway cleans up" {
+    for call in [Call.EnterCom, .Listen, .Activate] {
+        let fault = Fault { call, code: 0x8000_4005 }
+        provide { Catch, bgame.Audio.Hosted } {
+            let (stream, feed, tap) = both_ends()?
+            defer bgame.Audio.close(move stream)
+            let link = link_new()
+            let e = Event { raw: 1 }
+            let bells = Bells { asked: e, changed: e, ready: e }
+            provide { Script([.Breaks(fault)], 1, link, move feed) } {
+                // Reads the cue; the script has ended then.
+                assert (try Endpoint.wait(bells, 0)) == .Ok(.Asked)
+                link.with { k => sound_in(mut tap, k, bells, e, Shape { rate: 48_000, channels: 2 }) }
+                assert Stage.is_clean() && Stage.told() == 1
+            }
+            let (opened, why) = link.with { k => (k.opened.load(.Relaxed), link_fault(k)) }
+            assert opened == 0 && why == .Some(fault)
+            tap.close()
+            link_drop(move link)
+        }
+    }
+}
+
+test "headphones pulled out with nothing else there, and put back" {
+    let p = perform([
+        .Writes(2000), .Wants(PLAYING), .Plays(480), .Usual(0), .Nothing, .Sees(.Lost), .Nothing, .Sees(.Lost)
+        .Usual(1), .Sees(.Playing), .Plays(480), .Plays(480)
+    ], 1)?
+    assert p.clean && p.opened == 2
+    // The ring kept what nobody could hear.
+    let s = sounds(p)
+    assert s.len() == 1440 && is_count_up(s)
+}
+
+test "it comes back by itself, also when Windows says nothing" {
+    let p = perform([.Wants(PLAYING), .Usual(0), .Breaks(Fault { call: .Listen, code: 0x8889_0010 }), .Nothing, .Sees(.Lost), .Usual(2), .Sees(.Playing), .Plays(480)], 1)?
+    assert p.clean && p.opened == 2
+}
+
+test "a device that comes back while the game pauses stays paused" {
+    let p = perform([.Usual(0), .Nothing, .Sees(.Lost), .Usual(1), .Sees(.Paused), .Wants(PLAYING), .Sees(.Playing), .Plays(480)], 1)?
+    assert p.clean && p.opened == 2
+}
+
+test "it follows the default device, and stays when that is still the same" {
+    let p = perform([.Writes(2000), .Wants(PLAYING), .Plays(480), .Usual(1), .Plays(480), .Usual(2), .Sees(.Playing), .Plays(480), .Usual(2), .Plays(480)], 1)?
+    assert p.clean && p.opened == 2
+    let s = sounds(p)
+    assert s.len() == 1920 && is_count_up(s)
+}
+
+test "a device that opens but won't play isn't tried without a rest" {
+    let no = Cue.Breaks(Fault { call: .Start, code: 0x8000_4005 })
+    let p = perform([no, .Wants(PLAYING), .Sees(.Lost), no, .Nothing, .Sees(.Lost), .Nothing, .Sees(.Playing), .Plays(480)], 1)?
+    assert p.clean && p.opened == 3
+}
+
+test "a device that says nothing for two seconds is opened again" {
+    let p = perform([.Wants(PLAYING), .Plays(480), .Nothing, .Sees(.Playing), .Plays(480)], 1)?
+    assert p.clean && p.opened == 2 && p.fault == .Some(Fault { call: .Stalled, code: 0 })
+}
+
+test "closed while there is no device" {
+    let p = perform([.Usual(0), .Nothing], 1)?
+    assert p.clean && p.opened == 1
+}
+
+test "whatever fails and in whatever order, nothing stays open and no sound is played twice" (seed: u64) {
+    let r = bgame.Rng.new(seed)
+    for _ in 0..40 {
+        let cues: Vec<Cue> = []
+        for _ in 0..60 {
+            cues.push(match r.next() % 12 {
+                0 => .Usual(r.next() % 3)
+                1 => .Wants(PLAYING)
+                2 => .Wants(PAUSED)
+                3 => .Breaks(Fault { call: CALLS[r.next() % CALLS.len()], code: 0x8000_4005 })
+                4 | 5 | 6 => .Writes(r.next() % 1500)
+                _ => .Plays((r.next() % 1100).to_u32())
+            })
+        }
+        let p = perform(move cues, 1)?
+        assert p.clean && p.told == 1
+        let s = sounds(p)
+        for i in 1..s.len() { assert s[i] > s[i - 1] }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn serve_free(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, bells: Bells) -> bool needs { Endpoint } {
+    (try serve(mut tap, k, s, mut name, bells, Shape { rate: 48_000, channels: 2 })) is .Ok(.Closed)
+}
+
+test "a second of sound, a pause and a change of nothing allocate nothing" {
+    let cues: Vec<Cue> = [.Writes(2048), .Wants(PLAYING)]
+    for i in 0..100 {
+        cues.push(.Plays(480))
+        cues.push(.Writes(480))
+        if i == 50 { for c in [Cue.Wants(PAUSED), .Wants(PLAYING), .Usual(1)] { cues.push(c) } }
+    }
+    provide { Catch, bgame.Audio.Hosted } {
+        let (stream, feed, tap) = both_ends()?
+        defer bgame.Audio.close(move stream)
+        let link = link_new()
+        let e = Event { raw: 1 }
+        let bells = Bells { asked: e, changed: e, ready: e }
+        provide { Script(move cues, 1, link, move feed) } {
+            link.with { k => {
+                let name: Vec<u16> = []
+                match move (try connect(k, name, bells, Shape { rate: 48_000, channels: 2 })) {
+                    .Ok(s) => {
+                        assert serve_free(mut tap, k, s, mut name, bells)
+                        disconnect(move s)
+                    }
+                    .Err(_) => {}
+                }
+                assert k.blocks.load(.Relaxed) == 100 && k.allocs.load(.Relaxed) == 0
+            } }
+        }
+        tap.close()
+        link_drop(move link)
+    }
+}
+
+test "every fault keeps its call and its code as one number" {
+    for call in CALLS {
+        let f = Fault { call, code: 0x8889_0004 }
+        assert fault_unpack(fault_pack(f)) == .Some(f)
+    }
+    assert fault_unpack(0) is .None && fault_unpack(99 << 32) is .None
+    assert fault_text(Fault { call: .Initialize, code: 0x8889_000A }) == "Initialize failed: 0x8889000a, another program has the device for itself"
+}

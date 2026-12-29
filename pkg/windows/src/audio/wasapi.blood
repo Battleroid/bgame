@@ -1,5 +1,5 @@
 /// The calls into Windows, one for one: `wasapi.c` has the other side. Nothing here is safe to call in any order; that
-/// is what `Endpoint.Live` is for.
+/// is what `OnWindows` is for.
 namespace bgame_windows.audio
 
 /// Handles and COM objects. C makes them and takes them as they are, and none is ever NULL.

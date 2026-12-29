@@ -48,5 +48,7 @@ priv fn fault_text(f: Fault) -> str {
         0x8889_0008 => ", the device doesn't take this format"
         _ => ""
     }
-    "${f.call} failed: 0x$digits$why"
+    let name = "${f.call}"
+    // Without the name of the enum in front.
+    "${name[5..]} failed: 0x$digits$why"
 }

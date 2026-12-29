@@ -1,0 +1,41 @@
+/// Plays a quiet tone through `bgame`'s mixer and the sound of this system, and measures what arrives. Windows only.
+Package {
+    name: "tone"
+    entry: "tone.main"
+    caps: [.Clock, .Env, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "bgame_wasapi_loop_enter"
+            "bgame_wasapi_loop_leave"
+            "bgame_wasapi_loop_release"
+            "bgame_wasapi_loop_enumerator"
+            "bgame_wasapi_loop_all"
+            "bgame_wasapi_loop_count"
+            "bgame_wasapi_loop_item"
+            "bgame_wasapi_loop_default"
+            "bgame_wasapi_loop_named"
+            "bgame_wasapi_loop_id"
+            "bgame_wasapi_loop_properties"
+            "bgame_wasapi_loop_name"
+            "bgame_wasapi_loop_text"
+            "bgame_wasapi_loop_text_free"
+            "bgame_wasapi_loop_client"
+            "bgame_wasapi_loop_init"
+            "bgame_wasapi_loop_capture"
+            "bgame_wasapi_loop_start"
+            "bgame_wasapi_loop_waiting"
+            "bgame_wasapi_loop_take"
+            "bgame_wasapi_loop_read"
+            "bgame_wasapi_loop_give"
+        ]
+        windows: Link {
+            c_flags: ["-std=c23"]
+            c_sources: ["loopback.c"]
+            libs: ["ole32"]
+        }
+    }
+}

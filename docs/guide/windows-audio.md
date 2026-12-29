@@ -1,0 +1,75 @@
+# Sound on Windows
+
+`bgame_windows.audio.Driver` is a layer for `bgame.AudioDriver` through WASAPI. A program's `main` provides it:
+
+```blood
+provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Driver, bgame.Audio.Hosted } { game() }
+```
+
+A game that downloads the package also allows its one callback: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_thread"] }`. `blood pkg add` prints the line.
+
+| File in `pkg/windows/src/audio/` | What |
+|---|---|
+| `driver.blood` | the layer, its report (`WasapiSound`), starting and ending the thread |
+| `thread.blood` | the sound thread: `serve` plays on one device, `find_again` looks for the next one |
+| `endpoint.blood` | `Endpoint`, the device as that thread sees it, and its layer on Windows. The start of the thread |
+| `fault.blood` | which call failed, and what `Audio.message()` says |
+| `wasapi.blood`, `wasapi.c` | one function for one call |
+| `thread_tests.blood` | a device that comes, goes and fails by script, on every system |
+| `driver_tests.blood` | Windows itself, with silence. Without a device they only see `NoDevice` |
+
+## The sound thread
+
+- **Windows starts it, and it is Blood from its first line on.** `std.tasks` can't: its tasks end with the scope that started them, and that would have to be the whole game. Blood code runs on a foreign thread as on its own, with `@budget` and its own count of allocations. So C has no loop and no decision in it.
+- **Everything that belongs to COM is made, used and freed there,** between `Endpoint.enter` and `leave`. The game's thread never enters COM.
+- **It gets the tap in a box and owns it** until it ends. `close` waits for the thread, so nothing reads the tap after that.
+- **Between it and the game there are only atomics and events.** `start` and `pause` say what is wanted and come back at once. If the device goes at that moment, `state` says `Lost`.
+- **From one block to the next it takes no lock and allocates nothing:** a test with `@budget(max_heap_allocs: 0)` around `serve`, and `SoundReport.allocs` for the real thread. Opening another device does both, inside Windows, but nothing plays then.
+- It is in the multimedia class "Pro Audio". If Windows refuses that it plays anyway; `SoundReport.first` is false and `message` says so.
+
+## Devices
+
+- **Default device:** `IMMNotificationClient` rings an event, and the thread compares the default device with its own. Its C object only rings; Windows holds a bare pointer to it from registering to unregistering and never counts or asks (tried on Windows 11 26100).
+- **Gone, with no other:** `Lost`. The ring stays as it is. The thread looks again when Windows reports a change, and every 500 ms by itself, because nothing is reported when the sound service comes back.
+- **None at `open`:** `NoDevice`.
+- `WasapiSound.choose(id)` plays on a certain device, on the same way as a change of the default one.
+
+## Delay
+
+From `AudioFeed.write` until the sound is on its way to the device, measured with clicks and a recording of the device (`tone measure ID delay`), on HDMI and Windows 11:
+
+| Ring (`AudioDesc.room`) | Delay |
+|---|---|
+| 512 | 52 ms |
+| 1024 | 61 ms |
+| 2048, the default | 81 ms |
+
+- 43 ms of it are behind the ring: 22 in the device's buffer, which is always kept full, and the rest in Windows. The device's own electronics come on top, and only a microphone could tell how much.
+- **The ring is what a game can save.** It has to last from one picture to the next and a block of 10 ms: 1024 are 21 ms.
+- **`IAudioClient3` wouldn't help here:** every device of the PC this was tried on gives 480 frames as its shortest block, the same as without it.
+- **A new line starts with a buffer of silence** (`prime`). Some drivers swallow three blocks at once when they start, more than there is, and this keeps that hole out of the first sound.
+
+**Gaps:** 8 seconds alone and 8 beside a busy thread for each of 32 cores: the device never ran dry, the game missed nothing, and two fillings were never more than 11.5 ms apart. It has 22.
+
+A virtual device of Steam's, without electronics behind it, still ran dry once in two of four starts.
+
+## Other rates and channels
+
+Windows converts (`AUTOCONVERTPCM`, `SRC_DEFAULT_QUALITY`). A sine at -20 dB, recorded on a device at 48 kHz:
+
+| Stream | Level | Everything that isn't the sine |
+|---|---|---|
+| 48 kHz, not converted | 0.0 dB | -153 dB |
+| 44.1 kHz, at 1, 10 and 18 kHz | 0.0 dB | -119, -117, -105 dB |
+| 22.05 kHz, at 1 and 10 kHz | 0.0, -0.3 dB | -117, -106 dB |
+| 8 kHz, at 1 kHz | 0.0 dB | -115 dB |
+| 96 and 192 kHz | 0.0 dB | -142 dB |
+
+30 kHz in a stream of 96 kHz, too high for the device, come back as 18 kHz at -107 dB. 16-bit sound has -98 dB, so this can't be heard, and we have no resampler of our own.
+
+- **Channels** are in Windows' order: left, right, center, bass, then behind and beside. A single one comes out of both sides at full level.
+- **More than two on stereo speakers are turned down** so that all together can't clip: left and right by 11 dB from 5.1, by 14 dB from 7.1. A game that mixes for stereo anyway should ask for two.
+
+## Trying it
+
+`blood build tone.main -o build/tone.exe`, then `tone` for two seconds of a quiet tone and `tone x` for the other commands. Recordings hear every program that plays on that device, so measure on one that nobody uses. `tone devices` shows the IDs.

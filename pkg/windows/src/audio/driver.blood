@@ -1,8 +1,6 @@
 /// `bgame.AudioDriver` through WASAPI, in shared mode.
 ///
-///     provide { bgame_windows.audio.Wasapi } {
-///         provide { bgame_windows.audio.Driver, bgame.Audio.Hosted } { game() }
-///     }
+///     provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Driver, bgame.Audio.Hosted } { game() }
 namespace bgame_windows.audio
 
 /// How the sound gets on. For a log, or a line of numbers in a corner of the picture.

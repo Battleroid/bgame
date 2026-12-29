@@ -1,0 +1,100 @@
+/// The driver with Windows itself. All that is played is silence. A computer without a device, such as GitHub's, only
+/// sees that this is a typed failure.
+namespace bgame_windows.audio
+
+/// Sleeps, by waiting for an event that nobody rings.
+priv fn pass(ms: u32) needs { Wasapi } fails { Fault } {
+    let never = event_new()?
+    assert Wasapi.wait_event(never, ms) == 258
+    event_close(never)
+}
+
+@target(os: "windows")
+test "opens, plays, pauses and closes, and nothing reads the ring after that" {
+    provide { Wasapi } {
+        provide { Driver, bgame.Audio.Hosted } {
+            for _ in 0..3 {
+                match move (try bgame.Audio.open(bgame.AudioDesc {})) {
+                    .Err(e) => {
+                        assert e is .NoDevice
+                        assert bgame.Audio.message().contains("no device")
+                    }
+                    .Ok((stream, feed)) => {
+                        assert bgame.Audio.state(stream) is .Paused
+                        let silence: Vec<f32> = Vec.filled(4096, 0.0f32)
+                        assert feed.write(silence) == 2048
+                        try { pass(30)? } catch { _ => assert false }
+                        assert feed.played() == 0
+                        assert (try bgame.Audio.start(stream)) is .Ok(_)
+                        try { pass(120)? } catch { _ => assert false }
+                        assert bgame.Audio.state(stream) is .Playing
+                        assert feed.played() >= 480
+                        let r = WasapiSound.report()
+                        assert r is .Some(_)
+                        if r is .Some(x) { assert x.opened >= 1 && x.blocks > 0 && x.allocs == 0 }
+                        assert (try bgame.Audio.pause(stream)) is .Ok(_)
+                        assert bgame.Audio.state(stream) is .Paused
+                        assert (try bgame.Audio.start(stream)) is .Ok(_)
+                        bgame.Audio.close(move stream)
+                        let played = feed.played()
+                        let _ = feed.write(silence)
+                        try { pass(30)? } catch { _ => assert false }
+                        assert feed.played() == played
+                        assert WasapiSound.report() is .None
+                        feed.close()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+test "a device that isn't there is a typed failure, and the next stream may go to the default one" {
+    provide { Wasapi } {
+        provide { Driver, bgame.Audio.Hosted } {
+            WasapiSound.choose(.Some("{0.0.0.00000000}.{00000000-0000-0000-0000-000000000000}"))
+            match move (try bgame.Audio.open(bgame.AudioDesc {})) {
+                .Err(e) => {
+                    assert e is .NoDevice
+                    assert bgame.Audio.message().starts_with("FindDevice failed: 0x80070490")
+                }
+                .Ok((stream, feed)) => {
+                    feed.close()
+                    bgame.Audio.close(move stream)
+                    assert false
+                }
+            }
+            WasapiSound.choose(.None)
+            match move (try bgame.Audio.open(bgame.AudioDesc { rate: 11_025, channels: 6 })) {
+                .Err(e) => assert e is .NoDevice
+                .Ok((stream, feed)) => {
+                    feed.close()
+                    bgame.Audio.close(move stream)
+                }
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+test "a format that Windows refuses is a typed failure too" {
+    provide { Wasapi } {
+        provide { OnWindows } {
+            let entered = Endpoint.enter()?
+            defer Endpoint.leave(entered)
+            let e = event_new()?
+            defer event_close(e)
+            let bells = Bells { asked: e, changed: e, ready: e }
+            let watch = Endpoint.watch(bells)?
+            defer Endpoint.unwatch(move watch)
+            match move (try Endpoint.open(watch, [], Shape { rate: 48_000, channels: 300 }, bells)) {
+                .Err(f) => assert f.call is .Initialize | .FindDevice
+                .Ok(line) => {
+                    Endpoint.close(move line)
+                    assert false
+                }
+            }
+        }
+    }
+}

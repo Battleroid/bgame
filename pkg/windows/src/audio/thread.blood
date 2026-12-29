@@ -112,14 +112,19 @@ priv fn sound_in(mut tap: bgame.AudioTap, k: Link, bells: Bells, opened: Event, 
     } }
     Endpoint.tell(opened)
     loop (s: Session = move first) {
+        let blocks = k.blocks.load(.Relaxed)
         let end = try serve(mut tap, k, s, mut name, bells, shape)
         disconnect(move s)
-        match end {
+        // A device that opens but never plays would be opened again and again without a rest.
+        let rest = match end {
             .Ok(.Closed) => return
-            .Ok(.Moved) => {}
-            .Err(e) => link_note(k, e)
+            .Ok(.Moved) => false
+            .Err(e) => {
+                link_note(k, e)
+                k.blocks.load(.Relaxed) == blocks
+            }
         }
-        let .Some(next) = find_again(k, mut name, bells, shape) else { return }
+        let .Some(next) = find_again(k, mut name, bells, shape, rest) else { return }
         continue(move next)
     }
 }
@@ -128,14 +133,17 @@ priv fn sound_in(mut tap: bgame.AudioTap, k: Link, bells: Bells, opened: Event, 
 /// its sound service is back.
 priv const LOOK_AGAIN_MS: u32 = 500
 
-/// Waits for a device. `None` when the game closed the stream meanwhile.
-priv fn find_again(k: Link, mut name: Vec<u16>, bells: Bells, shape: Shape) -> Option<Session> needs { Endpoint } {
+/// Waits for a device; with `rest` before it looks for the first time. `None` when the game closed the stream meanwhile.
+priv fn find_again(k: Link, mut name: Vec<u16>, bells: Bells, shape: Shape, rest: bool) -> Option<Session> needs { Endpoint } {
+    let resting = rest
     loop {
         if k.want.load(.Acquire) == CLOSED { return .None }
         if link_name(k) is .Some(other) { name = other }
-        match move (try connect(k, name, bells, shape)) {
-            .Ok(s) => return .Some(move s)
-            .Err(e) => link_note(k, e)
+        if resting { resting = false } else {
+            match move (try connect(k, name, bells, shape)) {
+                .Ok(s) => return .Some(move s)
+                .Err(e) => link_note(k, e)
+            }
         }
         k.lost.store(true, .Release)
         // Whatever wakes it, it looks again.
@@ -156,6 +164,8 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
     // Frames times channels that go to the device at once. Its buffer has about 1000 frames, so that is one or a few rounds.
     let block: [f32; 2048] = [0.0; 2048]
     let playing = false
+    // Whether the device has taken what it wants at the start, which may be all there is.
+    let swallowed = false
     let written: u64 = 0
     let last: u64 = 0
     let allocs = std.perf.heap_allocs()
@@ -163,10 +173,10 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
         match k.want.load(.Acquire) {
             CLOSED => return .Closed
             PLAYING if !playing => {
-                // Full before it starts, or it would begin with a gap.
-                written += fill(mut tap, k, s.line, shape, mut block, true)?
+                written += if written == 0 { prime(s.line, shape, mut block)? } else { fill(mut tap, s.line, Endpoint.waiting(s.line)?, shape, mut block)? }
                 Endpoint.start(s.line)?
                 playing = true
+                swallowed = false
                 last = std.perf.now_ns()
             }
             PAUSED if playing => {
@@ -183,12 +193,15 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
             }
             // One may be left from before a pause.
             .Ready => if playing {
-                written += fill(mut tap, k, s.line, shape, mut block, false)?
+                let waiting = Endpoint.waiting(s.line)?
+                if waiting == 0 && swallowed { let _ = k.gaps.fetch_add(1, .Relaxed) }
+                swallowed = true
+                written += fill(mut tap, s.line, waiting, shape, mut block)?
                 let now = std.perf.now_ns()
                 k.longest_us.store(std.num.max(k.longest_us.load(.Relaxed), micros(now - last)), .Relaxed)
                 last = now
                 let ahead = written.to_f64() / shape.rate.to_f64() - Endpoint.heard(s.line)?
-                k.ahead_us.store((std.num.max(ahead, 0.0) * 1_000_000.0).to_u32(), .Relaxed)
+                k.ahead_us.store((std.num.max(ahead, 0.0) * 1_000_000.0).to_u32_sat(), .Relaxed)
                 let _ = k.blocks.fetch_add(1, .Relaxed)
                 k.allocs.store(std.perf.heap_allocs() - allocs, .Relaxed)
             }
@@ -199,12 +212,11 @@ priv fn serve(mut tap: bgame.AudioTap, k: Link, s: Session, mut name: Vec<u16>, 
 
 priv fn micros(ns: u64) -> u32 { std.num.min(ns / 1000, 0xFFFF_FFFF).to_u32() }
 
-/// Fills the device's buffer to the brim, with silence where the game was late. Says how many frames that were.
-priv fn fill(mut tap: bgame.AudioTap, k: Link, l: Line, shape: Shape, mut block: [f32], starting: bool) -> u64 needs { Endpoint } fails { Fault } {
-    let waiting = Endpoint.waiting(l)?
-    if waiting == 0 && !starting { let _ = k.gaps.fetch_add(1, .Relaxed) }
+/// Fills the device's buffer to the brim with what comes next, and with silence where the game was late. Says how many
+/// frames that were.
+priv fn fill(mut tap: bgame.AudioTap, l: Line, waiting: u32, shape: Shape, mut block: [f32]) -> u64 needs { Endpoint } fails { Fault } {
     let channels = shape.channels.to_u64()
-    let room = (l.frames - waiting).to_u64()
+    let room = l.frames.saturating_sub(waiting).to_u64()
     loop (left: u64 = room) {
         if left == 0 { break }
         let frames = std.num.min(left, block.len() / channels)
@@ -213,4 +225,19 @@ priv fn fill(mut tap: bgame.AudioTap, k: Link, l: Line, shape: Shape, mut block:
         continue(left - frames)
     }
     room
+}
+
+/// Fills a new line with silence, for what it swallows when it starts: most devices one block, some three at once, more
+/// than the buffer holds. That hole then lies before the first sound and not in it, and the ring stays full. It costs
+/// no delay later on, because the buffer is always kept full.
+priv fn prime(l: Line, shape: Shape, mut block: [f32]) -> u64 needs { Endpoint } fails { Fault } {
+    for x in mut block { x = 0.0 }
+    let channels = shape.channels.to_u64()
+    loop (left: u64 = l.frames.to_u64()) {
+        if left == 0 { break }
+        let frames = std.num.min(left, block.len() / channels)
+        Endpoint.put(l, frames.to_u32(), block[0..frames * channels])?
+        continue(left - frames)
+    }
+    l.frames.to_u64()
 }

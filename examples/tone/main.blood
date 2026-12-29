@@ -1,0 +1,103 @@
+/// `tone` plays two seconds of a quiet tone on the default device, through the mixer. The other commands are in `USAGE`.
+namespace tone
+
+priv const USAGE: str = """
+tone                        two seconds of a quiet tone
+tone devices                what there is to play on, with IDs
+tone measure [ID] [PART]    what arrives at the device: start, delay, quality, channels, gaps, or all in a minute
+tone switch ID ID           plays on one device and goes to the other
+Take a device that makes no sound, such as a virtual one, and nobody hears it.
+"""
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Driver, bgame.Audio.Hosted, Loop, std.tasks.PoolTasks } {
+        try {
+            run(args)?
+            0
+        } catch {
+            ToneError.Usage => {
+                say(USAGE)
+                2
+            }
+            e => {
+                say("tone: $e ${bgame.Audio.message()}")
+                1
+            }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>)
+    needs { bgame.Audio, bgame_windows.audio.WasapiSound, Loop, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } fails { ToneError }
+{
+    let what: str = if args.len() > 0 { args[0].clone() } else { "" }
+    match what {
+        "" => play()?
+        "devices" => list()?
+        "measure" => measure(if args.len() > 1 { .Some(args[1].clone()) } else { .None }, if args.len() > 2 { args[2] } else { "" })?
+        "switch" if args.len() == 3 => switch(args[1], args[2])?
+        _ => fail .Usage
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToneError {
+    /// Not one of the commands above
+    Usage
+    Sound(bgame.AudioError)
+    Recording(Refused)
+    /// Nothing was recorded, or something else than what was played
+    NotHeard
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+priv fn nap(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() }) }
+
+/// A sine in one second, that loops without a seam.
+priv fn sine(rate: u32, hz: u32) -> bgame.Sound {
+    let step = 2.0f64 * 3.141592653589793 * hz.to_f64() / rate.to_f64()
+    let samples: Vec<f32> = [(std.f64.sin(step * i.to_f64())).to_f32() for i in 0..rate]
+    bgame.Sound { rate, channels: 1, samples }
+}
+
+priv fn play() needs { bgame.Audio, bgame_windows.audio.WasapiSound, std.sys.Stdio, std.sys.Clock } fails { ToneError } {
+    let desc = bgame.AudioDesc {}
+    let (stream, feed) = try { bgame.Audio.open(desc)? } catch { e => fail .Sound(e) }
+    defer bgame.Audio.close(move stream)
+    let done = try pour(stream, mut feed, desc.rate)
+    let starved = feed.starved()
+    // What is in the ring is still played.
+    feed.close()
+    nap(150)
+    done?
+    if bgame_windows.audio.WasapiSound.report() is .Some(r) { say("the game missed $starved frames, $r") }
+}
+
+/// What a game does: mix a block for every free place in the ring.
+priv fn pour(stream: bgame.AudioStream, mut feed: bgame.AudioFeed, rate: u32) needs { bgame.Audio, std.sys.Clock } fails { ToneError } {
+    let sound = sine(rate, 440)
+    let voice = bgame.Voice.new(true)
+    // The mixer slides from one gain to the next, so a first and a last block of silence keep the tone from clicking.
+    let block: Vec<f32> = Vec.filled(512, 0.0f32)
+    let blocks = rate.to_u64() * 2 / 256
+    let i: u64 = 0
+    while i < blocks {
+        while i < blocks && feed.room() >= 256 {
+            for x in mut block { x = 0.0 }
+            let gains = if i == 0 || i + 1 == blocks { bgame.Gains {} } else { bgame.Gains.pan(0.01, 0.5) }
+            let _ = voice.mix(sound, rate, 1.0, gains, mut block)
+            let _ = feed.write(block)
+            i += 1
+        }
+        if bgame.Audio.state(stream) is .Paused { try { bgame.Audio.start(stream)? } catch { e => fail .Sound(e) } }
+        nap(4)
+    }
+}
+
+priv fn list() needs { Loop, std.sys.Stdio } fails { ToneError } {
+    try { ok(Loop.enter())? } catch { e => fail .Recording(e) }
+    defer Loop.leave()
+    let all = try { outputs()? } catch { e => fail .Recording(e) }
+    for o in all { say("${o.id}  ${o.name}") }
+}
