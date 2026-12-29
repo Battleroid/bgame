@@ -82,6 +82,77 @@ pub fn FrameGraph.compile(g: FrameGraph) -> Option<std.Vec<u32>> {
     .Some(order)
 }
 
+/// A render target's lifetime over a compiled pass order: the first pass (position) that writes it
+/// and the last pass (position) that reads it. `first` is 0 for a target that is only read (an
+/// external input). This is the scheduling half of render-to-texture: an engine allocates a target
+/// at its first write, frees it at its last read, and reuses one allocation for two targets whose
+/// lifetimes don't overlap.
+pub fn FrameGraph.lifetimes(g: FrameGraph, order: [u32]) -> std.Vec<(str, u32, u32)> {
+    let names: std.Vec<str> = std.Vec.new()
+    loop (p: u64 = 0) {
+        if p >= g.passes.len() { break }
+        for w in g.passes[p].writes { push_name(mut names, w) }
+        for r in g.passes[p].reads { push_name(mut names, r) }
+        continue(p + 1)
+    }
+    let out: std.Vec<(str, u32, u32)> = std.Vec.new()
+    loop (k: u64 = 0) {
+        if k >= names.len() { break }
+        let name = names[k]
+        let first: u32 = 0
+        let last: u32 = 0
+        let found_write = false
+        loop (pos: u64 = 0) {
+            if pos >= order.len() { break }
+            let pi = order[pos].to_u64()
+            if pass_writes(g.passes[pi], name) && !found_write {
+                first = pos.to_u32()
+                found_write = true
+            }
+            if pass_reads(g.passes[pi], name) { last = pos.to_u32() }
+            continue(pos + 1)
+        }
+        if !found_write { last = first } else if last == 0 && first != 0 { last = first }
+        std.Vec.push(mut out, (name.clone(), first, last))
+        continue(k + 1)
+    }
+    out
+}
+
+fn pass_writes(p: Pass, name: str) -> bool {
+    for w in p.writes { if w == name { return true } }
+    false
+}
+
+fn pass_reads(p: Pass, name: str) -> bool {
+    for r in p.reads { if r == name { return true } }
+    false
+}
+
+fn push_name(mut v: std.Vec<str>, name: str) {
+    for x in v { if x == name { return } }
+    std.Vec.push(mut v, name.clone())
+}
+
+test "frame graph computes target lifetimes" {
+    let g = FrameGraph.new()
+    FrameGraph.add_pass(mut g, "gbuffer", ["albedo"], [])
+    FrameGraph.add_pass(mut g, "lighting", ["light"], ["albedo"])
+    FrameGraph.add_pass(mut g, "composite", ["final"], ["albedo", "light"])
+    let .Some(order) = FrameGraph.compile(g) else {
+        assert false
+        return
+    }
+    let lives = FrameGraph.lifetimes(g, order)
+    assert lives.len() == 3
+    // albedo: written at pass 0, last read at pass 2
+    assert lives[0] == ("albedo", 0, 2)
+    // light: written at pass 1, read at pass 2
+    assert lives[1] == ("light", 1, 2)
+    // final: written at pass 2, never read
+    assert lives[2] == ("final", 2, 2)
+}
+
 test "frame graph orders passes so producers run before consumers" {
     let g = FrameGraph.new()
     FrameGraph.add_pass(mut g, "gbuffer", ["albedo"], [])
