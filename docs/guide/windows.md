@@ -8,7 +8,7 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 }
 ```
 
-`Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
+`Window.Hosted` gives `bgame.Clipboard`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
 
 A game that downloads the package also allows its two callbacks, the starts of the threads for sound and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
 
@@ -19,6 +19,7 @@ A game that downloads the package also allows its two callbacks, the starts of t
 | `read.blood`, `keys.blood`, `text.blood` | messages to events. Pure, so tested without a window |
 | `desk.blood`, `layers.blood` | what is asked of Windows and when, and the layer |
 | `pads.blood` | the thread for gamepads, and the ring to `poll` |
+| `board.blood` | the clipboard, and the thread that waits for it |
 | `clock.blood` | `Time` |
 
 `pkg/windows/src/thread/` holds the places for a game's threads, for the loop (below) and for sound (`windows-audio.md`).
@@ -96,6 +97,21 @@ Other ways to tell the window's thread, on a hidden desktop, in milliseconds:
 | `QueueUserWorkItem` | 0.005, 0.01 | 14, 27 |
 
 `PostMessage` waits for what other programs hold, up to 18 ms in an earlier run. With windows being made without end the first row is 0.004 and 0.006, and then 1.3 and 21.
+
+## Cursor and clipboard
+
+- **`set_cursor`** writes the shape down and sets the same event as `hide`. The window's thread changes the cursor at once if it lies over the inside of the window, and answers `WM_SETCURSOR` with the shape from then on, or with none while it is captured. Tried on the real screen: arrow, hand and text within 20 ms without the mouse moving, none while captured, and the last shape afterwards.
+- **Each `Clipboard.put` or `get` starts a thread,** for Windows may wait without an end. `GetClipboardData` waits for a program that only promised its text (8 s for one that took 8 s), and `EmptyClipboard` 5 s for one that hangs. The thread tries to open the clipboard for 500 ms. After 1.5 s the program hears `Busy`, and until that thread is done, so does every further call: a second one could overtake it. A late `put` may still arrive.
+- The thread starts in the same callback as the one for pads, so that a game has none more to allow.
+- A line ends with `\r\n` on the clipboard of Windows. Half a character makes it `NotText`.
+
+200 calls in turn, in microseconds, in four runs, two of them beside 48 programs that count:
+
+| | middle | 99 of 100 | worst |
+|---|---|---|---|
+| `put` and `get` themselves | 48 to 63 | 263 to 898 | 326 to 2088 |
+
+The answer was there after 1.6 ms in the middle of three runs, asked for each millisecond, and after 38 ms in the fourth; 420 ms at worst.
 
 ## What Windows does and nobody expects
 
@@ -176,5 +192,7 @@ On a quiet computer, 5 ms of work give 17.1 to 17.4 ms with and without. With th
 ## Tests
 
 Each window of a test is on a desktop of its own (`CreateDesktop`), which nobody sees: `Unseen` in `window_tests.blood`. On the real one a window under the cursor gets `WM_MOUSEMOVE`, and may get the focus when another closes, so a test there fails now and then. No window of a test starts the thread for pads, for they belong to no desktop. A window opens on the desktop of the thread that asks for it.
+
+The tests of the clipboard have a window station of their own (`station_begin` in `board_tests.blood`), with a clipboard of its own: what the person has copied is never touched. Every program of the same person that asks for one gets the same station, so these tests take turns.
 
 One test needs the real desktop, because it holds the cursor. It runs only when the PC was left alone for a minute, and says so otherwise.

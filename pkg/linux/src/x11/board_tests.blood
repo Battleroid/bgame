@@ -1,0 +1,196 @@
+/// The clipboard between the window and another program, which the test plays: first as bytes, then on a real server, whose
+/// clipboard is nobody's.
+namespace bgame_linux
+
+priv fn board_front() -> Front {
+    let f = focused()
+    f.atoms = Atoms { stamp: 106, clipboard: 201, targets: 202, timestamp: 203, incr: 204, paste: 205, utf8: 206 }
+    f
+}
+priv fn put_text_there(mut f: Front, text: str, time: u32) {
+    let out = Outbox {}
+    board_begin(mut f, .Some(std.bytes.of_str(text).clone()), mut out)
+    let asks = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, time]))
+    assert_board(asks.bytes[0] == 22 && u32_at(asks.bytes, 12) == time)
+    front_answer(mut f, .Owner, plain(1, 0, [0, 7]))
+}
+priv fn assert_board(ok: bool) { assert ok }
+/// An answer to `GetProperty` with bytes.
+priv fn property(kind: u32, after: u32, text: [u8]) -> Vec<u8> {
+    let b = plain(1, 8, [((text.len() + 3) / 4).to_u32(), kind, after, text.len().to_u32()])
+    b.push_bytes(text)
+    while b.len() % 4 != 0 { b.push(0) }
+    b
+}
+/// Which property the last request of an answer names: 0 is a no.
+priv fn handed(out: Outbox) -> u32 {
+    let last = out.requests[out.requests.len() - 1]
+    u32_at(out.bytes[last.from..last.to], 32)
+}
+
+test "the window owns the clipboard, and gives it to who may have it" {
+    let f = board_front()
+    put_text_there(mut f, "Größe", 5000)
+    assert f.board.done == .Some(.Put) && f.board.own is .Some(_)
+    // Time, whose, who asks, what: text, what there is, since when, and a picture.
+    assert handed(takes(mut f, plain(SELECTION_REQUEST, 0, [5001, 7, 50, 201, 206, 60]))) == 60
+    assert handed(takes(mut f, plain(SELECTION_REQUEST, 0, [0, 7, 50, 201, 202, 60]))) == 60
+    assert handed(takes(mut f, plain(SELECTION_REQUEST, 0, [5000, 7, 50, 201, 203, 0]))) == 203
+    assert handed(takes(mut f, plain(SELECTION_REQUEST, 0, [5001, 7, 50, 201, 999, 60]))) == 0
+    // Before it was ours, and another selection.
+    assert handed(takes(mut f, plain(SELECTION_REQUEST, 0, [4999, 7, 50, 201, 206, 60]))) == 0
+    assert handed(takes(mut f, plain(SELECTION_REQUEST, 0, [5001, 7, 50, 1, 206, 60]))) == 0
+    // Whoever asked is gone: no fault of the window.
+    let gone = plain(0, 3, [50, 0])
+    gone[10] = 18
+    let _ = takes(mut f, gone)
+    assert f.fault is .None
+    let _ = takes(mut f, plain(SELECTION_CLEAR, 0, [5002, 7, 201]))
+    assert f.board.own is .None
+    assert handed(takes(mut f, plain(SELECTION_REQUEST, 0, [5003, 7, 50, 201, 206, 60]))) == 0
+}
+
+test "somebody else was faster" {
+    let f = board_front()
+    let out = Outbox {}
+    board_begin(mut f, .Some([65]), mut out)
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 5000]))
+    front_answer(mut f, .Owner, plain(1, 0, [0, 8]))
+    assert f.board.done == .Some(.Failed(.Refused)) && f.board.own is .None
+}
+
+test "text comes whole, in pieces, or not at all" {
+    let f = board_front()
+    let out = Outbox {}
+    board_begin(mut f, .None, mut out)
+    let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 5000]))
+    // The answer to an older question doesn't count.
+    let _ = takes(mut f, plain(SELECTION_NOTIFY, 0, [4000, 7, 201, 206, 0]))
+    assert f.board.step == .Handed
+    let _ = takes(mut f, plain(SELECTION_NOTIFY, 0, [5000, 7, 201, 206, 205]))
+    front_answer(mut f, .Pasted, property(204, 0, [1, 0, 0, 0]))
+    assert f.board.step == .Piece
+    for piece in ["ab", "c", ""] {
+        assert takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 205, 5001, 1])).requests.is_empty()
+        assert takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 205, 5001, 0])).requests.len() == 1
+        front_answer(mut f, .Pasted, property(206, 0, std.bytes.of_str(piece)))
+    }
+    assert f.board.done == .Some(.Got([97, 98, 99]))
+    // Nobody has any, and there is more than there may be.
+    for (there, after, want) in [(0u32, 0u32, bgame.ClipboardDone.Got([])), (205, 4, .Failed(.TooLong))] {
+        board_begin(mut f, .None, mut out)
+        let _ = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 106, 6000]))
+        let _ = takes(mut f, plain(SELECTION_NOTIFY, 0, [6000, 7, 201, 206, there]))
+        front_answer(mut f, .Pasted, property(206, after, [65]))
+        assert f.board.done == .Some(want.clone())
+    }
+}
+
+/// Polls until the clipboard has answered, for three seconds at most.
+priv fn answered(w: bgame.OpenWindow) -> Option<bgame.ClipboardAnswer> needs { bgame.Window, bgame.Clipboard, Kernel } {
+    let until = Kernel.now() + 3_000_000_000
+    while Kernel.now() < until {
+        while bgame.Window.poll(w) is .Some(_) {}
+        if bgame.Clipboard.next() is .Some(a) { return .Some(a) }
+        let _ = Kernel.sleep_until(Kernel.now() + 1_000_000)
+    }
+    .None
+}
+
+/// The next event of this kind for the other program, while the window goes on, for a second at most.
+priv fn hand_event(mut h: Hand, w: bgame.OpenWindow, kind: u8) -> Vec<u8> needs { X11, bgame.Window, Kernel } {
+    let until = Kernel.now() + 1_000_000_000
+    while Kernel.now() < until {
+        while bgame.Window.poll(w) is .Some(_) {}
+        while link_event(mut h.link) is .Some((len, _)) { if h.link.event[0] % 128 == kind { return h.link.event[0..len].to_vec() } }
+        let _ = Kernel.sleep_until(Kernel.now() + 1_000_000)
+    }
+    []
+}
+
+@target(os: "linux") @tag("desktop")
+test "text goes to another program and comes from it" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        let w = bgame.Window.open(small("a"))?
+        defer bgame.Window.close(move w)
+        bgame.Clipboard.get()?
+        assert answered(w) == .Some(.Text(""))
+        let me = link_id(h.link)
+        put_create_window(mut h.out, me, h.link.screen.root, 1, 1, PROPERTY_CHANGE)
+        hand_do(mut h)
+        let (board, utf8, incr, mine) = (hand_atom(mut h, "CLIPBOARD"), hand_atom(mut h, "UTF8_STRING"), hand_atom(mut h, "INCR"), hand_atom(mut h, "_TEST"))
+        // From the window, also to itself.
+        bgame.Clipboard.put("Größe\n窓")?
+        assert answered(w) == .Some(.Put)
+        put_convert(mut h.out, me, board, utf8, mine, 0)
+        hand_do(mut h)
+        assert u32_at(hand_event(mut h, w, SELECTION_NOTIFY), 20) == mine
+        assert std.bytes.to_str(hand_property(mut h, me, mine))? == "Größe\n窓"
+        bgame.Clipboard.get()?
+        assert answered(w) == .Some(.Text("Größe\n窓"))
+        // From the other program: whole, then in pieces, then never.
+        put(mut h.out, 22, 0, [me, board, 0])
+        hand_do(mut h)
+        bgame.Clipboard.get()?
+        let b = hand_event(mut h, w, SELECTION_REQUEST)
+        let (time, to, property) = (u32_at(b, 4), u32_at(b, 12), u32_at(b, 24))
+        put_text(mut h.out, to, property, utf8, std.bytes.of_str("from there"))
+        put_handed(mut h.out, to, board, utf8, property, time)
+        hand_do(mut h)
+        assert answered(w) == .Some(.Text("from there"))
+
+        bgame.Clipboard.get()?
+        let c = hand_event(mut h, w, SELECTION_REQUEST)
+        put_events(mut h.out, to, PROPERTY_CHANGE)
+        put_property(mut h.out, to, property, incr, [6])
+        put_handed(mut h.out, to, board, utf8, property, u32_at(c, 4))
+        hand_do(mut h)
+        for piece in ["one ", "two", ""] {
+            // Until the window took the one before away.
+            let taken = false
+            for _ in 0..200 {
+                let e = hand_event(mut h, w, PROPERTY_NOTIFY)
+                if e.len() >= 32 && u32_at(e, 4) == to && u32_at(e, 8) == property && e[16] == 1 {
+                    taken = true
+                    break
+                }
+            }
+            assert taken
+            put_text(mut h.out, to, property, utf8, std.bytes.of_str(piece))
+            hand_do(mut h)
+        }
+        assert answered(w) == .Some(.Text("one two"))
+
+        bgame.Clipboard.get()?
+        assert answered(w) == .Some(.GetFailed(.Busy))
+        bgame.Clipboard.put("again")?
+        assert answered(w) == .Some(.Put)
+        // As long as may be, both ways.
+        let long = [120u8 for _ in 0..bgame.CLIPBOARD_BYTES]
+        bgame.Clipboard.put(std.bytes.to_str(long)?)?
+        assert answered(w) == .Some(.Put)
+        bgame.Clipboard.get()?
+        assert answered(w) is .Some(.Text(back)) && back.len() == bgame.CLIPBOARD_BYTES
+        assert bgame.Window.message() == ""
+    }
+}
+
+@target(os: "linux") @tag("desktop")
+test "the cursor takes each shape, also while it is held" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        let w = bgame.Window.open(small("a"))?
+        defer bgame.Window.close(move w)
+        assert heard(w, .FocusGained)
+        for shape in [bgame.CursorShape.Hand, .Text, .Arrow, .Hand] { bgame.Window.set_cursor(w, shape) }
+        bgame.Window.capture_cursor(w, true)?
+        bgame.Window.set_cursor(w, .Text)
+        bgame.Window.capture_cursor(w, false)?
+        let _ = settle(w)
+        // A number the server doesn't know would be an error.
+        assert bgame.Window.message() == ""
+    }
+}

@@ -40,6 +40,15 @@ pub struct WindowDesc {
 }
 
 @derive(Copy, Eq, Show)
+pub enum CursorShape {
+    Arrow
+    /// Over something to click on.
+    Hand
+    /// Over something to write in.
+    Text
+}
+
+@derive(Copy, Eq, Show)
 pub enum WindowEvent {
     /// Somebody wants it closed. It stays open until the program closes it.
     CloseAsked
@@ -72,6 +81,7 @@ pub struct WindowState {
     pub captured: bool = false
     /// By `WindowDesc.hidden` or `hide`.
     pub hidden: bool = false
+    pub cursor: CursorShape = .Arrow
 }
 
 pub service Window {
@@ -91,6 +101,9 @@ pub service Window {
     /// Hides the cursor and holds it, so that the mouse can move on without end: `InputEvent.Motion`.
     /// Fails `Refused` while the window has no focus or is hidden.
     fn capture_cursor(w: OpenWindow, on: bool) fails { WindowError }
+    /// How the cursor looks over the window, until the next call. While it is captured nobody sees it, and afterwards it
+    /// looks as was said last. The same shape again costs nothing, so a menu may say it in every frame.
+    fn set_cursor(w: OpenWindow, shape: CursorShape)
     /// Takes it off the screen and out of the taskbar, and gives the cursor back. It only asks for that and never waits,
     /// so the window is gone a moment later. It stays open, with its size, and can be drawn to. `FocusLost` follows if
     /// it had the focus.
@@ -116,9 +129,17 @@ pub service WindowDriver {
     /// Ends the capture and hides the window, or shows it again: only when it isn't so already. Waits for nobody. No
     /// `Filled` comes of it, and `Resized` only for a window that was minimized.
     fn set_hidden(id: WindowId, on: bool)
+    /// Over the inside of the window, and at once if the cursor is there. Waits for nobody.
+    fn set_cursor(id: WindowId, shape: CursorShape)
+    /// Begins to put text without a 0 there, whose lines end with `\n`, or to get what is there. Never waits. Only one of them at
+    /// a time, until `clipboard_next` said how it went, which is within two seconds.
+    fn clipboard_put(id: WindowId, text: str)
+    /// Text of more than twice `CLIPBOARD_BYTES` need not be read to its end: that is `TooLong`.
+    fn clipboard_get(id: WindowId)
+    fn clipboard_next(id: WindowId) -> Option<ClipboardDone>
 }
 
-priv struct WindowHost { priv scope: u64, priv slots: Slots = Slots {}, priv open: bool = false, priv state: WindowState = WindowState {} }
+priv struct WindowHost { priv scope: u64, priv slots: Slots = Slots {}, priv open: Option<WindowId> = .None, priv state: WindowState = WindowState {}, priv clipboard: ClipboardWait = .Nothing }
 
 priv fn window_host() -> std.sync.Mutex<WindowHost> { std.sync.Mutex.new(WindowHost { scope: std.sync.next_unique_id() }) }
 
@@ -127,7 +148,8 @@ priv fn window_here(h: WindowHost, id: WindowId) requires id.raw.scope == h.scop
 
 priv fn window_gone(mut h: WindowHost, id: WindowId) {
     slots_free(mut h.slots, id.raw.index)
-    h.open = false
+    h.open = .None
+    h.clipboard = .Nothing
 }
 
 priv fn window_now(st: std.sync.Mutex<WindowHost>, id: WindowId) -> WindowState {
@@ -137,15 +159,26 @@ priv fn window_now(st: std.sync.Mutex<WindowHost>, id: WindowId) -> WindowState 
     }
 }
 
-pub layer Window.Hosted: Window needs { WindowDriver } {
+/// Notes what is asked of the clipboard, and of which window.
+priv fn clipboard_begin(st: std.sync.Mutex<WindowHost>, what: ClipboardWait) -> WindowId fails { ClipboardError } {
+    st.with { mut h =>
+        let .Some(id) = h.open else { fail .Refused }
+        if h.clipboard != .Nothing { fail .Busy }
+        h.clipboard = what
+        id
+    }
+}
+
+pub layer Window.Hosted: Window, Clipboard needs { WindowDriver } {
     let st: std.sync.Mutex<WindowHost> = window_host()
 
     fn open(desc: WindowDesc) -> OpenWindow fails { WindowError } {
         let id = st.with { mut h =>
-            if h.open { fail .Refused }
-            h.open = true
+            if h.open is .Some(_) { fail .Refused }
             h.state = WindowState { fullscreen: desc.fullscreen, hidden: desc.hidden }
-            WindowId { raw: slots_add(mut h.slots, h.scope) }
+            let id = WindowId { raw: slots_add(mut h.slots, h.scope) }
+            h.open = .Some(id)
+            id
         }
         try { WindowDriver.open(id, desc)? } catch { e => {
             st.with { mut h => window_gone(mut h, id) }
@@ -201,6 +234,11 @@ pub layer Window.Hosted: Window needs { WindowDriver } {
         WindowDriver.capture_cursor(w.id, on)?
         st.with { mut h => h.state.captured = on }
     }
+    fn set_cursor(w: OpenWindow, shape: CursorShape) {
+        if window_now(st, w.id).cursor == shape { return }
+        WindowDriver.set_cursor(w.id, shape)
+        st.with { mut h => h.state.cursor = shape }
+    }
     fn hide(w: OpenWindow) {
         if window_now(st, w.id).hidden { return }
         WindowDriver.set_hidden(w.id, true)
@@ -213,5 +251,24 @@ pub layer Window.Hosted: Window needs { WindowDriver } {
         if !window_now(st, w.id).hidden { return }
         WindowDriver.set_hidden(w.id, false)
         st.with { mut h => h.state.hidden = false }
+    }
+
+    // --- Clipboard ---
+    fn put(text: str) fails { ClipboardError } {
+        let clean = clipboard_text(std.bytes.of_str(text))?
+        WindowDriver.clipboard_put(clipboard_begin(st, .Put)?, clean)
+    }
+    fn get() fails { ClipboardError } { WindowDriver.clipboard_get(clipboard_begin(st, .Get)?) }
+    fn next() -> Option<ClipboardAnswer> {
+        let (open, asked) = st.with { mut h => (h.open, h.clipboard) }
+        if asked == .Nothing { return .None }
+        let .Some(id) = open else { return .None }
+        match move WindowDriver.clipboard_next(id) {
+            .Some(done) => {
+                st.with { mut h => h.clipboard = .Nothing }
+                .Some(clipboard_answer(asked, move done))
+            }
+            .None => .None
+        }
     }
 }

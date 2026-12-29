@@ -12,6 +12,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 |---|---|
 | `c/` | one short function for each call into a library or the kernel, and the tables of the opened libraries. A new one goes into `symbols` in `package.blood`, too |
 | `src/x11/wire.blood`, `front.blood` | bytes to and from the server, and what they mean for the game. Pure, tested without a server |
+| `src/x11/board.blood` | the clipboard. Pure, too |
 | `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
 | `src/pads/` | `pad.blood` turns the kernel's events into the contract's, `pads.blood` reads them |
 | `src/sound/` | `voice.blood` is the thread, `sound.blood` the layer |
@@ -26,9 +27,15 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 - **The click that brings the focus** isn't told to the game.
 - **Fullscreen** asks the window manager, or fills the screen itself where there is none. When a window manager changes it by itself, `_NET_WM_STATE` says so and the game gets `Filled`. For a second after `set_fullscreen` nothing is said about it, for no answer names the wish it belongs to. If the property then differs from what the game asked for, that is a `Filled`, too: the window manager didn't do it, or somebody else changed it. One that can't do it makes `open` with `fullscreen` and `set_fullscreen` fail `Unsupported`.
 - **`hide` withdraws the window** as the ICCCM wants it: unmapped, and a made-up `UnmapNotify` to the root, or a window manager that had minimized it would keep its button. The window manager then forgets its state, so `show` writes `_NET_WM_STATE` again, as for a new window, and asks for fullscreen once more when the window is there: a slow one may have cleared the property in between. Neither waits for an answer. Only a window manager played by the test has seen it.
+- **The clipboard is a selection:** the window owns `CLIPBOARD` and hands its text to whoever asks, so the text is gone when the window is closed, unless the desktop has a program that keeps it. The window gives and takes `UTF8_STRING` only; a program that has nothing but Latin-1 counts as one without text. Long texts come in pieces (`INCR`), and go whole, for they are shorter than the longest request. Another program has 1.5 s for its answer. Tried against a second connection in the test, never against a real program.
+- **Shapes of the cursor:** the arrow is the desktop's own. Hand and text come from the font of cursors that every server has, so they don't follow the desktop's theme. That would take libxcb-cursor.
 - **A game that takes no input** for 4096 events gets `AllReleased` instead, and events whose other half is gone are dropped. Moves of a stick are put together, those of a trigger aren't.
 - **Scale** is `Xft.dpi` divided by 96.
 - **Gamepads** are read from `/dev/input/event*` where the person may, and found when plugged in. X and Y are swapped for all but Sony's and Nintendo's, since the kernel's names for them don't agree with where they lie. Only made-up events have tested this, never a real gamepad.
+
+## Screen readers
+
+Nothing yet. Orca and others listen on a D-Bus of their own (AT-SPI), not to X11. One sentence would take: asking `org.a11y.Bus` on the session bus for the address of that other bus and connecting to it; registering as a program with `org.a11y.atspi.Registry`; answering for at least two objects, the program and its window, what they are called and what they are; and sending the signal `Announcement` from the window, which only newer readers know. That is a client for D-Bus in Blood, over a Unix socket the kernel layer would have to open, or libdbus opened at run time as libxcb is. Written from the documentation, nothing of it tried.
 
 ## Sound
 

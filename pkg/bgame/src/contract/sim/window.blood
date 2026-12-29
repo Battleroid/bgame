@@ -18,6 +18,12 @@ pub service WindowTape {
     /// Whether it is off the screen, by `WindowDesc.hidden` or `Window.hide`.
     fn is_hidden() -> bool
     fn title() -> str
+    fn cursor() -> CursorShape
+    /// What the clipboard holds, as bytes, for other programs may leave anything there.
+    fn clipboard() -> Vec<u8>
+    fn set_clipboard(raw: [u8])
+    /// The next thing asked of the clipboard fails.
+    fn fail_clipboard(error: ClipboardError)
     /// Surfaces for Vulkan that were made.
     fn surfaces() -> u32
 }
@@ -40,6 +46,12 @@ priv struct SimDesk {
     priv input: Vec<InputEvent> = []
     priv held: Vec<InputEvent> = []
     priv surfaces: u32 = 0
+    priv cursor: CursorShape = .Arrow
+    priv clipboard: Vec<u8> = []
+    priv clipboard_fault: Option<ClipboardError> = .None
+    /// The answer, which `poll` brings: a game that wants it in the same moment doesn't get it here either.
+    priv clipboard_coming: Option<ClipboardDone> = .None
+    priv clipboard_there: Option<ClipboardDone> = .None
 }
 
 priv fn first<T>(mut line: Vec<T>) -> Option<T> { (try line.remove(0)).ok() }
@@ -98,6 +110,18 @@ priv fn desk_passes(mut d: SimDesk, e: InputEvent) -> bool {
     }
 }
 
+priv fn desk_clipboard(mut d: SimDesk, put: Option<Vec<u8>>) {
+    d.clipboard_coming = .Some(if d.clipboard_fault is .Some(e) {
+        d.clipboard_fault = .None
+        .Failed(e)
+    } else if put is .Some(raw) {
+        d.clipboard = raw.clone()
+        .Put
+    } else {
+        .Got(d.clipboard.clone())
+    })
+}
+
 priv fn desk_poll(mut d: SimDesk) -> Option<WindowEvent> {
     while first(mut d.queue) is .Some(next) {
         match next {
@@ -150,6 +174,9 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
             d.full = desc.fullscreen
             d.hidden = desc.hidden
             d.size = (0, 0)
+            d.cursor = .Arrow
+            d.clipboard_coming = .None
+            d.clipboard_there = .None
             d.held.clear()
             d.input.clear()
             d.queue.clear()
@@ -160,7 +187,12 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
         }
     }
     fn close(id: WindowId) { st.with { mut d => assert d.open == .Some(id); d.open = .None } }
-    fn poll(id: WindowId) -> Option<WindowEvent> { st.with { mut d => desk_poll(mut d) } }
+    fn poll(id: WindowId) -> Option<WindowEvent> {
+        st.with { mut d =>
+            if d.clipboard_coming is .Some(_) { d.clipboard_there = std.mem.replace(mut d.clipboard_coming, .None) }
+            desk_poll(mut d)
+        }
+    }
     fn set_title(id: WindowId, title: str) { st.with { mut d => d.title = title.clone() } }
     fn set_fullscreen(id: WindowId, on: bool) fails { WindowError } {
         let (width, height) = if on { (1920u32, 1080u32) } else { (1280u32, 720u32) }
@@ -179,6 +211,10 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
             d.queue.push(.Window(if on { .FocusLost } else { .FocusGained }))
         }
     }
+    fn set_cursor(id: WindowId, shape: CursorShape) { st.with { mut d => d.cursor = shape } }
+    fn clipboard_put(id: WindowId, text: str) { st.with { mut d => desk_clipboard(mut d, .Some(std.bytes.of_str(text).clone())) } }
+    fn clipboard_get(id: WindowId) { st.with { mut d => desk_clipboard(mut d, .None) } }
+    fn clipboard_next(id: WindowId) -> Option<ClipboardDone> { st.with { mut d => std.mem.replace(mut d.clipboard_there, .None) } }
 
     // --- InputEvents ---
     fn next() -> Option<InputEvent> { st.with { mut d => first(mut d.input) } }
@@ -205,6 +241,10 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
     fn fail_open(error: WindowError) { st.with { mut d => d.fault = .Some(error) } }
     fn is_open() -> bool { st.with { mut d => d.open is .Some(_) } }
     fn is_hidden() -> bool { st.with { mut d => d.hidden } }
+    fn cursor() -> CursorShape { st.with { mut d => d.cursor } }
+    fn clipboard() -> Vec<u8> { st.with { mut d => d.clipboard.clone() } }
+    fn set_clipboard(raw: [u8]) { st.with { mut d => d.clipboard = raw.to_vec() } }
+    fn fail_clipboard(error: ClipboardError) { st.with { mut d => d.clipboard_fault = .Some(error) } }
     fn title() -> str { st.with { mut d => d.title.clone() } }
     fn surfaces() -> u32 { st.with { mut d => d.surfaces } }
 }

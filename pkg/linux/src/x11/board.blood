@@ -1,0 +1,140 @@
+/// The clipboard. On X11 it holds nothing itself: a window owns it, and hands its text to whoever asks. Pure, as
+/// `front.blood`. Both ways begin with the server's time, by which it knows who was last.
+namespace bgame_linux
+
+/// More of the text is never taken: it's too long.
+const BOARD_BYTES: u64 = bgame.CLIPBOARD_BYTES * 2
+
+/// What is being waited for.
+@derive(Copy, Eq, Show)
+priv enum Step {
+    Nothing
+    /// The server's time, to own the clipboard or to ask for what it holds.
+    TimeToOwn
+    TimeToAsk
+    /// Whether it is ours.
+    Owned
+    /// The other program.
+    Handed
+    /// The property it wrote.
+    Taken
+    /// The next piece of a text that comes in several.
+    Piece
+}
+
+priv struct Board {
+    /// What the window owns, and since when.
+    priv own: Option<Vec<u8>> = .None
+    priv since: u32 = 0
+    /// What it wants to own.
+    priv next: Vec<u8> = []
+    priv step: Step = .Nothing
+    /// The time in the question, by which its answer is known.
+    priv asked: u32 = 0
+    priv pieces: bool = false
+    priv got: Vec<u8> = []
+    priv done: Option<bgame.ClipboardDone> = .None
+}
+
+priv fn board_ends(mut f: Front, move done: bgame.ClipboardDone) {
+    f.board.step = .Nothing
+    f.board.done = .Some(move done)
+}
+
+/// `put`: `None` to get what is there.
+priv fn board_begin(mut f: Front, move put: Option<Vec<u8>>, mut out: Outbox) {
+    f.board.done = .None
+    f.board.step = .TimeToAsk
+    if put is .Some(text) {
+        f.board.next = text.clone()
+        f.board.step = .TimeToOwn
+    }
+    put_stamp(mut out, f.window, f.atoms.stamp)
+}
+
+/// A property of the window changed: `new`, or taken away.
+priv fn board_property(mut f: Front, name: u32, time: u32, new: bool, mut out: Outbox) {
+    let a = f.atoms
+    if name == a.stamp && f.board.step == .TimeToOwn {
+        f.board.step = .Owned
+        f.board.asked = time
+        put_own(mut out, f.window, a.clipboard, time)
+    } else if name == a.stamp && f.board.step == .TimeToAsk {
+        f.board.step = .Handed
+        f.board.asked = time
+        f.board.pieces = false
+        f.board.got.clear()
+        put_convert(mut out, f.window, a.clipboard, a.utf8, a.paste, time)
+    } else if name == a.paste && new && f.board.step == .Piece {
+        board_take(mut f, mut out)
+    }
+}
+
+priv fn board_take(mut f: Front, mut out: Outbox) {
+    f.board.step = .Taken
+    put_take_property(mut out, f.window, f.atoms.paste, (BOARD_BYTES / 4).to_u32() + 1, .Some(.Pasted))
+}
+
+/// The server's word whose the clipboard is. Whoever took it before this made a `SELECTION_CLEAR` that came before, too.
+priv fn board_owned(mut f: Front, b: [u8]) {
+    if f.board.step != .Owned { return }
+    if !fits(b, 0, 12) || b[0] != 1 || u32_at(b, 8) != f.window {
+        board_ends(mut f, .Failed(.Refused))
+        return
+    }
+    f.board.own = .Some(std.mem.replace(mut f.board.next, []))
+    f.board.since = f.board.asked
+    board_ends(mut f, .Put)
+}
+
+/// The other program is ready, or there is none, or it has no such text.
+priv fn board_handed(mut f: Front, b: [u8], mut out: Outbox) requires b.len() >= 32 {
+    let mine = u32_at(b, 8) == f.window && u32_at(b, 12) == f.atoms.clipboard && u32_at(b, 4) == f.board.asked
+    if f.board.step != .Handed || !mine { return }
+    if u32_at(b, 20) == 0 { board_ends(mut f, .Got([])) } else { board_take(mut f, mut out) }
+}
+
+/// What it wrote. A long text comes in pieces, each after the one before was taken away, and an empty one at the end.
+priv fn board_taken(mut f: Front, b: [u8]) {
+    if f.board.step != .Taken { return }
+    if !fits(b, 0, 32) || b[0] != 1 {
+        board_ends(mut f, .Failed(.Refused))
+        return
+    }
+    if !f.board.pieces && u32_at(b, 8) == f.atoms.incr {
+        f.board.pieces = true
+        f.board.step = .Piece
+        return
+    }
+    let len = property_len(b, 8)
+    if u32_at(b, 12) != 0 || f.board.got.len() + len > BOARD_BYTES {
+        board_ends(mut f, .Failed(.TooLong))
+        return
+    }
+    f.board.got.push_bytes(b[32..32 + len])
+    if f.board.pieces && len > 0 {
+        f.board.step = .Piece
+        return
+    }
+    let got = std.mem.replace(mut f.board.got, [])
+    board_ends(mut f, .Got(move got))
+}
+
+/// Somebody asks for what the window owns.
+priv fn board_hand(f: Front, b: [u8], mut out: Outbox) requires b.len() >= 32 {
+    let (time, from, to, selection) = (u32_at(b, 4), u32_at(b, 8), u32_at(b, 12), u32_at(b, 16))
+    let (kind, wanted) = (u32_at(b, 20), u32_at(b, 24))
+    if from != f.window { return }
+    let a = f.atoms
+    // Old programs name no property.
+    let property = if wanted == 0 { kind } else { wanted }
+    let given = false
+    // Not to one who asked before it was the window's.
+    if f.board.own is .Some(text) && selection == a.clipboard && (time == 0 || not_before(time, f.board.since)) {
+        given = kind == a.targets || kind == a.timestamp || kind == a.utf8
+        if kind == a.targets { put_property(mut out, to, property, ATOM, [a.targets, a.timestamp, a.utf8]) }
+        if kind == a.timestamp { put_property(mut out, to, property, INTEGER, [f.board.since]) }
+        if kind == a.utf8 { put_text(mut out, to, property, a.utf8, text) }
+    }
+    put_handed(mut out, to, selection, kind, if given { property } else { 0 }, time)
+}

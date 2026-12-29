@@ -66,6 +66,10 @@ priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, H
     fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_fullscreen(mut d, id, on)? } }
     fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_capture(mut d, id, on)? } }
     fn set_hidden(id: bgame.WindowId, on: bool) { st.with { mut d => desk_hide(mut d, id, on) } }
+    fn set_cursor(id: bgame.WindowId, shape: bgame.CursorShape) { st.with { mut d => desk_shape(d, id, shape) } }
+    fn clipboard_put(id: bgame.WindowId, text: str) { st.with { mut d => desk_board(mut d, id, .Some(text.clone())) } }
+    fn clipboard_get(id: bgame.WindowId) { st.with { mut d => desk_board(mut d, id, .None) } }
+    fn clipboard_next(id: bgame.WindowId) -> Option<bgame.ClipboardDone> { st.with { mut d => desk_board_next(mut d) } }
     fn next() -> Option<bgame.InputEvent> { st.with { mut d => d.r.inputs.pop_front() } }
     fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { st.with { mut d => desk_native(d, window) } }
 

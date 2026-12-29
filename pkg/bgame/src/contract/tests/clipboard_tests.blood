@@ -1,0 +1,111 @@
+namespace bgame
+
+/// Polls once, as a frame does, and takes the answer.
+priv fn clipboard_frame(w: OpenWindow) -> Option<ClipboardAnswer> needs { Window, Clipboard } {
+    while Window.poll(w) is .Some(_) {}
+    Clipboard.next()
+}
+
+test "text goes to the clipboard and comes back, a frame later" {
+    provide { Window.Sim } {
+        assert (try Clipboard.get()) == .Err(.Refused)
+        assert Clipboard.next() == .None
+        let w = Window.open(WindowDesc { title: "a" })?
+        defer Window.close(move w)
+        assert clipboard_frame(w) == .None
+        Clipboard.put("Größe\n日本語 😀")?
+        assert Clipboard.next() == .None
+        assert (try Clipboard.put("b")) == .Err(.Busy) && (try Clipboard.get()) == .Err(.Busy)
+        assert clipboard_frame(w) == .Some(.Put)
+        assert clipboard_frame(w) == .None
+        assert WindowTape.clipboard() == std.bytes.of_str("Größe\n日本語 😀").clone()
+        Clipboard.get()?
+        assert clipboard_frame(w) == .Some(.Text("Größe\n日本語 😀"))
+    }
+}
+
+test "what is on the clipboard comes from outside" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a" })?
+        defer Window.close(move w)
+        WindowTape.set_clipboard([])
+        Clipboard.get()?
+        assert clipboard_frame(w) == .Some(.Text(""))
+        WindowTape.set_clipboard(std.bytes.of_str("a\r\nb\rc\n\r\n\0d"))
+        Clipboard.get()?
+        assert clipboard_frame(w) == .Some(.Text("a\nb\rc\n\n"))
+        // Half a character, and one that is written in too many bytes.
+        let broken: [Vec<u8>; 3] = [[0xC3], [0x61, 0xC0, 0x80], [0xED, 0xA0, 0x80]]
+        for raw in broken {
+            WindowTape.set_clipboard(raw)
+            Clipboard.get()?
+            assert clipboard_frame(w) == .Some(.GetFailed(.NotText))
+        }
+        let long = Vec.zeroed_u8(CLIPBOARD_BYTES + 1)
+        for i in 0..long.len() { long[i] = 'x' }
+        WindowTape.set_clipboard(long)
+        Clipboard.get()?
+        assert clipboard_frame(w) == .Some(.GetFailed(.TooLong))
+        let text = std.bytes.to_str(long)?
+        assert (try Clipboard.put(text)) == .Err(.TooLong)
+        // That one asked for nothing, so the next may.
+        Clipboard.put(text[1..text.len()].clone())?
+        assert clipboard_frame(w) == .Some(.Put)
+        Clipboard.get()?
+        assert clipboard_frame(w) is .Some(.Text(back)) && back.len() == CLIPBOARD_BYTES
+    }
+}
+
+priv fn clipboard_left_waiting() needs { Window, WindowTape, Clipboard, std.test.Asserts } fails { WindowError, ClipboardError } {
+    let w = Window.open(WindowDesc { title: "a" })?
+    defer Window.close(move w)
+    WindowTape.fail_clipboard(.Busy)
+    Clipboard.put("a")?
+    assert clipboard_frame(w) == .Some(.PutFailed(.Busy))
+    WindowTape.fail_clipboard(.Refused)
+    Clipboard.get()?
+    assert clipboard_frame(w) == .Some(.GetFailed(.Refused))
+    Clipboard.get()?
+}
+
+test "the system says no, and a window that closes takes its question with it" {
+    provide { Window.Sim } {
+        clipboard_left_waiting()?
+        assert Clipboard.next() == .None
+        let again = Window.open(WindowDesc { title: "b" })?
+        defer Window.close(move again)
+        assert clipboard_frame(again) == .None
+        Clipboard.get()?
+        assert clipboard_frame(again) == .Some(.Text(""))
+    }
+}
+
+test "any bytes are text that keeps to its limits, or an error" (seed: u64, mut t: std.Tape) {
+    let raw: Vec<u8> = []
+    for _ in 0..t.pick(40) { raw.push(if t.pick(3) == 0 { [0u8, '\r', '\n', 0xC3, 0xA9, 0xF0][t.pick(6)] } else { t.pick(256).to_u8() }) }
+    match try clipboard_text(raw) {
+        .Ok(text) => {
+            assert text.len() <= raw.len() && !text.contains("\0") && !text.contains("\r\n")
+            // Clean text stays as it is.
+            assert (try clipboard_text(std.bytes.of_str(text))) == .Ok(text)
+        }
+        .Err(e) => assert e == .NotText
+    }
+}
+
+test "the cursor keeps its shape until the next, also while it is held or the window is hidden" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a" })?
+        defer Window.close(move w)
+        while Window.poll(w) is .Some(_) {}
+        assert Window.state(w).cursor == .Arrow
+        Window.set_cursor(w, .Hand)
+        assert WindowTape.cursor() == .Hand
+        Window.capture_cursor(w, true)?
+        Window.set_cursor(w, .Text)
+        Window.capture_cursor(w, false)?
+        Window.hide(w)
+        Window.show(w)
+        assert Window.state(w).cursor == .Text && WindowTape.cursor() == .Text
+    }
+}

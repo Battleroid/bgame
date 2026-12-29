@@ -5,6 +5,7 @@ namespace bgame_linux
 // Atoms that every server has.
 const ATOM: u32 = 4
 const CARDINAL: u32 = 6
+const INTEGER: u32 = 19
 const RESOURCE_MANAGER: u32 = 23
 const STRING: u32 = 31
 const WINDOW: u32 = 33
@@ -22,6 +23,9 @@ const UNMAP_NOTIFY: u8 = 18
 const MAP_NOTIFY: u8 = 19
 const CONFIGURE_NOTIFY: u8 = 22
 const PROPERTY_NOTIFY: u8 = 28
+const SELECTION_CLEAR: u8 = 29
+const SELECTION_REQUEST: u8 = 30
+const SELECTION_NOTIFY: u8 = 31
 const CLIENT_MESSAGE: u8 = 33
 const MAPPING_NOTIFY: u8 = 34
 const GENERIC_EVENT: u8 = 35
@@ -55,6 +59,10 @@ priv enum Ask {
     State
     /// The settings that hold the scale.
     Settings
+    /// Whose the clipboard is.
+    Owner
+    /// What another program handed over from it.
+    Pasted
 }
 
 @derive(Copy)
@@ -169,6 +177,29 @@ priv fn put_message(mut o: Outbox, to: u32, events: u32, about: u32, kind: u32, 
     out_end(mut o, .None)
 }
 
+/// Gives the property and takes it away, if that is all of it.
+priv fn put_take_property(mut o: Outbox, window: u32, name: u32, units: u32, ask: Option<Ask>) {
+    put_ask(mut o, 20, 1, [window, name, 0, 0, units], ask)
+}
+
+// --- The clipboard ---------------------------------------------------------------------------
+
+/// Makes it the window's, and asks whether it is.
+priv fn put_own(mut o: Outbox, window: u32, selection: u32, time: u32) {
+    put(mut o, 22, 0, [window, selection, time])
+    put_ask(mut o, 23, 0, [selection], .Some(.Owner))
+}
+/// Asks whoever has it to write it into a property of the window.
+priv fn put_convert(mut o: Outbox, window: u32, selection: u32, kind: u32, property: u32, time: u32) {
+    put(mut o, 24, 0, [window, selection, kind, property, time])
+}
+/// The answer to somebody who asked for that. `property` 0: no.
+priv fn put_handed(mut o: Outbox, to: u32, selection: u32, kind: u32, property: u32, time: u32) {
+    out_begin(mut o, 25, 0)
+    out_u32s(mut o, [to, 0, SELECTION_NOTIFY.to_u32(), time, to, selection, kind, property, 0, 0])
+    out_end(mut o, .None)
+}
+
 // --- The pointer -----------------------------------------------------------------------------
 
 /// A cursor nobody sees: one point, not drawn. `ids` are three new ones, the first for the cursor.
@@ -181,6 +212,20 @@ priv fn put_no_cursor(mut o: Outbox, root: u32, ids: (u32, u32, u32)) {
     put(mut o, 60, 0, [pen])
     put(mut o, 54, 0, [picture])
 }
+/// The cursors of a hand and of a bar between letters, from the font that every server has.
+priv fn put_shapes(mut o: Outbox, font: u32, hand: u32, bar: u32) {
+    out_begin(mut o, 45, 0)
+    out_u32s(mut o, [font, 6])
+    o.bytes.push_str("cursor")
+    out_end(mut o, .None)
+    for (cursor, picture) in [(hand, 60u32), (bar, 152u32)] {
+        // Black, with a white edge: its mask is the next one.
+        put(mut o, 94, 0, [cursor, font, font, picture | (picture + 1) << 16, 0, 0xffff_0000, 0xffff_ffff])
+    }
+    put(mut o, 46, 0, [font])
+}
+/// 0: the one of the desktop.
+priv fn put_shape(mut o: Outbox, window: u32, cursor: u32) { put(mut o, 2, 0, [window, 0x4000, cursor]) }
 /// Holds the pointer inside of the window. The answer's second byte is 0 when that worked.
 priv fn put_ask_grab(mut o: Outbox, window: u32, cursor: u32) {
     out_begin(mut o, 26, 1)

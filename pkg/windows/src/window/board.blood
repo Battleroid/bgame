@@ -1,0 +1,192 @@
+/// The clipboard. Another program may have it open, may hang, or may only have promised its text, and Windows waits for that
+/// one without an end. So a thread is started for each thing that is asked, and `poll` never waits for it.
+namespace bgame_windows.window
+
+/// How long the thread tries to open it, and how long to wait in between, in milliseconds and in steps of 100 ns.
+priv const BOARD_TRIES_MS: u64 = 500
+priv const BOARD_PAUSE: u64 = 50_000
+/// After this long the program hears that it didn't work, whatever the thread still waits for.
+priv const BOARD_LATE_MS: u64 = 1500
+/// A thread that takes longer than this when the window is closed is left behind.
+priv const BOARD_END_MS: u32 = 100
+/// More of the text is never read: it's too long.
+priv const BOARD_UNITS: u64 = bgame.CLIPBOARD_BYTES * 2 + 1
+
+/// What the thread found. `there` is set last.
+priv struct BoardSlot {
+    priv done: std.sync.Mutex<Option<bgame.ClipboardDone>>
+    priv there: std.sync.Atomic<bool>
+    /// Nobody waits for it any more.
+    priv over: std.sync.Atomic<bool>
+}
+
+/// All that the thread owns. `put`: `None` to get what is there.
+priv linear struct BoardJob { slot: std.sync.Shared<BoardSlot>, w: Native, desktop: Option<DesktopHandle>, put: Option<str> }
+priv fn board_job_drop(move job: BoardJob) {
+    let BoardJob { slot, .. } = move job
+    board_slot_drop(move slot)
+}
+
+priv fn board_slot_drop(move slot: std.sync.Shared<BoardSlot>) {
+    std.sync.Shared.release_with(move slot) { move s =>
+        let BoardSlot { done, .. } = move s
+        let _ = std.sync.Mutex.into_inner(move done)
+    }
+}
+
+// --- The thread --------------------------------------------------------------------------------
+
+priv fn board_run(move job: BoardJob) needs { Win } {
+    let BoardJob { slot, w, desktop, put } = move job
+    // Its clipboard is the one of the program's window station, and that goes by the desktop.
+    if desktop is .Some(d) { let _ = Win.desktop_use(d) }
+    let done = slot.with { s => if put is .Some(text) { board_put(w, s, text) } else { board_get(w, s) } }
+    slot.with { s =>
+        s.done.with { mut d => d = .Some(done.clone()) }
+        s.there.store(true, .Release)
+    }
+    board_slot_drop(move slot)
+}
+
+/// Whether it could be opened. Then it has to be closed again.
+priv fn board_opened(w: Native, s: BoardSlot) -> bool needs { Win } {
+    let until = Win.milliseconds() + BOARD_TRIES_MS
+    let timer = Win.timer()
+    defer { if timer is .Some(t) { Win.timer_close(t) } }
+    loop {
+        if Win.board_open(w) == 0 { return true }
+        if Win.milliseconds() >= until || s.over.load(.Acquire) { return false }
+        let .Some(t) = timer else { return false }
+        if !Win.timer_wait(t, BOARD_PAUSE) { return false }
+    }
+}
+
+priv fn board_put(w: Native, s: BoardSlot, text: str) -> bgame.ClipboardDone needs { Win } {
+    let wide = board_wide(text)
+    let .Some(m) = Win.memory(wide.len() * 2) else { return .Failed(.Refused) }
+    let mine = true
+    defer { if mine { Win.memory_free(m) } }
+    if Win.memory_write(m, wide) != wide.len() { return .Failed(.Refused) }
+    if !board_opened(w, s) { return .Failed(.Busy) }
+    defer { let _ = Win.board_close() }
+    if Win.board_empty() != 0 || Win.board_set(m) != 0 { return .Failed(.Refused) }
+    // The clipboard frees it from here on.
+    mine = false
+    .Put
+}
+
+priv fn board_get(w: Native, s: BoardSlot) -> bgame.ClipboardDone needs { Win } {
+    if !Win.board_has_text() { return .Got([]) }
+    if !board_opened(w, s) { return .Failed(.Busy) }
+    defer { let _ = Win.board_close() }
+    // Somebody may have put something else there meanwhile.
+    if !Win.board_has_text() { return .Got([]) }
+    let .Some(m) = Win.board_text() else { return .Failed(.Refused) }
+    let units = [0u16 for _ in 0..std.num.min<u64>(Win.memory_size(m) / 2, BOARD_UNITS)]
+    if Win.memory_read(m, mut units) != units.len() { return .Failed(.Refused) }
+    .Got(board_bytes(units))
+}
+
+/// As Windows wants lines to end.
+priv fn board_wide(text: str) -> Vec<u16> { wide_text(text.replace("\n", "\r\n")) }
+
+/// UTF-8 up to a 0. Half a character becomes a byte that is never in UTF-8, so that `bgame` finds it.
+priv fn board_bytes(units: [u16]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(units.len())
+    let i: u64 = 0
+    while i < units.len() && units[i] != 0 {
+        let unit = units[i].to_u32()
+        i += 1
+        let c = unit
+        if unit >= 0xD800 && unit < 0xE000 {
+            let next = if i < units.len() { units[i].to_u32() } else { 0u32 }
+            if unit >= 0xDC00 || next < 0xDC00 || next >= 0xE000 {
+                out.push(0xFF)
+                continue
+            }
+            i += 1
+            c = 0x10000 + ((unit - 0xD800) << 10) + (next - 0xDC00)
+        }
+        if c < 0x80 {
+            out.push(c.to_u8())
+        } else if c < 0x800 {
+            out.push((0xC0 | (c >> 6)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        } else {
+            if c < 0x10000 {
+                out.push((0xE0 | (c >> 12)).to_u8())
+            } else {
+                out.push((0xF0 | (c >> 18)).to_u8())
+                out.push((0x80 | ((c >> 12) & 0x3F)).to_u8())
+            }
+            out.push((0x80 | ((c >> 6) & 0x3F)).to_u8())
+            out.push((0x80 | (c & 0x3F)).to_u8())
+        }
+    }
+    out
+}
+
+// --- The game's side ---------------------------------------------------------------------------
+
+/// The thread, while it runs.
+priv linear struct Board { slot: std.sync.Shared<BoardSlot>, thread: Handle }
+
+priv fn board_start(w: Native, move put: Option<str>) -> Option<Board> needs { Win } {
+    let slot = std.sync.Shared.new(BoardSlot { done: std.sync.Mutex.new(Option<bgame.ClipboardDone>.None), there: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false) })
+    let error: u32 = 0
+    if thread_start(.Board(BoardJob { slot: slot.share(), w, desktop: Win.desktop(), put: move put }), mut error) is .Some(thread) {
+        return .Some(Board { slot, thread })
+    }
+    board_slot_drop(move slot)
+    .None
+}
+
+/// Lets go of the thread, which may still run: what it uses is its own.
+priv fn board_leave(move b: Board) needs { Win } {
+    let Board { slot, thread, .. } = move b
+    assert Win.handle_close(thread)
+    board_slot_drop(move slot)
+}
+
+priv fn board_shut(move b: Board) needs { Win } {
+    b.slot.with { s => s.over.store(true, .Release) }
+    let _ = Win.wait(b.thread, BOARD_END_MS)
+    board_leave(move b)
+}
+
+/// Begins to put `put` there, or to get what is there.
+priv fn desk_board(mut d: Desk, id: bgame.WindowId, move put: Option<str>) needs { Win } {
+    let .Some(v) = d.live else { return }
+    if v.id != id { return }
+    // Only one that was given up can still be there. A second one beside it could overtake it.
+    if d.board is .Some(b) && Win.wait(b.thread, 0) == STILL_CLOSED {
+        d.board_failed = .Some(.Busy)
+        return
+    }
+    match move std.mem.take(mut d.board) { .Some(old) => board_leave(move old), .None => {} }
+    d.board_late = false
+    d.board_until = Win.milliseconds() + BOARD_LATE_MS
+    match move board_start(v.w, move put) {
+        .Some(b) => match move std.mem.replace(mut d.board, .Some(move b)) { .Some(old) => board_leave(move old), .None => {} }
+        .None => d.board_failed = .Some(.Refused)
+    }
+}
+
+priv fn desk_board_next(mut d: Desk) -> Option<bgame.ClipboardDone> needs { Win } {
+    if d.board_failed is .Some(e) {
+        d.board_failed = .None
+        return .Some(.Failed(e))
+    }
+    let .Some(b) = d.board else { return .None }
+    if d.board_late { return .None }
+    let there = b.slot.with { s => s.there.load(.Acquire) }
+    if there {
+        let done = b.slot.with { s => s.done.with { mut d => std.mem.replace(mut d, .None) } }
+        match move std.mem.take(mut d.board) { .Some(old) => board_leave(move old), .None => {} }
+        return done
+    }
+    if Win.milliseconds() < d.board_until { return .None }
+    b.slot.with { s => s.over.store(true, .Release) }
+    d.board_late = true
+    .Some(.Failed(.Busy))
+}

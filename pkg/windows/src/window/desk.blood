@@ -143,6 +143,12 @@ priv struct Desk {
     priv r: Reader
     priv fault: Fault = Fault {}
     priv vulkan: Option<VulkanFile> = .None
+    /// What was asked of the clipboard, and that it couldn't even begin.
+    priv board: Option<Board> = .None
+    /// From when on the program is told that it took too long, and that it was.
+    priv board_until: u64 = 0
+    priv board_late: bool = false
+    priv board_failed: Option<bgame.ClipboardError> = .None
 }
 
 /// Notes a failure, and says whether there was none.
@@ -375,7 +381,8 @@ priv fn desk_new() -> std.sync.Mutex<Desk> needs { Win } { std.sync.Mutex.new(De
 
 /// A window that is still open is shut. `Window.Hosted` leaves none: its handle is `linear`, too.
 priv fn desk_end(move st: std.sync.Mutex<Desk>) needs { Win } {
-    let Desk { live, r, vulkan, .. } = std.sync.Mutex.into_inner(move st)
+    let Desk { live, r, vulkan, board, .. } = std.sync.Mutex.into_inner(move st)
+    match move board { .Some(b) => board_shut(move b), .None => {} }
     match move live {
         .Some(v) => shut(move v, mut r)
         .None => {}
@@ -398,6 +405,8 @@ priv fn desk_open(mut d: Desk, id: bgame.WindowId, desc: bgame.WindowDesc, showi
 priv fn desk_close(mut d: Desk, id: bgame.WindowId) needs { Win } {
     let .Some(v) = std.mem.take(mut d.live) else { return }
     assert v.id == id
+    d.board_failed = .None
+    match move std.mem.take(mut d.board) { .Some(b) => board_shut(move b), .None => {} }
     shut(move v, mut d.r)
 }
 
@@ -447,6 +456,12 @@ priv fn desk_hide(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } {
         d.kept.turned = true
         if !on { d.kept.large = false }
     }
+}
+
+/// As `desk_hide`, it only leaves word for the window's thread.
+priv fn desk_shape(d: Desk, id: bgame.WindowId, shape: bgame.CursorShape) needs { Win } {
+    let n = match shape { .Arrow => 0u32, .Hand => 1, .Text => 2 }
+    if d.live is .Some(v) && v.id == id { assert Win.shape(v.w, n) }
 }
 
 priv fn desk_native(d: Desk, id: bgame.WindowId) -> Option<bgame.Win32Window> needs { Win } {
