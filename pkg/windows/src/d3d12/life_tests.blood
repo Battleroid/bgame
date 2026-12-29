@@ -157,6 +157,41 @@ test "life: structures are as large as D3D12's" {
     assert std.mem.size_of<SamplerState>() == 52 && std.mem.size_of<Drawing>() == 392 && std.mem.size_of<Parameter>() == 20 && std.mem.size_of<Element>() == 20
 }
 
+priv fn no_object(move own: Option<Own<Memory>>) { match move own { .Some(o) => { let Own { .. } = move o }, .None => {} } }
+
+test "life: memory of uploads goes when nothing wants it, the largest first, and enough for a picture stays" {
+    let mb: u64 = 1_048_576
+    let chunks: Vec<Chunk> = Vec.new_linear()
+    let all: u64 = 0
+    for _ in 0u32..8 {
+        let size = next_chunk(512, all)
+        chunks.push_linear(Chunk { own: .None, memory: NOWHERE, mapped: .None, size, used: 0, until: 10 })
+        all += size
+    }
+    assert [chunks[i].size / mb for i in 0..8u64] == [1, 1, 2, 4, 8, 16, 16, 16]
+    assert next_chunk(20 * mb, 0) == 20 * mb
+    // The card isn't done, or it was only just used.
+    assert spare_chunk(chunks, 9, 1000) == .None
+    assert spare_chunk(chunks, 10, 10 + KEPT_FOR - 1) == .None
+    // One is being filled.
+    chunks[7].until = STILL_OPEN
+    let went: Vec<u64> = []
+    while spare_chunk(chunks, 10, 10 + KEPT_FOR) is .Some(i) {
+        went.push(chunks[i].size / mb)
+        let Chunk { own, .. } = std.mem.replace(mut chunks[i], no_chunk())
+        no_object(move own)
+    }
+    assert went == [16, 16, 8, 4, 2, 1, 1]
+    // One huge upload doesn't stay, though little is left without it.
+    chunks[7].until = 10
+    chunks[7].size = 200 * mb
+    assert spare_chunk(chunks, 10, 10 + KEPT_FOR) == .Some(7)
+    chunks.drain_with { move k =>
+        let Chunk { own, .. } = move k
+        no_object(move own)
+    }
+}
+
 test "life: runs of descriptors never overlap" (seed: u64, mut t: std.Tape) {
     let room = room_new(256)
     let taken: Vec<bool> = Vec.filled(256, false)

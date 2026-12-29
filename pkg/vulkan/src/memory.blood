@@ -36,7 +36,12 @@ priv linear struct Room { priv uses: u32, priv block: u32, priv at: u64, priv si
 
 priv linear struct Heap { priv blocks: Vec<Block>, priv types: AdapterMemory }
 
-priv const BLOCK_SIZE: u64 = 67_108_864
+/// What blocks begin with, and what they grow to: each is as large as all of its kind before it. So a program that needs little
+/// holds little, and one that needs much takes few pieces.
+priv const FIRST_BLOCK: u64 = 4_194_304
+/// For memory that the program reads: it holds numbers, or a picture once in a while.
+priv const FIRST_READBACK: u64 = 1_048_576
+priv const BLOCK_SIZE: u64 = 33_554_432
 
 priv fn heap_new(types: AdapterMemory) -> Heap { Heap { blocks: [], types } }
 
@@ -68,8 +73,9 @@ priv const PLAIN_MEMORY: u32 = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_P
 /// Room for something with these needs.
 priv fn take_room(d: Device, mut h: Heap, needs: Needs, keep: Keep, images: bool) -> Room needs { Vk } fails { Refused } {
     let .Some(kind) = pick_type(h.types, needs.types, keep) else { fail refused(.AllocateMemory, VK_ERROR_OUT_OF_DEVICE_MEMORY) }
-    let shared = std.num.min<u64>(BLOCK_SIZE, h.types.heaps[h.types.types[kind].heap].size / 16)
-    let single = needs.size > shared / 2
+    let most = std.num.min<u64>(BLOCK_SIZE, h.types.heaps[h.types.types[kind].heap].size / 16)
+    // Uploads share buffers among themselves: `Chunk`. Each has its memory alone, so all of it goes when the buffer does.
+    let single = keep is .Upload || needs.size > most / 2
     if !single {
         for i in 0..h.blocks.len() {
             if h.blocks[i].kind == kind && h.blocks[i].keep == keep && h.blocks[i].images == images && !h.blocks[i].single {
@@ -77,9 +83,20 @@ priv fn take_room(d: Device, mut h: Heap, needs: Needs, keep: Keep, images: bool
             }
         }
     }
-    let i = add_block(d, mut h, if single { needs.size } else { shared }, kind, images, single, keep)?
+    let size = if single { needs.size } else { next_block(h, kind, keep, images, needs.size, most) }
+    let i = add_block(d, mut h, size, kind, images, single, keep)?
     let .Some(room) = take_from(mut h.blocks[i], i.to_u32(), needs) else { fail refused(.AllocateMemory, VK_ERROR_OUT_OF_DEVICE_MEMORY) }
     room
+}
+
+/// How large the next block for things that share is. Something of `size` fits, which is at most half of `most`.
+priv fn next_block(h: Heap, kind: u32, keep: Keep, images: bool, size: u64, most: u64) -> u64 {
+    let all: u64 = 0
+    for b in h.blocks {
+        if b.memory is .Some(_) && b.kind == kind && b.keep == keep && b.images == images && !b.single { all += b.size }
+    }
+    let first = if keep is .Readback { FIRST_READBACK } else { FIRST_BLOCK }
+    std.num.max<u64>(size, std.num.min<u64>(most, std.num.max<u64>(first, all)))
 }
 
 priv fn take_from(mut b: Block, i: u32, needs: Needs) -> Option<Room> {

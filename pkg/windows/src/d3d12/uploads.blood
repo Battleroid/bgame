@@ -2,11 +2,14 @@
 /// That memory comes in chunks that are used again when the card is done with them.
 namespace bgame_windows.d3d12
 
-/// What most chunks have. One upload that needs more gets a chunk of its own, which goes as soon as it is done.
-priv const CHUNK: u64 = 4_194_304
-
-/// How many of those stay for later. More of them, after a loading screen for one, go when they are done.
-priv const SPARE: u32 = 16
+/// What the first chunk of a submission has at least. The ones after it are as large as all before them, up to `MOST_CHUNK`:
+/// a picture gets by with little, and a level that is loaded at once with few chunks.
+priv const FIRST_CHUNK: u64 = 1_048_576
+priv const MOST_CHUNK: u64 = 16_777_216
+/// So many bytes of chunks are never given back, so that what a picture needs is there. A larger one doesn't count for that.
+priv const ALWAYS_KEPT: u64 = 8_388_608
+/// The others go when so many submissions did without them, one with each submission.
+priv const KEPT_FOR: u64 = 120
 
 /// Memory that is written from the front. `until`: the submission that reads it, or `STILL_OPEN` while more can be added.
 priv linear struct Chunk {
@@ -38,17 +41,27 @@ priv fn chunk_fits(k: Chunk, size: u64, done: u64) -> bool {
     k.own is .Some(_) && size <= k.size - used
 }
 
+/// How large a chunk for `size` bytes is, when the same submission already has chunks of `before` bytes.
+priv fn next_chunk(size: u64, before: u64) -> u64 { std.num.max<u64>(size, std.num.min<u64>(MOST_CHUNK, std.num.max<u64>(FIRST_CHUNK, before))) }
+
 /// `size` bytes from a multiple of 512 on, as textures want them: which chunk, and where in it.
 priv fn take_room(mut c: Card, size: u64) -> (u32, u64) needs { Dx12 } fails { bgame.GpuError } {
     let whole = round_up(size, 512)
     let at: Option<u32> = .None
+    let before: u64 = 0
+    // An open one if it has room, else the smallest free one. So the large ones rest first.
     for i in 0..c.chunks.len_linear() {
-        if chunk_fits(c.chunks.view_linear()[i], whole, c.done) {
+        let open = c.chunks[i].until == STILL_OPEN
+        if open { before += c.chunks[i].size }
+        if !chunk_fits(c.chunks.view_linear()[i], whole, c.done) { continue }
+        if open {
             at = .Some(i.to_u32())
             break
         }
+        if at is .Some(b) && c.chunks[b].size <= c.chunks[i].size { continue }
+        at = .Some(i.to_u32())
     }
-    let i = at ?? add_chunk(mut c, std.num.max<u64>(whole, CHUNK))?
+    let i = at ?? add_chunk(mut c, next_chunk(whole, before))?
     if c.chunks[i].until != STILL_OPEN {
         c.chunks[i].used = 0
         c.chunks[i].until = STILL_OPEN
@@ -74,13 +87,23 @@ priv fn add_chunk(mut c: Card, size: u64) -> u32 needs { Dx12 } fails { bgame.Gp
     c.chunks.len_linear().to_u32() - 1
 }
 
-/// Frees the chunks that the card is done with, but for a few of the usual size.
+/// Called once with each submission.
 priv fn sweep_chunks(mut c: Card) needs { Dx12 } {
-    let kept: u32 = 0
-    for i in 0..c.chunks.len_linear() {
-        if c.chunks[i].until > c.done || c.chunks[i].own is .None { continue }
-        if c.chunks[i].size == CHUNK && kept < SPARE { kept += 1 } else { free_chunk(std.mem.replace(mut c.chunks[i], no_chunk())) }
+    if spare_chunk(c.chunks, c.done, c.submitted) is .Some(i) { free_chunk(std.mem.replace(mut c.chunks[i], no_chunk())) }
+}
+
+/// The largest free chunk that nothing wanted for long, unless it is a small one and too little would be left. `now`: the submission that is being made.
+priv fn spare_chunk(chunks: Vec<Chunk>, done: u64, now: u64) -> Option<u64> {
+    let all: u64 = 0
+    for i in 0..chunks.len_linear() { all += chunks[i].size }
+    let best: Option<u64> = .None
+    for i in 0..chunks.len_linear() {
+        let (size, until) = (chunks[i].size, chunks[i].until)
+        if size == 0 || until > done || until + KEPT_FOR > now || (size <= ALWAYS_KEPT && all - size < ALWAYS_KEPT) { continue }
+        if best is .Some(b) && chunks[b].size >= size { continue }
+        best = .Some(i)
     }
+    best
 }
 
 priv fn write_buffer(mut c: Card, index: u32, offset: u64, bytes: [u8]) needs { Dx12 } fails { bgame.GpuError } {

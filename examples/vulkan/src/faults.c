@@ -7,15 +7,18 @@ enum { OUT_OF_MEMORY = -2, LOST = -4, SURFACE_LOST = -1000000000, OUT_OF_DATE = 
 enum { MEMORY = 1, DEVICE = 2, SURFACE = 4, DATE = 8 };
 
 static Loader real_loader, real_device;
-static uint32_t calls, wanted, hit, late;
+static uint32_t calls, wanted, hit, late, pieces, taken;
 static int32_t error, live;
 static const char* where = "";
 
-void faults_reset(uint32_t at, int32_t e) { calls = 0; wanted = at; hit = 0; late = 0; error = e; live = 0; where = ""; }
+void faults_reset(uint32_t at, int32_t e) { calls = 0; wanted = at; hit = 0; late = 0; error = e; live = 0; pieces = 0; taken = 0; where = ""; }
 uint32_t bgame_vkt_failed(void) { return hit; }
 // Lists begun for a card that had said it is lost. A submission without one is fine: it frees a semaphore.
 uint32_t bgame_vkt_late(void) { return late; }
 int32_t bgame_vkt_live(void) { return live; }
+// Pieces of the card's memory that are held, and all that were ever asked for.
+uint32_t bgame_vkt_pieces(void) { return pieces; }
+uint32_t bgame_vkt_taken(void) { return taken; }
 void bgame_vkt_fault_name(char* out, size_t n) { size_t k = strlen(where); memcpy(out, where, k < n ? k : n); }
 
 static int fails(const char* name, int can) {
@@ -69,10 +72,11 @@ typedef uint64_t U;
         if (fails(#name, MEMORY more)) return error; \
         int32_t r = real_##name(a, b, c, out); \
         live += r == 0; \
+        if (r == 0 && strcmp(#name, "AllocateMemory") == 0) { pieces++; taken++; } \
         return r; }
 #define DESTROY(name) \
     static void(CALL* real_##name)(P, P, P); \
-    static void CALL my_##name(P a, P b, P c) { live -= b != NULL; real_##name(a, b, c); }
+    static void CALL my_##name(P a, P b, P c) { live -= b != NULL; pieces -= b != NULL && strcmp(#name, "FreeMemory") == 0; real_##name(a, b, c); }
 #define END(name) \
     static void(CALL* real_##name)(P, P); \
     static void CALL my_##name(P a, P b) { live -= a != NULL; real_##name(a, b); }

@@ -55,9 +55,6 @@ priv linear struct State {
     priv screen: Screen
 }
 
-/// Bytes of staging memory that are kept for later uploads.
-priv const MAX_RESTING: u64 = 67_108_864
-
 priv fn open_state(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
     let window: Option<bgame.WindowId> = if w is .Some(x) { .Some(x.id()) } else { .None }
     let up = open_instance(window, o.debug)?
