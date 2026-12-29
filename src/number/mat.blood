@@ -1,0 +1,150 @@
+/// 4x4 matrices in the memory order of a uniform buffer. The product is in `mat_kernel.blood`.
+namespace bgame
+
+/// Column-major: `m[0..4]` is column 0, `m[4..8]` column 1, and so on.
+@derive(Copy, Eq)
+pub struct Mat4 { pub m: [f32; 16] }
+
+pub fn mat4(m: [f32; 16]) -> Mat4 { Mat4 { m } }
+
+pub fn Mat4.identity() -> Mat4 {
+    mat4([
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ])
+}
+
+/// Right-handed perspective, `fov_y` radians high. Clip space is +Y down, with depth 0 at `near` and 1 at `far`.
+/// With `near` the larger one, depth is reversed.
+pub fn Mat4.perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4
+    requires fov_y > 0.0 && fov_y < PI && aspect > 0.0 && near > 0.0 && far > 0.0 && near != far
+        && near < std.f32.INFINITY && far < std.f32.INFINITY
+{
+    let f = 1.0 / std.f32.tan(fov_y * 0.5)
+    mat4([
+        f / aspect, 0.0, 0.0, 0.0,
+        0.0, -f, 0.0, 0.0,
+        0.0, 0.0, far / (near - far), -1.0,
+        0.0, 0.0, far * near / (near - far), 0.0,
+    ])
+}
+
+/// The view from `eye` to `center`. Looking straight along `up`, or at the eye itself, still gives a view: which side
+/// is right is then some fixed choice.
+pub fn Mat4.look_at(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = center.sub(eye).unit()
+    look_along(eye, f, up, f.across())
+}
+
+/// The view from `eye` along `f`, which has length 1. `spare` is the right side if `f` and `up` leave none.
+priv fn look_along(eye: Vec3, f: Vec3, up: Vec3, spare: Vec3) -> Mat4 {
+    let side = f.cross(up)
+    let s = if side.length() < 0.000001 { spare } else { side.unit() }
+    let u = s.cross(f)
+    mat4([
+        s.x, u.x, -f.x, 0.0,
+        s.y, u.y, -f.y, 0.0,
+        s.z, u.z, -f.z, 0.0,
+        -s.dot(eye), -u.dot(eye), f.dot(eye), 1.0,
+    ])
+}
+
+/// The first three numbers of column `i`.
+priv fn Mat4.axis(m: Mat4, i: u64) -> Vec3 requires i < 4 { vec3(m.m[i * 4], m.m[i * 4 + 1], m.m[i * 4 + 2]) }
+
+pub fn Mat4.transpose(a: Mat4) -> Mat4 {
+    let m = a.m
+    mat4([
+        m[0], m[4], m[8], m[12],
+        m[1], m[5], m[9], m[13],
+        m[2], m[6], m[10], m[14],
+        m[3], m[7], m[11], m[15],
+    ])
+}
+
+/// The 2x2 determinants of the two columns from `at` on, for each pair of rows; sums instead if `sign` is 1.
+priv fn minors(m: [f64], at: u64, sign: f64) -> [f64; 6] {
+    let a = m[at..at + 4]
+    let b = m[at + 4..at + 8]
+    [
+        a[0] * b[1] + sign * b[0] * a[1], a[0] * b[2] + sign * b[0] * a[2], a[0] * b[3] + sign * b[0] * a[3],
+        a[1] * b[2] + sign * b[1] * a[2], a[1] * b[3] + sign * b[1] * a[3], a[2] * b[3] + sign * b[2] * a[3],
+    ]
+}
+
+/// What undoes `a`, or `.None` if nothing does because `a` flattens space. Worked out in `f64`, so that a camera's
+/// matrix can be undone to find what is under the mouse.
+pub fn Mat4.inverse(a: Mat4) -> Option<Mat4> {
+    let m = [x.to_f64() for x in a.m]
+    let s = minors(m, 0, -1.0)
+    let c = minors(m, 8, -1.0)
+    let det = s[0] * c[5] - s[1] * c[4] + s[2] * c[3] + s[3] * c[2] - s[4] * c[1] + s[5] * c[0]
+    // The same sum with nothing taken away. What is left of it for a flat matrix is the rounding of its `f32`s, up to
+    // 1.4e-7 of it; a camera 10 km out that sees from a centimeter to 5 km still has 2.7e-7.
+    let n = [x.abs() for x in m]
+    let u = minors(n, 0, 1.0)
+    let v = minors(n, 8, 1.0)
+    let most = u[0] * v[5] + u[1] * v[4] + u[2] * v[3] + u[3] * v[2] + u[4] * v[1] + u[5] * v[0]
+    if !(det.abs() > 2.0e-7 * most) { return .None }
+    let k = 1.0 / det
+    let out = mat4([
+        ((m[5] * c[5] - m[6] * c[4] + m[7] * c[3]) * k).to_f32(),
+        ((-m[1] * c[5] + m[2] * c[4] - m[3] * c[3]) * k).to_f32(),
+        ((m[13] * s[5] - m[14] * s[4] + m[15] * s[3]) * k).to_f32(),
+        ((-m[9] * s[5] + m[10] * s[4] - m[11] * s[3]) * k).to_f32(),
+        ((-m[4] * c[5] + m[6] * c[2] - m[7] * c[1]) * k).to_f32(),
+        ((m[0] * c[5] - m[2] * c[2] + m[3] * c[1]) * k).to_f32(),
+        ((-m[12] * s[5] + m[14] * s[2] - m[15] * s[1]) * k).to_f32(),
+        ((m[8] * s[5] - m[10] * s[2] + m[11] * s[1]) * k).to_f32(),
+        ((m[4] * c[4] - m[5] * c[2] + m[7] * c[0]) * k).to_f32(),
+        ((-m[0] * c[4] + m[1] * c[2] - m[3] * c[0]) * k).to_f32(),
+        ((m[12] * s[4] - m[13] * s[2] + m[15] * s[0]) * k).to_f32(),
+        ((-m[8] * s[4] + m[9] * s[2] - m[11] * s[0]) * k).to_f32(),
+        ((-m[4] * c[3] + m[5] * c[1] - m[6] * c[0]) * k).to_f32(),
+        ((m[0] * c[3] - m[1] * c[1] + m[2] * c[0]) * k).to_f32(),
+        ((-m[12] * s[3] + m[13] * s[1] - m[14] * s[0]) * k).to_f32(),
+        ((m[8] * s[3] - m[9] * s[1] + m[10] * s[0]) * k).to_f32(),
+    ])
+    for x in out.m { if !x.is_finite() { return .None } }
+    .Some(out)
+}
+
+/// What turns normals along when `a` places a model: the inverse transpose of its 3x3 part, the rest as in the
+/// identity. `.None` if `a` flattens the model. The results still need `unit`.
+pub fn Mat4.normal_matrix(a: Mat4) -> Option<Mat4> {
+    let x = a.axis(0)
+    let y = a.axis(1)
+    let z = a.axis(2)
+    let volume = x.dot(y.cross(z))
+    if !(volume.abs() > 1.0e-6 * x.length() * y.length() * z.length()) { return .None }
+    let k = 1.0 / volume
+    let nx = y.cross(z).scale(k)
+    let ny = z.cross(x).scale(k)
+    let nz = x.cross(y).scale(k)
+    if !(nx.is_finite() && ny.is_finite() && nz.is_finite()) { return .None }
+    .Some(mat4([
+        nx.x, nx.y, nx.z, 0.0,
+        ny.x, ny.y, ny.z, 0.0,
+        nz.x, nz.y, nz.z, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]))
+}
+
+/// A point, divided by its w. One in the plane of a camera's eye, where w is 0, stays undivided.
+pub fn Mat4.transform_point(a: Mat4, v: Vec3) -> Vec3 {
+    let m = a.m
+    let w = m[3] * v.x + m[7] * v.y + m[11] * v.z + m[15]
+    let inv = if w == 0.0 { 1.0 } else { 1.0 / w }
+    vec3(
+        (m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12]) * inv,
+        (m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13]) * inv,
+        (m[2] * v.x + m[6] * v.y + m[10] * v.z + m[14]) * inv,
+    )
+}
+
+/// A direction: turned and scaled, not moved.
+pub fn Mat4.transform_dir(a: Mat4, v: Vec3) -> Vec3 {
+    a.axis(0).scale(v.x).add(a.axis(1).scale(v.y)).add(a.axis(2).scale(v.z))
+}

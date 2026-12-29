@@ -1,0 +1,80 @@
+// Kernel: Noise.fbm_each does eight points at a time with f32x8; only the table lookups are one by one.
+// Reference: src/number/noise.blood#Noise.fbm
+// Test: src/number/noise_tests.blood#many points at once give the same bits as one by one
+namespace bgame
+
+/// `out[i] = n.fbm(xs[i], zs[i], octaves)`, bit for bit, in about half the time.
+pub fn Noise.fbm_each(n: Noise, xs: [f32], zs: [f32], octaves: Octaves, mut out: [f32])
+    requires xs.len() == zs.len() && xs.len() == out.len()
+{
+    let i: u64 = 0
+    while i + 8 <= out.len() {
+        let x = std.simd.f32x8.load_slice(xs, i)
+        let z = std.simd.f32x8.load_slice(zs, i)
+        std.simd.f32x8.store_slice(fbm8(n, x, z, octaves), mut out, i)
+        i += 8
+    }
+    while i < out.len() {
+        out[i] = n.fbm(xs[i], zs[i], octaves)
+        i += 1
+    }
+}
+
+@inline priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+@inline priv fn fbm8(n: Noise, x: simd<f32, 8>, z: simd<f32, 8>, octaves: Octaves) -> simd<f32, 8> {
+    let px = x
+    let pz = z
+    let sum = all8(0.0)
+    let part: f32 = 0.5
+    let all: f32 = 0.0
+    for _ in 0..octaves {
+        sum = sum + all8(part) * at8(n, px, pz)
+        all += part
+        part *= 0.5
+        let qx = px * all8(1.6) + pz * all8(1.2) + all8(17.3)
+        pz = pz * all8(1.6) - px * all8(1.2) + all8(5.9)
+        px = qx
+    }
+    sum / all8(all)
+}
+
+@inline @overflow(wrap)
+priv fn at8(n: Noise, x: simd<f32, 8>, z: simd<f32, 8>) -> simd<f32, 8> {
+    let fx = floor8(x)
+    let fz = floor8(z)
+    let u = x - fx
+    let v = z - fz
+    let su = u * u * (all8(3.0) - all8(2.0) * u)
+    let sv = v * v * (all8(3.0) - all8(2.0) * v)
+    let is = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(fx))
+    let ks = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(fz))
+    let a: [f32; 8] = [0.0; 8]
+    let b: [f32; 8] = [0.0; 8]
+    let c: [f32; 8] = [0.0; 8]
+    let d: [f32; 8] = [0.0; 8]
+    // As long as every index can get, so that none has to be checked.
+    let table = n.flat.view_of()[0..FLAT * FLAT]
+    for l in 0u64..8 {
+        let i = (is[l] & 255).to_u64()
+        let k = (ks[l] & 255).to_u64()
+        let i1 = (i + 1) & 255
+        let k0 = k * FLAT
+        let k1 = (k0 + FLAT) & (FLAT * FLAT - 1)
+        a[l] = table[k0 + i]
+        b[l] = table[k0 + i1]
+        c[l] = table[k1 + i]
+        d[l] = table[k1 + i1]
+    }
+    let left = std.simd.f32x8.from_array(a)
+    let low = std.simd.f32x8.from_array(c)
+    let top = left + (std.simd.f32x8.from_array(b) - left) * su
+    top + (low + (std.simd.f32x8.from_array(d) - low) * su - top) * sv
+}
+
+@inline priv fn floor8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.to_array(v)
+    std.simd.f32x8.from_array([
+        x[0].floor(), x[1].floor(), x[2].floor(), x[3].floor(), x[4].floor(), x[5].floor(), x[6].floor(), x[7].floor(),
+    ])
+}

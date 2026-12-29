@@ -1,0 +1,54 @@
+// Kernel: Pool.step and Pool.alive take eight particles at a time with f32x8, one array for each number.
+// Reference: src/world/particles_tests.blood#plain_step
+// Test: src/world/particles_tests.blood#eight particles at once move like one by one
+namespace bgame
+
+/// Moves everyone alive by `dt` seconds.
+pub fn Pool.step(mut p: Pool, dt: f32) {
+    let m = p.motes.view_of_mut()
+    let n = m.age.len()
+    let i: u64 = 0
+    let wide = std.simd.f32x8.splat(dt)
+    // What the dead get added. Not 0, which would turn a -0 into a 0. And not a choice between the moved and the old
+    // number: the compiler makes a masked store of that, and those take many times as long on AMD's processors.
+    let still = std.simd.f32x8.splat(-0.0)
+    while i + 8 <= n {
+        let age = std.simd.f32x8.load_slice(m.age, i)
+        let on = age < std.simd.f32x8.load_slice(m.life, i)
+        std.simd.f32x8.store_slice(age + std.simd.f32x8.select(on, wide, still), mut m.age, i)
+        let x = std.simd.f32x8.load_slice(m.vx, i) * wide
+        let y = std.simd.f32x8.load_slice(m.vy, i) * wide
+        let z = std.simd.f32x8.load_slice(m.vz, i) * wide
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(m.x, i) + std.simd.f32x8.select(on, x, still), mut m.x, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(m.y, i) + std.simd.f32x8.select(on, y, still), mut m.y, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.load_slice(m.z, i) + std.simd.f32x8.select(on, z, still), mut m.z, i)
+        i += 8
+    }
+    while i < n {
+        if m.age[i] < m.life[i] {
+            m.x[i] += m.vx[i] * dt
+            m.y[i] += m.vy[i] * dt
+            m.z[i] += m.vz[i] * dt
+            m.age[i] += dt
+        }
+        i += 1
+    }
+}
+
+/// How many are alive.
+pub fn Pool.alive(p: Pool) -> u64 {
+    let m = p.motes.view_of()
+    let n = m.age.len()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + 8 <= n {
+        let on = std.simd.f32x8.load_slice(m.age, i) < std.simd.f32x8.load_slice(m.life, i)
+        count += std.simd.boolx8.bitmask(on).popcount().to_u64()
+        i += 8
+    }
+    while i < n {
+        if m.age[i] < m.life[i] { count += 1 }
+        i += 1
+    }
+    count
+}
