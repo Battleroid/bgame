@@ -1,0 +1,7 @@
+/// Linux has no message box of its own, only programs that show one, and a layer here starts no programs.
+namespace bgame_linux
+
+/// Always fails with `Unsupported`: `docs/guide/linux.md` says what it would take.
+pub layer NoMessageBox: bgame.Notice {
+    fn show(title: str, text: str) fails { bgame.NoticeError } { fail .Unsupported }
+}

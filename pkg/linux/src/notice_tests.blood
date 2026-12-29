@@ -1,0 +1,5 @@
+namespace bgame_linux
+
+test "a message says that it can't be shown" {
+    provide { NoMessageBox } { assert (try bgame.Notice.show("A game", "No driver")) == .Err(.Unsupported) }
+}

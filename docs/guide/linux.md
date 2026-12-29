@@ -15,6 +15,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 | `src/x11/board.blood` | the clipboard. Pure, too |
 | `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
 | `src/folder.blood` | `Program`: the program's own folder, from `/proc/self/exe`. Through a link it is the folder of the real file |
+| `src/notice.blood` | `NoMessageBox`: `Notice`, which always fails with `Unsupported` |
 | `src/pads/` | `pad.blood` turns the kernel's events into the contract's, `pads.blood` reads them |
 | `src/sound/` | `voice.blood` is the thread, `sound.blood` the layer, `mic.blood` both for the microphone |
 | `examples/look/` | a program to see and hear it: `look window 10`, `tour`, `tone 2`, `surface` |
@@ -33,6 +34,10 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 - **A game that takes no input** for 4096 events gets `AllReleased` instead, and events whose other half is gone are dropped. Moves of a stick are put together, those of a trigger aren't.
 - **Scale** is `Xft.dpi` divided by 96.
 - **Gamepads** are read from `/dev/input/event*` where the person may, and found when plugged in. X and Y are swapped for all but Sony's and Nintendo's, since the kernel's names for them don't agree with where they lie. Only made-up events have tested this, never a real gamepad.
+
+## Messages without a window
+
+`Notice` can't be shown. X11 has no message box, and the programs that show one (`zenity`, `kdialog`, `xmessage`) aren't on every system and would need the right to start programs. A box of our own would take a window with letters from the server's built-in font, which has no more than Latin-1 and doesn't scale, and a button. So a game writes the message to the error output instead, where a terminal or the desktop's log has it.
 
 ## Screen readers
 

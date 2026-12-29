@@ -367,6 +367,15 @@ HANDLE bgame_win_event(void) { return CreateEventW(NULL, TRUE, FALSE, NULL); }
 bool bgame_win_event_set(HANDLE event) { return SetEvent(event); }
 uint32_t bgame_win_wait(HANDLE handle, uint32_t ms) { return WaitForSingleObject(handle, ms); }
 bool bgame_win_handle_close(HANDLE handle) { return CloseHandle(handle); }
+uint32_t bgame_win_notice(const wchar_t* title, const wchar_t* text, uint32_t kind) { return failed(MessageBoxW(NULL, text, title, MB_OK | kind)); }
+// For tests: the box with this title on the desktop of the thread that asks, its text, and its end.
+HWND bgame_win_notice_find(const wchar_t* title) { return FindWindowW(L"#32770", title); }
+uint32_t bgame_win_notice_text(HWND box, wchar_t* out, size_t room) { return GetDlgItemTextW(box, 0xFFFF, out, (int)room); }
+uint32_t bgame_win_notice_close(HWND box) { return failed(PostMessageW(box, WM_CLOSE, 0, 0)); }
+uint32_t bgame_win_terminal(void) { return failed(AttachConsole(ATTACH_PARENT_PROCESS)); }
+HANDLE bgame_win_stream(uint32_t which) { return GetStdHandle(which); }
+uint32_t bgame_win_stream_kind(HANDLE stream) { return GetFileType(stream); }
+uint32_t bgame_win_stream_set(uint32_t which, HANDLE stream) { return failed(SetStdHandle(which, stream)); }
 uint32_t bgame_win_program(wchar_t* out, size_t room) { return GetModuleFileNameW(NULL, out, (DWORD)room); }
 uint32_t bgame_win_last_error(void) { return GetLastError(); }
 
