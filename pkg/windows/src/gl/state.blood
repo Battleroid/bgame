@@ -1,0 +1,226 @@
+/// All that an open `Driver` holds, how it is put together and taken apart, and how it hears of failures.
+namespace bgame_windows.gl
+
+priv linear struct Card {
+    priv link: Link
+    priv t: Table
+    priv can: Abilities
+    /// What the last failure was, for `message`.
+    priv words: str = ""
+    /// It stays so.
+    priv lost: bool = false
+    priv log: Log
+    priv buffers: Slab<HeldBuffer>
+    priv textures: Slab<HeldTexture>
+    priv samplers: Slab<GlSampler>
+    priv shaders: Slab<HeldShader>
+    priv layouts: Vec<Vec<bgame.LayoutEntry>> = []
+    priv groups: Vec<Vec<Held>> = []
+    priv renders: Slab<HeldRender>
+    priv computes: Slab<HeldCompute>
+    priv stamps: Slab<HeldStamps>
+    /// What passes draw into, kept from pass to pass.
+    priv targets: Vec<Target>
+    /// Submissions that the card isn't known to be done with, in order.
+    priv flying: Vec<Flying>
+    /// Number of the last submission, whether it went well or not.
+    priv handed: u64 = 0
+    /// The one vertex array. It stays bound, so a buffer that is deleted leaves it by itself.
+    priv vertices: GlVertexArray
+    priv set: Set
+    priv surface: Surface = .None
+}
+
+/// Messages of a debug context.
+priv struct Log {
+    priv on: bool
+    priv kept: std.VecDeque<DebugMessage>
+    priv lost: u64 = 0
+    /// Room for the longest there can be: OpenGL doesn't give one that is too long, and then none that come after.
+    priv room: Vec<u8>
+}
+
+priv linear struct Flying { priv number: u64, priv fence: GlFence }
+
+/// All that isn't the context, made for it.
+priv fn open_card(w: Option<bgame.Win32Window>, o: Options) -> std.sync.Mutex<Card> needs { Gl } fails { bgame.GpuError } {
+    match move try build_card(w, o) {
+        .Ok(c) => std.sync.Mutex.new(move c)
+        .Err(r) => fail r.error
+    }
+}
+
+/// Why `Driver` doesn't open here, in words: a layer that fails can only say `NoDevice`. `None`: it does, without a window.
+pub fn why_not(o: Options) -> Option<str> needs { Gl } {
+    match move try build_card(.None, o) {
+        .Ok(c) => {
+            close_card(std.sync.Mutex.new(move c))
+            .None
+        }
+        .Err(r) => .Some(r.words.clone())
+    }
+}
+
+priv fn build_card(w: Option<bgame.Win32Window>, o: Options) -> Card needs { Gl } fails { Refusal } {
+    let link = open_link(w, o)?
+    errdefer close_link(move link)
+    let t = link.table.table
+    let can = abilities(t)?
+    let log = open_log(t, o.debug)
+    let vertices = new_vertex_array(t)
+    errdefer free_vertex_array(t, move vertices)
+    Gl.bind_vertex_array(t, vertices.name)
+    lasting_state(t)
+    let e = Gl.get_error(t)
+    if e != 0 { fail no_device("OpenGL says ${error_name(e)} while it starts") }
+    Card {
+        link
+        t
+        can
+        log
+        buffers: slab_new()
+        textures: slab_new()
+        samplers: slab_new()
+        shaders: slab_new()
+        renders: slab_new()
+        computes: slab_new()
+        stamps: slab_new()
+        targets: Vec.with_capacity(MOST_TARGETS)
+        flying: Vec.with_capacity(16)
+        vertices
+        set: set_new(can)
+    }
+}
+
+/// What never changes: the axes of WebGPU, and rows of pixels without padding.
+priv fn lasting_state(t: Table) needs { Gl } {
+    Gl.clip_control(t, GL_UPPER_LEFT, GL_ZERO_TO_ONE)
+    // The first corner says what a flat value is, as in every other API.
+    Gl.provoking_vertex(t, GL_FIRST_VERTEX_CONVENTION)
+    Gl.disable(t, GL_DITHER)
+    Gl.enable(t, GL_SCISSOR_TEST)
+    Gl.enable(t, GL_FRAMEBUFFER_SRGB)
+    Gl.pixel_store(t, GL_PACK_ALIGNMENT, 1)
+    Gl.pixel_store(t, GL_UNPACK_ALIGNMENT, 1)
+}
+
+/// `Gpu.Hosted` has waited for the card and destroyed all it made. After a lost device the window's picture and
+/// some fences may still be here.
+priv fn close_card(move m: std.sync.Mutex<Card>) needs { Gl } {
+    let Card { link, t, buffers, textures, samplers, shaders, renders, computes, stamps, targets, flying, vertices, surface, .. } = m.into_inner()
+    if !Gl.is_current(t, link.context.context) { let _ = Gl.make_current(t, link.screen.dc, link.context.context) }
+    flying.drain_with { move f => free_flying(t, move f) }
+    targets.drain_with { move x => free_target(t, move x) }
+    free_surface(t, move surface)
+    let Slab { items, .. } = move renders
+    items.drain_with { move x => free_render(t, move x) }
+    let Slab { items, .. } = move computes
+    items.drain_with { move x => free_compute(t, move x) }
+    let Slab { items, .. } = move shaders
+    items.drain_with { move x => free_held_shader(t, move x) }
+    let Slab { items, .. } = move stamps
+    items.drain_with { move x => free_stamps(t, move x) }
+    let Slab { items, .. } = move samplers
+    items.drain_with { move x => free_sampler(t, move x) }
+    let Slab { items, .. } = move textures
+    items.drain_with { move x => free_held_texture(t, move x) }
+    let Slab { items, .. } = move buffers
+    items.drain_with { move x => free_held_buffer(t, move x) }
+    free_vertex_array(t, move vertices)
+    close_link(move link)
+}
+
+priv fn free_flying(t: Table, move f: Flying) needs { Gl } {
+    let Flying { number: _, fence } = move f
+    free_fence(t, move fence)
+}
+
+/// Before every call: another part of the program may use OpenGL on this thread as well.
+priv fn enter(mut c: Card) needs { Gl } fails { bgame.GpuError } {
+    if c.lost { fail .DeviceLost }
+    resume(mut c)
+    if c.lost { fail .DeviceLost }
+}
+priv fn resume(mut c: Card) needs { Gl } {
+    if Gl.is_current(c.t, c.link.context.context) { return }
+    if !Gl.make_current(c.t, c.link.screen.dc, c.link.context.context) { lose(mut c, "the context can't be used, error ${Gl.last_error()}") }
+}
+
+// --- Failures --------------------------------------------------------------------------------
+
+priv fn error_name(e: u32) -> str {
+    match e {
+        0x0500 => "GL_INVALID_ENUM"
+        0x0501 => "GL_INVALID_VALUE"
+        0x0502 => "GL_INVALID_OPERATION"
+        0x0503 => "GL_STACK_OVERFLOW"
+        0x0504 => "GL_STACK_UNDERFLOW"
+        0x0505 => "GL_OUT_OF_MEMORY"
+        0x0506 => "GL_INVALID_FRAMEBUFFER_OPERATION"
+        0x0507 => "GL_CONTEXT_LOST"
+        _ => "error $e"
+    }
+}
+
+priv fn lose(mut c: Card, words: str) {
+    c.lost = true
+    c.words = words.clone()
+}
+
+/// The card was reset: by this program, by another, or nobody knows.
+priv fn check_reset(mut c: Card) needs { Gl } {
+    if c.lost { return }
+    let status = Gl.reset_status(c.t)
+    if status == 0 { return }
+    let whose = match status { 0x8253 => "this program's doing", 0x8254 => "another program's doing", _ => "nobody knows why" }
+    lose(mut c, "the graphics card was reset, $whose")
+}
+
+/// What OpenGL has against anything since the last check, as the failure of `call`.
+priv fn check(mut c: Card, call: str) needs { Gl } fails { bgame.GpuError } {
+    listen(mut c)
+    let first: u32 = 0
+    let memory = false
+    // It keeps one error for each kind there is.
+    for _ in 0..8u32 {
+        let e = Gl.get_error(c.t)
+        if e == 0 { break }
+        if first == 0 { first = e }
+        if e == GL_OUT_OF_MEMORY { memory = true }
+        if e == GL_CONTEXT_LOST {
+            check_reset(mut c)
+            if !c.lost { lose(mut c, "the context is lost") }
+            break
+        }
+    }
+    if c.lost { fail .DeviceLost }
+    if first == 0 { return }
+    c.words = "$call: ${error_name(first)}"
+    if c.log.kept.back() is .Some(m) { c.words = "${c.words}: ${m.text}" }
+    if memory { fail .OutOfMemory }
+    fail .Unsupported
+}
+
+priv fn open_log(t: Table, on: bool) -> Log needs { Gl } {
+    if !on { return Log { on, kept: std.VecDeque.with_capacity(1), room: [] } }
+    Gl.enable(t, GL_DEBUG_OUTPUT)
+    Gl.enable(t, GL_DEBUG_OUTPUT_SYNCHRONOUS)
+    Gl.debug_control(t, GL_DEBUG_SEVERITY_NOTIFICATION, false)
+    Log { on, kept: std.VecDeque.with_capacity(16), room: Vec.zeroed_u8(std.num.max<u32>(1024, count_of(t, GL_MAX_DEBUG_MESSAGE_LENGTH)).to_u64()) }
+}
+
+/// Takes what the driver has said so far. It keeps only a few itself.
+priv fn listen(mut c: Card) needs { Gl } {
+    if !c.log.on { return }
+    let (source, kind, id, severity, length) = (0u32, 0u32, 0u32, 0u32, 0i32)
+    while Gl.debug_next(c.t, mut source, mut kind, mut id, mut severity, mut length, mut c.log.room) {
+        if c.log.kept.len() == KEPT_MESSAGES {
+            c.log.lost += 1
+            continue
+        }
+        let how_bad: DebugSeverity = match severity { GL_DEBUG_SEVERITY_HIGH => .High, GL_DEBUG_SEVERITY_MEDIUM => .Medium, _ => .Low }
+        // The length counts the 0 at the end.
+        let text = std.text.from_utf8_lossy(c.log.room.view_of()[0..std.num.max<i32>(1, length).to_u64() - 1])
+        c.log.kept.push_back(DebugMessage { severity: how_bad, source, kind, id, text })
+    }
+}

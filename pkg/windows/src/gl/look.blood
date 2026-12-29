@@ -1,0 +1,149 @@
+/// The state of OpenGL that pipelines and passes change, and what of it is set already: only what differs is told again.
+namespace bgame_windows.gl
+
+/// What of a pipeline isn't in its program.
+@derive(Copy, Eq)
+priv struct Look {
+    priv targets: [TargetLook; 8] = [TargetLook {}; 8]
+    priv depth_test: bool = false
+    priv depth_write: bool = true
+    priv compare: bgame.CompareOp = .Less
+    priv bias: i32 = 0
+    priv bias_slope: f32 = 0.0
+    priv cull: bgame.CullMode = .None
+    priv front: bgame.FrontFace = .Ccw
+}
+
+@derive(Copy, Eq)
+priv struct TargetLook { priv write: u32 = bgame.WRITE_ALL, priv blend: Option<bgame.Blend> = .None }
+
+priv fn look_of(d: bgame.RenderPipelineDesc) -> Look {
+    let l = Look { cull: d.cull, front: d.front, depth_write: false }
+    for i in 0..d.targets.len() { l.targets[i] = TargetLook { write: d.targets[i].write, blend: d.targets[i].blend } }
+    if d.depth is .Some(z) {
+        l.depth_test = true
+        l.depth_write = z.write
+        l.compare = z.compare
+        l.bias = z.bias
+        l.bias_slope = z.bias_slope
+    }
+    l
+}
+
+/// How the bytes of the vertex buffers reach the shader.
+@derive(Copy, Eq)
+priv struct Shape {
+    priv attributes: [Option<Attribute>; 16] = [Option<Attribute>.None; 16]
+    priv slots: [SlotShape; 8] = [SlotShape {}; 8]
+    priv count: u32 = 0
+}
+@derive(Copy, Eq)
+priv struct Attribute { priv format: bgame.VertexFormat, priv offset: u32, priv slot: u32 }
+@derive(Copy, Eq)
+priv struct SlotShape { priv stride: u32 = 0, priv each: u32 = 0 }
+
+priv fn shape_of(buffers: [bgame.VertexLayout]) -> Shape {
+    let s = Shape { count: buffers.len().to_u32() }
+    for i in 0..buffers.len() {
+        let b = buffers[i]
+        s.slots[i] = SlotShape { stride: b.stride, each: if b.step is .Instance { 1 } else { 0 } }
+        for a in b.attributes { s.attributes[a.location] = .Some(Attribute { format: a.format, offset: a.offset, slot: i.to_u32() }) }
+    }
+    s
+}
+
+/// A part of a buffer at a unit. Name 0: nobody knows what is there.
+@derive(Copy, Eq)
+priv struct RangeAt { priv name: u32 = 0, priv offset: u64 = 0, priv size: u64 = 0 }
+@derive(Copy, Eq)
+priv struct TextureAt { priv texture: u32 = 0, priv sampler: u32 = 0 }
+@derive(Copy, Eq)
+priv struct VerticesAt { priv name: u32 = 0, priv offset: u64 = 0, priv stride: u32 = 0 }
+
+/// What is set in OpenGL. What names a thing is forgotten at each submission, for things go in between and OpenGL gives
+/// their names away again.
+priv struct Set {
+    priv look: Look = Look {}
+    priv shape: Shape = Shape {}
+    priv vertices: [VerticesAt; 8] = [VerticesAt {}; 8]
+    priv indices: u32 = 0
+    priv program: u32 = 0
+    priv uniforms: Vec<RangeAt>
+    priv storages: Vec<RangeAt>
+    priv textures: Vec<TextureAt>
+    priv images: Vec<u32>
+}
+
+priv fn set_new(can: Abilities) -> Set {
+    Set {
+        uniforms: Vec.filled(can.uniform_units.to_u64(), RangeAt {})
+        storages: Vec.filled(can.storage_units.to_u64(), RangeAt {})
+        textures: Vec.filled(can.texture_units.to_u64(), TextureAt {})
+        images: Vec.filled(can.image_units.to_u64(), 0u32)
+    }
+}
+
+priv fn forget_names(mut s: Set) {
+    s.vertices = [VerticesAt {}; 8]
+    s.indices = 0
+    s.program = 0
+    for x in mut s.uniforms { x = RangeAt {} }
+    for x in mut s.storages { x = RangeAt {} }
+    for x in mut s.textures { x = TextureAt {} }
+    for x in mut s.images { x = 0 }
+}
+
+priv fn switch(t: Table, what: u32, on: bool) needs { Gl } { if on { Gl.enable(t, what) } else { Gl.disable(t, what) } }
+
+priv fn set_look(mut now: Look, want: Look, t: Table) needs { Gl } {
+    for i in 0..8u32 { if now.targets[i] != want.targets[i] { set_target(now.targets[i], want.targets[i], i, t) } }
+    if now.depth_test != want.depth_test { switch(t, GL_DEPTH_TEST, want.depth_test) }
+    if now.depth_write != want.depth_write { Gl.depth_mask(t, want.depth_write) }
+    if now.compare != want.compare { Gl.depth_func(t, compare_word(want.compare)) }
+    if now.bias != want.bias || now.bias_slope != want.bias_slope {
+        switch(t, GL_POLYGON_OFFSET_FILL, want.bias != 0 || want.bias_slope != 0.0)
+        Gl.polygon_offset(t, want.bias_slope, want.bias.to_f32())
+    }
+    if now.cull != want.cull {
+        switch(t, GL_CULL_FACE, want.cull != .None)
+        if want.cull != .None { Gl.cull_face(t, if want.cull is .Front { GL_FRONT } else { GL_BACK }) }
+    }
+    if now.front != want.front { Gl.front_face(t, if want.front is .Ccw { GL_CCW } else { GL_CW }) }
+    now = want
+}
+
+priv fn set_target(now: TargetLook, want: TargetLook, i: u32, t: Table) needs { Gl } {
+    if now.write != want.write {
+        let w = want.write
+        Gl.color_mask(t, i, w & bgame.WRITE_RED != 0, w & bgame.WRITE_GREEN != 0, w & bgame.WRITE_BLUE != 0, w & bgame.WRITE_ALPHA != 0)
+    }
+    if now.blend == want.blend { return }
+    match want.blend {
+        .Some(b) => {
+            Gl.enable_at(t, GL_BLEND, i)
+            Gl.blend_factors(t, i, factor_word(b.color.src), factor_word(b.color.dst), factor_word(b.alpha.src), factor_word(b.alpha.dst))
+            Gl.blend_op(t, i, blend_word(b.color.op), blend_word(b.alpha.op))
+        }
+        .None => Gl.disable_at(t, GL_BLEND, i)
+    }
+}
+
+priv fn set_shape(mut now: Shape, want: Shape, t: Table, array: u32) needs { Gl } {
+    if now == want { return }
+    for i in 0..16u32 {
+        let is = now.attributes[i]
+        if is == want.attributes[i] { continue }
+        match want.attributes[i] {
+            .Some(a) => {
+                let f = number_format(a.format)
+                if is is .None { Gl.attribute_on(t, array, i) }
+                if a.format.is_uint() { Gl.attribute_u32(t, array, i, f.count, f.kind, a.offset) }
+                else { Gl.attribute_f32(t, array, i, f.count, f.kind, f.normalized, a.offset) }
+                Gl.attribute_slot(t, array, i, a.slot)
+            }
+            .None => Gl.attribute_off(t, array, i)
+        }
+    }
+    for i in 0..8u32 { if now.slots[i].each != want.slots[i].each { Gl.slot_divisor(t, array, i, want.slots[i].each) } }
+    now = want
+}

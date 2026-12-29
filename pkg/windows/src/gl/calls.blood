@@ -1,0 +1,195 @@
+/// What `calls.c` gives: OpenGL 4.6 and WGL, one function for each call. A program's `main` provides `Gl`, and
+/// `Driver` needs it.
+namespace bgame_windows.gl
+
+/// The functions of one context, in C's memory.
+@repr(transparent)
+@derive(Copy)
+pub struct Table { priv raw: u64 }
+/// `opengl32.dll`, or another library that takes its place.
+@repr(transparent)
+@derive(Copy)
+pub struct Library { priv raw: u64 }
+/// `HDC`
+@repr(transparent)
+@derive(Copy)
+pub struct Dc { priv raw: u64 }
+/// `HGLRC`
+@repr(transparent)
+@derive(Copy)
+pub struct Context { priv raw: u64 }
+/// `GLsync`
+@repr(transparent)
+@derive(Copy)
+pub struct Sync { priv raw: u64 }
+/// Where the driver keeps a buffer that the program can read. Good until the buffer is deleted.
+@repr(transparent)
+@derive(Copy)
+pub struct Mapped { priv raw: u64 }
+
+/// Objects are named by numbers here, and 0 is none. `objects.blood` makes each a type of its own.
+pub extern service Gl {
+    // --- The library and its functions ---
+    fn count_library() -> u32 = "bgame_gl_count_library"
+    fn count_first() -> u32 = "bgame_gl_count_first"
+    fn count_context() -> u32 = "bgame_gl_count_context"
+    fn count_extension() -> u32 = "bgame_gl_count_extension"
+    fn function_name(i: u32) -> Option<std.ffi.CStr> = "bgame_gl_function_name"
+    fn table_new() -> Option<Table> = "bgame_gl_table_new"
+    fn table_free(t: Table) = "bgame_gl_table_free"
+    fn library_open(@ptr path: [u16], flags: u32) -> Option<Library> = "bgame_gl_library_open"
+    fn library_close(library: Library) = "bgame_gl_library_close"
+    fn ask_library(library: Library, i: u32) -> u64 = "bgame_gl_ask_library"
+    fn ask_driver(t: Table, i: u32) -> u64 = "bgame_gl_ask_driver"
+    fn keep(t: Table, i: u32, pointer: u64) = "bgame_gl_keep"
+    fn last_error() -> u32 = "bgame_gl_last_error"
+
+    // --- Windows and contexts ---
+    fn message_window() -> Option<bgame.Win32Window> = "bgame_gl_message_window"
+    fn test_window(w: i32, h: i32, shown: bool) -> Option<bgame.Win32Window> = "bgame_gl_test_window"
+    fn test_resize(w: bgame.Win32Window, width: i32, height: i32) -> bool = "bgame_gl_test_resize"
+    fn destroy_window(w: bgame.Win32Window) = "bgame_gl_destroy_window"
+    fn get_dc(w: bgame.Win32Window) -> Option<Dc> = "bgame_gl_get_dc"
+    fn release_dc(w: bgame.Win32Window, dc: Dc) = "bgame_gl_release_dc"
+    fn client_size(w: bgame.Win32Window, mut width: i32, mut height: i32) -> bool = "bgame_gl_client_size"
+    fn choose_format(t: Table, dc: Dc) -> i32 = "bgame_gl_choose_format"
+    fn current_format(t: Table, dc: Dc) -> i32 = "bgame_gl_current_format"
+    fn set_format(t: Table, dc: Dc, format: i32) -> bool = "bgame_gl_set_format"
+    fn format_flags(t: Table, dc: Dc, format: i32) -> u32 = "bgame_gl_format_flags"
+    fn first_context(t: Table, dc: Dc) -> Option<Context> = "bgame_gl_first_context"
+    fn create_context(t: Table, dc: Dc, @ptr attributes: [i32]) -> Option<Context> = "bgame_gl_create_context"
+    fn delete_context(t: Table, c: Context) -> bool = "bgame_gl_delete_context"
+    fn make_current(t: Table, dc: Dc, c: Context) -> bool = "bgame_gl_make_current"
+    fn make_none_current(t: Table) -> bool = "bgame_gl_make_none_current"
+    fn is_current(t: Table, c: Context) -> bool = "bgame_gl_is_current"
+    fn window_extensions(t: Table, dc: Dc) -> Option<std.ffi.CStr> = "bgame_gl_window_extensions"
+    fn swap_interval(t: Table, pictures: i32) -> bool = "bgame_gl_swap_interval"
+    fn swap_buffers(t: Table, dc: Dc) -> bool = "bgame_gl_swap_buffers"
+
+    // --- What the context is, and what it says ---
+    fn get_error(t: Table) -> u32 = "bgame_gl_get_error"
+    fn reset_status(t: Table) -> u32 = "bgame_gl_reset_status"
+    fn get_string(t: Table, what: u32) -> Option<std.ffi.CStr> = "bgame_gl_get_string"
+    fn get_extension(t: Table, i: u32) -> Option<std.ffi.CStr> = "bgame_gl_get_extension"
+    fn get_i32(t: Table, what: u32, which: u32) -> i32 = "bgame_gl_get_i32"
+    fn get_i32_at(t: Table, what: u32, i: u32) -> i32 = "bgame_gl_get_i32_at"
+    fn get_i64(t: Table, what: u32) -> i64 = "bgame_gl_get_i64"
+    fn get_f32(t: Table, what: u32) -> f32 = "bgame_gl_get_f32"
+    fn enable(t: Table, what: u32) = "bgame_gl_enable"
+    fn disable(t: Table, what: u32) = "bgame_gl_disable"
+    fn enable_at(t: Table, what: u32, i: u32) = "bgame_gl_enable_at"
+    fn disable_at(t: Table, what: u32, i: u32) = "bgame_gl_disable_at"
+    fn pixel_store(t: Table, what: u32, v: i32) = "bgame_gl_pixel_store"
+    fn flush(t: Table) = "bgame_gl_flush"
+    fn debug_control(t: Table, severity: u32, on: bool) = "bgame_gl_debug_control"
+    fn debug_next(t: Table, mut source: u32, mut kind: u32, mut id: u32, mut severity: u32, mut length: i32, mut text: [u8]) -> bool = "bgame_gl_debug_next"
+    fn clip_control(t: Table, origin: u32, depth: u32) = "bgame_gl_clip_control"
+    fn provoking_vertex(t: Table, which: u32) = "bgame_gl_provoking_vertex"
+
+    // --- Buffers ---
+    fn create_buffer(t: Table) -> u32 = "bgame_gl_create_buffer"
+    fn delete_buffer(t: Table, b: u32) = "bgame_gl_delete_buffer"
+    fn buffer_storage(t: Table, b: u32, size: u64, flags: u32) = "bgame_gl_buffer_storage"
+    fn buffer_write(t: Table, b: u32, offset: u64, bytes: [u8]) = "bgame_gl_buffer_write"
+    fn buffer_zero(t: Table, b: u32, offset: u64, size: u64) = "bgame_gl_buffer_zero"
+    fn buffer_copy(t: Table, from: u32, from_at: u64, to: u32, to_at: u64, size: u64) = "bgame_gl_buffer_copy"
+    fn buffer_map(t: Table, b: u32, size: u64, access: u32) -> Option<Mapped> = "bgame_gl_buffer_map"
+    fn mapped_read(from: Mapped, offset: u64, mut out: [u8]) = "bgame_gl_mapped_read"
+    fn bind_buffer(t: Table, target: u32, b: u32) = "bgame_gl_bind_buffer"
+    fn bind_range(t: Table, target: u32, at: u32, b: u32, offset: u64, size: u64) = "bgame_gl_bind_range"
+
+    // --- Textures and samplers ---
+    fn create_texture(t: Table, target: u32) -> u32 = "bgame_gl_create_texture"
+    fn reserve_texture(t: Table) -> u32 = "bgame_gl_reserve_texture"
+    fn delete_texture(t: Table, x: u32) = "bgame_gl_delete_texture"
+    fn texture_storage(t: Table, x: u32, mips: u32, format: u32, w: u32, h: u32) = "bgame_gl_texture_storage"
+    fn texture_storage_layers(t: Table, x: u32, mips: u32, format: u32, w: u32, h: u32, layers: u32) = "bgame_gl_texture_storage_layers"
+    fn texture_view(t: Table, x: u32, target: u32, of: u32, format: u32, mip: u32, mips: u32, layer: u32, layers: u32) = "bgame_gl_texture_view"
+    fn texture_parameter(t: Table, x: u32, what: u32, v: u32) = "bgame_gl_texture_parameter"
+    fn texture_write(t: Table, to: u32, mip: u32, x: u32, y: u32, w: u32, h: u32, format: u32, type: u32, @ptr bytes: [u8]) = "bgame_gl_texture_write"
+    fn texture_write_layer(t: Table, to: u32, mip: u32, x: u32, y: u32, layer: u32, w: u32, h: u32, format: u32, type: u32, @ptr bytes: [u8]) = "bgame_gl_texture_write_layer"
+    fn texture_read(t: Table, from: u32, mip: u32, x: u32, y: u32, layer: u32, w: u32, h: u32, format: u32, type: u32, room: u32, offset: u64) = "bgame_gl_texture_read"
+    fn texture_zero(t: Table, x: u32, mip: u32, format: u32, type: u32) = "bgame_gl_texture_zero"
+    fn texture_copy(t: Table, from: u32, from_target: u32, @ptr from_at: [u32], to: u32, to_target: u32, @ptr to_at: [u32], w: u32, h: u32) = "bgame_gl_texture_copy"
+    fn bind_texture(t: Table, unit: u32, x: u32) = "bgame_gl_bind_texture"
+    fn bind_image(t: Table, unit: u32, x: u32, format: u32) = "bgame_gl_bind_image"
+    fn create_sampler(t: Table) -> u32 = "bgame_gl_create_sampler"
+    fn delete_sampler(t: Table, s: u32) = "bgame_gl_delete_sampler"
+    fn sampler_enum(t: Table, s: u32, what: u32, v: u32) = "bgame_gl_sampler_enum"
+    fn sampler_f32(t: Table, s: u32, what: u32, v: f32) = "bgame_gl_sampler_f32"
+    fn bind_sampler(t: Table, unit: u32, s: u32) = "bgame_gl_bind_sampler"
+
+    // --- Framebuffers ---
+    fn create_framebuffer(t: Table) -> u32 = "bgame_gl_create_framebuffer"
+    fn delete_framebuffer(t: Table, f: u32) = "bgame_gl_delete_framebuffer"
+    fn attach(t: Table, f: u32, where: u32, x: u32, mip: u32) = "bgame_gl_attach"
+    fn attach_layer(t: Table, f: u32, where: u32, x: u32, mip: u32, layer: u32) = "bgame_gl_attach_layer"
+    fn draw_buffers(t: Table, f: u32, which: [u32]) = "bgame_gl_draw_buffers"
+    fn read_buffer(t: Table, f: u32, which: u32) = "bgame_gl_read_buffer"
+    fn framebuffer_status(t: Table, f: u32) -> u32 = "bgame_gl_framebuffer_status"
+    fn bind_framebuffer(t: Table, f: u32) = "bgame_gl_bind_framebuffer"
+    fn clear_f32(t: Table, f: u32, what: u32, i: u32, @ptr v: [f32]) = "bgame_gl_clear_f32"
+    fn clear_u32(t: Table, f: u32, i: u32, @ptr v: [u32]) = "bgame_gl_clear_u32"
+    fn invalidate(t: Table, f: u32, which: [u32]) = "bgame_gl_invalidate"
+    fn blit(t: Table, from: u32, to: u32, @ptr a: [i32], @ptr b: [i32]) = "bgame_gl_blit"
+
+    // --- Shaders and programs ---
+    fn create_shader(t: Table, stage: u32) -> u32 = "bgame_gl_create_shader"
+    fn delete_shader(t: Table, s: u32) = "bgame_gl_delete_shader"
+    fn shader_source(t: Table, s: u32, text: [u8]) = "bgame_gl_shader_source"
+    fn compile(t: Table, s: u32) = "bgame_gl_compile"
+    fn shader_i32(t: Table, s: u32, what: u32) -> i32 = "bgame_gl_shader_i32"
+    fn shader_log(t: Table, s: u32, mut text: [u8]) -> i32 = "bgame_gl_shader_log"
+    fn create_program(t: Table) -> u32 = "bgame_gl_create_program"
+    fn delete_program(t: Table, p: u32) = "bgame_gl_delete_program"
+    fn attach_shader(t: Table, p: u32, s: u32) = "bgame_gl_attach_shader"
+    fn detach_shader(t: Table, p: u32, s: u32) = "bgame_gl_detach_shader"
+    fn link(t: Table, p: u32) = "bgame_gl_link"
+    fn program_i32(t: Table, p: u32, what: u32) -> i32 = "bgame_gl_program_i32"
+    fn program_log(t: Table, p: u32, mut text: [u8]) -> i32 = "bgame_gl_program_log"
+    fn use_program(t: Table, p: u32) = "bgame_gl_use_program"
+    fn compiler_threads(t: Table, most: u32) = "bgame_gl_compiler_threads"
+
+    // --- Vertices ---
+    fn create_vertex_array(t: Table) -> u32 = "bgame_gl_create_vertex_array"
+    fn delete_vertex_array(t: Table, v: u32) = "bgame_gl_delete_vertex_array"
+    fn bind_vertex_array(t: Table, v: u32) = "bgame_gl_bind_vertex_array"
+    fn attribute_on(t: Table, v: u32, at: u32) = "bgame_gl_attribute_on"
+    fn attribute_off(t: Table, v: u32, at: u32) = "bgame_gl_attribute_off"
+    fn attribute_f32(t: Table, v: u32, at: u32, count: u32, type: u32, normalized: bool, offset: u32) = "bgame_gl_attribute_f32"
+    fn attribute_u32(t: Table, v: u32, at: u32, count: u32, type: u32, offset: u32) = "bgame_gl_attribute_u32"
+    fn attribute_slot(t: Table, v: u32, at: u32, slot: u32) = "bgame_gl_attribute_slot"
+    fn slot_divisor(t: Table, v: u32, slot: u32, instances: u32) = "bgame_gl_slot_divisor"
+    fn slot_buffer(t: Table, v: u32, slot: u32, b: u32, offset: u64, stride: u32) = "bgame_gl_slot_buffer"
+    fn index_buffer(t: Table, v: u32, b: u32) = "bgame_gl_index_buffer"
+
+    // --- Drawing ---
+    fn viewport(t: Table, x: f32, y: f32, w: f32, h: f32) = "bgame_gl_viewport"
+    fn scissor(t: Table, x: u32, y: u32, w: u32, h: u32) = "bgame_gl_scissor"
+    fn cull_face(t: Table, which: u32) = "bgame_gl_cull_face"
+    fn front_face(t: Table, which: u32) = "bgame_gl_front_face"
+    fn polygon_offset(t: Table, slope: f32, steps: f32) = "bgame_gl_polygon_offset"
+    fn depth_func(t: Table, compare: u32) = "bgame_gl_depth_func"
+    fn depth_mask(t: Table, write: bool) = "bgame_gl_depth_mask"
+    fn color_mask(t: Table, i: u32, r: bool, g: bool, b: bool, a: bool) = "bgame_gl_color_mask"
+    fn blend_factors(t: Table, i: u32, src: u32, dst: u32, src_alpha: u32, dst_alpha: u32) = "bgame_gl_blend_factors"
+    fn blend_op(t: Table, i: u32, color: u32, alpha: u32) = "bgame_gl_blend_op"
+    fn draw(t: Table, mode: u32, first: u32, count: u32, instances: u32, first_instance: u32) = "bgame_gl_draw"
+    fn draw_indexed(t: Table, mode: u32, count: u32, type: u32, offset: u64, instances: u32, base_vertex: i32, first_instance: u32) = "bgame_gl_draw_indexed"
+    fn draw_indirect(t: Table, mode: u32, offset: u64) = "bgame_gl_draw_indirect"
+    fn draw_indexed_indirect(t: Table, mode: u32, type: u32, offset: u64) = "bgame_gl_draw_indexed_indirect"
+    fn dispatch(t: Table, x: u32, y: u32, z: u32) = "bgame_gl_dispatch"
+    fn dispatch_indirect(t: Table, offset: u64) = "bgame_gl_dispatch_indirect"
+    fn memory_barrier(t: Table, bits: u32) = "bgame_gl_memory_barrier"
+    fn texture_barrier(t: Table) = "bgame_gl_texture_barrier"
+
+    // --- Time and fences ---
+    fn create_time_query(t: Table) -> u32 = "bgame_gl_create_time_query"
+    fn delete_query(t: Table, q: u32) = "bgame_gl_delete_query"
+    fn note_time(t: Table, q: u32) = "bgame_gl_note_time"
+    fn time_bits(t: Table) -> i32 = "bgame_gl_time_bits"
+    fn read_time(t: Table, q: u32) -> u64 = "bgame_gl_read_time"
+    fn fence(t: Table) -> Option<Sync> = "bgame_gl_fence"
+    fn delete_fence(t: Table, s: Sync) = "bgame_gl_delete_fence"
+    fn wait_fence(t: Table, s: Sync, flags: u32, nanoseconds: u64) -> u32 = "bgame_gl_wait_fence"
+}

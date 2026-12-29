@@ -1,0 +1,89 @@
+/// `bgame.GpuDriver` over OpenGL 4.6 core, straight through `opengl32.dll`. The program's `main` picks it:
+///
+///     provide { gl.Gl } {
+///         let w = bgame.Window.open(bgame.WindowDesc { title: "Works" })?
+///         defer bgame.Window.close(move w)
+///         provide { gl.Driver(.Some(w), gl.Options {}), bgame.Gpu.Hosted } { game(w)? }
+///     }
+///
+/// Without a window it draws offscreen. docs/guide/gpu.md says what each call becomes, docs/guide/opengl.md what is
+/// special here.
+namespace bgame_windows.gl
+
+priv fn open(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mutex<Card> needs { Gl, bgame.Win32Platform } fails { bgame.GpuError } {
+    let .Some(on) = w else { return open_card(.None, o)? }
+    let .Some(window) = bgame.Win32Platform.native_window(on.id()) else { fail .NoSurface }
+    open_card(.Some(window), o)?
+}
+
+pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver, DebugLog needs { Gl, bgame.Win32Platform } fails { bgame.GpuError } {
+    let st: std.sync.Mutex<Card> = open(w, o)?
+    defer close_card(move st)
+
+    fn limits() -> bgame.GpuLimits { st.with { mut c => c.can.limits } }
+    fn message() -> str { st.with { mut c => c.words.clone() } }
+
+    fn create_buffer(id: bgame.BufferId, desc: bgame.BufferDesc) fails { bgame.GpuError } { st.with { mut c => create_buffer(mut c, id, desc)? } }
+    fn destroy_buffer(id: bgame.BufferId) { st.with { mut c => destroy_buffer(mut c, id) } }
+    fn write_buffer(id: bgame.BufferId, offset: u64, bytes: [u8]) fails { bgame.GpuError } { st.with { mut c => write_buffer(mut c, id, offset, bytes)? } }
+    fn read_buffer(id: bgame.BufferId, offset: u64, mut out: [u8]) fails { bgame.GpuError } {
+        let from = st.with { mut c => mapped_buffer(mut c, id)? }
+        Gl.mapped_read(from, offset, mut out)
+    }
+
+    fn create_texture(id: bgame.TextureId, desc: bgame.TextureDesc) fails { bgame.GpuError } { st.with { mut c => create_texture(mut c, id, desc)? } }
+    fn destroy_texture(id: bgame.TextureId) { st.with { mut c => destroy_texture(mut c, id) } }
+    fn write_texture(id: bgame.TextureId, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) fails { bgame.GpuError } {
+        st.with { mut c => write_texture(mut c, id, at, layout, bytes)? }
+    }
+
+    fn create_sampler(id: bgame.SamplerId, desc: bgame.SamplerDesc) fails { bgame.GpuError } { st.with { mut c => create_sampler(mut c, id, desc)? } }
+    fn destroy_sampler(id: bgame.SamplerId) { st.with { mut c => destroy_sampler(mut c, id) } }
+
+    fn create_shader(id: bgame.ShaderId, desc: bgame.ShaderDesc) fails { bgame.GpuError } { st.with { mut c => create_shader(mut c, id, desc)? } }
+    fn destroy_shader(id: bgame.ShaderId) { st.with { mut c => destroy_shader(mut c, id) } }
+
+    fn create_bind_group_layout(id: bgame.BindGroupLayoutId, entries: [bgame.LayoutEntry]) { st.with { mut c => create_layout(mut c, id, entries) } }
+    /// Its place is written over when the number comes again.
+    fn destroy_bind_group_layout(_id: bgame.BindGroupLayoutId) {}
+    fn create_bind_group(id: bgame.BindGroupId, _layout: bgame.BindGroupLayoutId, entries: [bgame.BindGroupEntry]) fails { bgame.GpuError } {
+        st.with { mut c => create_group(mut c, id, entries)? }
+    }
+    fn destroy_bind_group(_id: bgame.BindGroupId) {}
+
+    fn create_render_pipeline(id: bgame.RenderPipelineId, desc: bgame.RenderPipelineDesc) fails { bgame.GpuError } { st.with { mut c => create_render(mut c, id, desc)? } }
+    fn destroy_render_pipeline(id: bgame.RenderPipelineId) { st.with { mut c => destroy_render(mut c, id) } }
+    fn render_pipeline_ready(id: bgame.RenderPipelineId) -> bool fails { bgame.GpuError } {
+        st.with { mut c =>
+            enter(mut c)?
+            render_ready(mut c, id, false)?
+        }
+    }
+    fn create_compute_pipeline(id: bgame.ComputePipelineId, desc: bgame.ComputePipelineDesc) fails { bgame.GpuError } { st.with { mut c => create_compute(mut c, id, desc)? } }
+    fn destroy_compute_pipeline(id: bgame.ComputePipelineId) { st.with { mut c => destroy_compute(mut c, id) } }
+    fn compute_pipeline_ready(id: bgame.ComputePipelineId) -> bool fails { bgame.GpuError } {
+        st.with { mut c =>
+            enter(mut c)?
+            compute_ready(mut c, id, false)?
+        }
+    }
+
+    fn create_timestamps(id: bgame.TimestampSetId, count: u32) fails { bgame.GpuError } { st.with { mut c => create_stamps(mut c, id, count)? } }
+    fn destroy_timestamps(id: bgame.TimestampSetId) { st.with { mut c => destroy_stamps(mut c, id) } }
+    fn read_timestamps(id: bgame.TimestampSetId, first: u32, mut out: [u64]) fails { bgame.GpuError } {
+        for i in 0..out.len() { out[i] = st.with { mut c => read_stamp(mut c, id, first.to_u64() + i)? } }
+    }
+
+    fn submit(list: bgame.CommandList, fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => submit(mut c, list, fence)? } }
+    fn completed() -> u64 { st.with { mut c => completed(mut c) } }
+    fn wait(fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => wait(mut c, fence)? } }
+
+    fn surface_format() -> Option<bgame.TextureFormat> { if w is .Some(_) { .Some(SURFACE_FORMAT) } else { .None } }
+    fn configure_surface(desc: bgame.SurfaceDesc) fails { bgame.GpuError } { st.with { mut c => configure(mut c, desc)? } }
+    fn acquire(id: bgame.TextureId) -> Option<bgame.SurfaceSize> fails { bgame.GpuError } { st.with { mut c => acquire(mut c, id)? } }
+    fn present(id: bgame.TextureId) fails { bgame.GpuError } { st.with { mut c => present(mut c, id)? } }
+    fn discard_frame(id: bgame.TextureId) { st.with { mut c => put_back(mut c, id) } }
+
+    fn next_message() -> Option<DebugMessage> { st.with { mut c => c.log.kept.pop_front() } }
+    fn lost_messages() -> u64 { st.with { mut c => c.log.lost } }
+}

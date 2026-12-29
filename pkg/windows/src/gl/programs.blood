@@ -1,0 +1,292 @@
+/// Shaders and pipelines. A pipeline knows beforehand which unit takes what of which group (`Route`), so a draw only
+/// looks names up.
+namespace bgame_windows.gl
+
+// --- Shaders ---------------------------------------------------------------------------------
+
+/// `compiled`: from the first pipeline that asks for it on, and for all that come after.
+priv linear struct HeldEntry {
+    priv name: str
+    priv stage: bgame.ShaderStage
+    priv code: Vec<u8>
+    priv compiled: Option<GlShader>
+    priv uses: Vec<u32>
+    priv pairs: Vec<u32>
+}
+priv linear struct HeldShader { priv entries: Vec<HeldEntry>, priv slots: Vec<bgame.BindingSlot>, priv pairs: Vec<bgame.SamplerPair> }
+
+priv fn free_held_shader(t: Table, move s: HeldShader) needs { Gl } {
+    let HeldShader { entries, .. } = move s
+    entries.drain_with { move e =>
+        let HeldEntry { compiled, .. } = move e
+        if move compiled is .Some(x) { free_shader(t, move x) }
+    }
+}
+
+priv fn create_shader(mut c: Card, id: bgame.ShaderId, desc: bgame.ShaderDesc) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let s = HeldShader { entries: Vec.new_linear(), slots: desc.slots.to_vec(), pairs: desc.pairs.to_vec() }
+    for e in desc.entries {
+        s.entries.push(HeldEntry { name: e.name.to_owned(), stage: e.stage, code: e.glsl.to_vec(), compiled: .None, uses: e.uses.to_vec(), pairs: e.pairs.to_vec() })
+    }
+    slab_put(mut c.shaders, id.index(), move s)
+}
+
+priv fn destroy_shader(mut c: Card, id: bgame.ShaderId) needs { Gl } {
+    resume(mut c)
+    if slab_take(mut c.shaders, id.index()) is .Some(s) { free_held_shader(c.t, move s) }
+    listen(mut c)
+}
+
+/// The entry point's number and its shader object. Whether the driver took the code is asked later, so that several can be
+/// on their way at once.
+priv fn compiled(mut s: HeldShader, t: Table, name: str, stage: bgame.ShaderStage) -> Stage needs { Gl } fails { bgame.GpuError } {
+    for i in 0..s.entries.len() {
+        if s.entries[i].stage != stage || s.entries[i].name != name { continue }
+        if s.entries[i].compiled is .Some(x) { return Stage { entry: i.to_u32(), shader: x.name } }
+        if s.entries[i].code.is_empty() { fail .MissingBlob(i.to_u32()) }
+        let x = new_shader(t, stage_word(stage))
+        let shader = x.name
+        Gl.shader_source(t, shader, s.entries[i].code)
+        Gl.compile(t, shader)
+        s.entries[i].code = []
+        match move std.mem.replace(mut s.entries[i].compiled, .Some(move x)) {
+            .Some(old) => free_shader(t, move old)
+            .None => {}
+        }
+        return Stage { entry: i.to_u32(), shader }
+    }
+    // `Gpu.Hosted` has looked for it.
+    fail .PipelineRefused
+}
+
+@derive(Copy, Eq)
+priv struct Stage { priv entry: u32, priv shader: u32 }
+
+// --- Programs --------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum ProgramState {
+    /// Handed to the driver, and not yet asked about.
+    Linking
+    Ready
+    Refused(bgame.GpuError)
+}
+
+/// The shaders stay attached until the driver has answered, for only then can they say what was wrong.
+priv linear struct HeldProgram {
+    priv program: GlProgram
+    priv state: ProgramState = .Linking
+    priv stages: [Option<Stage>; 2]
+    priv routes: Vec<Route>
+    /// A compute shader writes something.
+    priv writes: bool
+    priv words: str = ""
+}
+
+priv fn free_held_program(t: Table, move p: HeldProgram) needs { Gl } {
+    let HeldProgram { program, .. } = move p
+    free_program(t, move program)
+}
+
+/// What goes to a unit of OpenGL before a draw: the thing at `at` in `group`.
+@derive(Copy, Eq)
+priv struct Route { priv kind: RouteKind, priv unit: u32, priv group: u32, priv at: u32 }
+
+@derive(Copy, Eq)
+priv enum RouteKind {
+    /// `dynamic`: which of the group's offsets is added.
+    Uniform { dynamic: Option<u32> }
+    Storage
+    Image { format: u32 }
+    /// A texture, with the sampler at that group and place, or read without one.
+    Texture { sampler: Option<(u32, u32)> }
+}
+
+priv struct Routing { priv routes: Vec<Route> = [], priv writes: bool = false }
+
+/// Where a binding stands in its layout, and which dynamic one it is.
+priv fn place(layout: [bgame.LayoutEntry], binding: u32) -> Option<(u32, Option<u32>)> {
+    let dynamic: u32 = 0
+    for i in 0..layout.len() {
+        let moves = layout[i].kind is .Uniform(true)
+        if layout[i].binding == binding { return .Some((i.to_u32(), if moves { .Some(dynamic) } else { .None })) }
+        if moves { dynamic += 1 }
+    }
+    .None
+}
+
+/// Units are counted over a whole module, and a card has only so many.
+priv fn route(c: Card, s: HeldShader, stages: [Option<Stage>; 2], groups: [bgame.BindGroupLayoutId], targets: u32) -> Routing fails { Refusal } {
+    let r = Routing {}
+    let (uniforms, storages, images) = (0u32, 0u32, 0u32)
+    for stage in stages {
+        let .Some(g) = stage else { continue }
+        for u in s.entries[g.entry].uses {
+            let slot = s.slots[u]
+            let kind: RouteKind = match slot.kind {
+                .Uniform(_) => {
+                    uniforms += 1
+                    within(slot.gl_unit, c.can.uniform_units, "uniform blocks")?
+                    .Uniform(.None)
+                }
+                .ReadStorage | .Storage => {
+                    storages += 1
+                    within(slot.gl_unit, c.can.storage_units, "storage blocks")?
+                    .Storage
+                }
+                .StorageTexture { format, .. } => {
+                    images += 1
+                    within(slot.gl_unit, c.can.image_units, "images")?
+                    .Image(pixel_format(format).kept)
+                }
+                // Those are in the pairs.
+                .Texture { .. } | .Sampler(_) => continue
+            }
+            if slot.kind is .Storage | .StorageTexture { .. } { r.writes = true }
+            let .Some(p) = place(c.layouts[groups[slot.group].index()], slot.binding) else { continue }
+            if kind is .Uniform(_) { kind = .Uniform(p.1) }
+            add_route(mut r.routes, Route { kind, unit: slot.gl_unit, group: slot.group, at: p.0 })
+        }
+        for u in s.entries[g.entry].pairs {
+            let pair = s.pairs[u]
+            within(pair.gl_unit, c.can.texture_units, "textures")?
+            let .Some(p) = place(c.layouts[groups[pair.texture_group].index()], pair.texture_binding) else { continue }
+            let sampler: Option<(u32, u32)> = .None
+            if pair.sampler is .Some(b) && place(c.layouts[groups[b.0].index()], b.1) is .Some(q) { sampler = .Some((b.0, q.0)) }
+            add_route(mut r.routes, Route { kind: .Texture(sampler), unit: pair.gl_unit, group: pair.texture_group, at: p.0 })
+        }
+    }
+    // A block that two stages use counts twice.
+    within_sum(uniforms, c.can.uniform_blocks, "uniform blocks")?
+    within_sum(storages, c.can.storage_blocks, "storage blocks")?
+    within_sum(storages + images + targets, c.can.outputs, "storage blocks, images and color targets together")?
+    r
+}
+
+/// Both stages may use the same.
+priv fn add_route(mut routes: Vec<Route>, r: Route) { if !routes.contains(r) { routes.push(r) } }
+
+priv fn within(unit: u32, count: u32, what: str) fails { Refusal } {
+    if unit >= count { fail Refusal { error: .Unsupported, words: "the shader counts its $what up to $unit, and this card has $count" } }
+}
+priv fn within_sum(sum: u32, most: u32, what: str) fails { Refusal } {
+    if sum > most { fail Refusal { error: .Unsupported, words: "the pipeline has $sum $what, and this card takes $most" } }
+}
+
+/// Compiles and links, and doesn't wait for either.
+priv fn make_program(mut c: Card, id: bgame.ShaderId, names: [(str, bgame.ShaderStage)], groups: [bgame.BindGroupLayoutId], targets: u32) -> HeldProgram needs { Gl } fails { bgame.GpuError } {
+    let t = c.t
+    let stages: [Option<Stage>; 2] = [.None, .None]
+    let at = slab_at(c.shaders, id.index())
+    for i in 0..names.len() { stages[i] = .Some(compiled(mut c.shaders.items[at], t, names[i].0, names[i].1)?) }
+    let routing = match move try route(c, c.shaders.items[at], stages, groups, targets) {
+        .Ok(r) => r
+        .Err(r) => {
+            c.words = r.words.clone()
+            fail r.error
+        }
+    }
+    let p = HeldProgram { program: new_program(t), stages, routes: std.mem.replace(mut routing.routes, []), writes: routing.writes }
+    errdefer free_held_program(t, move p)
+    for g in stages { if g is .Some(x) { Gl.attach_shader(t, p.program.name, x.shader) } }
+    Gl.link(t, p.program.name)
+    check(mut c, "create pipeline")?
+    p
+}
+
+priv enum LogOf { Shader(u32), Program(u32) }
+
+/// Why the driver turned something down, in its own words.
+priv fn driver_words(t: Table, of: LogOf) -> str needs { Gl } {
+    let size = match of { .Shader(s) => Gl.shader_i32(t, s, GL_INFO_LOG_LENGTH), .Program(p) => Gl.program_i32(t, p, GL_INFO_LOG_LENGTH) }
+    if size <= 0 { return "" }
+    let text = Vec.zeroed_u8(size.to_u64())
+    let length = match of { .Shader(s) => Gl.shader_log(t, s, mut text), .Program(p) => Gl.program_log(t, p, mut text) }
+    std.text.from_utf8_lossy(text.view_of()[0..std.num.min<i32>(std.num.max<i32>(length, 0), size).to_u64()]).trim()
+}
+
+/// Asks how it went, and waits for the driver if it isn't done.
+priv fn settle_program(mut p: HeldProgram, t: Table) needs { Gl } {
+    if !(p.state is .Linking) { return }
+    let name = p.program.name
+    if Gl.program_i32(t, name, GL_LINK_STATUS) != 0 {
+        p.state = .Ready
+    } else {
+        p.state = .Refused(.PipelineRefused)
+        p.words = driver_words(t, .Program(name))
+        for g in p.stages {
+            if g is .Some(x) && Gl.shader_i32(t, x.shader, GL_COMPILE_STATUS) == 0 {
+                p.state = .Refused(.ShaderRefused(x.entry))
+                p.words = driver_words(t, .Shader(x.shader))
+                break
+            }
+        }
+    }
+    for g in p.stages { if g is .Some(x) { Gl.detach_shader(t, name, x.shader) } }
+}
+
+/// Whether it can be used at once. With `wait` it always can, unless it was turned down: then this fails.
+priv fn program_ready(mut p: HeldProgram, t: Table, parallel: bool, wait: bool, mut words: str) -> bool needs { Gl } fails { bgame.GpuError } {
+    if p.state is .Linking {
+        if !wait && parallel && Gl.program_i32(t, p.program.name, GL_COMPLETION_STATUS) == 0 { return false }
+        settle_program(mut p, t)
+    }
+    if p.state is .Refused(e) {
+        words = p.words.clone()
+        fail e
+    }
+    true
+}
+
+// --- Pipelines -------------------------------------------------------------------------------
+
+priv linear struct HeldRender { priv program: HeldProgram, priv look: Look, priv shape: Shape, priv mode: u32 }
+priv linear struct HeldCompute { priv program: HeldProgram }
+
+priv fn free_render(t: Table, move p: HeldRender) needs { Gl } {
+    let HeldRender { program, .. } = move p
+    free_held_program(t, move program)
+}
+priv fn free_compute(t: Table, move p: HeldCompute) needs { Gl } {
+    let HeldCompute { program } = move p
+    free_held_program(t, move program)
+}
+
+priv fn create_render(mut c: Card, id: bgame.RenderPipelineId, d: bgame.RenderPipelineDesc) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let targets = d.targets.len().to_u32()
+    let program = match d.fragment {
+        .Some(f) => make_program(mut c, d.shader, [(d.vertex.to_owned(), .Vertex), (f.to_owned(), .Fragment)], d.groups, targets)?
+        .None => make_program(mut c, d.shader, [(d.vertex.to_owned(), .Vertex)], d.groups, targets)?
+    }
+    slab_put(mut c.renders, id.index(), HeldRender { program: move program, look: look_of(d), shape: shape_of(d.buffers), mode: topology_word(d.topology) })
+}
+
+priv fn destroy_render(mut c: Card, id: bgame.RenderPipelineId) needs { Gl } {
+    resume(mut c)
+    if slab_take(mut c.renders, id.index()) is .Some(p) { free_render(c.t, move p) }
+    listen(mut c)
+}
+
+priv fn render_ready(mut c: Card, id: bgame.RenderPipelineId, wait: bool) -> bool needs { Gl } fails { bgame.GpuError } {
+    let at = slab_at(c.renders, id.index())
+    program_ready(mut c.renders.items[at].program, c.t, c.can.parallel, wait, mut c.words)?
+}
+
+priv fn create_compute(mut c: Card, id: bgame.ComputePipelineId, d: bgame.ComputePipelineDesc) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    let program = make_program(mut c, d.shader, [(d.entry.to_owned(), .Compute)], d.groups, 0)?
+    slab_put(mut c.computes, id.index(), HeldCompute { program: move program })
+}
+
+priv fn destroy_compute(mut c: Card, id: bgame.ComputePipelineId) needs { Gl } {
+    resume(mut c)
+    if slab_take(mut c.computes, id.index()) is .Some(p) { free_compute(c.t, move p) }
+    listen(mut c)
+}
+
+priv fn compute_ready(mut c: Card, id: bgame.ComputePipelineId, wait: bool) -> bool needs { Gl } fails { bgame.GpuError } {
+    let at = slab_at(c.computes, id.index())
+    program_ready(mut c.computes.items[at].program, c.t, c.can.parallel, wait, mut c.words)?
+}

@@ -1,0 +1,443 @@
+/// A submission: plays the list, call by call.
+namespace bgame_windows.gl
+
+// --- What passes draw into -------------------------------------------------------------------
+
+/// How many are kept. The one that was used longest ago makes room.
+priv const MOST_TARGETS: u64 = 64
+
+/// Name 0: nothing.
+@derive(Copy, Eq)
+priv struct Attached { priv name: u32 = 0, priv mip: u32 = 0, priv layer: Option<u32> = .None }
+@derive(Copy, Eq)
+priv struct TargetKey { priv colors: [Attached; 8] = [Attached {}; 8], priv count: u32 = 0, priv depth: Attached = Attached {} }
+priv linear struct Target { priv key: TargetKey, priv frame: GlFramebuffer, priv used: u64 }
+
+priv fn free_target(t: Table, move x: Target) needs { Gl } {
+    let Target { frame, .. } = move x
+    free_framebuffer(t, move frame)
+}
+
+/// Before the texture goes: OpenGL would leave a hole in what it is attached to.
+priv fn forget_targets(mut c: Card, texture: u32) needs { Gl } {
+    let i: u64 = 0
+    while i < c.targets.len() {
+        if !key_has(c.targets[i].key, texture) {
+            i += 1
+            continue
+        }
+        if (try c.targets.swap_remove(i)) is .Ok(x) { free_target(c.t, move x) }
+    }
+}
+priv fn key_has(k: TargetKey, texture: u32) -> bool {
+    for a in k.colors { if a.name == texture { return true } }
+    k.depth.name == texture
+}
+
+priv fn attached(c: Card, v: bgame.TextureView) -> Attached {
+    let (name, layers) = texture_name(c, v.texture())
+    Attached { name, mip: v.part().base_mip, layer: if layers { .Some(v.part().base_layer) } else { .None } }
+}
+
+priv fn attach(t: Table, frame: u32, point: u32, a: Attached) needs { Gl } {
+    match a.layer {
+        .Some(layer) => Gl.attach_layer(t, frame, point, a.name, a.mip, layer)
+        .None => Gl.attach(t, frame, point, a.name, a.mip)
+    }
+}
+
+/// The framebuffer for a pass, made when there is none yet.
+priv fn target_of(mut c: Card, list: bgame.CommandList, pass: u32) -> u32 needs { Gl } fails { bgame.GpuError } {
+    let key = TargetKey {}
+    for a in list.colors(pass) {
+        key.colors[key.count] = attached(c, a.view)
+        key.count += 1
+    }
+    if list.pass(pass).depth is .Some(z) { key.depth = attached(c, z.view) }
+    for i in 0..c.targets.len() {
+        if c.targets[i].key == key {
+            c.targets[i].used = c.handed
+            return c.targets[i].frame.name
+        }
+    }
+    let t = c.t
+    if c.targets.len() >= MOST_TARGETS { drop_oldest(mut c) }
+    let x = Target { key, frame: new_framebuffer(t), used: c.handed }
+    errdefer free_target(t, move x)
+    let name = x.frame.name
+    let points: [u32; 8] = [0; 8]
+    for i in 0..key.count {
+        points[i] = GL_COLOR_ATTACHMENT0 + i
+        attach(t, name, points[i], key.colors[i])
+    }
+    if key.depth.name != 0 { attach(t, name, GL_DEPTH_ATTACHMENT, key.depth) }
+    Gl.draw_buffers(t, name, points[0..key.count.to_u64()])
+    Gl.read_buffer(t, name, if key.count > 0 { GL_COLOR_ATTACHMENT0 } else { GL_NONE })
+    let status = Gl.framebuffer_status(t, name)
+    check(mut c, "begin_render")?
+    if status != GL_FRAMEBUFFER_COMPLETE {
+        c.words = "the driver can't draw to these targets together, status $status"
+        fail .Unsupported
+    }
+    c.targets.push(move x)
+    name
+}
+
+priv fn drop_oldest(mut c: Card) needs { Gl } {
+    let oldest: u64 = 0
+    for i in 1..c.targets.len() { if c.targets[i].used < c.targets[oldest].used { oldest = i } }
+    if (try c.targets.swap_remove(oldest)) is .Ok(x) { free_target(c.t, move x) }
+}
+
+// --- Submissions -----------------------------------------------------------------------------
+
+priv fn submit(mut c: Card, list: bgame.CommandList, fence: bgame.Fence) needs { Gl } fails { bgame.GpuError } {
+    c.handed = fence.number()
+    enter(mut c)?
+    prepare(mut c, list)?
+    play(mut c, list)
+    let sync = Gl.fence(c.t)
+    Gl.flush(c.t)
+    if sync is .Some(s) { c.flying.push(Flying { number: fence.number(), fence: GlFence { sync: s } }) }
+    check_reset(mut c)
+    // Part of it is done by now, and nobody could say which.
+    let went = try check(mut c, "submit")
+    if went is .Err(e) {
+        if !c.lost { c.lost = true }
+        fail .DeviceLost
+    }
+    if sync is .None { lose(mut c, "the driver gave no fence"); fail .DeviceLost }
+}
+
+/// All that can fail and be told before anything is done: pipelines, and what passes draw into.
+priv fn prepare(mut c: Card, list: bgame.CommandList) needs { Gl } fails { bgame.GpuError } {
+    for command in list.commands() {
+        match command {
+            .SetRenderPipeline { pipeline } => { let _ = render_ready(mut c, pipeline, true)? }
+            .SetComputePipeline { pipeline } => { let _ = compute_ready(mut c, pipeline, true)? }
+            .BeginRender { pass } => { let _ = target_of(mut c, list, pass)? }
+            _ => {}
+        }
+    }
+}
+
+/// What is set at one place of the list. `stale` has a bit for each group that changed since it was last bound.
+@derive(Copy)
+priv struct Walk {
+    priv frame: u32 = 0
+    priv pass: Option<u32> = .None
+    priv times: Option<bgame.TimestampWrites> = .None
+    priv render: Option<u32> = .None
+    priv compute: Option<u32> = .None
+    priv mode: u32 = GL_TRIANGLES
+    priv groups: [u32; 4] = [0; 4]
+    /// Where the offsets of each group begin in the list.
+    priv offsets: [u32; 4] = [0; 4]
+    priv stale: u32 = 0
+    priv vertices: [VerticesAt; 8] = [VerticesAt {}; 8]
+    priv index_buffer: u32 = 0
+    priv index_offset: u64 = 0
+    priv index_format: bgame.IndexFormat = .U32
+    /// Vertex buffers or the pipeline changed.
+    priv reshaped: bool = false
+}
+
+/// What shaders and copies have written that nobody has waited for yet.
+@derive(Copy)
+priv struct Pending { priv shader_writes: bool = false, priv readback: bool = false }
+
+priv fn play(mut c: Card, list: bgame.CommandList) needs { Gl } {
+    forget_names(mut c.set)
+    let w = Walk {}
+    let p = Pending {}
+    for command in list.commands() { step(mut c, mut w, mut p, list, command) }
+    let bits = (if p.shader_writes { AFTER_WRITES } else { 0 }) | (if p.readback { GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT } else { 0 })
+    if bits != 0 { Gl.memory_barrier(c.t, bits) }
+}
+
+/// Before anything that may read or write what a dispatch wrote.
+priv fn wait_for_writes(mut p: Pending, t: Table) needs { Gl } {
+    if p.shader_writes { Gl.memory_barrier(t, AFTER_WRITES) }
+    p.shader_writes = false
+}
+
+priv fn step(mut c: Card, mut w: Walk, mut p: Pending, list: bgame.CommandList, command: bgame.GpuCommand) needs { Gl } {
+    let t = c.t
+    match command {
+        .BeginRender { pass } => {
+            wait_for_writes(mut p, t)
+            w = Walk { pass: .Some(pass), times: list.pass(pass).timestamps }
+            begin_render(mut c, mut w, list, pass)
+        }
+        .EndRender => end_render(mut c, w, list)
+        .BeginCompute { timestamps } => {
+            w = Walk { times: timestamps }
+            if timestamps is .Some(x) { note_time(mut c, x.set, x.begin) }
+        }
+        .EndCompute => if w.times is .Some(x) { note_time(mut c, x.set, x.end) }
+        .SetRenderPipeline { pipeline } => {
+            w.render = .Some(pipeline.index())
+            w.stale = 0xF
+            w.reshaped = true
+        }
+        .SetComputePipeline { pipeline } => {
+            w.compute = .Some(pipeline.index())
+            w.stale = 0xF
+        }
+        .SetBindGroup { index, group, at, .. } => {
+            w.groups[index] = group.index()
+            w.offsets[index] = at
+            w.stale |= 1u32 << index
+        }
+        .SetVertexBuffer { slot, slice } => {
+            w.vertices[slot] = VerticesAt { name: buffer_name(c, slice.buffer()), offset: slice.offset() }
+            w.reshaped = true
+        }
+        .SetIndexBuffer { slice, format } => {
+            w.index_buffer = buffer_name(c, slice.buffer())
+            w.index_offset = slice.offset()
+            w.index_format = format
+        }
+        .SetViewport { x, y, width, height } => Gl.viewport(t, x, y, width, height)
+        .SetScissor { x, y, width, height } => Gl.scissor(t, x, y, width, height)
+        .Draw { vertices, instances, first_vertex, first_instance } => {
+            ready_to_draw(mut c, mut w, list)
+            Gl.draw(t, w.mode, first_vertex, vertices, instances, first_instance)
+        }
+        .DrawIndexed { indices, instances, first_index, base_vertex, first_instance } => {
+            ready_to_draw(mut c, mut w, list)
+            ready_indices(mut c, w)
+            let at = w.index_offset + first_index.to_u64() * w.index_format.byte_size()
+            Gl.draw_indexed(t, w.mode, indices, index_kind(w.index_format), at, instances, base_vertex, first_instance)
+        }
+        .DrawIndirect { slice } => {
+            ready_to_draw(mut c, mut w, list)
+            Gl.bind_buffer(t, GL_DRAW_INDIRECT_BUFFER, buffer_name(c, slice.buffer()))
+            Gl.draw_indirect(t, w.mode, slice.offset())
+        }
+        .DrawIndexedIndirect { slice } => {
+            ready_to_draw(mut c, mut w, list)
+            ready_indices(mut c, w)
+            Gl.bind_buffer(t, GL_DRAW_INDIRECT_BUFFER, buffer_name(c, slice.buffer()))
+            Gl.draw_indexed_indirect(t, w.mode, index_kind(w.index_format), slice.offset())
+        }
+        .Dispatch { x, y, z } => {
+            wait_for_writes(mut p, t)
+            p.shader_writes = ready_to_run(mut c, mut w, list)
+            Gl.dispatch(t, x, y, z)
+        }
+        .DispatchIndirect { slice } => {
+            wait_for_writes(mut p, t)
+            p.shader_writes = ready_to_run(mut c, mut w, list)
+            Gl.bind_buffer(t, GL_DISPATCH_INDIRECT_BUFFER, buffer_name(c, slice.buffer()))
+            Gl.dispatch_indirect(t, slice.offset())
+        }
+        .ClearBuffer { slice } => {
+            wait_for_writes(mut p, t)
+            Gl.buffer_zero(t, buffer_name(c, slice.buffer()), slice.offset(), slice.size())
+        }
+        .CopyBuffer { from, to } => {
+            wait_for_writes(mut p, t)
+            Gl.buffer_copy(t, buffer_name(c, from.buffer()), from.offset(), buffer_name(c, to.buffer()), to.offset(), from.size())
+            p.readback = true
+        }
+        .CopyTexture { from, from_at, to, to_at, width, height } => {
+            wait_for_writes(mut p, t)
+            let (f, f_layers) = texture_name(c, from)
+            let (o, o_layers) = texture_name(c, to)
+            Gl.texture_copy(t, f, layered_target(f_layers), corner(from_at), o, layered_target(o_layers), corner(to_at), width, height)
+        }
+        .CopyTextureToBuffer { from, at, to, layout } => {
+            wait_for_writes(mut p, t)
+            copy_out(c, from, at, to, layout)
+            p.readback = true
+        }
+    }
+}
+
+priv fn layered_target(layers: bool) -> u32 { if layers { GL_TEXTURE_2D_ARRAY } else { GL_TEXTURE_2D } }
+priv fn corner(a: bgame.TextureOrigin) -> [u32; 4] { [a.mip, a.x, a.y, a.layer] }
+
+priv fn copy_out(c: Card, from: bgame.TextureId, at: bgame.TextureOrigin, to: bgame.BufferSlice, layout: gpu.RowLayout) needs { Gl } {
+    let t = c.t
+    let x = held_texture(c, from)
+    let f = pixel_format(x.desc.format)
+    Gl.pixel_store(t, GL_PACK_ROW_LENGTH, pixels_in_row(layout))
+    Gl.bind_buffer(t, GL_PIXEL_PACK_BUFFER, buffer_name(c, to.buffer()))
+    Gl.texture_read(t, x.texture.name, at.mip, at.x, at.y, at.layer, layout.width(), layout.height(), f.order, f.kind, to.size().to_u32(), to.offset())
+    Gl.bind_buffer(t, GL_PIXEL_PACK_BUFFER, 0)
+}
+
+// --- Render passes ---------------------------------------------------------------------------
+
+priv fn begin_render(mut c: Card, mut w: Walk, list: bgame.CommandList, pass: u32) needs { Gl } {
+    let t = c.t
+    let info = list.pass(pass)
+    // `prepare` has made it, so this only looks it up, unless the list has more than are kept.
+    match try target_of(mut c, list, pass) {
+        .Ok(name) => w.frame = name
+        .Err(_) => {
+            lose(mut c, "what a pass draws into can't be made again: ${c.words}")
+            return
+        }
+    }
+    if info.timestamps is .Some(x) { note_time(mut c, x.set, x.begin) }
+    Gl.bind_framebuffer(t, w.frame)
+    Gl.viewport(t, 0.0, 0.0, info.width.to_f32(), info.height.to_f32())
+    Gl.scissor(t, 0, 0, info.width, info.height)
+    // Clears go by the masks, too.
+    let open = Look { depth_write: true, ..c.set.look }
+    for i in 0..8u64 { open.targets[i].write = bgame.WRITE_ALL }
+    set_look(mut c.set.look, open, t)
+    let colors = list.colors(pass)
+    for i in 0..colors.len() {
+        if colors[i].load is .Clear(k) {
+            if colors[i].view.format().is_uint() { Gl.clear_u32(t, w.frame, i.to_u32(), [k.r.to_u32_sat(), k.g.to_u32_sat(), k.b.to_u32_sat(), k.a.to_u32_sat()]) }
+            else { Gl.clear_f32(t, w.frame, GL_COLOR, i.to_u32(), [k.r, k.g, k.b, k.a]) }
+        }
+    }
+    if info.depth is .Some(z) {
+        if z.load is .Clear(depth) { Gl.clear_f32(t, w.frame, GL_DEPTH, 0, [depth, 0.0, 0.0, 0.0]) }
+        // The shaders see what earlier passes drew to it, though it stays attached.
+        if z.read_only { Gl.texture_barrier(t) }
+    }
+}
+
+priv fn end_render(mut c: Card, w: Walk, list: bgame.CommandList) needs { Gl } {
+    let .Some(pass) = w.pass else { return }
+    let points: [u32; 9] = [0; 9]
+    let count: u64 = 0
+    let colors = list.colors(pass)
+    for i in 0..colors.len() {
+        if colors[i].store is .Discard {
+            points[count] = GL_COLOR_ATTACHMENT0 + i.to_u32()
+            count += 1
+        }
+    }
+    if list.pass(pass).depth is .Some(z) && z.store is .Discard {
+        points[count] = GL_DEPTH_ATTACHMENT
+        count += 1
+    }
+    if count > 0 { Gl.invalidate(c.t, w.frame, points[0..count]) }
+    if w.times is .Some(x) { note_time(mut c, x.set, x.end) }
+}
+
+/// Sets what the pipeline and its groups say and OpenGL doesn't have yet.
+priv fn ready_to_draw(mut c: Card, mut w: Walk, list: bgame.CommandList) needs { Gl } {
+    if w.stale == 0 && !w.reshaped { return }
+    let t = c.t
+    let .Some(at) = w.render else { return }
+    let p = c.renders.items[slab_at(c.renders, at)]
+    if w.reshaped {
+        set_look(mut c.set.look, p.look, t)
+        set_shape(mut c.set.shape, p.shape, t, c.vertices.name)
+        for i in 0..p.shape.count {
+            let want = VerticesAt { stride: p.shape.slots[i].stride, ..w.vertices[i] }
+            if c.set.vertices[i] != want {
+                Gl.slot_buffer(t, c.vertices.name, i, want.name, want.offset, want.stride)
+                c.set.vertices[i] = want
+            }
+        }
+        w.mode = p.mode
+        w.reshaped = false
+    }
+    bind_program(mut c.set, p.program, c.groups, w, list, t)
+    w.stale = 0
+}
+
+priv fn ready_indices(mut c: Card, w: Walk) needs { Gl } {
+    if c.set.indices == w.index_buffer { return }
+    Gl.index_buffer(c.t, c.vertices.name, w.index_buffer)
+    c.set.indices = w.index_buffer
+}
+
+/// Whether its shader writes something.
+priv fn ready_to_run(mut c: Card, mut w: Walk, list: bgame.CommandList) -> bool needs { Gl } {
+    let .Some(at) = w.compute else { return false }
+    let p = c.computes.items[slab_at(c.computes, at)]
+    if w.stale != 0 { bind_program(mut c.set, p.program, c.groups, w, list, c.t) }
+    w.stale = 0
+    p.program.writes
+}
+
+/// The program, and what goes to its units.
+priv fn bind_program(mut s: Set, p: HeldProgram, groups: [Vec<Held>], w: Walk, list: bgame.CommandList, t: Table) needs { Gl } {
+    if s.program != p.program.name {
+        Gl.use_program(t, p.program.name)
+        s.program = p.program.name
+    }
+    for r in p.routes {
+        let moved = w.stale & (1u32 << r.group) != 0 || r.kind is .Texture(.Some(b)) && w.stale & (1u32 << b.0) != 0
+        if !moved { continue }
+        match (r.kind, groups[w.groups[r.group]][r.at]) {
+            (.Uniform { dynamic }, .Buffer { name, offset, size, memory }) => {
+                let from = offset
+                if dynamic is .Some(which) { from += list.offsets(w.offsets[r.group] + which, 1)[0].to_u64() }
+                let want = RangeAt { name, offset: from, size: std.num.min<u64>(up_to_256(size), memory - from) }
+                if s.uniforms[r.unit] != want {
+                    Gl.bind_range(t, GL_UNIFORM_BUFFER, r.unit, name, want.offset, want.size)
+                    s.uniforms[r.unit] = want
+                }
+            }
+            (.Storage, .Buffer { name, offset, size, .. }) => {
+                let want = RangeAt { name, offset, size }
+                if s.storages[r.unit] != want {
+                    Gl.bind_range(t, GL_SHADER_STORAGE_BUFFER, r.unit, name, offset, size)
+                    s.storages[r.unit] = want
+                }
+            }
+            (.Image { format }, .Texture { name }) => if s.images[r.unit] != name {
+                Gl.bind_image(t, r.unit, name, format)
+                s.images[r.unit] = name
+            }
+            (.Texture { sampler }, .Texture { name }) => {
+                let want = TextureAt { texture: name }
+                if sampler is .Some(b) && groups[w.groups[b.0]][b.1] is .Sampler(which) { want.sampler = which }
+                if s.textures[r.unit] != want {
+                    Gl.bind_texture(t, r.unit, want.texture)
+                    Gl.bind_sampler(t, r.unit, want.sampler)
+                    s.textures[r.unit] = want
+                }
+            }
+            // `Gpu.Hosted` has compared the groups with their layouts.
+            _ => {}
+        }
+    }
+}
+
+// --- How far the card is ---------------------------------------------------------------------
+
+/// A lost card finishes nothing more, and uses nothing either.
+priv fn completed(mut c: Card) -> u64 needs { Gl } {
+    resume(mut c)
+    while !c.lost && c.flying.len() > 0 {
+        let said = Gl.wait_fence(c.t, c.flying[0].fence.sync, 0, 0)
+        if said == GL_TIMEOUT_EXPIRED {
+            check_reset(mut c)
+            break
+        }
+        if said != GL_ALREADY_SIGNALED && said != GL_CONDITION_SATISFIED {
+            check_reset(mut c)
+            if !c.lost { lose(mut c, "a fence can't be waited for") }
+            break
+        }
+        if c.flying.try_remove(0) is .Some(f) { free_flying(c.t, move f) }
+    }
+    if c.lost || c.flying.len() == 0 { c.handed } else { c.flying[0].number - 1 }
+}
+
+priv fn wait(mut c: Card, fence: bgame.Fence) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    // The last of those that have to be done. One that failed has no fence, and is done when those before it are.
+    let last: Option<Sync> = .None
+    for f in c.flying { if f.number <= fence.number() { last = .Some(f.fence.sync) } }
+    let .Some(sync) = last else { return }
+    loop {
+        // A second at a time, to see whether the card was reset meanwhile.
+        let said = Gl.wait_fence(c.t, sync, GL_SYNC_FLUSH_COMMANDS_BIT, 1_000_000_000)
+        if said == GL_ALREADY_SIGNALED || said == GL_CONDITION_SATISFIED { return }
+        check_reset(mut c)
+        if !c.lost && said != GL_TIMEOUT_EXPIRED { lose(mut c, "a fence can't be waited for") }
+        if c.lost { fail .DeviceLost }
+    }
+}

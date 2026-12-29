@@ -1,0 +1,291 @@
+/// The context: how it is opened, piece by piece, what it has to be able to do, and what it says when something fails.
+namespace bgame_windows.gl
+
+/// How `Driver` opens OpenGL.
+pub struct Options {
+    /// A debug context, whose messages `DebugLog` gives. It costs time.
+    pub debug: bool = false
+    /// Another `opengl32.dll`, by its whole path: Mesa's, to draw without a card. Without one it is the one beside the
+    /// program, and otherwise the system's.
+    pub library: Option<str> = .None
+}
+
+/// Whether OpenGL calls it an error, or how bad.
+@derive(Copy, Eq, Show)
+pub enum DebugSeverity { High, Medium, Low }
+
+/// What the driver had to say, in its own words.
+pub struct DebugMessage {
+    pub severity: DebugSeverity
+    /// `GL_DEBUG_SOURCE_*` and `GL_DEBUG_TYPE_*`
+    pub source: u32
+    pub kind: u32
+    pub id: u32
+    pub text: str
+}
+
+/// The messages of a debug context, but for mere notices. `Driver` gives this beside `GpuDriver`.
+pub service DebugLog {
+    /// The oldest that nobody has taken. Always `None` without `Options.debug`.
+    fn next_message() -> Option<DebugMessage>
+    /// How many were lost, for there were more than are kept.
+    fn lost_messages() -> u64
+}
+
+priv const KEPT_MESSAGES: u64 = 256
+
+priv linear struct OpenLibrary { priv library: Library }
+priv linear struct OpenTable { priv table: Table }
+/// A window and what is needed to draw to it.
+priv linear struct Screen { priv window: bgame.Win32Window, priv dc: Dc, priv own: bool }
+priv linear struct OpenContext { priv context: Context }
+
+/// All that has to stay open for a call. It comes apart in the opposite order.
+priv linear struct Link {
+    priv library: OpenLibrary
+    priv table: OpenTable
+    priv screen: Screen
+    priv context: OpenContext
+}
+
+/// What failed, and in words.
+priv struct Refusal { priv error: bgame.GpuError, priv words: str }
+
+priv fn no_device(words: str) -> Refusal { Refusal { error: .NoDevice, words: words.clone() } }
+
+/// What this card has of what differs. The numbers of units are how far a shader may count.
+@derive(Copy)
+priv struct Abilities {
+    priv limits: bgame.GpuLimits
+    priv uniform_units: u32
+    priv storage_units: u32
+    priv texture_units: u32
+    priv image_units: u32
+    /// Of one program, over all its stages.
+    priv uniform_blocks: u32
+    priv storage_blocks: u32
+    /// Storage blocks, images and color targets of one program together.
+    priv outputs: u32
+    priv anisotropy: f32
+    /// Programs are linked on threads of the driver, and it says when they are done.
+    priv parallel: bool
+}
+
+// --- Opening ---------------------------------------------------------------------------------
+
+priv fn open_library(o: Options) -> OpenLibrary needs { Gl } fails { Refusal } {
+    let (path, flags) = match o.library {
+        .Some(path) => (std.sys.utf8_to_utf16_nul(path), LOAD_WITH_ALTERED_SEARCH_PATH)
+        .None => (std.sys.utf8_to_utf16_nul("opengl32.dll"), LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+    }
+    let .Some(library) = Gl.library_open(path, flags) else { fail no_device("the OpenGL library doesn't load, error ${Gl.last_error()}") }
+    OpenLibrary { library }
+}
+priv fn close_library(move l: OpenLibrary) needs { Gl } {
+    let OpenLibrary { library } = move l
+    Gl.library_close(library)
+}
+
+/// With the functions that the library has by itself.
+priv fn open_table(l: OpenLibrary) -> OpenTable needs { Gl } fails { Refusal } {
+    let .Some(table) = Gl.table_new() else { fail Refusal { error: .OutOfMemory, words: "no memory" } }
+    let t = OpenTable { table }
+    errdefer close_table(move t)
+    for i in 0..Gl.count_library() {
+        let pointer = Gl.ask_library(l.library, i)
+        if pointer == 0 { fail no_device("the OpenGL library has no ${function_name(i)}") }
+        Gl.keep(table, i, pointer)
+    }
+    t
+}
+priv fn close_table(move t: OpenTable) needs { Gl } {
+    let OpenTable { table } = move t
+    Gl.table_free(table)
+}
+
+priv fn function_name(i: u32) -> str needs { Gl } { text_of(Gl.function_name(i)) }
+
+/// A C text. What isn't UTF-8 is left out.
+priv fn text_of(c: Option<std.ffi.CStr>) -> str {
+    let .Some(s) = c else { return "" }
+    (try s.to_str()).unwrap_or("")
+}
+
+/// `wglGetProcAddress` also says 1, 2, 3 or -1 for no.
+priv fn is_function(pointer: u64) -> bool { pointer > 3 && pointer != std.u64.MAX }
+
+/// OpenGL draws to windows only, so without one there is a hidden one that nothing is ever drawn to.
+priv fn open_screen(window: Option<bgame.Win32Window>, t: OpenTable) -> Screen needs { Gl } fails { Refusal } {
+    let (shown, own) = match window {
+        .Some(w) => (w, false)
+        .None => {
+            let .Some(w) = Gl.message_window() else { fail no_device("no hidden window, error ${Gl.last_error()}") }
+            (w, true)
+        }
+    }
+    let .Some(dc) = Gl.get_dc(shown) else {
+        if own { Gl.destroy_window(shown) }
+        fail no_device("the window has no device context")
+    }
+    let s = Screen { window: shown, dc, own }
+    errdefer close_screen(move s)
+    choose_format(t.table, dc)?
+    s
+}
+priv fn close_screen(move s: Screen) needs { Gl } {
+    let Screen { window, dc, own } = move s
+    Gl.release_dc(window, dc)
+    if own { Gl.destroy_window(window) }
+}
+
+/// A window has one pixel format for as long as it lives, so one that an earlier `Driver` chose stays.
+priv fn choose_format(t: Table, dc: Dc) needs { Gl } fails { Refusal } {
+    let format = Gl.current_format(t, dc)
+    if format == 0 {
+        format = Gl.choose_format(t, dc)
+        if format == 0 || !Gl.set_format(t, dc, format) { fail no_device("no pixel format for the window, error ${Gl.last_error()}") }
+    }
+    let wanted = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER
+    if Gl.format_flags(t, dc, format) & wanted != wanted { fail no_device("the window has a pixel format without OpenGL") }
+}
+
+/// A first context of any kind is there only to ask for the real one.
+priv fn open_context(t: OpenTable, s: Screen, o: Options) -> OpenContext needs { Gl } fails { Refusal } {
+    let .Some(c) = Gl.first_context(t.table, s.dc) else { fail no_device("no OpenGL context, error ${Gl.last_error()}") }
+    let first = OpenContext { context: c }
+    defer close_context(t.table, move first)
+    if !Gl.make_current(t.table, s.dc, first.context) { fail no_device("the first context can't be used, error ${Gl.last_error()}") }
+    let from = Gl.count_library()
+    for i in from..from + Gl.count_first() {
+        let pointer = Gl.ask_driver(t.table, i)
+        // The driver without a card that is part of Windows has none of these.
+        if !is_function(pointer) { fail no_device("the driver has no ${function_name(i)}") }
+        Gl.keep(t.table, i, pointer)
+    }
+    let can = text_of(Gl.window_extensions(t.table, s.dc))
+    if !has_word(can, "WGL_ARB_create_context_robustness") { fail no_device("the driver has no robust contexts") }
+    let debug = if o.debug { WGL_CONTEXT_DEBUG_BIT } else { 0 }
+    let wishes: [i32; 11] = [
+        WGL_CONTEXT_MAJOR_VERSION, 4
+        WGL_CONTEXT_MINOR_VERSION, 6
+        WGL_CONTEXT_PROFILE_MASK, WGL_CONTEXT_CORE_PROFILE_BIT
+        WGL_CONTEXT_FLAGS, WGL_CONTEXT_ROBUST_ACCESS_BIT | debug
+        WGL_CONTEXT_RESET_NOTIFICATION_STRATEGY, WGL_LOSE_CONTEXT_ON_RESET
+        0
+    ]
+    let .Some(context) = Gl.create_context(t.table, s.dc, wishes) else { fail no_device("no OpenGL 4.6 core context, error ${Gl.last_error()}") }
+    OpenContext { context }
+}
+priv fn close_context(t: Table, move c: OpenContext) needs { Gl } {
+    let OpenContext { context } = move c
+    if Gl.is_current(t, context) { let _ = Gl.make_none_current(t) }
+    let _ = Gl.delete_context(t, context)
+}
+
+/// Whether `word` is in a list with spaces between.
+priv fn has_word(list: str, word: str) -> bool {
+    for w in list.split(" ") { if w == word { return true } }
+    false
+}
+
+priv fn open_link(window: Option<bgame.Win32Window>, o: Options) -> Link needs { Gl } fails { Refusal } {
+    let library = open_library(o)?
+    errdefer close_library(move library)
+    let table = open_table(library)?
+    errdefer close_table(move table)
+    let screen = open_screen(window, table)?
+    errdefer close_screen(move screen)
+    let context = open_context(table, screen, o)?
+    errdefer close_context(table.table, move context)
+    if !Gl.make_current(table.table, screen.dc, context.context) { fail no_device("the context can't be used, error ${Gl.last_error()}") }
+    find_functions(table.table)?
+    Link { library, table, screen, context }
+}
+
+/// The rest of the table, now that the context it is for is there.
+priv fn find_functions(t: Table) needs { Gl } fails { Refusal } {
+    let from = Gl.count_library() + Gl.count_first()
+    let sure = from + Gl.count_context()
+    for i in from..sure + Gl.count_extension() {
+        let pointer = Gl.ask_driver(t, i)
+        if is_function(pointer) { Gl.keep(t, i, pointer) } else if i < sure { fail no_device("the driver has no ${function_name(i)}") }
+    }
+}
+
+priv fn close_link(move l: Link) needs { Gl } {
+    let Link { library, table, screen, context } = move l
+    close_context(table.table, move context)
+    close_screen(move screen)
+    close_table(move table)
+    close_library(move library)
+}
+
+// --- What it can do --------------------------------------------------------------------------
+
+priv fn count_of(t: Table, what: u32) -> u32 needs { Gl } { Gl.get_i32(t, what, 0).to_u32() }
+
+priv fn has_extension(t: Table, name: str) -> bool needs { Gl } {
+    for i in 0..count_of(t, GL_NUM_EXTENSIONS) { if text_of(Gl.get_extension(t, i)) == name { return true } }
+    false
+}
+
+/// `what`, or a refusal if it is less than bgame promises everywhere.
+priv fn at_least(t: Table, what: u32, name: str, least: u32) needs { Gl } fails { Refusal } {
+    let is = Gl.get_i32(t, what, 0)
+    if is < least.to_i32() { fail no_device("$name is $is, and bgame needs $least") }
+}
+
+/// Offsets that are multiples of `BINDING_ALIGN` have to be good for the card.
+priv fn aligned(t: Table, what: u32, name: str) needs { Gl } fails { Refusal } {
+    let is = Gl.get_i32(t, what, 0)
+    if is <= 0 || bgame.BINDING_ALIGN % is.to_u64() != 0 { fail no_device("$name is $is, and bgame's bindings begin at multiples of ${bgame.BINDING_ALIGN}") }
+}
+
+/// Checks once what `desc.blood` promises of every card, and reads what differs.
+priv fn abilities(t: Table) -> Abilities needs { Gl } fails { Refusal } {
+    at_least(t, GL_MAX_COLOR_ATTACHMENTS, "GL_MAX_COLOR_ATTACHMENTS", bgame.MAX_COLOR_TARGETS)?
+    at_least(t, GL_MAX_DRAW_BUFFERS, "GL_MAX_DRAW_BUFFERS", bgame.MAX_COLOR_TARGETS)?
+    at_least(t, GL_MAX_VERTEX_ATTRIBS, "GL_MAX_VERTEX_ATTRIBS", bgame.MAX_VERTEX_ATTRIBUTES)?
+    at_least(t, GL_MAX_VERTEX_ATTRIB_BINDINGS, "GL_MAX_VERTEX_ATTRIB_BINDINGS", bgame.MAX_VERTEX_BUFFERS)?
+    at_least(t, GL_MAX_VERTEX_ATTRIB_STRIDE, "GL_MAX_VERTEX_ATTRIB_STRIDE", 2048)?
+    at_least(t, GL_MAX_VERTEX_UNIFORM_BLOCKS, "GL_MAX_VERTEX_UNIFORM_BLOCKS", bgame.MAX_STAGE_UNIFORMS)?
+    at_least(t, GL_MAX_FRAGMENT_UNIFORM_BLOCKS, "GL_MAX_FRAGMENT_UNIFORM_BLOCKS", bgame.MAX_STAGE_UNIFORMS)?
+    at_least(t, GL_MAX_COMPUTE_UNIFORM_BLOCKS, "GL_MAX_COMPUTE_UNIFORM_BLOCKS", bgame.MAX_STAGE_UNIFORMS)?
+    at_least(t, GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS, "GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS", bgame.MAX_STAGE_STORAGE_BUFFERS)?
+    at_least(t, GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS, "GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS", bgame.MAX_STAGE_STORAGE_BUFFERS)?
+    at_least(t, GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, "GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS", bgame.MAX_STAGE_STORAGE_BUFFERS)?
+    at_least(t, GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS, "GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS", bgame.MAX_STAGE_TEXTURES)?
+    at_least(t, GL_MAX_TEXTURE_IMAGE_UNITS, "GL_MAX_TEXTURE_IMAGE_UNITS", bgame.MAX_STAGE_TEXTURES)?
+    at_least(t, GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS, "GL_MAX_COMPUTE_TEXTURE_IMAGE_UNITS", bgame.MAX_STAGE_TEXTURES)?
+    at_least(t, GL_MAX_COMPUTE_IMAGE_UNIFORMS, "GL_MAX_COMPUTE_IMAGE_UNIFORMS", bgame.MAX_STAGE_STORAGE_TEXTURES)?
+    at_least(t, GL_MAX_UNIFORM_BLOCK_SIZE, "GL_MAX_UNIFORM_BLOCK_SIZE", bgame.MAX_UNIFORM_SIZE.to_u32())?
+    aligned(t, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, "GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT")?
+    aligned(t, GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT, "GL_SHADER_STORAGE_BUFFER_OFFSET_ALIGNMENT")?
+    for i in 0..3u32 {
+        let is = Gl.get_i32_at(t, GL_MAX_COMPUTE_WORK_GROUP_COUNT, i)
+        if is < bgame.MAX_WORKGROUPS.to_i32() { fail no_device("GL_MAX_COMPUTE_WORK_GROUP_COUNT is $is, and bgame needs ${bgame.MAX_WORKGROUPS}") }
+    }
+    let widest = std.num.min<i32>(Gl.get_i32(t, GL_MAX_VIEWPORT_DIMS, 0), Gl.get_i32(t, GL_MAX_VIEWPORT_DIMS, 1)).to_u32()
+    // OpenGL names no limit for a buffer, and `OutOfMemory` tells what is too much. Beyond this some drivers count with
+    // 32 bits.
+    let largest: u64 = 0x7FFF_FF00
+    Abilities {
+        limits: bgame.GpuLimits {
+            api: .OpenGl
+            max_texture_size: std.num.min<u32>(count_of(t, GL_MAX_TEXTURE_SIZE), widest)
+            max_texture_layers: count_of(t, GL_MAX_ARRAY_TEXTURE_LAYERS)
+            max_buffer_size: largest
+            max_storage_size: std.num.min<u64>(largest, Gl.get_i64(t, GL_MAX_SHADER_STORAGE_BLOCK_SIZE).to_u64() / 4 * 4)
+            timestamps: Gl.time_bits(t) > 0
+        }
+        uniform_units: count_of(t, GL_MAX_UNIFORM_BUFFER_BINDINGS)
+        storage_units: count_of(t, GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS)
+        texture_units: count_of(t, GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS)
+        image_units: count_of(t, GL_MAX_IMAGE_UNITS)
+        uniform_blocks: count_of(t, GL_MAX_COMBINED_UNIFORM_BLOCKS)
+        storage_blocks: count_of(t, GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS)
+        outputs: count_of(t, GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES)
+        anisotropy: Gl.get_f32(t, GL_MAX_TEXTURE_MAX_ANISOTROPY)
+        parallel: has_extension(t, "GL_KHR_parallel_shader_compile")
+    }
+}

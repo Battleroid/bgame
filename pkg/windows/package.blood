@@ -5,7 +5,7 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: []
-    deps: [Dep { name: "bgame", caps: [] }]
+    deps: [Dep { name: "bgame", caps: [] }, Dep { name: "gpu", source: .Blood }]
     ffi: Ffi {
         // One symbol on a line, under its folder in `src/`, so that branches merge.
         symbols: [
@@ -18,6 +18,7 @@ Package {
             // d3d11
 
             // gl
+            "bgame_gl_*"
 
         ]
         windows: Link {
@@ -32,6 +33,7 @@ Package {
                 // d3d11
 
                 // gl
+                "src/gl/calls.c"
 
             ]
             libs: [
@@ -44,6 +46,7 @@ Package {
                 // d3d11
 
                 // gl
+                "user32"
 
             ]
         }

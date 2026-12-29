@@ -1,0 +1,112 @@
+/// The window's picture. A game draws it into a texture, row 0 on top like every other, and `present` turns it over on
+/// the way into the window, where OpenGL has row 0 at the bottom.
+namespace bgame_windows.gl
+
+priv const SURFACE_FORMAT: bgame.TextureFormat = .Rgba8Unorm
+
+priv linear enum Surface {
+    None
+    /// Between frames.
+    Idle(HeldTexture)
+    /// It is among the textures, under the number that `acquire` was given.
+    Out { index: u32 }
+}
+
+priv fn free_surface(t: Table, move s: Surface) needs { Gl } {
+    match move s {
+        .Idle(x) => free_held_texture(t, move x)
+        .None | .Out(_) => {}
+    }
+}
+
+priv fn window_size(c: Card) -> (i32, i32) needs { Gl } {
+    let (w, h) = (0i32, 0i32)
+    if Gl.client_size(c.link.screen.window, mut w, mut h) { (w, h) } else { (0, 0) }
+}
+
+priv fn configure(mut c: Card, d: bgame.SurfaceDesc) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    drop_surface(mut c)
+    let made = make_texture(mut c, bgame.TextureDesc { width: d.width, height: d.height, format: SURFACE_FORMAT, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT) }, "configure_surface")?
+    let _ = Gl.swap_interval(c.t, if d.present is .Vsync { 1 } else { 0 })
+    match move std.mem.replace(mut c.surface, .Idle(move made)) {
+        .Idle(x) => free_held_texture(c.t, move x)
+        .None | .Out(_) => {}
+    }
+}
+
+priv fn drop_surface(mut c: Card) needs { Gl } {
+    match move std.mem.replace(mut c.surface, .None) {
+        .Idle(x) => {
+            forget_targets(mut c, x.texture.name)
+            free_held_texture(c.t, move x)
+        }
+        .None | .Out(_) => {}
+    }
+}
+
+/// `None` while the window has another size: a `Resized` is on its way.
+priv fn acquire(mut c: Card, id: bgame.TextureId) -> Option<bgame.SurfaceSize> needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    check_reset(mut c)
+    if c.lost { fail .DeviceLost }
+    let (w, h) = window_size(c)
+    let size = match c.surface {
+        .Idle(x) => bgame.SurfaceSize { width: x.desc.width, height: x.desc.height }
+        .None | .Out(_) => return .None
+    }
+    if size.width.to_i32() != w || size.height.to_i32() != h { return .None }
+    match move std.mem.replace(mut c.surface, .Out(id.index())) {
+        .Idle(x) => slab_put(mut c.textures, id.index(), move x)
+        .None | .Out(_) => {}
+    }
+    .Some(size)
+}
+
+/// Takes the picture back from among the textures.
+priv fn put_back(mut c: Card, id: bgame.TextureId) needs { Gl } {
+    if slab_take(mut c.textures, id.index()) is .Some(x) {
+        match move std.mem.replace(mut c.surface, .Idle(move x)) {
+            .Idle(old) => free_held_texture(c.t, move old)
+            .None | .Out(_) => {}
+        }
+    }
+}
+
+/// Copies the picture to the window without showing it. The bytes stay what they are: no sRGB on the way.
+priv fn draw_to_window(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bgame.GpuError } {
+    let t = c.t
+    let x = held_texture(c, id)
+    let (w, h) = (x.desc.width.to_i32(), x.desc.height.to_i32())
+    let name = x.texture.name
+    let frame = frame_of(mut c, name)?
+    // It may have been resized since, and its top left stays where it is.
+    let (_, high) = window_size(c)
+    Gl.disable(t, GL_FRAMEBUFFER_SRGB)
+    Gl.disable(t, GL_SCISSOR_TEST)
+    Gl.blit(t, frame, 0, [0, 0, w, h], [0, high, w, high - h])
+    Gl.enable(t, GL_SCISSOR_TEST)
+    Gl.enable(t, GL_FRAMEBUFFER_SRGB)
+}
+/// A pass drew to it, so there is one.
+priv fn frame_of(mut c: Card, texture: u32) -> u32 fails { bgame.GpuError } {
+    for x in c.targets { if key_has(x.key, texture) { return x.frame.name } }
+    c.words = "nothing was drawn to the window's picture"
+    fail .Unsupported
+}
+
+priv fn present(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bgame.GpuError } {
+    let went = try show(mut c, id)
+    put_back(mut c, id)
+    if went is .Err(e) { fail e }
+}
+
+priv fn show(mut c: Card, id: bgame.TextureId) needs { Gl } fails { bgame.GpuError } {
+    enter(mut c)?
+    draw_to_window(mut c, id)?
+    let shown = Gl.swap_buffers(c.t, c.link.screen.dc)
+    let why = if shown { 0 } else { Gl.last_error() }
+    check_reset(mut c)
+    check(mut c, "present")?
+    if !shown { lose(mut c, "the window doesn't take its picture, error $why"); fail .DeviceLost }
+}
