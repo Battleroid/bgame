@@ -23,7 +23,7 @@ What the packages agree on. The coordinator owns this file; everyone else asks. 
 | `pkg/bgame/src/net/` | core: network |
 | `pkg/bgame/src/assets/` | assets |
 | `.github/`, `pkg/macos/`, `docs/guide/ci.md` | CI and macOS |
-| `tools/shaders/`, `docs/guide/shaders.md` | shader tool |
+| `tools/shaders/`, `examples/shaders/`, `docs/guide/shaders.md` | shader tool |
 | `pkg/vulkan/`, `examples/vulkan/` | Vulkan |
 | `pkg/windows/src/d3d12/` | D3D12 |
 | `pkg/windows/src/d3d11/` | D3D11 |
