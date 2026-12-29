@@ -1,0 +1,20 @@
+/// One message for whoever started the program, such as why it can't start. It needs no window: a program without a console
+/// has no other way to say it.
+///
+///     let _ = try Notice.show("My game", "No graphics driver on this PC can run it.\n\nA newer driver may help.")
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum NoticeError {
+    /// This system has no way to show it. The caller still has what it wanted to say, and can write it somewhere else.
+    Unsupported
+    /// The system didn't show it, or can't say that it did.
+    Refused
+}
+
+pub service Notice {
+    /// Shows it, and comes back when the person has closed it. So never in a frame, and with a window open only after
+    /// `Window.hide`, or the box may be behind it. A `\n` begins a new line. The text should fit on a small screen, for
+    /// nobody can scroll in it. A 0 is left out.
+    fn show(title: str, text: str) fails { NoticeError }
+}

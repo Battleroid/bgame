@@ -5,6 +5,7 @@
 ///     window.exe --hidden           a second before it's shown
 ///     window.exe --say              for a screen reader, or pkg/windows/proof/hear.c
 ///     window.exe --folder           no window: only says where the program is
+///     window.exe --notice           no window: a message box, and it ends when that is closed
 ///     window.exe --capture          asks for the cursor as soon as it has the focus
 ///
 /// C holds the cursor, Escape gives it back, F11 goes over the whole screen, T changes the title, H hides it for a second.
@@ -143,6 +144,16 @@ fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.Clipboard, bgame.ScreenRea
     }
 }
 
+fn notice() -> u8 needs { bgame.Notice, std.sys.Stdio } fails { std.sys.IoError } {
+    match try bgame.Notice.show("bgame", "This is how a program says that it can't start.\n\nGröße 日本語 😀") {
+        .Ok(_) => 0
+        .Err(e) => {
+            line("no message: $e")?
+            1
+        }
+    }
+}
+
 fn folder() -> u8 needs { bgame.ProgramFolder, std.sys.Stdio } fails { std.sys.IoError } {
     match try bgame.ProgramFolder.path() {
         .Ok(at) => {
@@ -159,8 +170,9 @@ fn folder() -> u8 needs { bgame.ProgramFolder, std.sys.Stdio } fails { std.sys.I
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--folder" { return provide { bgame_windows.window.Win } { provide { bgame_windows.window.Program } { folder()? } } }
+    if args.len() == 1 && args[0] == "--notice" { return provide { bgame_windows.window.Box } { provide { bgame_windows.window.MessageBox } { notice()? } } }
     let .Some(wish) = wish(args) else {
-        std.sys.Stdio.write_out("window.exe [--seconds N] [--hidden] [--capture] [--say] | --folder\n")?
+        std.sys.Stdio.write_out("window.exe [--seconds N] [--hidden] [--capture] [--say] | --folder | --notice\n")?
         return 64
     }
     provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
