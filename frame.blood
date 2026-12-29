@@ -1,0 +1,105 @@
+/// A declarative frame graph: the game names render passes and the render targets they read and
+/// write; `compile` orders the passes so every pass runs after the passes that produce its inputs,
+/// and refuses cycles. The actual GPU execution of a pass list is a separate step over the `Gpu`
+/// service (render-to-texture is the follow-up); this is the scheduling core, pure and testable.
+namespace bgame
+
+/// One render pass: a name plus the render targets it writes (produces) and reads (consumes).
+pub struct Pass {
+    pub name: str
+    pub writes: std.Vec<str>
+    pub reads: std.Vec<str>
+}
+
+/// An ordered list of passes plus their attachment dependencies.
+pub struct FrameGraph {
+    pub passes: std.Vec<Pass>
+}
+
+pub fn FrameGraph.new() -> FrameGraph { FrameGraph { passes: std.Vec.new() } }
+
+/// Add a pass, copying its write/read target lists. Returns the pass index.
+pub fn FrameGraph.add_pass(mut g: FrameGraph, name: str, writes: [str], reads: [str]) -> u32 {
+    let w: std.Vec<str> = std.Vec.new()
+    for x in writes { std.Vec.push(mut w, x.clone()) }
+    let r: std.Vec<str> = std.Vec.new()
+    for x in reads { std.Vec.push(mut r, x.clone()) }
+    std.Vec.push(mut g.passes, Pass { name: name.clone(), writes: w, reads: r })
+    (g.passes.len() - 1).to_u32()
+}
+
+/// The pass indices in a valid execution order, or `.None` if the graph has a cycle. A pass depends
+/// on the pass that writes each target it reads, so a target must be written before it is read.
+pub fn FrameGraph.compile(g: FrameGraph) -> Option<std.Vec<u32>> {
+    let n = g.passes.len()
+    // indegree[i] = how many producer passes i still waits on; adj[j] = passes that depend on j.
+    let indeg: std.Vec<u32> = std.Vec.new()
+    let adj: std.Vec<std.Vec<u32>> = std.Vec.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        std.Vec.push(mut indeg, 0)
+        std.Vec.push(mut adj, std.Vec.new())
+        continue(i + 1)
+    }
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        for r in g.passes[i].reads {
+            loop (j: u64 = 0) {
+                if j >= n { break }
+                if j == i { continue(j + 1) }
+                let produces = false
+                for w in g.passes[j].writes {
+                    if w == r { produces = true }
+                }
+                if produces {
+                    std.Vec.push(mut adj[j], i.to_u32())
+                    indeg[i] += 1
+                }
+                continue(j + 1)
+            }
+        }
+        continue(i + 1)
+    }
+    // Kahn's algorithm (queue with a moving head, so no pop-front).
+    let order: std.Vec<u32> = std.Vec.new()
+    let queue: std.Vec<u32> = std.Vec.new()
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        if indeg[i] == 0 { std.Vec.push(mut queue, i.to_u32()) }
+        continue(i + 1)
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let node = queue[head]
+        head += 1
+        std.Vec.push(mut order, node)
+        for dep in adj[node.to_u64()] {
+            indeg[dep.to_u64()] -= 1
+            if indeg[dep.to_u64()] == 0 { std.Vec.push(mut queue, dep) }
+        }
+    }
+    if order.len() != n { return .None }
+    .Some(order)
+}
+
+test "frame graph orders passes so producers run before consumers" {
+    let g = FrameGraph.new()
+    FrameGraph.add_pass(mut g, "gbuffer", ["albedo"], [])
+    FrameGraph.add_pass(mut g, "lighting", ["light"], ["albedo"])
+    FrameGraph.add_pass(mut g, "composite", ["final"], ["albedo", "light"])
+    let .Some(order) = FrameGraph.compile(g) else {
+        assert false
+        return
+    }
+    assert order.len() == 3
+    assert order[0] == 0
+    assert order[1] == 1
+    assert order[2] == 2
+}
+
+test "frame graph detects a cycle" {
+    let g = FrameGraph.new()
+    FrameGraph.add_pass(mut g, "a", ["x"], ["y"])
+    FrameGraph.add_pass(mut g, "b", ["y"], ["x"])
+    assert FrameGraph.compile(g).is_none()
+}
