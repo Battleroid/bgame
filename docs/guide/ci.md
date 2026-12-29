@@ -29,17 +29,18 @@ One issue, "The newest Blood breaks bgame", is opened, kept up to date and close
 
 ## Drawing without a graphics card
 
-GitHub's runners have none. "Seen" is a result of the proof scripts, on Ubuntu 24.04 in a container or on Windows 11; "expected" is what the sources say and nobody here has run yet.
+GitHub's runners have none. All of this has run on them.
 
-| | How | |
-|---|---|---|
-| Linux, Vulkan | `mesa-vulkan-drivers`: llvmpipe, Vulkan 1.4. With `xvfb-run` also windows and swapchains (X11) | seen |
-| Linux, OpenGL | `libgl1-mesa-dri`: llvmpipe, 4.5. It has all extensions of 4.6, and says 4.6 with `MESA_GL_VERSION_OVERRIDE=4.6` | seen |
-| Windows, D3D12 | WARP, part of Windows: `IDXGIFactory4.EnumWarpAdapter`. Feature level 12_1, shader model 6.8 | seen on Windows 11, expected on the runner |
-| Windows, D3D11 | WARP: driver type `D3D_DRIVER_TYPE_WARP`. Feature level 11_1 | seen on Windows 11, expected on the runner |
-| Windows, OpenGL 4.6 | Windows only has 1.1. Mesa's `opengl32.dll` and `libgallium_wgl.dll` beside the program, `GALLIUM_DRIVER=llvmpipe` | expected |
-| Windows, Vulkan | Mesa's `vulkan_lvp.dll`, with `VK_DRIVER_FILES` naming its `lvp_icd.x86_64.json`. The loader `vulkan-1.dll` isn't part of Windows; it comes with the Vulkan SDK or runtime of LunarG and has to be installed too | expected |
+| | How |
+|---|---|
+| Linux, Vulkan | `mesa-vulkan-drivers`: llvmpipe, Vulkan 1.4. With `xvfb-run` also windows and swapchains (X11) |
+| Linux, OpenGL | `libgl1-mesa-dri`: llvmpipe, 4.5. It has all extensions of 4.6, and says 4.6 with `MESA_GL_VERSION_OVERRIDE=4.6` |
+| Windows, D3D12 | WARP, part of Windows: `IDXGIFactory4.EnumWarpAdapter`. Feature level 12_1, shader model 6.8 |
+| Windows, D3D11 | WARP: driver type `D3D_DRIVER_TYPE_WARP`. Feature level 11_1 |
+| Windows, OpenGL 4.6 | Windows only has 1.1. Mesa's `opengl32.dll` and `libgallium_wgl.dll` beside the program, `GALLIUM_DRIVER=llvmpipe` |
+| Windows, Vulkan | Mesa's `vulkan_lvp.dll`, with `VK_DRIVER_FILES` naming its `lvp_icd.x86_64.json`. The loader `vulkan-1.dll` isn't part of Windows; it comes with the Vulkan SDK or runtime of LunarG and is there on the runner |
 
 - `get-mesa.ps1` fetches Mesa for Windows, pinned by hash.
-- **A runner's jobs on Windows run in session 0,** where DXGI can't make a swapchain (wgpu's CI starts its one window test in session 1 with PsExec for that reason). So conformance tests draw offscreen and read back. The proof reports it as "Swapchain on a window".
+- **Vulkan's loader ignores `VK_DRIVER_FILES` for an administrator,** which the Windows runner is. There the driver is registered under `HKLM\SOFTWARE\Khronos\Vulkan\Drivers`.
+- **A swapchain on a window works on both runners:** the proofs report it as "Swapchain on a window". The conformance cases draw offscreen all the same.
 - A backend that is to run here needs a way to ask for the software adapter.
