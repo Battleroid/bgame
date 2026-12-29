@@ -189,3 +189,24 @@ fn way_of(pixel: vec2f) -> vec3f {
     if (any(id.xy >= size)) { return; }
     lit[id.y * size.x + id.x] = vec4f(color_lamp(EYE, way_of(vec2f(id.xy) + 0.5)), 1.0);
 }
+
+/// A blur by hand: loops with a fixed number of turns and nothing in the way, which a driver can unroll.
+fn color_sum(pixel: vec2f) -> vec3f {
+    let at = vec2i(pixel / view.size * f32(SIDE - 16));
+    var sum = vec3f(0.0);
+    for (var y = 0; y < 16; y++) {
+        for (var x = 0; x < 16; x++) {
+            let h = heights[(at.y + y) * SIDE + at.x + x];
+            sum += h * vec3f(1.0, f32(x) / 16.0, f32(y) / 16.0);
+        }
+    }
+    return sum / 1024.0;
+}
+@fragment fn paint_sum(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    return vec4f(color_sum(at.xy), 1.0);
+}
+@compute @workgroup_size(8, 8) fn fill_sum(@builtin(global_invocation_id) id: vec3u) {
+    let size = vec2u(view.size);
+    if (any(id.xy >= size)) { return; }
+    lit[id.y * size.x + id.x] = vec4f(color_sum(vec2f(id.xy) + 0.5), 1.0);
+}
