@@ -1,10 +1,10 @@
 /// `bgame.GpuDriver` over D3D12, for Windows 10 1803 and later.
 ///
 ///     provide { bgame_windows.d3d12.Dx12 } {
-///         provide { bgame_windows.d3d12.Driver(w, bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { game()? }
+///         provide { bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { game()? }
 ///     }
 ///
-/// `Offscreen` is the same without a window. Both also give `Complaints`.
+/// Without a window, give `.None` and `NoWindow` for the platform. `Driver` also gives `Complaints`.
 namespace bgame_windows.d3d12
 
 @derive(Copy, Eq, Show)
@@ -30,9 +30,24 @@ pub service Complaints {
     fn taken() -> Vec<str>
 }
 
-/// Draws to `w`, which can't be closed before the layer is gone.
-pub layer Driver(w: bgame.OpenWindow, o: Options): bgame.GpuDriver, Complaints needs { bgame.Win32Platform, Dx12 } fails { bgame.GpuError } {
-    let st: std.sync.Mutex<Card> = open_on(w, o)?
+/// For a program that opens no window.
+pub layer NoWindow: bgame.Win32Platform {
+    fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { .None }
+}
+
+/// Fails `NoSurface` when `w` isn't open.
+priv fn open_driver(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mutex<Card> needs { bgame.Win32Platform, Dx12 } fails { bgame.GpuError } {
+    let window: Option<bgame.Win32Window> = .None
+    if w is .Some(open) {
+        window = bgame.Win32Platform.native_window(open.id())
+        if window is .None { fail .NoSurface }
+    }
+    open_card(window, o)?
+}
+
+/// Draws to `w`, which can't be closed before the layer is gone. With `.None` there is no surface.
+pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver, Complaints needs { bgame.Win32Platform, Dx12 } fails { bgame.GpuError } {
+    let st: std.sync.Mutex<Card> = open_driver(w, o)?
     defer end_card(move st)
 
     fn limits() -> bgame.GpuLimits { st.with { mut c => c.limits } }
@@ -98,81 +113,6 @@ pub layer Driver(w: bgame.OpenWindow, o: Options): bgame.GpuDriver, Complaints n
 
     fn taken() -> Vec<str> { st.with { mut c => complaints(c, true) } }
 }
-
-/// Without a window: `surface_format` is `.None`.
-pub layer Offscreen(o: Options): bgame.GpuDriver, Complaints needs { Dx12 } fails { bgame.GpuError } {
-    let st: std.sync.Mutex<Card> = open_off(o)?
-    defer end_card(move st)
-
-    fn limits() -> bgame.GpuLimits { st.with { mut c => c.limits } }
-    fn message() -> str { st.with { mut c => words(c) } }
-
-    fn create_buffer(id: bgame.BufferId, desc: bgame.BufferDesc) fails { bgame.GpuError } { st.with { mut c => create_buffer(mut c, id.index(), desc)? } }
-    fn destroy_buffer(id: bgame.BufferId) { st.with { mut c => destroy_buffer(mut c, id.index()) } }
-    fn write_buffer(id: bgame.BufferId, offset: u64, bytes: [u8]) fails { bgame.GpuError } { st.with { mut c => write_buffer(mut c, id.index(), offset, bytes)? } }
-    fn read_buffer(id: bgame.BufferId, offset: u64, mut out: [u8]) fails { bgame.GpuError } {
-        let from = st.with { mut c => buffer_bytes(mut c, id.index())? }
-        Dx12.take(from, offset, mut out)
-    }
-
-    fn create_texture(id: bgame.TextureId, desc: bgame.TextureDesc) fails { bgame.GpuError } { st.with { mut c => create_texture(mut c, id.index(), desc)? } }
-    fn destroy_texture(id: bgame.TextureId) { st.with { mut c => destroy_texture(mut c, id.index()) } }
-    fn write_texture(id: bgame.TextureId, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) fails { bgame.GpuError } {
-        st.with { mut c => write_texture(mut c, id.index(), at, layout, bytes)? }
-    }
-
-    fn create_sampler(id: bgame.SamplerId, desc: bgame.SamplerDesc) fails { bgame.GpuError } { st.with { mut c => create_sampler(mut c, id.index(), desc)? } }
-    fn destroy_sampler(id: bgame.SamplerId) { st.with { mut c => c.sampler_states[id.index()] = .None } }
-
-    fn create_shader(id: bgame.ShaderId, desc: bgame.ShaderDesc) fails { bgame.GpuError } { st.with { mut c => create_shader(mut c, id.index(), desc)? } }
-    fn destroy_shader(id: bgame.ShaderId) { st.with { mut c => c.shaders[id.index()] = .None } }
-
-    fn create_bind_group_layout(id: bgame.BindGroupLayoutId, entries: [bgame.LayoutEntry]) fails { bgame.GpuError } {
-        st.with { mut c => create_layout(mut c, id.index(), entries)? }
-    }
-    fn destroy_bind_group_layout(id: bgame.BindGroupLayoutId) { st.with { mut c => c.layouts[id.index()].clear() } }
-    fn create_bind_group(id: bgame.BindGroupId, layout: bgame.BindGroupLayoutId, entries: [bgame.BindGroupEntry]) fails { bgame.GpuError } {
-        st.with { mut c => create_bind_group(mut c, id.index(), layout.index(), entries)? }
-    }
-    fn destroy_bind_group(id: bgame.BindGroupId) { st.with { mut c => destroy_bind_group(mut c, id.index()) } }
-
-    fn create_render_pipeline(id: bgame.RenderPipelineId, desc: bgame.RenderPipelineDesc) fails { bgame.GpuError } {
-        st.with { mut c => create_render_pipeline(mut c, id.index(), desc)? }
-    }
-    fn destroy_render_pipeline(id: bgame.RenderPipelineId) { st.with { mut c => put_pipeline(mut c.renders, id.index(), no_pipeline()) } }
-    // The driver is done with a pipeline when it has made it.
-    fn render_pipeline_ready(id: bgame.RenderPipelineId) -> bool { true }
-    fn create_compute_pipeline(id: bgame.ComputePipelineId, desc: bgame.ComputePipelineDesc) fails { bgame.GpuError } {
-        st.with { mut c => create_compute_pipeline(mut c, id.index(), desc)? }
-    }
-    fn destroy_compute_pipeline(id: bgame.ComputePipelineId) { st.with { mut c => put_pipeline(mut c.computes, id.index(), no_pipeline()) } }
-    fn compute_pipeline_ready(id: bgame.ComputePipelineId) -> bool { true }
-
-    fn create_timestamps(id: bgame.TimestampSetId, count: u32) fails { bgame.GpuError } { st.with { mut c => create_timestamps(mut c, id.index(), count)? } }
-    fn destroy_timestamps(id: bgame.TimestampSetId) { st.with { mut c => destroy_timestamps(mut c, id.index()) } }
-    fn read_timestamps(id: bgame.TimestampSetId, first: u32, mut out: [u64]) fails { bgame.GpuError } {
-        let (from, frequency) = st.with { mut c => stamp_bytes(mut c, id.index())? }
-        read_times(from, frequency, first, mut out)
-    }
-
-    fn submit(list: bgame.CommandList, fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => submit(mut c, list, fence.number())? } }
-    fn completed() -> u64 { st.with { mut c => done_now(mut c) } }
-    fn wait(fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => wait_for(mut c, fence.number())? } }
-
-    fn surface_format() -> Option<bgame.TextureFormat> { st.with { mut c => if c.screen.window is .Some(_) { Option.Some(SURFACE) } else { .None } } }
-    fn configure_surface(desc: bgame.SurfaceDesc) fails { bgame.GpuError } { st.with { mut c => configure_surface(mut c, desc)? } }
-    fn acquire(id: bgame.TextureId) -> Option<bgame.SurfaceSize> fails { bgame.GpuError } { st.with { mut c => acquire(mut c, id.index())? } }
-    fn present(id: bgame.TextureId) fails { bgame.GpuError } { st.with { mut c => present(mut c)? } }
-    fn discard_frame(id: bgame.TextureId) { st.with { mut c => give_back(mut c) } }
-
-    fn taken() -> Vec<str> { st.with { mut c => complaints(c, true) } }
-}
-
-priv fn open_on(w: bgame.OpenWindow, o: Options) -> std.sync.Mutex<Card> needs { bgame.Win32Platform, Dx12 } fails { bgame.GpuError } {
-    let .Some(window) = bgame.Win32Platform.native_window(w.id()) else { fail .NoSurface }
-    open_card(.Some(window), o)?
-}
-priv fn open_off(o: Options) -> std.sync.Mutex<Card> needs { Dx12 } fails { bgame.GpuError } { open_card(.None, o)? }
 
 priv fn done_now(mut c: Card) -> u64 needs { Dx12 } {
     look(mut c)

@@ -10,7 +10,7 @@ priv fn holders() -> u32 needs { Dx12 } fails { bgame.GpuError } { close_card(op
 test "life: nothing is left behind" {
     provide { Dx12 } {
         let before = holders()?
-        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } {
+        provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } {
             verify_paint()
             verify_look()
             verify_buffers()
@@ -78,17 +78,17 @@ priv fn verify_loss(software: bool, busy: bool) needs { bgame.Gpu, Dx12, Harm } 
 @target(os: "windows")
 test "life: a card that goes away" {
     provide { Dx12, Harm } {
-        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { verify_loss(true, false) }
+        provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_loss(true, false) }
         assert holders()? == 0
-        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { verify_count() }
+        provide { NoWindow, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_count() }
     }
 }
 @target(os: "windows")
 @tag("gpu")
 test "life: a card that goes away while it works" {
     provide { Dx12, Harm } {
-        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { verify_loss(false, true) }
-        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { verify_count() }
+        provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_loss(false, true) }
+        provide { NoWindow, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_count() }
     }
 }
 
@@ -119,7 +119,7 @@ test "life: debug layer" {
         let installed = there is .Some(_)
         free_if(move there)
         let ran = try {
-            provide { Offscreen(Options { debug: true, ..ON_WARP }), bgame.Gpu.Hosted } {
+            provide { NoWindow, Driver(.None, Options { debug: true, ..ON_WARP }), bgame.Gpu.Hosted } {
                 verify_paint()
                 verify_mesh()
                 verify_look()

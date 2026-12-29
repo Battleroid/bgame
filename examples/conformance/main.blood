@@ -81,7 +81,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                 provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d12 => if std.os.target() is .Windows {
-                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Offscreen(bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
             } else { fail bgame.GpuError.NoDevice }
             .OpenGl => if std.os.target() is .Windows {
                 provide { bgame_windows.gl.Gl, bgame_windows.window.Win } {
