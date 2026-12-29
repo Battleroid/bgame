@@ -18,6 +18,7 @@ typedef struct {
     // Written by the window's thread before `ready`, and never again.
     HWND hwnd;
     HANDLE thread, ready;
+    HDESK desktop;
     DWORD error, style;
     const wchar_t* title;
     // The window's thread alone: which capture holds the cursor, or 0. A number, so that a late message about an
@@ -139,7 +140,8 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
 static DWORD WINAPI run(void* p) {
     Window* w = p;
     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    w->hwnd = CreateWindowExW(0, L"bgame", w->title, w->style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, NULL, NULL, GetModuleHandleW(NULL), w);
+    // On the desktop of the one who opens it, and not on the first of the program.
+    if (SetThreadDesktop(w->desktop)) w->hwnd = CreateWindowExW(0, L"bgame", w->title, w->style, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, NULL, NULL, GetModuleHandleW(NULL), w);
     BOOL made = w->hwnd != NULL;
     if (!made) w->error = GetLastError();
     SetEvent(w->ready);
@@ -167,7 +169,7 @@ void bgame_win_finish(Window* w) {
 Window* bgame_win_start(const wchar_t* title, uint32_t style, uint32_t* error) {
     Window* w = _aligned_malloc(sizeof *w, _Alignof(Window));
     if (!w) { *error = ERROR_OUTOFMEMORY; return NULL; }
-    *w = (Window){ .title = title, .style = style };
+    *w = (Window){ .title = title, .style = style, .desktop = GetThreadDesktop(GetCurrentThreadId()) };
     if ((w->ready = CreateEventW(NULL, FALSE, FALSE, NULL)) && (w->thread = CreateThread(NULL, 0, run, w, 0, NULL))) WaitForSingleObject(w->ready, INFINITE);
     else w->error = GetLastError();
     if (w->hwnd) return w;
@@ -212,6 +214,18 @@ int32_t bgame_win_metric(int32_t which) { return GetSystemMetrics(which); }
 bool bgame_win_is_down(uint32_t key) { return GetAsyncKeyState((int)key) < 0; }
 uint32_t bgame_win_scan_of(uint32_t key) { return MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX); }
 uint32_t bgame_win_pad(uint32_t slot, XINPUT_STATE* s) { return XInputGetState(slot, s); }
+
+
+// A desktop that nobody sees, where neither the mouse nor the focus ever is. For tests: with one of its own, no thread
+// can disturb another or whoever sits here.
+HDESK bgame_win_desktop(void) { return GetThreadDesktop(GetCurrentThreadId()); }
+HDESK bgame_win_desktop_new(void) {
+    wchar_t name[48];
+    wsprintfW(name, L"bgame %lu %lu", GetCurrentProcessId(), GetCurrentThreadId());
+    return CreateDesktopW(name, NULL, NULL, 0, GENERIC_ALL, NULL);
+}
+uint32_t bgame_win_desktop_use(HDESK d) { return failed(SetThreadDesktop(d)); }
+uint32_t bgame_win_desktop_close(HDESK d) { return failed(CloseDesktop(d)); }
 
 uint32_t bgame_win_last_touch(void) { LASTINPUTINFO i = { .cbSize = sizeof i }; return GetLastInputInfo(&i) ? i.dwTime : 0; }
 uint64_t bgame_win_milliseconds(void) { return GetTickCount64(); }

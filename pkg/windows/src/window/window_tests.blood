@@ -1,5 +1,5 @@
-/// Windows of their own, behind all others: they take neither the cursor nor the focus from whoever sits here, and
-/// get only messages that these tests send them. `desktop_tests.blood` has the one that needs the focus.
+/// Windows of their own, each on a desktop of its own that nobody sees. No mouse, focus or key gets there, so what these
+/// tests send is all that happens. `desktop_tests.blood` has the one that needs the real desktop.
 namespace bgame_windows.window
 
 /// What only a test does with a window.
@@ -14,8 +14,30 @@ priv service Hand {
     fn title_length() -> u32
 }
 
-/// `Driver`, but for how the window comes up.
-priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, Hand needs { Win } {
+/// A desktop for one test alone. It has to be left and closed: `room_end`.
+priv linear struct Room { priv own: DesktopHandle, priv before: DesktopHandle }
+
+priv fn room_new() -> Room needs { Win } fails { bgame.WindowError } {
+    let .Some(before) = Win.desktop() else { fail .NoDisplay }
+    let .Some(own) = Win.desktop_new() else { fail .NoDisplay }
+    let r = Room { own, before }
+    if Win.desktop_use(own) != 0 {
+        room_end(move r)
+        fail .Refused
+    }
+    r
+}
+
+priv fn room_end(move r: Room) needs { Win } {
+    let Room { own, before } = move r
+    assert Win.desktop_use(before) == 0
+    assert Win.desktop_close(own) == 0
+}
+
+/// `Driver`, on a desktop of its own.
+priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, Hand needs { Win } fails { bgame.WindowError } {
+    let room: Room = room_new()?
+    defer room_end(move room)
     let before: Option<DpiContext> = dpi_own()
     defer dpi_back(before)
     let st: std.sync.Mutex<Desk> = desk_new()
@@ -70,17 +92,9 @@ priv fn polled(w: bgame.OpenWindow) -> Vec<bgame.WindowEvent> needs { bgame.Wind
     while bgame.Window.poll(w) is .Some(e) { out.push(e) }
     out
 }
-/// How often its size changed. When the window in front closes, Windows may give any other one the focus, so that isn't
-/// counted.
-priv fn sizes(w: bgame.OpenWindow) -> u32 needs { bgame.Window } {
-    let n: u32 = 0
-    for e in polled(w) { if e is .Resized { .. } { n += 1 } }
-    n
-}
-/// Without pads, for one may be plugged in here.
 priv fn typed_in() -> Vec<bgame.InputEvent> needs { bgame.InputEvents } {
     let out: Vec<bgame.InputEvent> = []
-    while bgame.InputEvents.next() is .Some(e) { if !(e is .PadConnected(_) | .PadMoved { .. } | .PadDown { .. } | .PadUp { .. } | .PadGone(_)) { out.push(e) } }
+    while bgame.InputEvents.next() is .Some(e) { out.push(e) }
     out
 }
 priv fn small() -> bgame.WindowDesc { bgame.WindowDesc { title: "bgame: a test", width: 320, height: 200 } }
@@ -92,13 +106,15 @@ test "a window: its first events, its size at the scale of its screen, its handl
             let w = bgame.Window.open(small())?
             defer bgame.Window.close(move w)
             let first = polled(w)
+            assert first.len() == 2
             assert first[0] is .Scaled(_) && first[1] is .Resized { .. }
             let s = bgame.Window.state(w)
             let dpi = (s.scale * 96.0).to_u32()
             assert s.width == pixels(320, dpi).to_u32() && s.height == pixels(200, dpi).to_u32()
             assert bgame.Win32Platform.native_window(w.id()) is .Some(_)
             // Nothing holds the cursor for a window that nobody looks at.
-            if !s.focused { assert (try bgame.Window.capture_cursor(w, true)) == .Err(.Refused) }
+            assert !s.focused
+            assert (try bgame.Window.capture_cursor(w, true)) == .Err(.Refused)
         }
     }
 }
@@ -112,7 +128,8 @@ test "resized, minimized, put back, asked to close" {
             let _ = polled(w)
             let before = bgame.Window.state(w)
             Hand.resize(700, 500)
-            assert sizes(w) == 1
+            let e = polled(w)
+            assert e.len() == 1 && e[0] is .Resized { .. }
             assert bgame.Window.state(w).width > before.width
             Hand.minimize()
             assert polled(w).contains(.Resized { width: 0, height: 0 })
@@ -143,7 +160,7 @@ test "over the whole screen and back to where it was" {
                 assert s.width == wide(screen).to_u32() && s.height == high(screen).to_u32()
                 assert Hand.style() & POPUP != 0
                 bgame.Window.set_fullscreen(w, false)?
-                assert sizes(w) == 1
+                assert polled(w).len() == 1
                 assert Hand.style() & OVERLAPPED == OVERLAPPED
                 if !at_once {
                     assert Hand.outside() == before
@@ -205,7 +222,7 @@ test "a key without a place is found by its name" {
             // VK_NUMPAD8
             Hand.send(Message { id: 0x100, w: 0x68 })
             let _ = polled(w)
-    assert typed_in() == [.KeyDown { key: .Up }, .KeyDown { key: .Escape }, .KeyDown { key: .Pad8 }]
+            assert typed_in() == [.KeyDown { key: .Up }, .KeyDown { key: .Escape }, .KeyDown { key: .Pad8 }]
         }
     }
 }
@@ -286,6 +303,21 @@ test "Vulkan's loader, where there is one" {
             let first = bgame.VkPlatform.loader()?
             assert bgame.VkPlatform.loader()? == first
             assert bgame.VkPlatform.instance_extensions().contains("VK_KHR_win32_surface")
+        }
+    }
+}
+
+@target(os: "windows")
+test "neither the cursor nor the focus of this PC is where the tests are" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let p = Point {}
+            // Windows only tells it to the desktop that has it.
+            assert Win.cursor(mut p) != 0
+            assert polled(w).len() == 2 && polled(w) == []
+            assert typed_in() == []
         }
     }
 }

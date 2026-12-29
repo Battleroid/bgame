@@ -61,4 +61,6 @@ Through XInput, so four at most, and only pads that speak it. Asking for one tha
 
 ## Tests
 
-They open windows behind all others and send messages only to those. The one that holds the cursor runs only when the PC was left alone for a minute, and says so otherwise.
+Each window of a test is on a desktop of its own (`CreateDesktop`), which nobody sees: `Unseen` in `window_tests.blood`. On the real one a window under the cursor gets `WM_MOUSEMOVE`, and may get the focus when another closes, so a test there fails now and then. Pads aren't read in tests, for they belong to no desktop. A window opens on the desktop of the thread that asks for it.
+
+One test needs the real desktop, because it holds the cursor. It runs only when the PC was left alone for a minute, and says so otherwise.
