@@ -67,6 +67,7 @@ Package {
             "bgame_win_event_set",
             "bgame_win_wait",
             "bgame_win_handle_close",
+            "bgame_win_program",
             "bgame_win_last_error",
             "bgame_win_dpi_enter",
             "bgame_win_dpi_leave",

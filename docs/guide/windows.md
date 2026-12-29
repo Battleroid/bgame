@@ -8,7 +8,7 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 }
 ```
 
-`Window.Hosted` gives `bgame.Clipboard` and `bgame.ScreenReader`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
+`Window.Hosted` gives `bgame.Clipboard` and `bgame.ScreenReader`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`, and `Program` is `ProgramFolder`, which needs only `Win`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
 
 A game that downloads the package also allows its three callbacks, the starts of the threads for sound, for the microphone and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_mic_thread", "bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
 
@@ -21,6 +21,7 @@ A game that downloads the package also allows its three callbacks, the starts of
 | `pads.blood` | the thread for gamepads, and the ring to `poll` |
 | `board.blood`, `say.blood` | the clipboard and sentences for a screen reader, with the threads that wait for other programs |
 | `clock.blood` | `Time` |
+| `folder.blood` | `Program`: `GetModuleFileNameW`. The prefix `\\?\` is left out where the path is short enough, because `std.path.join` writes `/`, which Windows doesn't take behind it. For longer ones use `std.path.join_in` |
 
 `pkg/windows/src/thread/` holds the places for a game's threads, for the loop (below) and for sound (`windows-audio.md`).
 

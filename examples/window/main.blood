@@ -4,6 +4,7 @@
 ///     window.exe --seconds 5        that long, and then says how the frames went
 ///     window.exe --hidden           a second before it's shown
 ///     window.exe --say              for a screen reader, or pkg/windows/proof/hear.c
+///     window.exe --folder           no window: only says where the program is
 ///     window.exe --capture          asks for the cursor as soon as it has the focus
 ///
 /// C holds the cursor, Escape gives it back, F11 goes over the whole screen, T changes the title, H hides it for a second.
@@ -142,9 +143,24 @@ fn show(wish: Wish) -> u8 needs { bgame.Window, bgame.Clipboard, bgame.ScreenRea
     }
 }
 
+fn folder() -> u8 needs { bgame.ProgramFolder, std.sys.Stdio } fails { std.sys.IoError } {
+    match try bgame.ProgramFolder.path() {
+        .Ok(at) => {
+            line(at)?
+            0
+        }
+        .Err(e) => {
+            line("no folder: $e")?
+            1
+        }
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
-    let .Some(wish) = wish(std.os.args()) else {
-        std.sys.Stdio.write_out("window.exe [--seconds N] [--hidden] [--capture] [--say]\n")?
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--folder" { return provide { bgame_windows.window.Win } { provide { bgame_windows.window.Program } { folder()? } } }
+    let .Some(wish) = wish(args) else {
+        std.sys.Stdio.write_out("window.exe [--seconds N] [--hidden] [--capture] [--say] | --folder\n")?
         return 64
     }
     provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {

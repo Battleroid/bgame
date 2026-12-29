@@ -1,0 +1,33 @@
+namespace bgame_windows.window
+
+priv fn folder_in(path: str) -> Result<str, bgame.FolderError> {
+    let units = wide_text(path)
+    try folder_of(without_prefix(units[0..units.len() - 1]))
+}
+
+test "the folder is what comes before the program's name" {
+    assert folder_in("C:\\Games\\Größe 日本語 😀\\game.exe") == .Ok("C:\\Games\\Größe 日本語 😀")
+    assert folder_in("C:\\game.exe") == .Ok("C:\\")
+    assert folder_in("\\\\?\\C:\\game.exe") == .Ok("C:\\")
+    assert folder_in("\\\\server\\share\\game.exe") == .Ok("\\\\server\\share")
+    // 259 units without the prefix, and one more.
+    let long = "\\\\?\\C:\\${"x".repeat(252)}\\"
+    assert folder_in("${long}abc") == .Ok("C:\\${"x".repeat(252)}")
+    assert folder_in("${long}abcd") == .Ok(long[0..long.len() - 1].clone())
+    assert folder_in("\\\\?\\UNC\\server\\share\\game.exe") == .Ok("\\\\server\\share")
+    assert folder_in("game.exe") == .Err(.Refused)
+    // Half a character, which Windows allows in a name.
+    let half: [u16; 5] = ['C', ':', '\\', 0xD83D, '\\']
+    assert (try folder_of(half)) == .Err(.NotText)
+}
+
+@target(os: "windows")
+test "the folder of this very program, in whatever room it is asked for" {
+    provide { Win } {
+        provide { Program } {
+            let at = bgame.ProgramFolder.path()?
+            assert at.len() > 3 && at.contains(":\\") && !at.contains("\0")
+            for room in [1u64, 8, 64] { assert (try program_folder(room)) == .Ok(at.clone()) }
+        }
+    }
+}
