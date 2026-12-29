@@ -1,0 +1,13 @@
+namespace bgame_macos
+
+fn opens() -> bool {
+    try {
+        open()?
+        true
+    } catch { Unsupported {} => false }
+}
+
+test "opening macOS says that it isn't supported" {
+    assert !opens()
+    assert "${Unsupported {}}".contains("Unsupported")
+}
