@@ -1,0 +1,342 @@
+namespace bgame
+
+// ---------------------------------------------------------------------------
+// Pictures
+// ---------------------------------------------------------------------------
+
+/// The bytes of all levels after the first, without the gaps between rows.
+priv fn smaller_levels(p: Picture) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 1..p.levels.len() {
+        let l = p.levels[k]
+        for y in 0..l.height.to_u64() {
+            let at = l.offset + y * l.bytes_per_row.to_u64()
+            out.push_bytes(p.bytes.view_of()[at..at + l.width.to_u64() * 4])
+        }
+    }
+    out
+}
+
+/// The largest difference between two lists of bytes, 256 if they aren't of one length.
+priv fn byte_error(a: [u8], b: [u8]) -> u32 {
+    if a.len() != b.len() { return 256 }
+    let d: u32 = 0
+    for i in 0..a.len() { d = std.num.max(d, if a[i] > b[i] { (a[i] - b[i]).to_u32() } else { (b[i] - a[i]).to_u32() }) }
+    d
+}
+
+test "pictures out of a GLB, with every smaller size" {
+    let file = fixture(FIGURE)
+    let m = Model.from_glb(file, ModelLimits {})?
+    let packed = m.pictures[0].packed(file)
+    let color = Picture.decode(packed, PictureOptions { kind: .Color })?
+    assert color.levels.len() == 3
+    assert color.levels[0] == PictureLevel { width: 5, height: 3, offset: 0, bytes_per_row: 256 }
+    assert color.levels[1] == PictureLevel { width: 2, height: 1, offset: 1024, bytes_per_row: 256 }
+    assert color.levels[2] == PictureLevel { width: 1, height: 1, offset: 1536, bytes_per_row: 256 }
+    assert color.bytes.len() == 2048
+    for y in 0..3 { assert color.bytes.view_of()[y * 256..y * 256 + 20].eq(FIGURE_PIXELS[y * 20..y * 20 + 20]) }
+    assert byte_error(smaller_levels(color), FIGURE_COLOR_MIPS) == 0
+    let tight = PictureOptions { kind: .Data, packing: .Tight }
+    let data = Picture.decode(packed, tight)?
+    assert data.levels[1].offset == 60 && data.bytes.len() == 60 + 8 + 4 && data.bytes.view_of()[..60].eq(FIGURE_PIXELS)
+    assert byte_error(smaller_levels(data), FIGURE_DATA_MIPS) == 0
+    let bumps = Picture.decode(m.pictures[2].packed(file), PictureOptions { kind: .Normal, ..tight })?
+    assert byte_error(smaller_levels(bumps), FIGURE_NORMAL_MIPS) == 0
+    let one = Picture.decode(packed, PictureOptions { mips: false, ..tight })?
+    assert one.levels.len() == 1 && one.bytes.view_of().eq(FIGURE_PIXELS)
+}
+
+test "the byte of a light is the nearest one" {
+    let t = light_table()
+    for i in 0u32..256 { assert byte_of_light(t, t.to_light[i]) == i.to_u8() }
+    assert byte_of_light(t, -1.0) == 0 && byte_of_light(t, 9.0) == 255
+}
+
+test "a picture that can't be read says why" {
+    let options = PictureOptions { kind: .Color }
+    assert (try Picture.decode([], options)) is .Err(.Unsupported)
+    assert (try Picture.decode(b"GIF89a", options)) is .Err(.Unsupported)
+    assert (try Picture.decode(b"\x89PNG", options)) is .Err(.Damaged)
+    let file = fixture(FIGURE)
+    let m = Model.from_glb(file, ModelLimits {})?
+    assert (try Picture.decode(m.pictures[0].packed(file), PictureOptions { max_pixels: 14, ..options })) is .Err(.TooBig { width: 5, height: 3 })
+}
+
+test "a mangled picture is a picture or a typed failure" (seed: u64, mut t: std.Tape) {
+    let file = fixture(FIGURE)
+    let m = Model.from_glb(file, ModelLimits {})?
+    let packed = m.pictures[0].packed(file).to_vec()
+    mangle(mut packed, mut t)
+    let options = PictureOptions { kind: .Color, max_pixels: 4096 }
+    match try Picture.decode(packed, options) {
+        .Ok(p) => assert p.levels[0].width.to_u64() * p.levels[0].height.to_u64() <= 4096
+        .Err(.TooBig { width, height }) => assert width.to_u64() * height.to_u64() > 4096
+        .Err(.Damaged | .Unsupported) => assert !packed.view_of().eq(m.pictures[0].packed(file))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sound
+// ---------------------------------------------------------------------------
+
+priv fn chunk(id: str, body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(id)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push(0) }
+    out
+}
+
+priv fn format_chunk(tag: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u16_le(tag)
+    b.push_u16_le(channels)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * channels.to_u32() * bits.to_u32() / 8)
+    b.push_u16_le(channels * bits / 8)
+    b.push_u16_le(bits)
+    chunk("fmt ", b)
+}
+
+/// The format chunk of tools that write "extensible": the plain tag inside a GUID.
+priv fn extensible_chunk(tag: u16, channels: u16, rate: u32, bits: u16) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_bytes(format_chunk(0xFFFE, channels, rate, bits).view_of()[8..24])
+    b.push_u16_le(22)
+    b.push_u16_le(bits)
+    b.push_u32_le(3)
+    b.push_u16_le(tag)
+    b.push_bytes(WAV_PLAIN_TAG)
+    chunk("fmt ", b)
+}
+
+priv fn wav_of(chunks: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = b"RIFF\x00\x00\x00\x00WAVE"
+    for c in chunks { out.push_bytes(c) }
+    out.put_u32_le(4, (out.len() - 8).to_u32())
+    out
+}
+
+priv fn read_wav(chunks: Vec<Vec<u8>>) -> Sound fails { SoundError } { Sound.from_wav(wav_of(chunks), SoundLimits {})? }
+
+test "every width of sample" {
+    let half16 = read_wav([format_chunk(1, 1, 44100, 16), chunk("data", b"\x00\x00\x00\x40\x00\xC0\x00\x80")])?
+    assert half16.samples == [0.0, 0.5, -0.5, -1.0] && half16.rate == 44100 && half16.channels == 1 && half16.frames() == 4
+    assert read_wav([format_chunk(1, 1, 8000, 8), chunk("data", b"\x80\xC0\x40\x00")])?.samples == [0.0, 0.5, -0.5, -1.0]
+    assert read_wav([format_chunk(1, 2, 8000, 24), chunk("data", b"\x00\x00\x40\x00\x00\xC0\x00\x00\x80\x00\x00\x00")])?.samples == [0.5, -0.5, -1.0, 0.0]
+    assert read_wav([format_chunk(1, 1, 8000, 32), chunk("data", b"\x00\x00\x00\x40\x00\x00\x00\x80")])?.samples == [0.5, -1.0]
+    assert read_wav([format_chunk(3, 1, 8000, 32), chunk("data", b"\x00\x00\x00\x3F\x00\x00\x80\xBF")])?.samples == [0.5, -1.0]
+    assert read_wav([format_chunk(3, 1, 8000, 64), chunk("data", b"\x00\x00\x00\x00\x00\x00\xE0\x3F")])?.samples == [0.5]
+    // Six channels, as an extensible file writes them.
+    let six = read_wav([extensible_chunk(1, 6, 48000, 16), chunk("data", b"\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\xC0")])?
+    assert six.channels == 6 && six.frames() == 1 && six.samples[0] == 0.5 && six.samples[5] == -0.5
+    assert read_wav([extensible_chunk(3, 1, 48000, 32), chunk("data", b"\x00\x00\x00\x3F")])?.samples == [0.5]
+}
+
+test "chunks as real tools leave them" {
+    let (f, data) = (format_chunk(1, 1, 8000, 16), chunk("data", b"\x00\x40\x00\xC0"))
+    let want: Vec<f32> = [0.5, -0.5]
+    // Odd chunks with their filling byte, junk in front, notes behind, a stray byte at the end.
+    assert read_wav([chunk("JUNK", b"abc"), f.clone(), chunk("LIST", b"hello"), data.clone(), chunk("id3 ", b"x")])?.samples == want
+    assert read_wav([data.clone(), f.clone(), b"\x00"])?.samples == want
+    // An odd chunk whose writer forgot to fill it up.
+    assert read_wav([f.clone(), b"LIST\x03\x00\x00\x00abc", data.clone()])?.samples == want
+    // A recorder that never went back to write the sizes.
+    let live = wav_of([f.clone(), b"data\xFF\xFF\xFF\xFF\x00\x40\x00\xC0"])
+    live.put_u32_le(4, 0xFFFF_FFFF)
+    assert Sound.from_wav(live, SoundLimits {})?.samples == want
+    live.put_u32_le(4, 0)
+    live.put_u32_le(40, 0)
+    assert Sound.from_wav(live, SoundLimits {})?.samples == want
+    // No sound at all is no mistake, and half a frame at the end is left out.
+    assert read_wav([f.clone(), chunk("data", [])])?.samples.is_empty()
+    assert read_wav([f.clone(), chunk("data", b"\x00\x40\x00")])?.frames() == 1
+}
+
+test "a WAV that can't be read says why" {
+    let (f, data) = (format_chunk(1, 1, 8000, 16), chunk("data", b"\x00\x40\x00\xC0"))
+    assert (try Sound.from_wav(b"RIFX", SoundLimits {})) is .Err(.NotWav)
+    assert (try read_wav([data.clone()])) is .Err(.NoFormat)
+    assert (try read_wav([f.clone()])) is .Err(.NoSamples)
+    assert (try read_wav([f.clone(), b"data\x09\x00\x00\x00abcd"])) is .Err(.Truncated { at: 36, need: 9, have: 4 })
+    assert (try read_wav([format_chunk(6, 1, 8000, 8), data.clone()])) is .Err(.Coding { tag: 6, bits: 8 })
+    assert (try read_wav([format_chunk(1, 0, 8000, 16), data.clone()])) is .Err(.BadFormat { at: 20 })
+    assert (try read_wav([format_chunk(3, 1, 8000, 32), chunk("data", b"\x00\x00\xC0\x7F")])) is .Err(.NotFinite { at: 44 })
+    assert (try Sound.from_wav(wav_of([f, data]), SoundLimits { samples: 1 })) is .Err(.TooLong { samples: 2, limit: 1 })
+}
+
+test "a mangled WAV is a sound or a typed failure" (seed: u64, mut t: std.Tape) {
+    let file = wav_of([extensible_chunk(3, 2, 48000, 32), chunk("LIST", b"abc"), chunk("data", t.bytes(64))])
+    mangle(mut file, mut t)
+    let limits = SoundLimits { samples: 40 }
+    match try Sound.from_wav(file, limits) {
+        .Ok(s) => {
+            assert s.samples.len() <= 40 && s.channels > 0 && s.rate > 0
+            assert s.samples.all({ x => std.f32.is_finite(x) })
+        }
+        .Err(.Truncated { at, need, have }) => assert need > have && at < file.len()
+        .Err(.NotFinite { at } | .BadFormat { at }) => assert at < file.len()
+        .Err(e) => assert !(e is .TooLong { .. }) || file.len() > 40
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mixing
+// ---------------------------------------------------------------------------
+
+test "pan keeps the loudness and reaches both sides" {
+    let middle = Gains.pan(1.0, 0.5)
+    assert std.f32.abs(middle.left - middle.right) < 0.0001
+    assert std.f32.abs(middle.left * middle.left + middle.right * middle.right - 1.0) < 0.0001
+    assert Gains.pan(1.0, 0.0).left == 1.0 && Gains.pan(1.0, 1.0).right == 1.0
+}
+
+test "distance rolls off in a straight line" {
+    assert distance_gain(5.0, 10.0, 100.0) == 1.0 && distance_gain(100.0, 10.0, 100.0) == 0.0
+    assert std.f32.abs(distance_gain(55.0, 10.0, 100.0) - 0.5) < 0.0001
+}
+
+priv const BOTH: Gains = Gains { left: 1.0, right: 1.0 }
+
+test "a voice plays to its end, a loop goes on" {
+    let s = Sound { rate: 48000, channels: 1, samples: [0.1, 0.2, 0.3] }
+    let once = Voice.new(false)
+    let out: [f32; 8] = [0.0; 8]
+    assert once.mix(s, 48000, 1.0, Gains { left: 1.0, right: 0.5 }, mut out) is .Ended
+    assert farthest(out, [0.1, 0.05, 0.2, 0.1, 0.3, 0.15, 0.0, 0.0]) < 0.000001
+    let round = Voice.new(true)
+    let (a, b): ([f32; 4], [f32; 4]) = ([0.0; 4], [0.0; 4])
+    assert round.mix(s, 48000, 1.0, BOTH, mut a) is .Playing && round.mix(s, 48000, 1.0, BOTH, mut b) is .Playing
+    assert farthest(a, [0.1, 0.1, 0.2, 0.2]) < 0.000001 && farthest(b, [0.3, 0.3, 0.1, 0.1]) < 0.000001
+}
+
+test "a sound of another rate keeps its pitch, and stereo stays stereo" {
+    // At half the rate every second output frame lies between two of the sound's.
+    let s = Sound { rate: 24000, channels: 2, samples: [0.0, 1.0, 0.4, 0.6, 0.8, 0.2] }
+    let v = Voice.new(false)
+    let out: [f32; 8] = [0.0; 8]
+    assert v.mix(s, 48000, 1.0, BOTH, mut out) is .Playing
+    assert farthest(out, [0.0, 1.0, 0.2, 0.8, 0.4, 0.6, 0.6, 0.4]) < 0.000001
+    let fast = Voice.new(false)
+    let two: [f32; 4] = [0.0; 4]
+    fast.mix(s, 48000, 4.0, BOTH, mut two)
+    assert farthest(two, [0.0, 1.0, 0.8, 0.2]) < 0.000001
+}
+
+test "a change of loudness slides over the block" {
+    let s = Sound { rate: 48000, channels: 1, samples: Vec.filled(12, 1.0) }
+    let v = Voice.new(false)
+    let out: [f32; 8] = [0.0; 8]
+    v.mix(s, 48000, 1.0, Gains {}, mut out)
+    assert out.all({ x => x == 0.0 })
+    v.mix(s, 48000, 1.0, BOTH, mut out)
+    assert farthest(out, [0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0]) == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn one_block(s: Sound, mut v: Voice, mut out: [f32]) { let _ = v.mix(s, 48000, 1.3, Gains.pan(0.7, 0.2), mut out) }
+
+test "a block of sound allocates nothing" {
+    let s = Sound { rate: 44100, channels: 1, samples: Vec.filled(1000, 0.5) }
+    let v = Voice.new(true)
+    let out: [f32; 1024] = [0.0; 1024]
+    for _ in 0..10 { one_block(s, mut v, mut out) }
+    assert out[1000] != 0.0
+}
+
+test "no speed or rate makes a voice trap" (seed: u64, mut t: std.Tape) {
+    let s = Sound { rate: t.pick(4_294_967_295).to_u32() + 1, channels: 1, samples: Vec.filled(1 + t.pick(5), 0.5) }
+    let v = Voice.new(t.bool())
+    let out: [f32; 32] = [0.0; 32]
+    for _ in 0..4 { v.mix(s, 1 + t.pick(100_000).to_u32(), t.pick(17).to_f32(), BOTH, mut out) }
+    assert out.all({ x => std.f32.is_finite(x) })
+}
+
+// ---------------------------------------------------------------------------
+// OBJ
+// ---------------------------------------------------------------------------
+
+test "faces of an OBJ become triangles" {
+    let m = Mesh.from_obj("# a square\r\nv 0 0 0\r\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n\nf -4 -2 -1 # the last ones\n", ObjLimits {})?
+    assert m.vertex_count() == 4 && m.indices == [0, 1, 2, 0, 2, 3, 0, 2, 3] && m.uvs.is_empty() && m.normals.is_empty()
+}
+
+test "corners with the same UV and normal are one vertex" {
+    let square = "v 0 0 0\nv 1 0 0\nv 1 1 0\nvt 0 0\nvt 1 0.25\nvn 0 0 2\n"
+    let m = Mesh.from_obj("${square}f 1/1/1 2/2/1 3/1/1\nf 1/1/1 2/1/1 3/1/1\n", ObjLimits {})?
+    assert m.indices == [0, 1, 2, 0, 3, 2] && m.uvs == [0.0, 1.0, 1.0, 0.75, 0.0, 1.0, 0.0, 1.0]
+    assert m.normals.view_of()[..3] == [0.0f32, 0.0, 1.0][..]
+    // Only one face has UVs: then none.
+    assert Mesh.from_obj("${square}f 1/1/1 2/2/1 3/1/1\nf 1//1 2//1 3//1\n", ObjLimits {})?.uvs.is_empty()
+}
+
+test "an OBJ that is wrong says in which line" {
+    let three = "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+    assert (try Mesh.from_obj("v 1 2\n", ObjLimits {})) is .Err(.BadNumber { line: 1 })
+    assert (try Mesh.from_obj("\nv 1 2 nan\n", ObjLimits {})) is .Err(.BadNumber { line: 2 })
+    assert (try Mesh.from_obj("${three}f 1 2\n", ObjLimits {})) is .Err(.ShortFace { line: 4 })
+    assert (try Mesh.from_obj("${three}f 1 2 4\n", ObjLimits {})) is .Err(.MissingVertex { line: 4 })
+    assert (try Mesh.from_obj("${three}f 0 1 2\n", ObjLimits {})) is .Err(.MissingVertex { line: 4 })
+    assert (try Mesh.from_obj("${three}f -4 1 2\n", ObjLimits {})) is .Err(.MissingVertex { line: 4 })
+    assert (try Mesh.from_obj("${three}f 1/ 2 3\n", ObjLimits {})) is .Err(.BadCorner { line: 4 })
+    assert (try Mesh.from_obj("${three}vt 0 0\nvn 0 1 0\nf 1/1/1/1 2 3\n", ObjLimits {})) is .Err(.BadCorner { line: 6 })
+    assert (try Mesh.from_obj("${three}f 1 2 3\nf 1 2 3\n", ObjLimits { corners: 3 })) is .Err(.TooBig { line: 5, limit: 3 })
+}
+
+test "any text is a mesh or a typed failure" (seed: u64, mut t: std.Tape) {
+    let words: [str; 14] = ["v 1 2 3\n", "v", " 1", " -1", "/", "f 1 2 3\n", "f 1/1/1 -1//1 1/1\n", "vt 0 1\n", "vn 0 0 0\n", "f", "\n", " 9223372036854775807", " -9223372036854775808", "#"]
+    let text = ""
+    for _ in 0..t.pick(30) { text.push(words[t.pick(14)]) }
+    text.push(t.utf8(12))
+    match try Mesh.from_obj(text, ObjLimits { corners: 100 }) {
+        .Ok(m) => {
+            assert m.indices.len() <= 100 && m.indices.all({ i => i < m.vertex_count() })
+            assert m.uvs.is_empty() || m.uvs.len() == m.vertex_count() * 2
+        }
+        .Err(.BadNumber { line } | .ShortFace { line } | .BadCorner { line } | .MissingVertex { line } | .TooBig { line, .. }) => assert line >= 1 && line <= 43
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings and changed files
+// ---------------------------------------------------------------------------
+
+test "settings by name and type" {
+    let c = Config.parse("width = 1280\r\nspeed=4.5\nfull = yes\ntitle = a = b\n# note\n\nwidth = 800\nempty =\n")?
+    assert c.get_u32("width")? == .Some(800) && c.get_f32("speed")? == .Some(4.5) && c.get_bool("full")? == .Some(true)
+    assert (c.get_str("title") ?? "") == "a = b" && (c.get_str("empty") ?? "x") == "" && c.get_str("wid").is_none()
+    assert c.get_u32("height")?.is_none() && (c.get_f32("height")? ?? 2.0) == 2.0
+}
+
+test "a setting that is wrong is never taken for one that is missing" {
+    let c = Config.parse("a = fast\n\nb = -1\nc = inf")?
+    assert (try c.get_f32("a")) == .Err(.WrongValue { line: 1, key: "a", expected: "a number" })
+    assert (try c.get_u32("b")) is .Err(.WrongValue { line: 3, .. }) && (try c.get_f32("c")).is_err() && (try c.get_bool("b")).is_err()
+    assert (try Config.parse("a = 1\nb\n")) is .Err(.NoKey { line: 2 }) && (try Config.parse(" = 1\n")) is .Err(.NoKey { line: 1 })
+}
+
+test "any text is settings or a typed failure" (seed: u64, mut t: std.Tape) {
+    let text = t.utf8(40)
+    text.push("\nkey = ")
+    text.push(t.ascii(5))
+    match try Config.parse(text) {
+        .Ok(c) => {
+            assert c.get_str("key").is_some()
+            let number = try c.get_f32("key")
+            assert !(number is .Ok(.None))
+        }
+        .Err(e) => assert e is .NoKey { .. }
+    }
+}
+
+test "only a file with another time has changed" {
+    let w = Watcher.new()
+    let at: fn(i64) -> std.time.Timestamp = { ns => std.time.Timestamp { ns } }
+    assert w.look("a.glb", at(100)) is .First && w.look("a.glb", at(100)) is .Same
+    assert w.look("b.wav", at(5)) is .First
+    assert w.look("a.glb", at(200)) is .Changed && w.look("a.glb", at(200)) is .Same && w.look("a.glb", at(100)) is .Changed
+    w.forget("a.glb")
+    assert w.look("a.glb", at(100)) is .First && w.look("b.wav", at(5)) is .Same
+}

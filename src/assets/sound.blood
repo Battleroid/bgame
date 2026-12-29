@@ -1,0 +1,124 @@
+/// Recorded sound: WAV bytes in, samples from -1 to 1 out.
+///
+/// Our own reader and not the one of Blood's `audio` package, which was tried first: that one gives stereo or mono and
+/// nothing else, so a mono step to be placed in the room comes out twice as large, refuses what players take (a size
+/// left at 0 by a recorder, a missing filling byte, junk behind the last chunk), and says what is wrong only as text.
+namespace bgame
+
+pub struct Sound {
+    /// Frames in a second
+    pub rate: u32
+    pub channels: u16
+    /// Frame by frame, in each the channels one after the other
+    pub samples: Vec<f32>
+}
+
+pub fn Sound.frames(s: Sound) -> u64 { s.samples.len() / s.channels.to_u64() }
+pub fn Sound.seconds(s: Sound) -> f32 { (s.frames().to_f64() / s.rate.to_f64()).to_f32() }
+
+/// `at` counts bytes from the start of the file.
+@derive(Copy, Eq, Show)
+pub enum SoundError {
+    /// It doesn't begin with RIFF and WAVE
+    NotWav
+    /// The file ends before a chunk does
+    Truncated { at: u64, need: u64, have: u64 }
+    NoFormat
+    NoSamples
+    /// A coding this can't read. 1 is whole numbers, 3 is floats.
+    Coding { tag: u16, bits: u16 }
+    /// No channels, no rate, or frames of an odd size
+    BadFormat { at: u64 }
+    /// A sample that is no finite number
+    NotFinite { at: u64 }
+    TooLong { samples: u64, limit: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SoundLimits {
+    /// Of all channels together. The default is ten minutes of stereo.
+    pub samples: u64 = 57_600_000
+}
+
+@derive(Copy)
+priv struct WavFormat { tag: u16, channels: u16, rate: u32, frame: u16, bits: u16 }
+
+/// What Windows puts behind the tag of an extensible format: the end of a GUID that says "the tag is what it says".
+priv const WAV_PLAIN_TAG: [u8; 14] = b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+
+/// Reads whole numbers of 8, 16, 24 and 32 bits and floats of 32 and 64, plain or extensible, with any number of
+/// channels and in any order of chunks. Chunks it doesn't know are skipped. A recorder that couldn't go back to fill in
+/// the sizes leaves 0 or 0xFFFFFFFF there; then everything to the end of the file is sound.
+pub fn Sound.from_wav(file: [u8], limits: SoundLimits) -> Sound fails { SoundError } {
+    if file.len() < 12 || !file[0..4].eq(b"RIFF") || !file[8..12].eq(b"WAVE") { fail .NotWav }
+    let streamed = std.bytes.load_u32_le(file, 4) is 0 | 0xFFFF_FFFF
+    let format: Option<WavFormat> = .None
+    let sound: Option<(u64, u64)> = .None
+    let at: u64 = 12
+    // Fewer than eight bytes can't be a chunk: some writers leave a stray byte behind the last one.
+    while file.len() - at >= 8 && (format.is_none() || sound.is_none()) {
+        let size = std.bytes.load_u32_le(file, at + 4).to_u64()
+        let body = at + 8
+        let have = file.len() - body
+        let is_sound = file[at..at + 4].eq(b"data")
+        if is_sound && (size == 0xFFFF_FFFF || (size == 0 && streamed)) { size = have }
+        if size > have { fail .Truncated { at, need: size, have } }
+        if is_sound {
+            if sound.is_none() { sound = .Some((body, body + size)) }
+        } else if file[at..at + 4].eq(b"fmt ") {
+            format = .Some(read_format(file[body..body + size], body)?)
+        }
+        at = body + size
+        // An odd chunk is followed by a 0 to fill it up. Where something else follows, the writer forgot it.
+        if size % 2 == 1 && at < file.len() && file[at] == 0 { at += 1 }
+    }
+    let f = format ?? fail .NoFormat
+    let (from, to) = sound ?? fail .NoSamples
+    read_samples(file, from, to, f, limits)?
+}
+
+priv fn read_format(body: [u8], at: u64) -> WavFormat fails { SoundError } {
+    if body.len() < 16 { fail .Truncated { at, need: 16, have: body.len() } }
+    let f = WavFormat {
+        tag: std.bytes.load_u16_le(body, 0)
+        channels: std.bytes.load_u16_le(body, 2)
+        rate: std.bytes.load_u32_le(body, 4)
+        frame: std.bytes.load_u16_le(body, 12)
+        bits: std.bytes.load_u16_le(body, 14)
+    }
+    if f.tag == 0xFFFE {
+        if body.len() < 40 { fail .Truncated { at, need: 40, have: body.len() } }
+        if !body[26..40].eq(WAV_PLAIN_TAG) { fail .Coding { tag: f.tag, bits: f.bits } }
+        f.tag = std.bytes.load_u16_le(body, 24)
+    }
+    let known = match f.tag { 1 => f.bits is 8 | 16 | 24 | 32, 3 => f.bits is 32 | 64, _ => false }
+    if !known { fail .Coding { tag: f.tag, bits: f.bits } }
+    // Samples with a gap between them would be read wrong, and nothing says on which side the gap is.
+    let packed = f.channels.to_u64() * (f.bits / 8).to_u64()
+    if f.channels == 0 || f.rate == 0 || f.frame.to_u64() != packed { fail .BadFormat { at } }
+    f
+}
+
+priv fn read_samples(file: [u8], from: u64, to: u64, f: WavFormat, limits: SoundLimits) -> Sound fails { SoundError } {
+    // A recording that was cut off can end within a frame; what is left of it is no sound.
+    let frames = (to - from) / f.frame.to_u64()
+    let count = frames * f.channels.to_u64()
+    if count > limits.samples { fail .TooLong { samples: count, limit: limits.samples } }
+    let samples: Vec<f32> = Vec.with_capacity(count)
+    match (f.tag, f.bits) {
+        (1, 8) => for i in 0..count { samples.push((file[from + i].to_f32() - 128.0) / 128.0) }
+        (1, 16) => for i in 0..count { samples.push(std.bytes.load_i16_le(file, from + i * 2).to_f32() / 32768.0) }
+        (1, 24) => for i in 0..count { samples.push(std.bytes.load_i24_le(file, from + i * 3).to_f32() / 8_388_608.0) }
+        (1, _) => for i in 0..count { samples.push(std.bytes.load_i32_le(file, from + i * 4).to_f32() / 2_147_483_648.0) }
+        (_, bits) => {
+            let wide = (bits / 8).to_u64()
+            for i in 0..count {
+                let at = from + i * wide
+                let x = if wide == 4 { std.f32.from_bits(std.bytes.load_u32_le(file, at)) } else { std.f64.from_bits(std.bytes.load_u64_le(file, at)).to_f32() }
+                if !std.f32.is_finite(x) { fail .NotFinite { at } }
+                samples.push(x)
+            }
+        }
+    }
+    Sound { rate: f.rate, channels: f.channels, samples }
+}

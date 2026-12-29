@@ -1,0 +1,181 @@
+/// Wavefront OBJ: positions, UVs, normals and faces. Text in, a `Mesh` out.
+namespace bgame
+
+/// What is wrong with an OBJ, and in which line, counted from 1.
+@derive(Copy, Eq, Show)
+pub enum ObjError {
+    /// Something that isn't a finite number where one belongs, or too few of them
+    BadNumber { line: u32 }
+    /// A face with fewer than three corners
+    ShortFace { line: u32 }
+    /// A corner that isn't `v`, `v/vt`, `v//vn` or `v/vt/vn`
+    BadCorner { line: u32 }
+    /// A corner that names a position, UV or normal the file hasn't given yet
+    MissingVertex { line: u32 }
+    /// More corners after cutting the faces into triangles than the caller allows
+    TooBig { line: u32, limit: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ObjLimits {
+    /// Of triangles, three for each. A face of n corners makes n - 2 triangles.
+    pub corners: u64 = 12_000_000
+}
+
+/// A corner of a triangle: places in the three lists plus 1, so that 0 is "not given".
+@derive(Copy, Eq)
+priv struct ObjCorner { v: u32 = 0, vt: u32 = 0, vn: u32 = 0 }
+
+priv struct ObjLists {
+    v: Vec<f32> = []
+    vt: Vec<f32> = []
+    vn: Vec<f32> = []
+    corners: Vec<ObjCorner> = []
+}
+
+/// Reads `v`, `vt`, `vn` and `f`, with indices from the front or, when negative, from the end. A face of more than three
+/// corners is cut into a fan. Corners that name the same three things become one vertex, in the order they first appear.
+/// UVs are turned to count from the top. Materials, groups and smoothing are skipped. UVs or normals that only some
+/// corners have are left out as a whole.
+pub fn Mesh.from_obj(text: str, limits: ObjLimits) -> Mesh fails { ObjError } {
+    let src: [u8] = text
+    let lists = ObjLists {}
+    let at: u64 = 0
+    let line: u32 = 0
+    while at < src.len() {
+        let start = at
+        let end = std.bytes.next_line(src, mut at)
+        line = line.wrapping_add(1)
+        let words = ObjWords { src: src[start..end] }
+        let .Some(key) = words.next() else { continue }
+        if key.eq(b"v") {
+            for _ in 0..3 { lists.v.push(words.number(line)?) }
+        } else if key.eq(b"vt") {
+            let u = words.number(line)?
+            let v = words.number(line)?
+            lists.vt.push(u)
+            lists.vt.push(1.0 - v)
+        } else if key.eq(b"vn") {
+            let n = vec3(words.number(line)?, words.number(line)?, words.number(line)?).unit()
+            lists.vn.push(n.x)
+            lists.vn.push(n.y)
+            lists.vn.push(n.z)
+        } else if key.eq(b"f") {
+            read_face(mut words, line, limits, mut lists)?
+        }
+    }
+    weld(lists)
+}
+
+@derive(Copy)
+priv struct ObjWords { src: [u8], at: u64 = 0 }
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+/// The next run of bytes without blanks, up to a comment.
+priv fn ObjWords.next(mut w: ObjWords) -> Option<[u8]> {
+    while w.at < w.src.len() && is_blank(w.src[w.at]) { w.at += 1 }
+    let start = w.at
+    if start == w.src.len() || w.src[start] == '#' { return .None }
+    while w.at < w.src.len() && !is_blank(w.src[w.at]) { w.at += 1 }
+    .Some(w.src[start..w.at])
+}
+
+priv fn ObjWords.number(mut w: ObjWords, line: u32) -> f32 fails { ObjError } {
+    let .Some(word) = w.next() else { fail .BadNumber { line } }
+    let x = std.num.parse_f32_bytes(word) catch { std.Malformed { .. } => fail .BadNumber { line } }
+    if !std.f32.is_finite(x) { fail .BadNumber { line } }
+    x
+}
+
+priv fn read_face(mut words: ObjWords, line: u32, limits: ObjLimits, mut lists: ObjLists) fails { ObjError } {
+    let first = ObjCorner {}
+    let last = ObjCorner {}
+    let seen: u64 = 0
+    while words.next() is .Some(word) {
+        let c = read_corner(word, line, lists)?
+        if seen == 0 { first = c }
+        if seen >= 2 {
+            if lists.corners.len() + 3 > limits.corners { fail .TooBig { line, limit: limits.corners } }
+            lists.corners.push(first)
+            lists.corners.push(last)
+            lists.corners.push(c)
+        }
+        last = c
+        seen += 1
+    }
+    if seen < 3 { fail .ShortFace { line } }
+}
+
+priv fn read_corner(word: [u8], line: u32, lists: ObjLists) -> ObjCorner fails { ObjError } {
+    let c = ObjCorner {}
+    let at: u64 = 0
+    for part in 0..3 {
+        let end = word.find_byte(at, word.len(), '/')
+        // `1/2/3` ends after its third part, and `1//3` leaves the second one out.
+        if end < word.len() && part == 2 { fail .BadCorner { line } }
+        if end == at && part != 1 { fail .BadCorner { line } }
+        if end > at {
+            let have = match part { 0 => lists.v.len() / 3, 1 => lists.vt.len() / 2, _ => lists.vn.len() / 3 }
+            let i = read_place(word[at..end], have, line)?
+            match part { 0 => c.v = i, 1 => c.vt = i, _ => c.vn = i }
+        } else if end == word.len() {
+            fail .BadCorner { line }
+        }
+        if end == word.len() { break }
+        at = end + 1
+    }
+    c
+}
+
+/// A number from 1, or from -1 for the last one so far, as a place plus 1.
+priv fn read_place(digits: [u8], have: u64, line: u32) -> u32 fails { ObjError } {
+    let n = std.num.parse_i64_bytes(digits) catch {
+        std.Malformed { .. } => fail .BadCorner { line }
+        std.Overflow { .. } => fail .MissingVertex { line }
+    }
+    let count = have.to_i64()
+    let i = if n < 0 && n >= -count { count + n + 1 } else { n }
+    if i < 1 || i > count || i > std.u32.MAX.to_i64() { fail .MissingVertex { line } }
+    i.to_u32()
+}
+
+/// One vertex for each different corner. Sorting instead of a hash table: no file can make it slow.
+priv fn weld(lists: ObjLists) -> Mesh {
+    let corners = lists.corners.view_of()
+    let order: Vec<u32> = Vec.from_fn(corners.len(), { i => i.to_u32() })
+    order.sort_unstable_by { a, b => corner_order(corners[a], corners[b]).then(a.cmp(b)) }
+    // Each corner's first twin: equal corners lie side by side, the earliest in front.
+    let twin: Vec<u32> = Vec.filled(corners.len(), 0)
+    let head: u32 = 0
+    for i in 0..order.len() {
+        if i == 0 || corners[order[i]] != corners[head] { head = order[i] }
+        twin[order[i]] = head
+    }
+    let with_uv = corners.all({ c => c.vt != 0 }) && !corners.is_empty()
+    let with_normal = corners.all({ c => c.vn != 0 }) && !corners.is_empty()
+    let mesh = Mesh {}
+    let vertex: Vec<u32> = Vec.filled(corners.len(), 0)
+    let made: u32 = 0
+    for i in 0..corners.len() {
+        if twin[i].to_u64() == i {
+            let c = corners[i]
+            push_from(lists.v, 3, c.v, mut mesh.positions)
+            if with_uv { push_from(lists.vt, 2, c.vt, mut mesh.uvs) }
+            if with_normal { push_from(lists.vn, 3, c.vn, mut mesh.normals) }
+            vertex[i] = made
+            made += 1
+        }
+        mesh.indices.push(vertex[twin[i]])
+    }
+    mesh
+}
+
+priv fn corner_order(a: ObjCorner, b: ObjCorner) -> Ordering {
+    a.v.cmp(b.v).then(a.vt.cmp(b.vt)).then(a.vn.cmp(b.vn))
+}
+
+priv fn push_from(xs: [f32], width: u64, place: u32, mut out: Vec<f32>) {
+    let from = (place.to_u64() - 1) * width
+    for x in xs[from..from + width] { out.push(x) }
+}

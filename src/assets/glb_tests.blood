@@ -1,0 +1,368 @@
+namespace bgame
+
+priv fn fixture(base64: str) -> Vec<u8> {
+    std.enc.base64_decode_vec_with(base64, .Standard, .Strict) catch { std.Malformed { .. } => [] }
+}
+
+priv fn load_fixture(base64: str) -> Model fails { ModelError } { Model.from_glb(fixture(base64), ModelLimits {})? }
+
+/// The largest distance between two lists. A list that is too short is infinitely far away.
+priv fn farthest(got: [f32], want: [f32]) -> f32 {
+    if got.len() != want.len() { return std.f32.INFINITY }
+    let d: f32 = 0.0
+    for i in 0..got.len() { d = std.f32.max(d, std.f32.abs(got[i] - want[i])) }
+    d
+}
+
+/// The names of the figure's nodes in the order of the file, which is the order of its fixtures.
+priv const FIGURE_NAMES: [str; 7] = ["Hand", "Arm", "Hips", "Body", "Grip", "Frame", "Spare"]
+priv const COUSIN_NAMES: [str; 5] = ["Frame", "Hips", "Arm", "Hand", "Tail"]
+
+/// How far a pose is from what the script worked out.
+priv fn world_error(m: Model, w: WorldPose, names: [str], want: [f32]) -> f32 {
+    let d: f32 = 0.0
+    for i in 0..names.len() {
+        let .Some(id) = m.find_node(names[i]) else { return std.f32.INFINITY }
+        d = std.f32.max(d, farthest(w.at(id).m, want[i * 16..i * 16 + 16]))
+    }
+    d
+}
+
+test "a figure comes out as the script made it" {
+    let m = load_fixture(FIGURE)?
+    assert m.nodes.len() == 7 && m.meshes.len() == 1 && m.skins.len() == 1 && m.clips.len() == 3
+    // Parents before children, although the file has it the other way around.
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].parent is .Some(p) { assert p.index() < i }
+    }
+    assert world_error(m, WorldPose.new(m), FIGURE_NAMES, FIGURE_REST_WORLD) < 0.00001
+    let .Some(spare) = m.find_node("Spare") else { fail ModelError.NotGlb }
+    let .Some(grip) = m.find_node("Grip") else { fail ModelError.NotGlb }
+    assert !m.node(spare).in_scene && m.node(grip).in_scene
+    assert m.find_node("grip").is_none() && m.find_node("").is_none() && m.find_node("Zzz").is_none()
+    assert m.find_clip("Hop").is_some() && m.find_clip("Hopp").is_none() && m.find_material("Glass").is_some()
+}
+
+test "every attribute of a mesh is read" {
+    let m = load_fixture(FIGURE)?
+    let mesh = m.meshes[0].parts[0].mesh
+    assert farthest(mesh.positions, FIGURE_POSITIONS) == 0.0
+    assert farthest(mesh.normals, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]) == 0.0
+    assert farthest(mesh.uvs, FIGURE_UVS) < 0.000001
+    assert farthest(mesh.uvs2, [0.25, 0.5, 0.75, 0.5, 0.75, 1.0, 0.25, 1.0]) == 0.0
+    assert farthest(mesh.colors, FIGURE_COLORS) < 0.000001
+    assert farthest(mesh.weights, FIGURE_WEIGHTS) < 0.000001
+    assert mesh.tangents.len() == 16 && mesh.tangents[11] == -1.0
+    assert mesh.joints == [0, 1, 2, 0, 1, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]
+    assert mesh.indices == [0, 1, 2, 0, 2, 3]
+    // A fan of four corners is the same two triangles.
+    let fan = m.meshes[0].parts[1].mesh
+    assert fan.indices == [0, 1, 2, 0, 2, 3] && fan.normals.is_empty()
+    assert mesh.bounds() == .Some((vec3(0.0, 0.0, 0.0), vec3(1.0, 1.0, 0.5)))
+}
+
+test "materials, their pictures and what the author wrote beside them" {
+    let file = fixture(FIGURE)
+    let m = Model.from_glb(file, ModelLimits {})?
+    let cloth = m.materials[0]
+    assert cloth.name == "Cloth" && cloth.color == [0.5, 0.25, 1.0, 0.75] && cloth.glow == [0.0, 2.0, 4.0]
+    assert cloth.normal_scale == 0.5 && cloth.occlusion_strength == 0.75 && cloth.double_sided
+    assert cloth.alpha == AlphaMode.Mask { cutoff: 0.25 } && m.materials[1].alpha == .Blend
+    assert m.materials[1].color_map.is_none() && m.materials[1].metalness == 1.0
+    let .Some(paint) = cloth.color_map else { fail ModelError.NotGlb }
+    let .Some(rough) = cloth.metal_rough_map else { fail ModelError.NotGlb }
+    let .Some(bumps) = cloth.normal_map else { fail ModelError.NotGlb }
+    assert paint.magnify is .Nearest && paint.minify is .Linear && paint.between_mips == .Some(.Nearest)
+    assert paint.wrap_u is .Clamp && paint.wrap_v is .Mirror && !paint.second_uvs && rough.second_uvs
+    assert bumps.wrap_u is .Repeat && bumps.between_mips == .Some(.Linear)
+    // One image is both paint and roughness: two pictures from the same bytes. The one nobody uses is there too.
+    assert m.pictures.len() == 4 && paint.picture != rough.picture && cloth.occlusion_map == .Some(MaterialMap { second_uvs: false, ..rough })
+    assert m.picture(paint.picture).kind is .Color && m.picture(rough.picture).kind is .Data && m.picture(bumps.picture).kind is .Normal
+    assert m.picture(paint.picture).packed(file).eq(m.picture(rough.picture).packed(file))
+    assert m.pictures[3].name == "Unused"
+    assert cloth.extras.get_f32("wear")? == .Some(0.5) && cloth.extras.get_str("sound")? == .Some("cloth \"soft\"")
+    assert cloth.extras.get_f32("other")?.is_none() && m.extras.json() == "{\"author\":\"nobody\"}"
+    let .Some(grip) = m.find_node("Grip") else { fail ModelError.NotGlb }
+    assert m.node(grip).extras.get_bool("both")? == .Some(true)
+    assert (try m.node(grip).extras.get_f32("mount")).is_err() && m.materials[1].extras.is_empty()
+}
+
+test "every way to store numbers gives the same ones" {
+    let m = load_fixture(NUMBERS)?
+    let all: Vec<f32> = []
+    for mesh in m.meshes { all.append_copy(mesh.parts[0].mesh.positions) }
+    assert farthest(all, NUMBERS_POSITIONS) < 0.000001
+    // A strip turns every second triangle over.
+    assert m.meshes[10].name == "sparse" && m.meshes[10].parts[0].mesh.indices == [0, 1, 2, 1, 3, 2]
+    // Matrices taken apart into move, turn and scale, and put together again.
+    for i in 0..4 { assert farthest(m.nodes[i].rest.matrix().m, NUMBERS_MATRICES[i * 16..i * 16 + 16]) < 0.00001 }
+}
+
+test "poses are where the script puts them, in every key mode" {
+    let m = load_fixture(FIGURE)?
+    let pose = Pose.new(m)
+    let w = WorldPose.new(m)
+    for i in 0..FIGURE_MOMENTS.len() {
+        pose.set_rest(m)
+        m.clips[FIGURE_MOMENT_CLIPS[i]].sample(FIGURE_MOMENTS[i], mut pose)
+        w.follow(m, pose)
+        let want: [f32] = FIGURE_MOMENT_WORLDS[i * 112..i * 112 + 112]
+        assert world_error(m, w, FIGURE_NAMES, want) < 0.00005
+    }
+}
+
+test "two clips mixed, a joint bent, and the matrices for the GPU" {
+    let m = load_fixture(FIGURE)?
+    let pose = Pose.new(m)
+    let other = Pose.new(m)
+    m.clips[0].sample(0.7, mut pose)
+    m.clips[2].sample(0.4, mut other)
+    pose.blend(other, 0.3)
+    let .Some(hand) = m.find_node("Hand") else { fail ModelError.NotGlb }
+    pose.bend(hand, Quat.about(vec3(0.0, 1.0, 0.0), 40.0 * PI / 180.0))
+    let w = WorldPose.new(m)
+    w.follow(m, pose)
+    assert world_error(m, w, FIGURE_NAMES, FIGURE_BENT_WORLD) < 0.00001
+    let joints: Vec<Mat4> = Vec.filled(3, Mat4.identity())
+    w.joint_matrices(m.skins[0], mut joints)
+    let bytes = Vec.zeroed_u8(3 * 64)
+    store_matrices(joints, mut bytes)
+    let read = [std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) for i in 0..48]
+    assert farthest(read, FIGURE_BENT_JOINTS) < 0.00005
+}
+
+test "a clip moves another model with the same names" {
+    let m = load_fixture(FIGURE)?
+    let cousin = load_fixture(COUSIN)?
+    let map = ClipMap.new(m, cousin)
+    assert map.covers(m.clips[0]) && !map.covers(m.clips[2])  // The cousin has no Grip.
+    let pose = Pose.new(cousin)
+    m.clips[0].sample_mapped(map, 0.7, mut pose)
+    let w = WorldPose.new(cousin)
+    w.follow(cousin, pose)
+    assert world_error(cousin, w, COUSIN_NAMES, COUSIN_WAVE_WORLD) < 0.00001
+    // On itself a map changes nothing at all.
+    let (direct, mapped) = (Pose.new(m), Pose.new(m))
+    m.clips[0].sample(0.7, mut direct)
+    m.clips[0].sample_mapped(ClipMap.new(m, m), 0.7, mut mapped)
+    for n in FIGURE_NAMES[..] {
+        let .Some(id) = m.find_node(n) else { fail ModelError.NotGlb }
+        assert direct.local(id) == mapped.local(id)
+    }
+}
+
+test "a mask keeps a blend above a joint" {
+    let m = load_fixture(FIGURE)?
+    let .Some(arm) = m.find_node("Arm") else { fail ModelError.NotGlb }
+    let .Some(hand) = m.find_node("Hand") else { fail ModelError.NotGlb }
+    let .Some(hips) = m.find_node("Hips") else { fail ModelError.NotGlb }
+    let (pose, wave) = (Pose.new(m), Pose.new(m))
+    m.clips[0].sample(0.7, mut wave)
+    pose.blend_masked(wave, 1.0, PoseMask.below(m, arm))
+    assert pose.local(hips) == m.node(hips).rest && pose.local(hips) != wave.local(hips)
+    assert farthest(pose.local(hand).matrix().m, wave.local(hand).matrix().m) < 0.000001
+    assert farthest(pose.local(arm).matrix().m, wave.local(arm).matrix().m) < 0.000001
+}
+
+/// One frame of an animated figure, with everything a game does to it.
+@budget(max_heap_allocs: 0)
+priv fn one_frame(m: Model, cousin: Model, map: ClipMap, mask: PoseMask, t: f32, mut a: Pose, mut b: Pose, mut c: Pose, mut w: WorldPose, mut joints: [Mat4], mut bytes: [u8]) {
+    a.set_rest(m)
+    b.set(a)
+    m.clips[0].sample(m.clips[0].wrap(t), mut a)
+    m.clips[2].sample(m.clips[2].wrap(t), mut b)
+    a.blend(b, 0.3)
+    a.blend_masked(b, 0.5, mask)
+    a.bend(NodeId { i: 1 }, Quat.about(vec3(0.0, 1.0, 0.0), t))
+    w.follow(m, a)
+    w.joint_matrices(m.skins[0], mut joints)
+    store_matrices(joints, mut bytes)
+    c.set_rest(cousin)
+    m.clips[0].sample_mapped(map, t, mut c)
+}
+
+test "a pose allocates nothing" {
+    let (m, cousin) = (load_fixture(FIGURE)?, load_fixture(COUSIN)?)
+    let map = ClipMap.new(m, cousin)
+    let mask = PoseMask.below(m, NodeId { i: 2 })
+    let (a, b, c) = (Pose.new(m), Pose.new(m), Pose.new(cousin))
+    let w = WorldPose.new(m)
+    let joints: Vec<Mat4> = Vec.filled(3, Mat4.identity())
+    let bytes = Vec.zeroed_u8(3 * 64)
+    for i in 0u32..20 { one_frame(m, cousin, map, mask, i.to_f32() * 0.13, mut a, mut b, mut c, mut w, mut joints, mut bytes) }
+    assert bytes.any({ x => x != 0 })
+}
+
+test "buffers for the GPU" {
+    let m = load_fixture(FIGURE)?
+    let mesh = m.meshes[0].parts[0].mesh
+    let parts: [VertexPart; 4] = [.Position, .Uv, .Color, .Joints]
+    assert vertex_stride(parts) == 28
+    let v = mesh.vertex_bytes(parts)
+    assert v.len() == 4 * 28
+    // The third vertex: 1, 1, 0 at 1, 1, white, on joint 2.
+    assert std.bytes.load_u32_le(v, 56) == 0x3F80_0000 && std.bytes.load_u32_le(v, 64) == 0 && std.bytes.load_u32_le(v, 72) == 0x3F80_0000
+    assert v.view_of()[76..84].eq([255, 255, 255, 255, 2, 0, 0, 0])
+    assert mesh.index_bytes() is .Short(_)
+    if mesh.index_bytes() is .Short(b) { assert b.eq([0, 0, 1, 0, 2, 0, 0, 0, 2, 0, 3, 0]) }
+    // What a mesh doesn't have is filled in: a normal that points up, white, all weight on the first joint.
+    let bare = m.meshes[0].parts[1].mesh.vertex_bytes([.Normal, .Color])
+    assert std.bytes.load_u32_le(bare, 4) == 0x3F80_0000 && std.bytes.load_u32_le(bare, 12) == 0xFFFF_FFFF
+}
+
+// ---------------------------------------------------------------------------
+// Files that are wrong
+// ---------------------------------------------------------------------------
+
+/// A GLB around some JSON and some bytes.
+priv fn glb_of(json: str, bin: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = b"glTF\x02\x00\x00\x00"
+    out.push_u32_le((12 + 8 + json.len() + 8 + bin.len()).to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str("JSON")
+    out.push_str(json)
+    while out.len() % 4 != 0 { out.push(0) }
+    out.push_u32_le(bin.len().to_u32())
+    out.push_str("BIN")
+    out.push(0)
+    out.push_bytes(bin)
+    out.put_u32_le(8, out.len().to_u32())
+    out
+}
+
+/// What is wrong with a file that has this beside its version, and 48 bytes of zeros.
+priv fn fault_of(json: str, limits: ModelLimits) -> Option<ModelError> {
+    let zeros = Vec.zeroed_u8(48)
+    let file = glb_of("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":48}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":48}],$json}", zeros)
+    match try Model.from_glb(file, limits) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+priv fn mesh_json(accessor: str, more: str) -> str {
+    "\"accessors\":[$accessor],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}$more}]}]"
+}
+
+test "what is wrong is said, and where" {
+    let any = ModelLimits {}
+    let good = "{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}"
+    assert fault_of(mesh_json(good, ""), any).is_none()
+    let accessor = ModelSpot { part: .Accessor }
+    let primitive = ModelSpot { part: .Primitive }
+    let node = ModelSpot { part: .Node }
+    assert fault_of(mesh_json("{\"bufferView\":0,\"componentType\":5126,\"count\":5,\"type\":\"VEC3\"}", ""), any) == .Some(.OutOfRange { spot: accessor })
+    assert fault_of(mesh_json("{\"bufferView\":0,\"componentType\":5126,\"count\":4294967295,\"type\":\"VEC3\"}", ""), any) == .Some(.OutOfRange { spot: accessor })
+    assert fault_of(mesh_json("{\"bufferView\":0,\"byteOffset\":18446744073709551615,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}", ""), any) == .Some(.OutOfRange { spot: accessor })
+    assert fault_of(mesh_json("{\"bufferView\":7,\"componentType\":5126,\"count\":1,\"type\":\"VEC3\"}", ""), any) == .Some(.Missing { spot: accessor, part: .BufferView, index: 7 })
+    // A few bytes that ask for four billion vertices.
+    assert fault_of(mesh_json("{\"componentType\":5126,\"count\":4294967295,\"type\":\"VEC3\"}", ""), any) == .Some(.TooMuch { of: .Vertex, limit: 4_000_000 })
+    assert fault_of(mesh_json(good, ",\"mode\":1"), any) == .Some(.Unsupported { spot: primitive, feature: "points and lines" })
+    assert fault_of(mesh_json(good, ",\"targets\":[{}]"), any) == .Some(.Unsupported { spot: primitive, feature: "morph targets" })
+    assert fault_of(mesh_json(good, ",\"material\":0"), any) == .Some(.Missing { spot: primitive, part: .Material, index: 0 })
+    assert fault_of(mesh_json("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}", ""), any) == .Some(.Invalid { spot: primitive, expected: "an accessor of VEC3" })
+    assert fault_of("\"nodes\":[{\"children\":[1]},{\"children\":[0]}]", any) == .Some(.Invalid { spot: node, expected: "no node that is its own ancestor" })
+    assert fault_of("\"nodes\":[{\"children\":[0]}]", any) is .Some(.Invalid { .. })
+    assert fault_of("\"nodes\":[{\"children\":[2]},{\"children\":[2]},{}]", any) == .Some(.Invalid { spot: ModelSpot { part: .Node, index: 1 }, expected: "children that have no other parent" })
+    assert fault_of("\"nodes\":[{\"children\":[9]}]", any) == .Some(.Missing { spot: node, part: .Node, index: 9 })
+    assert fault_of("\"nodes\":[{\"rotation\":[0,0,0,0]}]", any) == .Some(.Invalid { spot: node, expected: "a rotation of length 1" })
+    assert fault_of("\"nodes\":[{\"matrix\":[1,0,0,0,1,1,0,0,0,0,1,0,0,0,0,1]}]", any) == .Some(.Invalid { spot: node, expected: "a matrix that moves, turns and scales" })
+    assert fault_of("\"nodes\":[{},{},{}]", ModelLimits { nodes: 2, ..any }) == .Some(.TooMuch { of: .Node, limit: 2 })
+    assert fault_of("\"nodes\":[{},{},{}],\"skins\":[{\"joints\":[0,1,2]}]", ModelLimits { joints: 2, ..any }) == .Some(.TooMuch { of: .Skin, limit: 2 })
+    assert fault_of("\"extensionsRequired\":[\"KHR_draco_mesh_compression\"]", any) == .Some(.Unsupported { spot: ModelSpot { part: .File }, feature: "KHR_draco_mesh_compression" })
+    assert fault_of("\"nodes\":7", any) is .Some(.Json { field: .Some(_), .. })
+}
+
+test "a damaged container is refused" {
+    let file = fixture(COUSIN)
+    assert (try Model.from_glb([], ModelLimits {})) is .Err(.NotGlb)
+    assert (try Model.from_glb(file, ModelLimits { file_bytes: 100 })) is .Err(.TooMuch { of: .File, .. })
+    assert (try Model.from_glb(file, ModelLimits { json_bytes: 100 })) is .Err(.TooMuch { of: .Json, .. })
+    for cut in 0..file.len() { assert (try Model.from_glb(file.view_of()[..cut], ModelLimits {})).is_err() }
+    let short = file.clone()
+    short.put_u32_le(8, 3)
+    assert (try Model.from_glb(short, ModelLimits {})) is .Err(.Truncated { at: 8, need: 12, have: 3 })
+    let old = file.clone()
+    old[4] = 1
+    assert (try Model.from_glb(old, ModelLimits {})) is .Err(.Version { found: 1 })
+}
+
+// ---------------------------------------------------------------------------
+// Files that nobody meant. `blood test -k mangled --fuzz 60s` looks for more.
+// ---------------------------------------------------------------------------
+
+/// Everything the rest of bgame relies on without looking again.
+priv fn check_model(m: Model, limits: ModelLimits) needs { std.test.Asserts } {
+    assert m.nodes.len() <= limits.nodes
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].parent is .Some(p) { assert p.index() < i }
+    }
+    let vertices: u64 = 0
+    for mesh in m.meshes {
+        for part in mesh.parts {
+            let n = part.mesh.vertex_count()
+            vertices += n
+            assert part.mesh.indices.all({ i => i < n }) && part.mesh.indices.len() % 3 == 0
+            assert part.mesh.positions.all({ x => std.f32.is_finite(x) })
+            assert part.mesh.joints.is_empty() || part.mesh.joints.len() == n * 4
+        }
+    }
+    assert vertices <= limits.vertices
+    let pose = Pose.new(m)
+    let w = WorldPose.new(m)
+    for c in m.clips {
+        for t in [-1.0f32, 0.0, 0.3, 0.7, 1000.0] { c.sample(t, mut pose) }
+        w.follow(m, pose)
+    }
+    for s in m.skins {
+        let out: Vec<Mat4> = Vec.filled(s.joints.len(), Mat4.identity())
+        w.joint_matrices(s, mut out)
+    }
+}
+
+/// A failure has to say something that can be true of this file.
+priv fn check_fault(e: ModelError, size: u64) needs { std.test.Asserts } {
+    match e {
+        .Truncated { at, need, have } => assert at < size && need > have
+        .Json { at, .. } => assert at >= 20 && at <= size
+        .Invalid { expected, .. } => assert !expected.is_empty()
+        .Unsupported { feature, .. } => assert !feature.is_empty()
+        .TooMuch { limit, .. } => assert limit > 0
+        .NotGlb | .Version { .. } | .Missing { .. } | .OutOfRange { .. } => assert size > 0
+    }
+}
+
+/// Changes a few bytes: any to any, or a digit of the JSON to another one, which goes deeper.
+priv fn mangle(mut file: Vec<u8>, mut t: std.Tape) {
+    for _ in 0..1 + t.pick(4) {
+        let at = t.pick(file.len())
+        if t.bool() {
+            file[at] = t.pick(256).to_u8()
+        } else {
+            for k in at..file.len() {
+                let digit = file[k] >= '0' && file[k] <= '9'
+                if digit {
+                    file[k] = '0' + t.pick(10).to_u8()
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv const TIGHT: ModelLimits = ModelLimits { file_bytes: 10_000, json_bytes: 8000, nodes: 64, joints: 16, vertices: 500, indices: 2000, key_numbers: 2000 }
+
+test "a mangled figure is a model or a typed failure" (seed: u64, mut t: std.Tape) {
+    let file = fixture(FIGURE)
+    mangle(mut file, mut t)
+    match try Model.from_glb(file, TIGHT) {
+        .Ok(m) => check_model(m, TIGHT)
+        .Err(e) => check_fault(e, file.len())
+    }
+}
+
+test "a mangled list of numbers is a model or a typed failure" (seed: u64, mut t: std.Tape) {
+    let file = fixture(NUMBERS)
+    mangle(mut file, mut t)
+    match try Model.from_glb(file, TIGHT) {
+        .Ok(m) => check_model(m, TIGHT)
+        .Err(e) => check_fault(e, file.len())
+    }
+}
