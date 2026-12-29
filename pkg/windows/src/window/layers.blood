@@ -1,0 +1,46 @@
+/// What a program provides.
+namespace bgame_windows.window
+
+/// The window, its input, and what a graphics backend needs of it.
+///
+/// While it is provided, its thread sees every screen in its own pixels (per-monitor DPI awareness), and so does
+/// everything else on that thread: a backend's calls belong there too.
+pub layer Driver: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, bgame.VkPlatform needs { Win } {
+    let before: Option<DpiContext> = dpi_own()
+    defer dpi_back(before)
+    let st: std.sync.Mutex<Desk> = desk_new()
+    defer desk_end(move st)
+
+    // --- WindowDriver ---
+    fn message() -> str { desk_words(st.with { mut d => d.fault }) }
+    fn open(id: bgame.WindowId, desc: bgame.WindowDesc) fails { bgame.WindowError } {
+        if before is .None { fail .Unsupported }
+        st.with { mut d => desk_open(mut d, id, desc, .InFront)? }
+    }
+    fn close(id: bgame.WindowId) { st.with { mut d => desk_close(mut d, id) } }
+    fn poll(id: bgame.WindowId) -> Option<bgame.WindowEvent> { st.with { mut d => desk_poll(mut d, id) } }
+    fn set_title(id: bgame.WindowId, title: str) { st.with { mut d => desk_title(mut d, id, title) } }
+    fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_fullscreen(mut d, id, on)? } }
+    fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_capture(mut d, id, on)? } }
+
+    // --- InputEvents ---
+    fn next() -> Option<bgame.InputEvent> { st.with { mut d => d.r.inputs.pop_front() } }
+
+    // --- Win32Platform ---
+    fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { st.with { mut d => desk_native(d, window) } }
+
+    // --- VkPlatform ---
+    fn loader() -> bgame.VkLoader fails { bgame.VkPlatformError } { st.with { mut d => desk_loader(mut d)? } }
+    fn instance_extensions() -> Vec<str> { ["VK_KHR_surface", "VK_KHR_win32_surface"] }
+    fn create_surface(instance: bgame.VkInstance, window: bgame.WindowId) -> bgame.VkSurface fails { bgame.VkPlatformError } {
+        st.with { mut d =>
+            let loader = desk_loader(mut d)?
+            let .Some(native) = desk_native(d, window) else { fail .SurfaceRefused }
+            let .Some(surface) = Win.vk_surface(loader, instance, native) else { fail .SurfaceRefused }
+            surface
+        }
+    }
+}
+
+priv fn dpi_own() -> Option<DpiContext> needs { Win } { Win.dpi_enter() }
+priv fn dpi_back(before: Option<DpiContext>) needs { Win } { if before is .Some(c) { Win.dpi_leave(c) } }
