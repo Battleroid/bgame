@@ -199,6 +199,7 @@ priv layer OnMic: Listening needs { Wasapi, Capture, bgame_windows.thread.Thread
 }
 
 /// Where Windows starts the microphone's thread, with the box that holds its `MicJob`.
+@target(os: "windows")
 @c_fn("bgame_wasapi_mic_thread")
 pub fn mic_thread(raw: u64) -> u32 needs { Wasapi, Capture, bgame_windows.thread.Threads } {
     let .Some(job) = std.hot.try_box_into_inner<MicJob>(raw) else { return 1 }

@@ -40,6 +40,8 @@ pub linear struct Device { priv t: Table }                // has to be closed, o
 
 A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game() } }`.
 
+**A function that the system calls** (`@c_fn`) has `@target(os: …)` above it. Without that Blood puts it, and all that it calls, into every program that knows the package, on every system, and leaves it to the linker to throw it out. The linker can't always: some versions of Clang keep the jump tables of all functions in an object together, so one that is used, of any `match`, keeps the others, and the C they call isn't there on another system.
+
 ## A new package
 
 - A `///` description above `Package`: Blood Bank leaves a library without one out as soon as a program lives outside `examples/`, and then takes at most 12 packages.
