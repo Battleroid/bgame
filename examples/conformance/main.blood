@@ -74,10 +74,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let r = ready(o)?
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
-            .OpenGl => provide { bgame_windows.gl.Gl, bgame_windows.window.Win } {
-                if bgame_windows.gl.why_not(bgame_windows.gl.Options { library: other_opengl(o.software) }) is .Some(why) { std.sys.Stdio.eprintln(why) }
-                provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, bgame_windows.gl.Options { library: other_opengl(o.software) }), bgame.Gpu.Hosted } { all_cases(mut r)? }
-            }
+            // Only what is behind this question is left out elsewhere, where there is no such library to link.
+            .OpenGl => if std.os.target() is .Windows {
+                provide { bgame_windows.gl.Gl, bgame_windows.window.Win } {
+                    let how = bgame_windows.gl.Options { library: other_opengl(o.software) }
+                    if bgame_windows.gl.why_not(how) is .Some(why) { std.sys.Stdio.eprintln(why) }
+                    provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, how), bgame.Gpu.Hosted } { all_cases(mut r)? }
+                }
+            } else { fail bgame.GpuError.NoDevice }
         }
         result(r)?
     } catch {
