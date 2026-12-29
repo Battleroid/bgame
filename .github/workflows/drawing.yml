@@ -67,7 +67,7 @@ jobs:
           export VK_ADD_LAYER_PATH="$RUNNER_TEMP/vulkan-sdk/share/vulkan/explicit_layer.d"
           "$BLOOD" build bgame_vulkan_tests.main -o build/vulkan
           build/vulkan software debug
-          for k in memory lost surface date; do build/vulkan software debug $k; done
+          for k in memory lost surface date hidden; do build/vulkan software debug $k; done
           build/conformance vulkan software debug
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
