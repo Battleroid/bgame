@@ -150,6 +150,7 @@ priv fn ready(o: Order) -> Run needs { std.sys.Fs } fails { Unreadable, bgame.Sh
         trial: Trial { modules, draws: !(o.api is .Simulated), faults: [], compared: 0 }
         picked: o.picked.clone()
         need_rays: o.need_rays
+        builds_wrong: o.software && o.api is .D3d12
         listing: o.listing
         save: o.save.clone()
         known: []
