@@ -1,0 +1,305 @@
+/// Rays through the card's own units: on the card and on WARP, with and without the debug layer.
+namespace bgame_windows.d3d12
+
+/// The square from 0 to 4, at height `z`.
+priv fn square(z: f32) -> Vec<u32> { floats([0.0, 0.0, z, 4.0, 0.0, z, 0.0, 4.0, z, 4.0, 4.0, z]) }
+/// Moved by that much.
+priv fn moved(x: f32, y: f32, z: f32) -> bgame.Mat4 { bgame.Mat4 { m: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0] } }
+
+/// What a ray over square `x` and `y` tells: how far down, the number of the place, and which one it is.
+priv fn told(all: Vec<u32>, x: u64, y: u64) -> Option<(f32, u32, u32)> {
+    let at = (y * 8 + x) * 4
+    if all[at] == 0 { return .None }
+    .Some((std.f32.from_bits(all[at + 1]), all[at + 2], all[at + 3]))
+}
+
+/// Whether the square below on the left is so deep, with number 7, and the one above on the right, with 9.
+priv fn rays_right(met: bgame.Buffer, low: Option<f32>, high: Option<f32>) -> bool needs { bgame.Gpu } {
+    let all = read_words(met)
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            let want: Option<(f32, u32, u32)> = if x < 4 && y < 4 && low is .Some(d) { .Some((d, 7, 0)) }
+                else if x >= 4 && y >= 4 && high is .Some(d) { .Some((d, 9, 1)) }
+                else { .None }
+            if told(all, x, y) != want { return false }
+        }
+    }
+    true
+}
+
+/// Builds, rays, refits and rays again in one list, then other places and none.
+priv fn see_rays() -> bool needs { bgame.Gpu } {
+    let right = true
+    let shader = shader_rays()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let l = layout([entry(0, bgame.STAGE_COMPUTE, .RayScene), entry(1, bgame.STAGE_COMPUTE, .Storage)])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "look", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let now = buffer_of(bgame.BUF_RAYS, square(0.0))
+    defer bgame.Gpu.destroy_buffer(move now)
+    let later = buffer_of(bgame.BUF_RAYS | bgame.BUF_VERTEX, square(2.0))
+    defer bgame.Gpu.destroy_buffer(move later)
+    // 9 and 9, then 0, 1, 2 and 2, 1, 3, two bytes each.
+    let indices = buffer_of(bgame.BUF_RAYS | bgame.BUF_INDEX, [0x0009_0009, 0x0001_0000, 0x0002_0002, 0x0003_0001])
+    defer bgame.Gpu.destroy_buffer(move indices)
+    // Without indices, and with something between the corners.
+    let loose: Vec<f32> = []
+    for i in [0u64, 1, 2, 2, 1, 3] { for x in [SQUARE[i * 3] * 8.0, SQUARE[i * 3 + 1] * 8.0, 0.0, 99.0] { loose.push(x) } }
+    let corners = buffer_of(bgame.BUF_RAYS, floats(loose))
+    defer bgame.Gpu.destroy_buffer(move corners)
+
+    let body = must(try bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 100, triangles: 50, indices: .Some(.U16), moves: true, made: .FastToBuild }))
+    defer bgame.Gpu.destroy_ray_mesh(move body)
+    let level = must(try bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 6, triangles: 2, indices: .None }))
+    let scene = must(try bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 8 }))
+    defer bgame.Gpu.destroy_ray_scene(move scene)
+    let bits = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC
+    let empty = buffer(1024, bits)
+    defer bgame.Gpu.destroy_buffer(move empty)
+    let first = buffer(1024, bits)
+    defer bgame.Gpu.destroy_buffer(move first)
+    let second = buffer(1024, bits)
+    defer bgame.Gpu.destroy_buffer(move second)
+    let in_empty = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, empty.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move in_empty)
+    let in_first = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, first.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move in_first)
+    let in_second = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, second.whole().bound())])
+    defer bgame.Gpu.destroy_bind_group(move in_second)
+
+    // Before anybody said what is in it.
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_empty.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+    right = rays_right(empty, .None, .None) && right
+
+    let some = bgame.RayTriangles { corners: now.whole(), corner_count: 4, indices: .Some(must(try indices.slice(4, 12))), triangles: 2 }
+    done(try bgame.Gpu.write_ray_scene(scene, [
+        bgame.RayInstance { mesh: body.id(), place: moved(0.0, 0.0, 0.0), number: 7 }
+        bgame.RayInstance { mesh: level.id(), place: moved(4.0, 4.0, 1.0), number: 9 }
+    ]))
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_mesh(body.id(), some)
+    e.build_ray_mesh(level.id(), bgame.RayTriangles { corners: corners.whole(), stride: 16, corner_count: 6, triangles: 2 })
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_first.id(), [])
+    c.dispatch(1, 1, 1)
+    // The body goes up by 2 while the scene's places stay as they are.
+    let e = c.end()
+    e.refit_ray_mesh(body.id(), bgame.RayTriangles { corners: later.whole(), ..some })
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_second.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+
+    // In the next list without waiting. The mask hides the first from these rays.
+    done(try bgame.Gpu.write_ray_scene(scene, [
+        bgame.RayInstance { mesh: body.id(), place: moved(0.0, 0.0, 0.0), number: 7, mask: 2 }
+        bgame.RayInstance { mesh: level.id(), place: moved(4.0, 4.0, -1.0), number: 9 }
+    ]))
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_empty.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+    // It goes behind that submission, for its scene was used there.
+    bgame.Gpu.destroy_ray_mesh(move level)
+    right = rays_right(first, .Some(10.0), .Some(9.0)) && right
+    right = rays_right(second, .Some(8.0), .Some(9.0)) && right
+    right = rays_right(empty, .None, .Some(11.0)) && right
+
+    // And empty again.
+    done(try bgame.Gpu.write_ray_scene(scene, []))
+    let e = bgame.Gpu.begin_encoder()
+    e.build_ray_scene(scene.id())
+    let c = e.begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, in_first.id(), [])
+    c.dispatch(1, 1, 1)
+    let _ = must(try bgame.Gpu.submit(c.end()))
+    right = rays_right(first, .None, .None) && right
+    right
+}
+
+/// Many meshes that all move.
+priv linear struct Crowd {
+    priv meshes: Vec<bgame.RayMesh>
+    priv low: bgame.Buffer
+    priv high: bgame.Buffer
+    priv scene: bgame.RayScene
+    priv met: bgame.Buffer
+    priv group: bgame.BindGroup
+}
+priv fn mesh_id(c: Crowd, i: u32) -> bgame.RayMeshId { c.meshes[i].id() }
+/// A square around the middle of a ray's square, with no edge under a ray.
+priv fn tile(z: f32) -> Vec<u32> { floats([-0.2, -0.2, z, 1.3, -0.2, z, -0.2, 1.3, z, -0.2, 1.3, z, 1.3, -0.2, z, 1.3, 1.3, z]) }
+
+/// As many meshes as there are rays, each with room for far more than it holds. Together they need more memory to be built
+/// in than is there, and half of them come when the first half was just handed over.
+priv fn see_crowd() -> bool needs { bgame.Gpu } {
+    let right = true
+    let shader = shader_rays()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let l = layout([entry(0, bgame.STAGE_COMPUTE, .RayScene), entry(1, bgame.STAGE_COMPUTE, .Storage)])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "look", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let scene = must(try bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 20_000 }))
+    let met = buffer(1024, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)
+    let g = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, met.whole().bound())])
+    let c = Crowd { meshes: Vec.new_linear(), low: buffer_of(bgame.BUF_RAYS, tile(0.0)), high: buffer_of(bgame.BUF_RAYS, tile(3.0)), scene, met, group: g }
+    defer end_crowd(move c)
+    for half in 0..2u32 {
+        for _ in 0..32u32 { c.meshes.push_linear(must(try bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 30_000, triangles: 10_000, indices: .None, moves: true, made: .FastToBuild }))) }
+        let e = bgame.Gpu.begin_encoder()
+        for i in half * 32..half * 32 + 32 { e.build_ray_mesh(mesh_id(c, i), bgame.RayTriangles { corners: c.low.whole(), corner_count: 6, triangles: 2 }) }
+        let _ = must(try bgame.Gpu.submit(move e))
+    }
+    // Many that no ray sees, and the crowd at the end: the list goes up in pieces.
+    let all: Vec<bgame.RayInstance> = []
+    for _ in 0..19_936u32 { all.push(bgame.RayInstance { mesh: mesh_id(c, 0), place: moved(0.0, 0.0, 5.0), mask: 2 }) }
+    for i in 0..64u32 { all.push(bgame.RayInstance { mesh: mesh_id(c, i), place: moved((i % 8).to_f32(), (i / 8).to_f32(), (i % 5).to_f32()), number: 100 + i }) }
+    let frames = bgame.Frames.new(2)
+    // Every other frame up, and down again. After some of them nothing is allocated.
+    for n in 0..8u32 { crowd_frame(c, p.id(), all, mut frames, n % 2 == 1) }
+    crowd_warm(c, p.id(), all, mut frames)
+    for up in [true, false] {
+        crowd_frame(c, p.id(), all, mut frames, up)
+        let seen = read_words(c.met)
+        for i in 0..64u32 {
+            let want = 10.0 - (i % 5).to_f32() - (if up { 3.0f32 } else { 0.0 })
+            // The corners are no round numbers, and WARP is off by a millionth.
+            let met = told(seen, (i % 8).to_u64(), (i / 8).to_u64())
+            right = right && met is .Some((far, number, place)) && number == 100 + i && place == 19_936 + i && std.f32.abs(far - want) < 0.001
+        }
+    }
+    right
+}
+priv fn end_crowd(move c: Crowd) needs { bgame.Gpu } {
+    let Crowd { meshes, low, high, scene, met, group } = move c
+    bgame.Gpu.destroy_bind_group(move group)
+    bgame.Gpu.destroy_buffer(move met)
+    // Before its meshes, and while the card may still use all of them.
+    bgame.Gpu.destroy_ray_scene(move scene)
+    meshes.drain_with { move m => bgame.Gpu.destroy_ray_mesh(move m) }
+    bgame.Gpu.destroy_buffer(move low)
+    bgame.Gpu.destroy_buffer(move high)
+}
+priv fn crowd_frame(c: Crowd, p: bgame.ComputePipelineId, all: [bgame.RayInstance], mut frames: bgame.Frames, up: bool) needs { bgame.Gpu } {
+    let _ = must(try frames.begin())
+    done(try bgame.Gpu.write_ray_scene(c.scene, all[0..64]))
+    done(try bgame.Gpu.write_ray_scene(c.scene, all))
+    let e = bgame.Gpu.begin_encoder()
+    let corners = if up { c.high.whole() } else { c.low.whole() }
+    for i in 0..64u32 { e.refit_ray_mesh(mesh_id(c, i), bgame.RayTriangles { corners, corner_count: 6, triangles: 2 }) }
+    e.build_ray_scene(c.scene.id())
+    let pass = e.begin_compute(bgame.ComputePassDesc {})
+    pass.set_pipeline(p)
+    pass.set_bind_group(0, c.group.id(), [])
+    pass.dispatch(1, 1, 1)
+    frames.end(must(try bgame.Gpu.submit(pass.end())))
+}
+@budget(max_heap_allocs: 0)
+priv fn crowd_warm(c: Crowd, p: bgame.ComputePipelineId, all: [bgame.RayInstance], mut frames: bgame.Frames) needs { bgame.Gpu } {
+    for n in 0..8u32 { crowd_frame(c, p, all, mut frames, n % 2 == 1) }
+}
+
+/// WARP always has rays, and a card may not: then it says so.
+priv fn verify_rays_on(o: Options) needs { Dx12 } fails { bgame.GpuError } {
+    let before = close_card(open_card(.None, o)?)
+    provide { NoWindow, Compiler, Driver(.None, o), bgame.Gpu.Hosted } {
+        if bgame.Gpu.limits().rays {
+            // WARP builds a mesh wrong now and then (docs/guide/d3d12.md), and with everything made anew it is right. What this
+            // backend does wrong is wrong each time. A card has to be right at once.
+            let rounds: u64 = if o.renderer is .Card { 1 } else { 3 }
+            let (rays, crowd) = (false, false)
+            for _ in 0..rounds { if !rays { rays = see_rays() } }
+            for _ in 0..rounds { if !crowd { crowd = see_crowd() } }
+            assert rays && crowd
+            let found = Complaints.taken()
+            assert found == []
+        } else {
+            assert o.renderer is .Card
+            let refused = try bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 1 })
+            match move refused {
+                .Ok(s) => {
+                    bgame.Gpu.destroy_ray_scene(move s)
+                    assert false
+                }
+                .Err(e) => assert e is .Unsupported
+            }
+        }
+    }
+    // The device has another face for rays, and lets go of that, too.
+    assert close_card(open_card(.None, o)?) == before
+}
+priv fn verify_rays_both(o: Options) needs { Dx12 } fails { bgame.GpuError } {
+    verify_rays_on(o)?
+    if !has_debug_layer() { return }
+    verify_rays_on(Options { debug: true, ..o })?
+    verify_rays_on(Options { debug: true, debug_shaders: true, ..o })?
+}
+@target(os: "windows")
+@tag("gpu")
+test "card: rays" { provide { Dx12 } { verify_rays_both(ON_CARD)? } }
+@target(os: "windows")
+test "warp: rays" { provide { Dx12 } { verify_rays_both(ON_WARP)? } }
+
+/// Every order of builds and rays: nothing is read that isn't done, nothing changes that somebody reads, and no two builds
+/// that run beside each other work in the same place.
+test "life: builds and rays wait for each other" (seed: u64, mut t: std.Tape) {
+    let room: u64 = 4096
+    let o = RayOrder {}
+    // Of six meshes and two scenes: the turn they were built in.
+    let last: [u64; 8] = [0; 8]
+    let built: Vec<u64> = []
+    let busy: Vec<(u64, u64)> = []
+    let traced = false
+    for _ in 0..200u32 {
+        let what = t.pick(10)
+        if what >= 8 {
+            let waits = place_trace(mut o)
+            assert waits == (built.len() > 0)
+            if waits {
+                built.clear()
+                busy.clear()
+            }
+            traced = true
+            continue
+        }
+        let size = 1 + t.pick(4096)
+        // Only for a reason: builds that don't need each other and fit run beside each other.
+        let taken: u64 = if busy.is_empty() { 0 } else { round_up(busy[busy.len() - 1].1, RAY_STEP) }
+        let reason = traced || taken + size > room || built.any({ b => b == what || (b >= 6) != (what >= 6) })
+        let (waits, at) = place_build(mut o, what >= 6, last[what], size, room)
+        assert waits == reason
+        if waits {
+            built.clear()
+            busy.clear()
+            traced = false
+        }
+        assert !traced && at % RAY_STEP == 0 && at + size <= room
+        for b in built { assert b != what && (b >= 6) == (what >= 6) }
+        for (from, to) in busy { assert at >= to || at + size <= from }
+        built.push(what)
+        busy.push((at, at + size))
+        last[what] = o.turn
+    }
+}
+
+test "life: memory to build in" {
+    assert work_for(1, 1) == LEAST_WORK && work_for(1, LEAST_WORK + 1) == 2 * LEAST_WORK
+    // More than that only for a single one that needs it.
+    assert work_for(1, 1_000_000_000) == MOST_WORK && work_for(MOST_WORK + 1, 1_000_000_000) == 2 * MOST_WORK
+}

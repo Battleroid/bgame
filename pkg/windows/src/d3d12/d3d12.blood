@@ -22,6 +22,8 @@ pub struct Options {
     /// without it the layer fails `Unsupported`. It is for the whole program, and stays on: a layer that is open already
     /// loses its card, so ask for it in the first one.
     pub debug: bool = false
+    /// With `debug`: also what shaders do on the card, which D3D12 calls GPU-based validation. That is much slower still.
+    pub debug_shaders: bool = false
 }
 
 /// What the debug layer found wrong. A test wants this to be empty.
@@ -105,12 +107,11 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver,
         read_times(from, frequency, first, mut out)
     }
 
-    // `limits().rays` is `false`, so none of these comes.
-    fn create_ray_mesh(id: bgame.RayMeshId, desc: bgame.RayMeshDesc) fails { bgame.GpuError } { fail .Unsupported }
-    fn destroy_ray_mesh(id: bgame.RayMeshId) {}
-    fn create_ray_scene(id: bgame.RaySceneId, desc: bgame.RaySceneDesc) fails { bgame.GpuError } { fail .Unsupported }
-    fn destroy_ray_scene(id: bgame.RaySceneId) {}
-    fn write_ray_scene(id: bgame.RaySceneId, instances: [bgame.RayInstance]) fails { bgame.GpuError } { fail .Unsupported }
+    fn create_ray_mesh(id: bgame.RayMeshId, desc: bgame.RayMeshDesc) fails { bgame.GpuError } { st.with { mut c => create_ray_mesh(mut c, id.index(), desc)? } }
+    fn destroy_ray_mesh(id: bgame.RayMeshId) { st.with { mut c => destroy_ray_mesh(mut c, id.index()) } }
+    fn create_ray_scene(id: bgame.RaySceneId, desc: bgame.RaySceneDesc) fails { bgame.GpuError } { st.with { mut c => create_ray_scene(mut c, id.index(), desc)? } }
+    fn destroy_ray_scene(id: bgame.RaySceneId) { st.with { mut c => destroy_ray_scene(mut c, id.index()) } }
+    fn write_ray_scene(id: bgame.RaySceneId, instances: [bgame.RayInstance]) fails { bgame.GpuError } { st.with { mut c => write_ray_scene(mut c, id.index(), instances)? } }
 
     fn submit(list: bgame.CommandList, fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut c => submit(mut c, list, fence.number())? } }
     fn completed() -> u64 { st.with { mut c => done_now(mut c) } }
