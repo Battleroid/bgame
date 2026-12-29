@@ -1,86 +1,152 @@
-/// A recorded run: the seed plus one `Input` per tick. Saved and loaded through `Pen`/`Reader`, so a
-/// replay is a small, portable byte blob — and because the engine is deterministic, re-feeding the
-/// same seed and inputs reproduces the same world exactly.
+/// A recorded run: the seed and everybody's input for every step. The game is deterministic, so the
+/// same seed and inputs give the same run. A hash of the state every so often proves that they did, and
+/// names the step up to which a replay that drifts was still right.
+///
+/// A `Recorder` writes one while the game runs, `Replay.load` checks bytes from anywhere, and a
+/// `Playback` goes through it. All of them work on the bytes as they are, so a replay never needs more
+/// memory than its file.
 namespace bgame
 
-pub struct Replay {
-    pub seed: u64
-    pub ticks: std.Vec<Input>
+const REPLAY_MARK: u64 = 0x42475250
+const REPLAY_VERSION: u64 = 1
+/// Where the steps begin: after mark, version, seed and seats.
+const HEAD_BITS: u64 = 132
+/// The first replays have no mark and no version: the seed, how many steps, and 16 words for each.
+/// One whose seed began with the mark would be taken for a new one.
+const OLD_HEAD_BITS: u64 = 96
+
+pub struct Recorder { priv pen: Pen, priv last: [Input; 8], priv seats: SeatCount, priv step: Step = Step {}, priv every: u32 }
+
+/// `room` is all the bytes it may take: two or three an idle second, and about 20 a step for each
+/// player who looks around. `every` is how many steps lie between two hashes.
+pub fn Recorder.new(seed: u64, seats: SeatCount, every: u32, room: u64) -> Recorder requires every > 0 {
+    let pen = Pen.new(room)
+    pen.put(REPLAY_MARK, 32)
+    pen.put(REPLAY_VERSION, 32)
+    pen.put(seed >> 32, 32)
+    pen.put(seed, 32)
+    pen.put(seats.to_u64(), 4)
+    Recorder { pen: move pen, last: [Input {}; 8], seats, every }
 }
 
-pub fn Replay.new(seed: u64) -> Replay { Replay { seed: seed, ticks: std.Vec.new() } }
+/// Whether the next step to record is one that wants a hash.
+pub fn Recorder.is_due(r: Recorder) -> bool { (r.step.number() + 1) % r.every == 0 }
 
-/// Append one tick's input.
-pub fn Replay.record(mut r: Replay, input: Input) { std.Vec.push(mut r.ticks, input) }
-
-pub fn Replay.len(r: Replay) -> u64 { r.ticks.len() }
-
-/// The input for `tick`, or `.None` past the end.
-pub fn Replay.at(r: Replay, tick: u64) -> Option<Input> {
-    if tick >= r.ticks.len() { return .None }
-    .Some(r.ticks[tick])
-}
-
-/// Serialize to bytes: seed (two 32-bit halves), tick count, then 16 words per input.
-pub fn Replay.save(r: Replay) -> std.Vec<u8> {
-    let o = Pen.new(4096)
-    o.put(r.seed >> 32, 32)
-    o.put(r.seed & 0xffffffff, 32)
-    o.put(r.ticks.len(), 32)
-    for t in r.ticks {
-        let words: [u32; 16] = [0; 16]
-        Input.to_words(t, mut words, 0)
-        for w in words { o.put(w.to_u64(), 32) }
+/// One step: what everybody did in it, and what the state came to after it. When there is no room left
+/// it fails, and what was recorded before stays whole.
+pub fn Recorder.record(mut r: Recorder, inputs: [Input], after: Option<StateHash>) fails { PenFull } requires inputs.len() == r.seats {
+    let from = pen_mark(r.pen)
+    r.pen.bit(true)
+    for i in 0..inputs.len() { inputs[i].tell(r.last[i], mut r.pen) }
+    r.pen.bit(after.is_some())
+    if after is .Some(hash) {
+        r.pen.put(hash.raw >> 32, 32)
+        r.pen.put(hash.raw, 32)
     }
-    o.finish()
-    o.bytes
+    // The byte that `finish` needs has to fit as well.
+    if r.pen.bytes().len() >= r.pen.room {
+        pen_rewind(mut r.pen, from)
+        fail PenFull {}
+    }
+    for i in 0..inputs.len() { r.last[i] = inputs[i] }
+    r.step = r.step.next()
 }
 
-/// Deserialize what `save` wrote, or `.None` on malformed bytes.
-pub fn Replay.load(bytes: [u8]) -> Option<Replay> {
+/// The bytes to keep, and the end of the recording.
+pub fn Recorder.save(move r: Recorder) -> Vec<u8> fails { PenFull } {
+    let Recorder { pen, .. } = move r
+    pen.bit(false)
+    pen.finish()?
+    pen_into(move pen)
+}
+
+pub struct Replay { pub seed: u64, pub seats: SeatCount, pub steps: u32, priv bytes: Vec<u8>, priv old: bool }
+
+/// Why bytes aren't a replay.
+@derive(Copy, Eq, Show)
+pub enum ReplayError {
+    /// They end too early.
+    Short
+    /// No `Recorder` writes this.
+    Nonsense
+    /// A newer version wrote them.
+    Version(u32)
+}
+
+/// Goes through all of it once, so that playing it can't fail later.
+pub fn Replay.load(move bytes: Vec<u8>) -> Replay fails { ReplayError } {
+    try { load_checked(move bytes)? } catch {
+        WireError.Short => fail ReplayError.Short
+        WireError.Nonsense => fail ReplayError.Nonsense
+        e => fail e
+    }
+}
+
+priv fn load_checked(move bytes: Vec<u8>) -> Replay fails { WireError, ReplayError } {
     let i = Reader.of(bytes)
-    let seed = (i.get(32) << 32) | i.get(32)
-    let count = i.get(32)
-    let r = Replay.new(seed)
-    loop (k: u64 = 0) {
-        if k >= count { break }
+    let first = i.get(32)?
+    let second = i.get(32)?
+    if first != REPLAY_MARK {
+        let steps = i.get(32)?.to_u32()
+        let r = Replay { seed: (first << 32) | second, seats: 1, steps, bytes: move bytes, old: true }
+        let play = r.play()
+        let inputs: [Input; 1] = [Input {}]
+        while play.read(mut inputs)? {}
+        play.reader.finish()?
+        return r
+    }
+    if second != REPLAY_VERSION { fail ReplayError.Version(second.to_u32()) }
+    let seed = (i.get(32)? << 32) | i.get(32)?
+    let .Some(seats) = SeatCount.check(i.get(4)?.to_u32()) else { fail WireError.Nonsense }
+    let r = Replay { seed, seats, steps: 0, bytes: move bytes, old: false }
+    let play = r.play()
+    let inputs: [Input; 8] = [Input {}; 8]
+    while play.read(mut inputs[..seats.to_u64()])? {}
+    play.reader.finish()?
+    r.steps = play.step.number()
+    r
+}
+
+/// Two runs part between two steps: the state was still the same after `same`, and not after `other`.
+@derive(Copy, Eq, Show)
+pub struct Drift { pub same: Step, pub other: Step }
+
+pub struct Playback { priv reader: Reader, priv last: [Input; 8], priv step: Step = Step {}, priv end: Option<u32>, priv same: Step = Step {}, priv want: Option<StateHash> = .None }
+
+pub fn Replay.play(r: Replay) -> Playback {
+    let reader = Reader { bytes: r.bytes, at: if r.old { OLD_HEAD_BITS } else { HEAD_BITS } }
+    Playback { reader, last: [Input {}; 8], end: if r.old { .Some(r.steps) } else { .None } }
+}
+
+/// Everybody's input for the next step. False at the end.
+pub fn Playback.next(mut p: Playback, mut inputs: [Input]) -> bool { p.read(mut inputs) ?? false }
+
+priv fn Playback.read(mut p: Playback, mut inputs: [Input]) -> bool fails { WireError } {
+    p.want = .None
+    if p.end is .Some(end) {
+        if p.step.number() == end { return false }
         let words: [u32; 16] = [0; 16]
-        loop (j: u64 = 0) {
-            if j >= 16 { break }
-            words[j] = i.get(32).to_u32()
-            continue(j + 1)
+        for k in 0u64..16 { words[k] = p.reader.get(32)?.to_u32() }
+        inputs[0] = Input.from_words(words, Seat.HOST) catch { _ => fail WireError.Nonsense }
+    } else {
+        if !p.reader.bit()? { return false }
+        if p.step.number() == LAST_STEP { fail .Nonsense }
+        for i in 0..inputs.len() {
+            inputs[i] = Input.hear(p.last[i], mut p.reader)?
+            p.last[i] = inputs[i]
         }
-        if i.bad { return .None }
-        let .Some(input) = Input.from_words(words, 0) else { return .None }
-        std.Vec.push(mut r.ticks, input)
-        continue(k + 1)
+        if p.reader.bit()? { p.want = .Some(StateHash { raw: (p.reader.get(32)? << 32) | p.reader.get(32)? }) }
     }
-    if i.bad { return .None }
-    .Some(r)
+    p.step = p.step.next()
+    true
 }
 
-test "a replay records and reads back inputs" {
-    let r = Replay.new(42)
-    r.record(Input { held: BTN_USE, move_x: 1.0 })
-    r.record(Input { held: 0, pressed: BTN_FIRE, choice: 2 })
-    assert r.len() == 2
-    let .Some(a) = r.at(0) else { assert false; return }
-    assert a.is_held(BTN_USE) && a.move_x == 1.0
-    assert r.at(2).is_none()
-}
+/// Whether the recording knows what the state came to after this step.
+pub fn Playback.is_due(p: Playback) -> bool { p.want.is_some() }
 
-test "a replay survives save and load" {
-    let r = Replay.new(0xdeadbeef)
-    r.record(Input { held: BTN_SIGHT, move_y: -1.0 })
-    r.record(Input { choice: 7, wheel: 0.25 })
-    let bytes = r.save()
-    let .Some(back) = Replay.load(std.Vec.view_of(bytes)) else {
-        assert false
-        return
-    }
-    assert back.seed == r.seed && back.len() == r.len()
-    let .Some(a) = back.at(0) else { assert false; return }
-    let .Some(b) = back.at(1) else { assert false; return }
-    assert a.is_held(BTN_SIGHT) && a.move_y == -1.0
-    assert b.choice == 7 && b.wheel == 0.25
+/// Compares the state after this step with the one that was recorded.
+pub fn Playback.check(mut p: Playback, hash: StateHash) fails { Drift } {
+    let .Some(want) = p.want else { return }
+    if want != hash { fail Drift { same: p.same, other: p.step } }
+    p.same = p.step
 }

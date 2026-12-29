@@ -1,0 +1,228 @@
+namespace bgame
+
+/// A small game in whole numbers, so that a state that crossed the line is the same to the last bit.
+/// Everybody walks and presses; a press draws from the common chance.
+struct Yard { step: u32 = 0, chance: Rng = Rng { state: 5 }, at: [u32; 8] = [500; 8], coins: [u32; 8] = [0; 8] }
+
+priv fn Yard.walk<W: Walk + ?Discard>(mut y: Yard, mut w: W) {
+    w.part()
+    w.whole(mut y.step, 0xffffffff)
+    w.chance(mut y.chance)
+    w.part()
+    for i in 0u64..8 {
+        w.whole(mut y.at[i], 1000)
+        w.whole(mut y.coins[i], 1000000)
+    }
+}
+
+impl Playable for Yard {
+    fn tell(mut g: Yard, mut w: Telling) { g.walk(mut w) }
+    fn hear(mut g: Yard, mut r: Reading) { g.walk(mut r) }
+    fn step(mut g: Yard, inputs: [Input]) {
+        g.step += 1
+        for i in 0..inputs.len() {
+            if inputs[i].move_x > 0.0 && g.at[i] < 1000 { g.at[i] += 1 }
+            if inputs[i].move_x < 0.0 && g.at[i] > 0 { g.at[i] -= 1 }
+            if inputs[i].is_pressed(BTN_USE) { g.coins[i] += g.chance.below(9) + 1 }
+        }
+    }
+}
+
+priv fn yard_hash(mut y: Yard) -> StateHash {
+    let page = Page.new()
+    let w = move page.tell(Step {})
+    y.walk(mut w)
+    page = w.done()
+    page.row.hash()
+}
+
+test "a guest joins, plays ahead, and its press reaches the host in the step it was made" {
+    let host = Host.new(Yard {}, 2)
+    let o = Pen.new(4000)
+    for _ in 0u32..10 { host.step(Input { gone: true }) }
+    let seat = host.join()?
+    assert (try host.join()).is_err()
+    let joining = Joining.new(Yard {})
+    joining.tell(mut o)?
+    assert host.hear(seat, o.bytes())? == .Heard
+    o.clear()
+    host.tell(seat, mut o)?
+    let .Some(welcome) = joining.hear(o.bytes())? else { fail WireError.Nonsense }
+    let guest = move joining.enter(welcome)
+    assert guest.world.step == 10 && guest.seat() == seat
+    assert guest.step(Input { pressed: BTN_USE, move_x: 1.0 }) == .Hurried
+    assert guest.world.coins[1] > 0 && guest.world.at[1] == 502 && guest.now().number() == 12
+    let coins = guest.world.coins[1]
+    o.clear()
+    guest.tell(mut o)?
+    assert host.hear(seat, o.bytes())? == .Heard
+    host.step(Input { gone: true })
+    host.step(Input { gone: true })
+    assert host.world.coins[1] == coins && host.world.at[1] == 502
+}
+
+/// A host and a guest who have met.
+struct Pair { host: Host<Yard>, guest: Guest<Yard>, seat: Seat, pen: Pen }
+
+priv fn Pair.meet() -> Pair fails { WireError, OtherGame, Vacant, Taken, PenFull } {
+    let host = Host.new(Yard {}, 2)
+    let seat = host.join()?
+    let pen = Pen.new(4000)
+    host.step(Input {})
+    host.tell(seat, mut pen)?
+    let joining = Joining.new(Yard {})
+    let .Some(welcome) = joining.hear(pen.bytes())? else { fail WireError.Nonsense }
+    Pair { host: move host, guest: joining.enter(welcome), seat, pen: move pen }
+}
+
+priv fn Pair.round(mut p: Pair) fails { WireError, Vacant, PenFull } {
+    p.host.step(Input { move_x: 1.0 })
+    let _ = p.guest.step(Input { move_x: 1.0, pressed: BTN_USE })
+    p.pen.clear()
+    p.guest.tell(mut p.pen)?
+    let _ = p.host.hear(p.seat, p.pen.bytes())?
+    p.pen.clear()
+    p.host.tell(p.seat, mut p.pen)?
+    let _ = p.guest.hear(p.pen.bytes())?
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn quiet_round(mut p: Pair) fails { WireError, Vacant, PenFull } { p.round()? }
+
+test "a step of both ends, with a packet each way, allocates and copies nothing" {
+    let p = Pair.meet()?
+    for _ in 0u32..100 { quiet_round(mut p)? }
+    assert p.guest.hash() == p.host.hash() && p.guest.heard() == p.host.now() && p.guest.now() > p.host.now()
+}
+
+test "whatever a peer sends, both ends take it or refuse it, and go on" (seed: u64, mut t: std.Tape) {
+    let p = Pair.meet()?
+    for _ in 0u32..t.pick(4).to_u32() { p.round()? }
+    for _ in 0u32..6 {
+        p.pen.clear()
+        let to_host = t.pick(2) == 0
+        if to_host { p.guest.tell(mut p.pen)? } else { p.host.tell(p.seat, mut p.pen)? }
+        let bytes = std.slice.to_vec(p.pen.bytes())
+        match t.pick(3) {
+            // Bits turned over, the head left alone now and then so that more of it is read.
+            0 => for _ in 0..t.pick(4) + 1 {
+                let at = t.pick(bytes.len())
+                bytes[at] = bytes[at] ^ (1u8 << t.pick(8).to_u8())
+            }
+            1 => bytes.truncate(t.pick(bytes.len()))
+            _ => {
+                bytes.truncate(3)
+                for b in t.bytes(80) { bytes.push(b) }
+            }
+        }
+        if to_host {
+            let _: Option<FromGuest> = try p.host.hear(p.seat, bytes)
+        } else {
+            let _: Option<FromHost> = try p.guest.hear(bytes)
+        }
+        let newcomer = Joining.new(Yard {})
+        let let_in: Option<Option<Welcome>> = try newcomer.hear(bytes)
+        if let_in is .Some(.Some(welcome)) {
+            let g = move newcomer.enter(welcome)
+            let _ = g.step(Input {})
+            assert steps_after(g.now(), g.heard()) <= MOST_AHEAD
+        }
+        for _ in 0u32..40 { let _ = p.guest.step(Input { move_x: 1.0 }) }
+        assert steps_after(p.guest.now(), p.guest.heard()) <= MOST_AHEAD
+        p.host.step(Input {})
+        assert p.host.world.at[1] <= 1000
+        if (try p.host.silent(p.seat)).is_err() { return }
+    }
+}
+
+test "a seat goes to one guest at a time, and a late packet of the one before says nothing" {
+    let p = Pair.meet()?
+    p.round()?
+    p.pen.clear()
+    p.guest.tell(mut p.pen)?
+    let late = std.slice.to_vec(p.pen.bytes())
+    p.pen.clear()
+    p.guest.tell_leave(mut p.pen)?
+    assert (try p.host.join_at(p.seat)).is_err()
+    assert p.host.hear(p.seat, p.pen.bytes())? == .Left
+    p.host.step(Input {})
+    assert p.host.inputs()[1].gone
+    let heard: Option<FromGuest> = try p.host.hear(p.seat, late)
+    assert heard.is_none() && (try p.host.join_at(Seat.HOST)).is_err()
+    assert p.host.join()? == p.seat
+    assert p.host.hear(p.seat, late)? == .Late
+    p.pen.clear()
+    p.host.tell(p.seat, mut p.pen)?
+    assert p.guest.hear(p.pen.bytes())? == .Elsewhere
+    let Pair { host, guest, seat, pen } = move p
+    let joining = move guest.leave()
+    let .Some(welcome) = joining.hear(pen.bytes())? else { fail WireError.Nonsense }
+    let again = move joining.enter(welcome)
+    assert again.world.step == host.world.step && again.seat() == seat
+}
+
+/// Another game: one number.
+@derive(Copy)
+struct Other { x: u32 = 0 }
+impl Playable for Other {
+    fn tell(mut g: Other, mut w: Telling) {
+        w.part()
+        w.whole(mut g.x, 9)
+    }
+    fn hear(mut g: Other, mut r: Reading) {
+        r.part()
+        r.whole(mut g.x, 9)
+    }
+    fn step(mut g: Other, inputs: [Input]) {}
+}
+
+test "a host of another game is refused by name" {
+    let host = Host.new(Other {}, 2)
+    let seat = host.join()?
+    let o = Pen.new(100)
+    host.tell(seat, mut o)?
+    let joining = Joining.new(Yard {})
+    let refused = try { joining.hear(o.bytes())?.is_some() } catch {
+        OtherGame {} => true
+        e => fail e
+    }
+    assert refused
+}
+
+test "a replay of a session gives the host's run again" {
+    let p = Pair.meet()?
+    let r = Recorder.new(5, 2, 20, 9000)
+    let start = Host.new(Yard {}, 2)
+    // `meet` took one step before anybody recorded.
+    r.record(p.host.inputs(), .None)?
+    for _ in 0u32..99 {
+        p.round()?
+        let after: Option<StateHash> = if r.is_due() { .Some(p.host.hash()) } else { .None }
+        r.record(p.host.inputs(), after)?
+    }
+    let replay = Replay.load(r.save()?)?
+    let play = replay.play()
+    let inputs: [Input; 2] = [Input {}; 2]
+    let checked: u32 = 0
+    while play.next(mut inputs) {
+        start.world.step(inputs)
+        if !play.is_due() { continue }
+        play.check(yard_hash(mut start.world))?
+        checked += 1
+    }
+    assert checked == 5 && start.world.coins[1] > 0
+}
+
+pub fn bench_session_round(mut b: std.perf.Bencher) -> u64 {
+    let sum: u64 = 0
+    let met: Option<Pair> = try Pair.meet()
+    let p = match move met {
+        .Some(p) => p
+        .None => return 0
+    }
+    while b.step() {
+        let went: Option<()> = try p.round()
+        if went.is_some() { sum += 1 }
+    }
+    sum
+}
