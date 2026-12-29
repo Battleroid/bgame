@@ -1,0 +1,155 @@
+/// Triangles as the loaders give them, and the bytes a vertex and an index buffer are made of.
+namespace bgame
+
+/// One mesh: a list of numbers for each thing a vertex can have, and three indices for each triangle, counterclockwise
+/// seen from outside. `positions` is always there; every other list is empty or as long as the vertices need, and
+/// every index names a vertex: a loader refuses a file where that isn't so.
+@derive(Default)
+pub struct Mesh {
+    /// x, y, z
+    pub positions: Vec<f32> = []
+    /// x, y, z, of length 1
+    pub normals: Vec<f32> = []
+    /// x, y, z, and the side the bitangent is on: `cross(normal, tangent) * w`
+    pub tangents: Vec<f32> = []
+    /// u, v, from the top left
+    pub uvs: Vec<f32> = []
+    /// A second pair of u, v, for a baked light map
+    pub uvs2: Vec<f32> = []
+    /// Red, green, blue, alpha in linear light
+    pub colors: Vec<f32> = []
+    /// Four places in the joints of the skin
+    pub joints: Vec<u8> = []
+    /// How much each of those four pulls: together 1
+    pub weights: Vec<f32> = []
+    pub indices: Vec<u32> = []
+}
+
+pub fn Mesh.vertex_count(m: Mesh) -> u64 { m.positions.len() / 3 }
+pub fn Mesh.triangle_count(m: Mesh) -> u64 { m.indices.len() / 3 }
+
+/// The smallest box around the vertices, as its lowest and highest corner. `.None` without vertices.
+pub fn Mesh.bounds(m: Mesh) -> Option<(Vec3, Vec3)> {
+    if m.positions.len() < 3 { return .None }
+    let lo = vec3(m.positions[0], m.positions[1], m.positions[2])
+    let hi = lo
+    for i in 1..m.vertex_count() {
+        let (x, y, z) = (m.positions[i * 3], m.positions[i * 3 + 1], m.positions[i * 3 + 2])
+        lo = vec3(std.f32.min(lo.x, x), std.f32.min(lo.y, y), std.f32.min(lo.z, z))
+        hi = vec3(std.f32.max(hi.x, x), std.f32.max(hi.y, y), std.f32.max(hi.z, z))
+    }
+    .Some((lo, hi))
+}
+
+/// Something a vertex has, as it lies in a vertex buffer.
+@derive(Copy, Eq, Show)
+pub enum VertexPart {
+    /// 3 floats
+    Position
+    /// 3 floats; up where the mesh has none
+    Normal
+    /// 4 floats; along x where the mesh has none
+    Tangent
+    /// 2 floats; 0 where the mesh has none
+    Uv
+    /// 2 floats; 0 where the mesh has none
+    Uv2
+    /// 4 bytes, 0 to 255 for 0 to 1; white where the mesh has none
+    Color
+    /// 4 bytes, whole numbers; the first joint where the mesh has none
+    Joints
+    /// 4 floats; all of it on the first joint where the mesh has none
+    Weights
+}
+
+pub fn VertexPart.byte_size(p: VertexPart) -> u32 {
+    match p {
+        .Position | .Normal => 12
+        .Tangent | .Weights => 16
+        .Uv | .Uv2 => 8
+        .Color | .Joints => 4
+    }
+}
+
+/// How far apart two vertices of these parts lie.
+pub fn vertex_stride(parts: [VertexPart]) -> u32 {
+    let sum: u32 = 0
+    for p in parts { sum += p.byte_size() }
+    sum
+}
+
+/// A vertex buffer: for each vertex the given parts, one behind the other with no gap, little-endian.
+pub fn Mesh.vertex_bytes(m: Mesh, parts: [VertexPart]) -> Vec<u8> {
+    let count = m.vertex_count()
+    let stride = vertex_stride(parts).to_u64()
+    let out = Vec.zeroed_u8(count * stride)
+    let at: u64 = 0
+    for p in parts {
+        match p {
+            .Position => spread_floats(m.positions, 3, [0.0, 0.0, 0.0, 0.0], count, at, stride, mut out)
+            .Normal => spread_floats(m.normals, 3, [0.0, 1.0, 0.0, 0.0], count, at, stride, mut out)
+            .Tangent => spread_floats(m.tangents, 4, [1.0, 0.0, 0.0, 1.0], count, at, stride, mut out)
+            .Uv => spread_floats(m.uvs, 2, [0.0, 0.0, 0.0, 0.0], count, at, stride, mut out)
+            .Uv2 => spread_floats(m.uvs2, 2, [0.0, 0.0, 0.0, 0.0], count, at, stride, mut out)
+            .Weights => spread_floats(m.weights, 4, [1.0, 0.0, 0.0, 0.0], count, at, stride, mut out)
+            .Color => {
+                for v in 0..count {
+                    for k in 0..4 {
+                        out[v * stride + at + k] = if m.colors.is_empty() { 255 } else { unit_to_u8(m.colors[v * 4 + k]) }
+                    }
+                }
+            }
+            .Joints => {
+                if !m.joints.is_empty() {
+                    for v in 0..count {
+                        for k in 0..4 { out[v * stride + at + k] = m.joints[v * 4 + k] }
+                    }
+                }
+            }
+        }
+        at += p.byte_size().to_u64()
+    }
+    out
+}
+
+/// Writes `width` floats of `xs` into each vertex, or `absent` when there are none.
+priv fn spread_floats(xs: [f32], width: u64, absent: [f32; 4], count: u64, at: u64, stride: u64, mut out: Vec<u8>) {
+    for v in 0..count {
+        for k in 0..width {
+            let x = if xs.is_empty() { absent[k] } else { xs[v * width + k] }
+            out.put_u32_le(v * stride + at + k * 4, x.to_bits())
+        }
+    }
+}
+
+/// 0 to 1 as 0 to 255, to the nearest.
+priv fn unit_to_u8(x: f32) -> u8 { (saturate(x) * 255.0 + 0.5).to_u8() }
+
+/// The indices as they lie in an index buffer.
+pub enum IndexBytes {
+    /// Two bytes each: every mesh of up to 65535 vertices
+    Short(Vec<u8>)
+    /// Four bytes each
+    Long(Vec<u8>)
+}
+
+/// An index buffer, with the shorter indices if the vertices allow it.
+pub fn Mesh.index_bytes(m: Mesh) -> IndexBytes {
+    // 65535 itself would mean "start a new strip" to some drivers, so it never becomes an index.
+    if m.vertex_count() <= 65535 {
+        let out: Vec<u8> = Vec.with_capacity(m.indices.len() * 2)
+        for i in m.indices { out.push_u16_le(i.to_u16()) }
+        .Short(move out)
+    } else {
+        let out: Vec<u8> = Vec.with_capacity(m.indices.len() * 4)
+        for i in m.indices { out.push_u32_le(i) }
+        .Long(move out)
+    }
+}
+
+/// Matrices as a shader reads them, column by column, 64 bytes each.
+pub fn store_matrices(ms: [Mat4], mut out: [u8]) requires out.len() / 64 >= ms.len() {
+    for i in 0..ms.len() {
+        for k in 0..16 { std.bytes.store_u32_le_slice(mut out, i * 64 + k * 4, ms[i].m[k].to_bits()) }
+    }
+}

@@ -1,66 +1,50 @@
-/// A deterministic, tick-based scheduler: schedule an event id to fire at a future tick, then drain
-/// everything due at or before a tick in insertion order. No wall clock — two lockstep peers
-/// schedule and fire identically. This is the reusable core of the games' "do X in N steps" /
-/// "expire at tick T" logic, distinct from `pkg/schedule`'s wall-clock retry backoff.
+/// Things to do in a later step. It counts steps, not time, so two games in lockstep do the same.
 namespace bgame
 
-pub struct Scheduler {
-    tick: std.Vec<u64>
-    id: std.Vec<u32>
+@derive(Copy)
+priv struct Waiting<T: Copy + Storable> { at: Tick, what: T }
+
+/// What waits for its step. `T` says what is to be done: an enum of the game, for one.
+pub struct Scheduler<T: Copy + Storable> {
+    priv waiting: Vec<Waiting<T>>
+    /// No event is due before this step. Most steps have none, and end here.
+    priv soonest: Tick
 }
 
-pub fn Scheduler.new() -> Scheduler { Scheduler { tick: std.Vec.new(), id: std.Vec.new() } }
+pub fn Scheduler.new<T: Copy + Storable>() -> Scheduler<T> { Scheduler { waiting: [], soonest: Tick { n: std.u64.MAX } } }
 
-/// Schedule `id` to fire at tick `at` (or later).
-pub fn Scheduler.schedule(mut s: Scheduler, at: u64, id: u32) {
-    std.Vec.push(mut s.tick, at)
-    std.Vec.push(mut s.id, id)
+/// Room for `n` waiting events without allocating.
+pub fn Scheduler.with_capacity<T: Copy + Storable>(n: u64) -> Scheduler<T> {
+    Scheduler { waiting: Vec.with_capacity(n), soonest: Tick { n: std.u64.MAX } }
 }
 
-/// Fire every event whose tick is at or before `now`, in insertion order, and remove them. The
-/// remaining events keep their order.
-pub fn Scheduler.due(mut s: Scheduler, now: u64) -> std.Vec<u32> {
-    let out: std.Vec<u32> = std.Vec.new()
-    let keep_tick: std.Vec<u64> = std.Vec.new()
-    let keep_id: std.Vec<u32> = std.Vec.new()
-    loop (i: u64 = 0) {
-        if i >= s.tick.len() { break }
-        if s.tick[i] <= now {
-            std.Vec.push(mut out, s.id[i])
+/// Has `what` fire in step `at`, or in the next one that asks if that has passed.
+pub fn Scheduler.schedule<T: Copy + Storable>(mut s: Scheduler<T>, at: Tick, what: T) {
+    s.waiting.push(Waiting { at, what })
+    if at.n < s.soonest.n { s.soonest = at }
+}
+
+/// Puts everything due by `now` into `out`, instead of what was there, and forgets it. The order is the one it was
+/// scheduled in, also among events of different steps. Keep `out` from step to step, and nothing is allocated.
+pub fn Scheduler.due<T: Copy + Storable>(mut s: Scheduler<T>, now: Tick, mut out: Vec<T>) {
+    out.clear()
+    if now.n < s.soonest.n { return }
+    let kept: u64 = 0
+    let soonest: u64 = std.u64.MAX
+    for i in 0..s.waiting.len() {
+        let at = s.waiting[i].at
+        let what = s.waiting[i].what
+        if at.n <= now.n {
+            out.push(what)
         } else {
-            std.Vec.push(mut keep_tick, s.tick[i])
-            std.Vec.push(mut keep_id, s.id[i])
+            s.waiting[kept] = Waiting { at, what }
+            kept += 1
+            soonest = std.num.min(soonest, at.n)
         }
-        continue(i + 1)
     }
-    s.tick = keep_tick
-    s.id = keep_id
-    out
+    s.waiting.truncate(kept)
+    s.soonest = Tick { n: soonest }
 }
 
-/// How many events are still waiting.
-pub fn Scheduler.pending(s: Scheduler) -> u64 { s.tick.len() }
-
-test "the scheduler fires events at their tick, in order" {
-    let s = Scheduler.new()
-    s.schedule(10, 1)
-    s.schedule(5, 2)
-    s.schedule(10, 3)
-    assert s.due(4).len() == 0
-    let d5 = s.due(5)
-    assert d5.len() == 1 && d5[0] == 2
-    let d10 = s.due(10)
-    assert d10.len() == 2 && d10[0] == 1 && d10[1] == 3
-    assert s.due(10).len() == 0
-    assert s.pending() == 0
-}
-
-test "later events stay scheduled" {
-    let s = Scheduler.new()
-    s.schedule(3, 7)
-    s.schedule(9, 8)
-    assert s.due(3).len() == 1
-    assert s.pending() == 1
-    let d = s.due(9)
-    assert d.len() == 1 && d[0] == 8
-}
+/// How many are still waiting.
+pub fn Scheduler.pending<T: Copy + Storable>(s: Scheduler<T>) -> u64 { s.waiting.len() }

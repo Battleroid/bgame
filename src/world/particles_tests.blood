@@ -1,0 +1,76 @@
+namespace bgame
+
+/// One particle's step, written out: what `Pool.step` has to equal in every bit.
+priv fn plain_step(p: Particle, dt: f32) -> Particle {
+    if p.alive() { Particle { at: p.at.add(p.vel.scale(dt)), age: p.age + dt, ..p } } else { p }
+}
+
+priv fn check_bits(a: Vec3, b: Vec3) {
+    assert a.x.to_bits() == b.x.to_bits() && a.y.to_bits() == b.y.to_bits() && a.z.to_bits() == b.z.to_bits()
+}
+
+test "eight particles at once move like one by one" (seed: u64) {
+    let r = Rng.new(seed)
+    // 1 to 40: with and without some left over after the groups of eight.
+    for size in 1u64..=40 {
+        let pool = Pool.new(size)
+        for _ in 0..size { pool.spawn(golden_point(mut r, 5.0), golden_point(mut r, 3.0), r.range(-0.1, 0.2)) }
+        // A dead one at -0 and lives that are none.
+        pool.spawn(vec3(-0.0, -0.0, -0.0), vec3(1.0, -1.0, 0.0), 0.0)
+        pool.spawn(vec3(-0.0, 1.0, 2.0), vec3(1.0, -1.0, 0.0), std.f32.NAN)
+        let plain = [pool.get(i) for i in 0..size]
+        for _ in 0u32..15 {
+            pool.step(DT)
+            for p in mut plain { p = plain_step(p, DT) }
+            let alive: u64 = 0
+            for i in 0..size {
+                check_bits(pool.get(i).at, plain[i].at)
+                assert pool.get(i).age.to_bits() == plain[i].age.to_bits()
+                if plain[i].alive() { alive += 1 }
+            }
+            assert pool.alive() == alive
+            let drawn: u64 = 0
+            pool.each_alive { p => if p.alive() { drawn += 1 } }
+            assert drawn == alive
+        }
+    }
+}
+
+test "particles move, age, and die" {
+    let p = Pool.new(4)
+    p.spawn(Vec3 {}, vec3(1.0, 0.0, 0.0), 1.0)
+    p.spawn(Vec3 {}, vec3(0.0, 1.0, 0.0), 0.5)
+    assert p.alive() == 2
+    p.step(0.25)
+    assert p.alive() == 2 && p.get(0).at == vec3(0.25, 0.0, 0.0) && p.get(1).age == 0.25
+    p.step(0.5)
+    assert p.alive() == 1
+}
+
+test "the ring takes the place of the oldest" {
+    let p = Pool.new(2)
+    for x in [0.0f32, 1.0, 2.0] { p.spawn(vec3(x, 0.0, 0.0), Vec3 {}, 10.0) }
+    assert p.get(0).at.x == 2.0 && p.get(1).at.x == 1.0
+}
+
+test "a pool without room takes everything and shows nothing" {
+    let p = Pool.new(0)
+    p.spawn(Vec3 {}, Vec3 {}, 1.0)
+    p.step(DT)
+    assert p.size() == 0 && p.alive() == 0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_particles_allocate_nothing(mut p: Pool, mut r: Rng) -> u64 {
+    p.spawn(golden_point(mut r, 5.0), golden_point(mut r, 3.0), 0.5)
+    p.step(DT)
+    let seen: u64 = 0
+    p.each_alive { _ => seen += 1 }
+    seen + p.alive()
+}
+
+test "a step of particles allocates nothing" {
+    let r = Rng.new(8)
+    let p = Pool.new(100)
+    for _ in 0u32..300 { assert check_particles_allocate_nothing(mut p, mut r) > 0 }
+}

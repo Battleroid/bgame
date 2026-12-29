@@ -1,0 +1,91 @@
+namespace bgame
+
+/// A run whose state is one generator that every input stirs.
+@derive(Copy)
+struct Dice { r: Rng }
+
+priv fn Dice.step(mut d: Dice, inputs: [Input]) { for i in inputs { d.r = Rng.new(d.r.state ^ i.held.to_u64() ^ std.f32.to_bits(i.look_x).to_u64()) } }
+priv fn Dice.hash(d: Dice) -> StateHash { StateHash {}.mix(d.r.state) }
+
+priv fn recorded(steps: u32, room: u64, mut t: std.Tape) -> Vec<u8> fails { PenFull } {
+    let d = Dice { r: Rng.new(42) }
+    let r = Recorder.new(42, 2, 10, room)
+    let inputs: [Input; 2] = [Input {}, Input { gone: true }]
+    for _ in 0..steps {
+        if t.pick(3) == 0 { inputs[t.pick(2)] = draw_input(mut t).clean() }
+        d.step(inputs)
+        r.record(inputs, if r.is_due() { .Some(d.hash()) } else { .None })?
+    }
+    r.save()?
+}
+
+test "a replay gives the same run again, and says where another one parts" (seed: u64, mut t: std.Tape) {
+    let replay = Replay.load(recorded(95, 9000, mut t)?)?
+    assert replay.seed == 42 && replay.seats == 2 && replay.steps == 95
+    let part = t.pick(90).to_u32()
+    for wrong in [false, true] {
+        let d = Dice { r: Rng.new(replay.seed) }
+        let play = replay.play()
+        let inputs: [Input; 2] = [Input {}; 2]
+        let checked: u32 = 0
+        let drift: Option<Drift> = .None
+        while drift.is_none() && play.next(mut inputs) {
+            d.step(inputs)
+            if wrong && play.step.number() == part + 1 { d.r.state = d.r.state ^ 1 }
+            if !play.is_due() { continue }
+            checked += 1
+            if (try play.check(d.hash())) is .Err(e) { drift = .Some(e) }
+        }
+        if wrong {
+            let tens = part / 10 * 10
+            assert drift == Option.Some(Drift { same: Step { n: tens }, other: Step { n: tens + 10 } })
+        } else {
+            assert drift.is_none() && checked == 9 && play.step.number() == 95
+        }
+    }
+}
+
+test "a recorder that is full keeps what it has" {
+    let r = Recorder.new(7, 1, 60, 60)
+    let steps: u32 = 0
+    let i = Input {}
+    while (try r.record([i], .None)).is_ok() {
+        i.look_x += 0.01
+        steps += 1
+    }
+    assert steps > 2
+    let replay = Replay.load(r.save()?)?
+    assert replay.steps == steps
+}
+
+test "whatever the bytes are, loading them ends, and what loads plays to its end" (seed: u64, mut t: std.Tape) {
+    let made = t.pick(3) != 0
+    let bytes = if made { recorded(12, 2000, mut t)? } else { t.bytes(200) }
+    let changes = t.pick(4)
+    for _ in 0..changes { if bytes.len() > 0 { bytes[t.pick(bytes.len())] = t.pick(256).to_u8() } }
+    let cut = t.pick(3) == 0
+    if cut { bytes.truncate(t.pick(bytes.len() + 1)) }
+    let most = bytes.len() * 8
+    match move (try Replay.load(move bytes)) {
+        .Err(_) => assert !made || changes > 0 || cut
+        .Ok(replay) => {
+            let play = replay.play()
+            let inputs: [Input; 8] = [Input {}; 8]
+            let steps: u32 = 0
+            while play.next(mut inputs[..replay.seats.to_u64()]) { steps += 1 }
+            assert steps == replay.steps && steps <= most
+        }
+    }
+}
+
+test "a replay that is cut, longer or newer is refused" (seed: u64, mut t: std.Tape) {
+    let bytes = recorded(20, 2000, mut t)?
+    let cut = bytes.clone()
+    cut.truncate(t.pick(bytes.len()))
+    assert (try Replay.load(move cut)).is_err()
+    let longer = bytes.clone()
+    longer.push(0)
+    assert (try Replay.load(move longer)) is .Err(.Nonsense)
+    bytes[7] = 2
+    assert (try Replay.load(move bytes)) is .Err(.Version(2))
+}

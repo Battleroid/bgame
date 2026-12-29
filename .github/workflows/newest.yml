@@ -1,0 +1,67 @@
+# Tries master with the newest Blood once a day, since Blood Bank always takes that one, whatever is pinned here.
+# docs/guide/ci.md says more.
+name: Newest Blood
+on:
+  schedule:
+    - cron: '23 14 * * *' # Blood Bank looks at 20:17 UTC. GitHub may start this an hour late or more.
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: newest
+  cancel-in-progress: false
+jobs:
+  try:
+    name: Try it
+    if: github.repository == 'Battleroid/bgame'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      newest: ${{ steps.find.outputs.newest }}
+      pinned: ${{ steps.find.outputs.pinned }}
+      verdict: ${{ steps.try.outputs.verdict }}
+      report: ${{ steps.try.outputs.report }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # for bank-check, as in check.yml
+      - id: find
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/anomalyco/blood/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the newest release is called '$tag'"; exit 1; }
+          pinned=$(tr -d '[:space:]' < tools/blood-version)
+          echo "newest ${tag#v}, pinned $pinned"
+          printf 'newest=%s\npinned=%s\n' "${tag#v}" "$pinned" >> "$GITHUB_OUTPUT"
+      - if: steps.find.outputs.newest != steps.find.outputs.pinned
+        uses: ./.github/actions/blood
+        with:
+          version: ${{ steps.find.outputs.newest }}
+      - id: try
+        if: steps.find.outputs.newest != steps.find.outputs.pinned
+        run: node .github/scripts/newest.mjs
+  issue:
+    name: Keep the issue
+    needs: try
+    if: needs.try.outputs.verdict != '' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write # the only place that may write anything
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: node .github/scripts/newest-issue.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERDICT: ${{ needs.try.outputs.verdict }}
+          REPORT: ${{ needs.try.outputs.report }}
+          VERSION: ${{ needs.try.outputs.newest }}
+          PINNED: ${{ needs.try.outputs.pinned }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

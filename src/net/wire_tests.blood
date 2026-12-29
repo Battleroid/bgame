@@ -1,0 +1,130 @@
+/// Today's exact bytes. Games that are already out read and write them, so these tests only ever get
+/// new cases: a case that fails means that the code is wrong.
+namespace bgame
+
+struct Body { at: Vec3, speed: Vec3, spin: Quat, left: f32, since: f32, height: f32, climb: f32, chance: Rng, kind: u32, on: bool }
+
+priv fn Body.first() -> Body {
+    Body {
+        at: vec3(-1203.25, 7.5, 88.125), speed: vec3(7.5, 0.0, -15.0), spin: Quat { x: 0.0, y: 0.6, z: 0.0, w: 0.8 }
+        left: 3.0, since: 0.5, height: 12.0, climb: -1.5, chance: Rng { state: 0x0123456789abcdef }, kind: 5, on: true
+    }
+}
+
+priv fn walk<W: Walk + ?Discard>(mut p: W, mut b: Body) {
+    p.part()
+    let speed = p.vec(mut b.speed, 1024.0)
+    p.moved(mut b.at, speed, 1024.0)
+    p.timer(mut b.left)
+    p.clock(mut b.since, 2.0)
+    p.part()
+    p.turn(mut b.spin, 4096.0)
+    let climb = p.here()
+    p.num(mut b.climb, 256.0)
+    p.moved_num(mut b.height, climb, 256.0)
+    p.part()
+    p.chance(mut b.chance)
+    p.whole(mut b.kind, 9)
+    p.flag(mut b.on)
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let out = ""
+    std.enc.push_hex(mut out, bytes, bytes.len())
+    out
+}
+
+test "bits keep their bytes" {
+    let o = Pen.new(400)
+    for n in 0u64..12 { o.put(0xfedcba987654 >> n, n * 4 + 3) }
+    o.bit(true)
+    o.finish()?
+    assert hex(o.bytes()) == "8aaca8eca30ecb530ec97530ecb97530ecdb97530edfdb97530ec1fdb97530e801fdb97530e8"
+}
+
+test "whole numbers keep their bytes" {
+    let o = Pen.new(400)
+    for v in [0u64, 1, 7, 8, 255, 256, 65535, 1000000, 1099511627775, 1099511627776, 18446744073709551615] { for k in [0u64, 3, 8] { o.uint(v, k) } }
+    o.finish()?
+    assert hex(o.bytes()) == "c4014c0447c1c4a1080080020fff0080821080000020000000800380403fc00007a12080007a124000f4340000000000080000000000000000002000000000e0000000100000000ff000000000080000000000000000002000000000e0000000100000000ff000000000080000000000000000002000000000e0000000100000000ff0"
+    o.clear()
+    for v in [0i64, 1, -1, 2, -2, 12345, -12345, 549755813887, -549755813887] { o.int(v, 3) }
+    o.exact3(vec3(1.5, -0.0, 1.0e10))
+    o.finish()?
+    assert hex(o.bytes()) == "8a9cb00181e80060790000000004000000001800000000100000000053fc0000080000000501502f90"
+}
+
+/// The row of `b` at a step, in `page`.
+priv fn stand(mut page: Page, mut b: Body, step: u32) {
+    let w = std.mem.take(mut page).tell(Step { n: step })
+    walk(mut w, mut b)
+    page = w.done()
+}
+
+test "a page keeps its bytes: whole, as expected, and changed" {
+    let b = Body.first()
+    let p = Page.new()
+    stand(mut p, mut b, 100)
+    let base = p.row.clone()
+    let o = Pen.new(400)
+    p.layout.tell_whole(p.row, mut o)
+    o.finish()?
+    assert hex(o.bytes()) == "c00f021001e01e00004b340f003c088001608440168881e45004cf100668a060f00602301234567c4d5e6f7d2d00"
+
+    b.at = b.at.add(b.speed.scale(0.5))
+    b.left = 2.5
+    b.since = 1.0
+    b.height -= 0.75
+    stand(mut p, mut b, 130)
+    o.clear()
+    p.layout.tell(p.row, base, mut o)
+    o.finish()?
+    assert hex(o.bytes()) == "00"
+
+    b.at.y -= 3.0
+    b.left = 0.0
+    b.since = 9.0
+    let _ = b.chance.next()
+    b.kind = 2
+    b.on = false
+    b.spin = Quat { x: 0.0, y: -0.28, z: 0.0, w: 0.96 }
+    stand(mut p, mut b, 131)
+    o.clear()
+    p.layout.tell(p.row, base, mut o)
+    o.finish()?
+    assert hex(o.bytes()) == "8820f00601e0411004a9e0077d1401c314052654e7d6afc8611ec9409dc8"
+}
+
+/// Two steps: one with every field set, and one of a player who isn't there.
+const REPLAY_0: str = "0123456789abcdef00000002000000010000001500000004000000073e800000bf0000003f800000bf8000003f000000bf800000400000003e000000bf40000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+priv fn busy_input() -> Input {
+    Input { held: 0x15, pressed: 0x4, choice: 7, look_x: 0.25, look_y: -0.5, hand_x: 1.0, hand_y: -1.0, move_x: 0.5, move_y: -1.0, wheel: 2.0, point_x: 0.125, point_y: -0.75 }
+}
+
+/// The first replays were written like this: the seed, how many steps, and everybody's 16 words.
+test "the first replays keep their bytes, and still load" {
+    let written = Pen.new(200)
+    for v in [0x01234567u64, 0x89abcdef, 2] { written.put(v, 32) }
+    for i in [busy_input(), Input { gone: true }] {
+        let words: [u32; 16] = [0; 16]
+        i.to_words(mut words, Seat.HOST)?
+        for w in words { written.put(w.to_u64(), 32) }
+    }
+    written.finish()?
+    assert hex(written.bytes()) == REPLAY_0
+    let replay = Replay.load(std.slice.to_vec(written.bytes()))?
+    assert replay.seed == 0x0123456789abcdef && replay.seats == 1 && replay.steps == 2
+    let play = replay.play()
+    let got: [Input; 1] = [Input {}]
+    assert play.next(mut got) && got[0] == busy_input() && !play.is_due()
+    assert play.next(mut got) && got[0] == Input { gone: true }
+    assert !play.next(mut got)
+}
+
+test "an input keeps its 16 words" {
+    let words: [u32; 32] = [7; 32]
+    busy_input().to_words(mut words, Seat { at: 1 })?
+    let want: [u32; 16] = [1, 0x15, 4, 7, 0x3e800000, 0xbf000000, 0x3f800000, 0xbf800000, 0x3f000000, 0xbf800000, 0x40000000, 0x3e000000, 0xbf400000, 7, 7, 7]
+    for i in 0u64..16 { assert words[i] == 7 && words[16 + i] == want[i] }
+}

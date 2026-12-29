@@ -1,0 +1,53 @@
+/// Shapes of a movement from 0 to 1, for doors, menus and cameras.
+namespace bgame
+
+@derive(Copy, Eq)
+pub enum Curve {
+    Linear
+    InQuad
+    OutQuad
+    InOutQuad
+    InCubic
+    OutCubic
+    InOutCubic
+    /// Goes a tenth too far and comes back.
+    OutBack
+    /// Swings around the end before it rests.
+    OutElastic
+    /// Falls onto the end and bounces.
+    OutBounce
+}
+
+/// How far the movement is when `t` of its time has passed. Exactly 0 at the start and before it, 1 at the end and
+/// after it.
+pub fn Curve.at(c: Curve, t: f32) -> f32 {
+    if t <= 0.0 { return 0.0 }
+    if t >= 1.0 { return 1.0 }
+    let back = 1.0 - t
+    match c {
+        .Linear => t
+        .InQuad => t * t
+        .OutQuad => 1.0 - back * back
+        .InOutQuad => if t < 0.5 { 2.0 * t * t } else { 1.0 - 2.0 * back * back }
+        .InCubic => t * t * t
+        .OutCubic => 1.0 - back * back * back
+        .InOutCubic => if t < 0.5 { 4.0 * t * t * t } else { 1.0 - 4.0 * back * back * back }
+        .OutBack => 1.0 - back * back * (2.70158 * back - 1.70158)
+        .OutElastic => 1.0 + std.f32.exp2(-10.0 * t) * std.f32.sin((10.0 * t - 0.75) * TAU / 3.0)
+        .OutBounce => bounce(t)
+    }
+}
+
+/// Four parabolas, each a quarter as high as the one before.
+priv fn bounce(t: f32) -> f32 {
+    let (at, floor): (f32, f32) = if t < 1.0 / 2.75 {
+        (t, 0.0)
+    } else if t < 2.0 / 2.75 {
+        (t - 1.5 / 2.75, 0.75)
+    } else if t < 2.5 / 2.75 {
+        (t - 2.25 / 2.75, 0.9375)
+    } else {
+        (t - 2.625 / 2.75, 0.984375)
+    }
+    7.5625 * at * at + floor
+}

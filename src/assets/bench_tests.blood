@@ -1,0 +1,49 @@
+namespace bgame
+
+/// One clip on seven nodes, their places, and the matrices of a skin.
+pub fn bench_assets_pose(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(m) = try load_fixture(FIGURE) else { return 0 }
+    let pose = Pose.new(m)
+    let w = WorldPose.new(m)
+    let joints: Vec<Mat4> = Vec.filled(3, Mat4.identity())
+    let t: f32 = 0.0
+    while b.step() {
+        t += 0.016
+        m.clips[0].sample(m.clips[0].wrap(t), mut pose)
+        w.follow(m, pose)
+        w.joint_matrices(m.skins[0], mut joints)
+    }
+    joints[2].m[12].to_bits().to_u64()
+}
+
+/// The whole figure: 7 KB with two meshes, three pictures and three clips.
+pub fn bench_assets_glb(mut b: std.perf.Bencher) -> u64 {
+    let file = fixture(FIGURE)
+    let nodes: u64 = 0
+    while b.step() {
+        if (try Model.from_glb(file, ModelLimits {})) is .Ok(m) { nodes += m.nodes.len() }
+    }
+    nodes
+}
+
+/// All smaller sizes of 256 x 256 colors.
+pub fn bench_assets_mips(mut b: std.perf.Bencher) -> u64 {
+    let pixels: Vec<u8> = Vec.from_fn(256 * 256 * 4, { i => (i * 37 % 251).to_u8() })
+    let sum: u64 = 0
+    while b.step() {
+        let p = Picture.from_rgba(pixels, 256, 256, PictureOptions { kind: .Color })
+        sum += p.bytes[p.bytes.len() - 1].to_u64()
+    }
+    sum
+}
+
+/// 512 frames of one voice at another rate.
+pub fn bench_assets_voice(mut b: std.perf.Bencher) -> u64 {
+    let s = Sound { rate: 44100, channels: 1, samples: Vec.filled(44100, 0.25) }
+    let v = Voice.new(true)
+    let out: [f32; 1024] = [0.0; 1024]
+    while b.step() {
+        let _ = v.mix(s, 48000, 1.1, Gains.pan(0.5, 0.3), mut out)
+    }
+    out[100].to_bits().to_u64()
+}

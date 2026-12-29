@@ -1,0 +1,25 @@
+// Kernel: Mat4.mul and Mat4.mul_each add up four scaled columns at a time with f32x4, in the order of the plain sum.
+// Reference: src/number/mat_tests.blood#plain_mul
+// Test: src/number/mat_tests.blood#the fast matrix product gives the same bits as the plain one
+namespace bgame
+
+/// `a * b`: what `b` does first, then what `a` does.
+pub fn Mat4.mul(a: Mat4, b: Mat4) -> Mat4 {
+    let a0 = std.simd.f32x4.load_slice(a.m, 0)
+    let a1 = std.simd.f32x4.load_slice(a.m, 4)
+    let a2 = std.simd.f32x4.load_slice(a.m, 8)
+    let a3 = std.simd.f32x4.load_slice(a.m, 12)
+    let out = a
+    for c in 0u64..4 {
+        let i = c * 4
+        let sum = a0 * std.simd.f32x4.splat(b.m[i]) + a1 * std.simd.f32x4.splat(b.m[i + 1])
+            + a2 * std.simd.f32x4.splat(b.m[i + 2]) + a3 * std.simd.f32x4.splat(b.m[i + 3])
+        std.simd.f32x4.store_slice(sum, mut out.m, i)
+    }
+    out
+}
+
+/// `out[i] = a[i] * b[i]`: a skeleton's joints and their inverse bind matrices, for one.
+pub fn Mat4.mul_each(a: [Mat4], b: [Mat4], mut out: [Mat4]) requires a.len() == b.len() && a.len() == out.len() {
+    for i in 0..out.len() { out[i] = a[i].mul(b[i]) }
+}

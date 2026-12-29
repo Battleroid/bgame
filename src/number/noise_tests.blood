@@ -1,0 +1,51 @@
+namespace bgame
+
+test "noise in space never changes faster than it says" (seed: u64) {
+    let r = Rng.new(seed)
+    let n = Noise.new(mut r)
+    let worst: f32 = 0.0
+    for _ in 0u32..2000 {
+        let p = golden_point(mut r, 90.0)
+        let a = n.solid(p.x, p.y, p.z)
+        assert a >= 0.0 && a <= 1.0
+        worst = std.f32.max(worst, std.f32.abs(n.solid(p.x + 0.01, p.y, p.z) - a) / 0.01)
+    }
+    assert worst < 1.05
+}
+
+test "one seed gives one noise" {
+    let a = Noise.new(mut Rng.new(7))
+    let b = Noise.new(mut Rng.new(7))
+    assert a.at(1.5, 2.5) == b.at(1.5, 2.5)
+    assert a.fbm(3.0, 4.0, 4) == b.fbm(3.0, 4.0, 4)
+}
+
+test "many points at once give the same bits as one by one" (seed: u64) {
+    let r = Rng.new(seed)
+    let n = Noise.new(mut r)
+    // 1003 leaves some over after the groups of eight.
+    let xs = [r.range(-3000.0, 3000.0) for _ in 0u32..1003]
+    let zs = [r.range(-3000.0, 3000.0) for _ in 0u32..1003]
+    // Past what an i32 holds, on the grid, just below it, and -0.
+    xs[0] = 1.0e12
+    xs[1] = -1.0e12
+    xs[2] = 5.0
+    xs[3] = -1.0e-9
+    xs[4] = -0.0
+    let out = Vec.filled(1003, 0.0f32)
+    for count in 1u32..=8 {
+        let octaves = Octaves(count)
+        n.fbm_each(xs, zs, octaves, mut out)
+        for i in 0u64..1003 { assert out[i].to_bits() == n.fbm(xs[i], zs[i], octaves).to_bits() }
+    }
+}
+
+test "noise survives any number, and only what is none gives none" {
+    let n = Noise.new(mut Rng.new(7))
+    for x in [1.0e30f32, -1.0e30, 2147483648.0, -2147483648.0, 0.0, -0.0] {
+        let y = n.at(x, x)
+        assert y >= 0.0 && y <= 1.0
+        assert n.solid(x, x, x) >= 0.0
+    }
+    assert n.at(std.f32.NAN, 0.0).is_nan()
+}

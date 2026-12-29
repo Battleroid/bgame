@@ -5,7 +5,7 @@ What the packages agree on. The coordinator owns this file; everyone else asks. 
 ## Units and axes
 
 - Meters, seconds, radians, kilograms. Right-handed, **Y up, -Z forward, +X right**. Yaw 0 looks along -Z and turns left when positive.
-- Clip space is Vulkan's, D3D's and WebGPU's depth, 0 to 1. A backend whose API differs corrects it itself; a game never knows.
+- Clip space is WebGPU's: +X right, **+Y up**, depth 0 to 1. A backend whose API differs corrects it itself; a game never knows.
 - A step of a game is 1/60 s.
 
 ## How it fits together

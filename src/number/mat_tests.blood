@@ -1,0 +1,206 @@
+namespace bgame
+
+/// The product written out, sum by sum: what `Mat4.mul` has to equal in every bit.
+priv fn plain_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out = a
+    for c in 0u64..4 {
+        for r in 0u64..4 {
+            out.m[c * 4 + r] = a.m[r] * b.m[c * 4] + a.m[4 + r] * b.m[c * 4 + 1] + a.m[8 + r] * b.m[c * 4 + 2] + a.m[12 + r] * b.m[c * 4 + 3]
+        }
+    }
+    out
+}
+
+priv fn some_mat(mut r: Rng) -> Mat4 {
+    let out = Mat4.identity()
+    for x in mut out.m { x = r.range(-4.0, 4.0) }
+    out
+}
+
+priv fn some_place(mut r: Rng) -> Place {
+    Place { at: golden_point(mut r, 20.0), rot: Quat.about(golden_point(mut r, 1.0).unit(), r.range(-3.0, 3.0)), scale: r.range(0.2, 3.0) }
+}
+
+priv fn check_same(a: Mat4, b: Mat4, slack: f32) {
+    for i in 0u64..16 { assert std.f32.abs(a.m[i] - b.m[i]) <= slack }
+}
+
+test "the fast matrix product gives the same bits as the plain one" (seed: u64) {
+    let r = Rng.new(seed)
+    let a = [some_mat(mut r) for _ in 0u32..100]
+    let b = [some_mat(mut r) for _ in 0u32..100]
+    let out = Vec.filled(100, Mat4.identity())
+    Mat4.mul_each(a, b, mut out)
+    for i in 0u64..100 {
+        for k in 0u64..16 {
+            assert out[i].m[k].to_bits() == plain_mul(a[i], b[i]).m[k].to_bits()
+        }
+    }
+}
+
+test "matrix products group either way, and the identity changes nothing" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..100 {
+        let a = some_mat(mut r)
+        let b = some_mat(mut r)
+        let c = some_mat(mut r)
+        check_same(a.mul(b).mul(c), a.mul(b.mul(c)), 0.002)
+        assert a.mul(Mat4.identity()) == a && Mat4.identity().mul(a) == a
+        assert a.transpose().transpose() == a
+    }
+}
+
+test "an inverse undoes" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..100 {
+        let a = some_place(mut r).to_mat4()
+        let .Some(back) = a.inverse() else { assert false; return }
+        check_same(a.mul(back), Mat4.identity(), 0.0001)
+        check_same(back.mul(a), Mat4.identity(), 0.0001)
+    }
+}
+
+test "a camera's matrix can be undone to find a point again" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..100 {
+        let c = Camera { at: golden_point(mut r, 30.0), yaw: r.range(-3.0, 3.0), pitch: r.range(-1.5, 1.5) }
+        let .Some(back) = c.view_proj().inverse() else { assert false; return }
+        let p = c.at.add(c.forward().scale(r.range(1.0, 20.0)))
+        check_near(back.transform_point(c.view_proj().transform_point(p)), p, 0.05)
+    }
+}
+
+test "what flattens space has no inverse" {
+    let flat = Place { scale: 0.0 }.to_mat4()
+    assert flat.inverse().is_none() && flat.normal_matrix().is_none()
+    let m = Mat4.identity()
+    m.m[5] = std.f32.NAN
+    assert m.inverse().is_none() && m.normal_matrix().is_none()
+    assert mat4([0.0; 16]).inverse().is_none()
+}
+
+test "what flattens onto a slanted plane has no inverse either, and what only thins has one" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..200 {
+        let rot = Quat.about(golden_point(mut r, 1.0).unit(), r.range(-3.0, 3.0))
+        let there = Place { rot }.to_mat4()
+        let back = Place { rot: rot.inverse() }.to_mat4()
+        let thin = Mat4.identity()
+        thin.m[5] = 0.0
+        let flat = there.mul(thin).mul(back)
+        assert flat.inverse().is_none() && flat.normal_matrix().is_none()
+        thin.m[5] = 0.001
+        let leaf = there.mul(thin).mul(back)
+        assert leaf.inverse().is_some() && leaf.normal_matrix().is_some()
+    }
+}
+
+test "with near and far swapped, depth is reversed" {
+    let p = Mat4.perspective(1.0, 1.0, 100.0, 0.5)
+    assert std.f32.abs(p.transform_point(vec3(0.0, 0.0, -0.5)).z - 1.0) < 0.0001
+    assert std.f32.abs(p.transform_point(vec3(0.0, 0.0, -100.0)).z) < 0.0001
+    let f = Frustum.from_view_proj(p)
+    let small = vec3(0.1, 0.1, 0.1)
+    assert f.sees(Aabb.around(vec3(0.0, 0.0, -50.0), small)) && !f.sees(Aabb.around(vec3(0.0, 0.0, -120.0), small))
+    assert !f.sees(Aabb.around(vec3(0.0, 0.0, 5.0), small))
+}
+
+test "normals stay at a right angle to a surface that is stretched" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..100 {
+        let stretch = Mat4.identity()
+        stretch.m[0] = r.range(0.2, 4.0)
+        stretch.m[5] = r.range(-4.0, -0.2)
+        stretch.m[10] = r.range(0.2, 4.0)
+        let m = some_place(mut r).to_mat4().mul(stretch)
+        let .Some(n) = m.normal_matrix() else { assert false; return }
+        let along = golden_point(mut r, 1.0).unit()
+        let normal = along.across()
+        assert std.f32.abs(m.transform_dir(along).unit().dot(n.transform_dir(normal).unit())) < 0.0001
+        // Out stays out.
+        assert m.transform_dir(normal).dot(n.transform_dir(normal)) > 0.0
+    }
+}
+
+test "look_at centers the camera on the target" {
+    let view = Mat4.look_at(vec3(0.0, 0.0, 3.0), Vec3 {}, vec3(0.0, 1.0, 0.0))
+    check_near(view.transform_point(Vec3 {}), vec3(0.0, 0.0, -3.0), 0.0001)
+}
+
+/// A view turns and moves, and nothing else.
+priv fn check_view(v: Mat4) {
+    let turn = v
+    turn.m[12] = 0.0
+    turn.m[13] = 0.0
+    turn.m[14] = 0.0
+    check_same(turn.mul(turn.transpose()), Mat4.identity(), 0.0001)
+}
+
+test "look_at is a real view also straight up, straight down, at itself and without an up" {
+    let eye = vec3(1.0, 2.0, 3.0)
+    let up = vec3(0.0, 1.0, 0.0)
+    check_view(Mat4.look_at(eye, eye.add(up), up))
+    check_view(Mat4.look_at(eye, eye.sub(up), up))
+    check_view(Mat4.look_at(eye, eye, up))
+    check_view(Mat4.look_at(eye, Vec3 {}, Vec3 {}))
+}
+
+test "perspective maps the near plane to 0 and the far plane to 1" {
+    let p = Mat4.perspective(PI / 2.0, 1.0, 0.5, 50.0)
+    assert std.f32.abs(p.transform_point(vec3(0.0, 0.0, -0.5)).z) < 0.0001
+    assert std.f32.abs(p.transform_point(vec3(0.0, 0.0, -50.0)).z - 1.0) < 0.0001
+}
+
+test "what is above and to the right stays there in clip space" {
+    let p = Mat4.perspective(PI / 2.0, 1.0, 0.5, 50.0).transform_point(vec3(1.0, 2.0, -4.0))
+    check_near(vec3(p.x, p.y, 0.0), vec3(0.25, 0.5, 0.0), 0.0001)
+}
+
+test "a camera looks along -Z and projects straight ahead to the center" {
+    let c = Camera { at: vec3(0.0, 0.0, 3.0), fov_y: PI / 2.0, aspect: 1.0 }
+    check_near(c.forward(), vec3(0.0, 0.0, -1.0), 0.0001)
+    let p = c.view_proj().transform_point(Vec3 {})
+    assert std.f32.abs(p.x) < 0.0001 && std.f32.abs(p.y) < 0.0001
+}
+
+test "yaw turns the camera left" {
+    check_near(Camera { yaw: PI / 2.0 }.forward(), vec3(-1.0, 0.0, 0.0), 0.0001)
+}
+
+test "a camera looking straight down keeps its right side where yaw puts it" {
+    for yaw in [0.0f32, 0.7, -2.0] {
+        for pitch in [PI / 2.0, -PI / 2.0] {
+            let c = Camera { at: vec3(4.0, 9.0, -2.0), yaw, pitch }
+            check_view(c.view())
+            let right = c.rot().right()
+            check_near(c.view().transform_point(c.at.add(right)), vec3(1.0, 0.0, 0.0), 0.001)
+        }
+    }
+}
+
+test "a minimized window leaves the camera as it was" {
+    let c = Camera {}.with_size(1000, 500)
+    assert c.aspect == 2.0
+    assert c.with_size(0, 0) == c && c.with_size(0, 9) == c && c.with_size(9, 0) == c
+}
+
+test "a place moves and turns a point into the world" {
+    let p = Place { at: vec3(10.0, 0.0, 0.0), rot: Quat.from_yaw_pitch_roll(PI / 2.0, 0.0, 0.0), scale: 2.0 }
+    // Left by 90 degrees turns -Z into -X; twice as far, then 10 to the right.
+    check_near(p.place_point(vec3(0.0, 0.0, -1.0)), vec3(8.0, 0.0, 0.0), 0.0001)
+    assert Place.identity().within(p.at, p.rot).at == p.at
+}
+
+test "a place in a place, and as a matrix, puts a point where both do one after the other" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..100 {
+        let child = some_place(mut r)
+        let parent = some_place(mut r)
+        let v = golden_point(mut r, 2.0)
+        let want = parent.place_point(child.place_point(v))
+        check_near(child.inside(parent).place_point(v), want, 0.001)
+        check_near(parent.to_mat4().mul(child.to_mat4()).transform_point(v), want, 0.001)
+        let stand = Place { scale: 1.0, ..parent }
+        check_near(child.within(parent.at, parent.rot).place_point(v), stand.place_point(child.place_point(v)), 0.001)
+    }
+}

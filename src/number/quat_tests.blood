@@ -1,0 +1,106 @@
+namespace bgame
+
+/// Whether two points are the same but for rounding.
+priv fn check_near(got: Vec3, want: Vec3, slack: f32) {
+    assert got.distance(want) <= slack
+}
+
+priv fn some_turn(mut t: std.Tape) -> Quat {
+    let r = Rng.new(t.pick(1_000_000))
+    Quat.about(golden_point(mut r, 1.0).unit(), r.range(-TAU, TAU))
+}
+
+priv fn some_point(mut t: std.Tape) -> Vec3 {
+    let x = t.pick(2001).to_f32()
+    let y = t.pick(2001).to_f32()
+    vec3(x, y, t.pick(2001).to_f32()).scale(0.01).sub(vec3(10.0, 10.0, 10.0))
+}
+
+test "a vector without a direction answers up, and a huge one keeps its direction" {
+    let up = vec3(0.0, 1.0, 0.0)
+    let inf = std.f32.INFINITY
+    for v in [Vec3 {}, vec3(1.0e-9, 0.0, 0.0), vec3(std.f32.NAN, 1.0, 0.0), vec3(inf, 0.0, 0.0)] { assert v.unit() == up }
+    check_near(vec3(1.0e30, 0.0, -1.0e30).unit(), vec3(0.70710677, 0.0, -0.70710677), 0.0001)
+    check_near(vec3(std.f32.MAX, 0.0, 0.0).unit(), vec3(1.0, 0.0, 0.0), 0.0001)
+}
+
+test "across is at a right angle" (seed: u64, mut t: std.Tape) {
+    for _ in 0u32..40 {
+        let v = some_point(mut t)
+        assert v.across().is_unit()
+        assert std.f32.abs(v.unit().dot(v.across())) < 0.0001
+    }
+}
+
+test "yaw turns left, pitch looks up, roll drops the right side" {
+    check_near(Quat.from_yaw_pitch_roll(PI / 2.0, 0.0, 0.0).forward(), vec3(-1.0, 0.0, 0.0), 0.0001)
+    check_near(Quat.from_yaw_pitch_roll(0.0, PI / 2.0, 0.0).forward(), vec3(0.0, 1.0, 0.0), 0.0001)
+    check_near(Quat.from_yaw_pitch_roll(0.0, 0.0, PI / 2.0).right(), vec3(0.0, -1.0, 0.0), 0.0001)
+}
+
+test "a turn and its inverse cancel" (seed: u64, mut t: std.Tape) {
+    for _ in 0u32..40 {
+        let q = some_turn(mut t)
+        let v = some_point(mut t)
+        check_near(q.inverse().turn(q.turn(v)), v, 0.0001)
+        check_near(q.times(q.inverse()).turn(v), v, 0.0001)
+    }
+}
+
+test "turns add up in any grouping and keep lengths" (seed: u64, mut t: std.Tape) {
+    for _ in 0u32..40 {
+        let a = some_turn(mut t)
+        let b = some_turn(mut t)
+        let c = some_turn(mut t)
+        let v = some_point(mut t)
+        check_near(a.times(b).times(c).turn(v), a.times(b.times(c)).turn(v), 0.0001)
+        check_near(a.times(b).turn(v), a.turn(b.turn(v)), 0.0001)
+        assert std.f32.abs(a.turn(v).length() - v.length()) < 0.0001
+    }
+}
+
+test "from_to takes one direction to the other" (seed: u64, mut t: std.Tape) {
+    for _ in 0u32..40 {
+        let a = some_point(mut t)
+        let b = some_point(mut t)
+        let q = Quat.from_to(a, b)
+        check_near(q.turn(a.unit()), b.unit(), 0.0001)
+    }
+}
+
+test "from_to copes with equal, opposite and almost opposite directions" {
+    let a = vec3(0.3, -0.5, 0.8)
+    assert Quat.from_to(a, a.scale(7.0)).turn(a).distance(a) < 0.0001
+    for off in [0.0f32, 1.0e-7, 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3] {
+        let b = a.scale(-1.0).add(a.across().scale(off))
+        check_near(Quat.from_to(a, b).turn(a.unit()), b.unit(), 0.0001)
+    }
+}
+
+test "slerp starts at one, ends at the other and turns evenly" (seed: u64, mut t: std.Tape) {
+    for _ in 0u32..40 {
+        let a = some_turn(mut t)
+        let b = some_turn(mut t)
+        let v = some_point(mut t)
+        check_near(a.slerp(b, 0.0).turn(v), a.turn(v), 0.0005)
+        check_near(a.slerp(b, 1.0).turn(v), b.turn(v), 0.0005)
+        // Each quarter of the way turns by the same angle.
+        let step = a.slerp(b, 0.25).dot(a).abs()
+        let next = a.slerp(b, 0.5).dot(a.slerp(b, 0.25)).abs()
+        assert std.f32.abs(step - next) < 0.0001
+    }
+}
+
+test "slerp and toward take the short way, also between a turn and its negative" {
+    let a = Quat.about(vec3(0.0, 1.0, 0.0), 0.2)
+    let b = Quat { x: -a.x, y: -a.y, z: -a.z, w: -a.w }
+    for t in [0.0f32, 0.3, 0.5, 1.0] {
+        check_near(a.slerp(b, t).forward(), a.forward(), 0.0001)
+        check_near(a.toward(b, t).forward(), a.forward(), 0.0001)
+    }
+}
+
+test "a turn of nothing is no turn" {
+    assert Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }.unit() == Quat {}
+    assert Quat { x: std.f32.NAN, y: 0.0, z: 0.0, w: 1.0 }.unit() == Quat {}
+}

@@ -1,0 +1,647 @@
+/// GLB, the binary form of glTF 2.0: bytes in, a `Model` out.
+///
+/// The file is never trusted: every length, place and number is checked before it is used, and `ModelLimits` caps what
+/// it can make this allocate. What is read and what is refused is in `docs/guide/assets.md`.
+namespace bgame
+
+priv const GLB_MAGIC: u32 = 0x4654_6C67
+priv const GLB_JSON: u32 = 0x4E4F_534A
+priv const GLB_BIN: u32 = 0x004E_4942
+
+/// Extensions a file may insist on: those that need nothing beyond what `gltf.blood` does anyway, and the glow strength.
+priv const GLTF_KNOWN: [str; 2] = ["KHR_mesh_quantization", "KHR_materials_emissive_strength"]
+
+pub fn Model.from_glb(file: [u8], limits: ModelLimits) -> Model fails { ModelError } {
+    let f = open_glb(file, limits)?
+    let left = Allowance { vertices: limits.vertices, indices: limits.indices, key_numbers: limits.key_numbers }
+    let pictures = PictureUses { slots: Vec.filled(f.doc.images.len() * 3, .None), list: [] }
+    let materials = [read_material(f, i, mut pictures)? for i in 0..f.doc.materials.len()]
+    let meshes = [read_mesh(f, i, limits, mut left)? for i in 0..f.doc.meshes.len()]
+    let tree = read_tree(f, limits)?
+    if f.doc.skins.len() > limits.skins { fail .TooMuch { of: .Skin, limit: limits.skins.to_u64() } }
+    let skins = [read_skin(f, i, tree, limits)? for i in 0..f.doc.skins.len()]
+    let hangs = [joints_needed(x) for x in meshes]
+    let nodes = [read_node(f, tree, i, hangs, skins)? for i in 0..tree.order.len()]
+    let clips = read_clips(f, tree, limits, mut left)?
+    // Pictures no material uses are still there for the game.
+    for i in 0..f.doc.images.len() {
+        if pictures.slots.view_of()[i * 3..i * 3 + 3].all({ s => s.is_none() }) { let _ = pictures.use_image(f, i.to_u32(), .Color)? }
+    }
+    let skeleton = skeleton_of(nodes)
+    for c in mut clips { c.skeleton = skeleton }
+    let by_name: Vec<u32> = Vec.from_fn(nodes.len(), { i => i.to_u32() })
+    by_name.sort_by { a, b => nodes[a].name.cmp(nodes[b].name) }
+    Model { nodes, meshes, materials, pictures: file_pictures(move pictures, file.len()), skins, clips, extras: extras_of(f.doc.extras), by_name, skeleton }
+}
+
+priv fn file_pictures(move p: PictureUses, file_len: u64) -> Vec<ModelPicture> {
+    for x in mut p.list { x.file_len = file_len }
+    p.list
+}
+
+/// What is left of the limits that count over the whole file.
+@derive(Copy)
+priv struct Allowance { vertices: u64, indices: u64, key_numbers: u64 }
+
+priv fn spend(mut left: u64, wanted: u64, limit: u64, of: ModelPart) fails { ModelError } {
+    if wanted > left { fail .TooMuch { of, limit } }
+    left -= wanted
+}
+
+/// JSON's `null` says no more than nothing at all.
+priv fn extras_of(text: str) -> Extras { Extras { text: if text == "null" { "" } else { text.clone() } } }
+
+// ---------------------------------------------------------------------------
+// The container
+// ---------------------------------------------------------------------------
+
+priv fn open_glb(file: [u8], limits: ModelLimits) -> GltfFile from { file } fails { ModelError } {
+    if file.len() > limits.file_bytes { fail .TooMuch { of: .File, limit: limits.file_bytes } }
+    let r = std.bytes.Reader.new(file)
+    if r.u32_le() != .Some(GLB_MAGIC) { fail .NotGlb }
+    let version = r.u32_le() ?? fail .Truncated { at: 4, need: 12, have: file.len() }
+    if version != 2 { fail .Version { found: version } }
+    let len = r.u32_le() ?? fail .Truncated { at: 8, need: 12, have: file.len() }
+    if len > file.len() { fail .Truncated { at: 8, need: len.to_u64(), have: file.len() } }
+    if len < 12 { fail .Truncated { at: 8, need: 12, have: len.to_u64() } }
+    // What comes after the announced end isn't the file's.
+    let whole = file[0..len]
+    let (kind, json, next) = read_chunk(whole, 12)?
+    if kind != GLB_JSON { fail .NotGlb }
+    if json.len() > limits.json_bytes { fail .TooMuch { of: .Json, limit: limits.json_bytes } }
+    let bin: [u8] = whole[0..0]
+    let bin_at: u64 = 0
+    let at = next
+    while at < whole.len() {
+        let (kind, bytes, next) = read_chunk(whole, at)?
+        // Chunks of other kinds are there to be skipped.
+        if kind == GLB_BIN && bin_at == 0 {
+            bin = bytes
+            bin_at = at + 8
+        }
+        at = next
+    }
+    // Decoding makes a struct of each object, many times as large as `{}`. A brace inside a text counts too, and does no harm.
+    let objects: u64 = 0
+    for b in json {
+        if b == '{' { objects += 1 }
+    }
+    if objects > limits.json_objects { fail .TooMuch { of: .Json, limit: limits.json_objects.to_u64() } }
+    let doc: GltfDoc = std.json.decode_bytes(json) catch {
+        std.json.Bad { at, field, expected, .. } => fail .Json { at: at + 20, field: field.clone(), expected: expected.clone() }
+    }
+    if !doc.asset.version.starts_with("2.") || (doc.asset.min_version is .Some(v) && v != "2.0") {
+        fail .Json { at: 20, field: .Some("version"), expected: "2.0" }
+    }
+    for name in doc.extensions_required {
+        if !GLTF_KNOWN[..].any({ k => k == name }) { fail .Unsupported { spot: ModelSpot { part: .File }, feature: name.clone() } }
+    }
+    if doc.buffers.get_view(0) is .Some(b) {
+        let here = ModelSpot { part: .Buffer }
+        if b.uri.is_some() { fail .Unsupported { spot: here, feature: "a buffer outside of the file" } }
+        if b.byte_length > bin.len() { fail .OutOfRange { spot: here } }
+        bin = bin[0..b.byte_length]
+    }
+    GltfFile { doc, bin, bin_at }
+}
+
+/// The chunk at `at`: its kind, its bytes, and where the next one begins.
+priv fn read_chunk(file: [u8], at: u64) -> (u32, [u8], u64) fails { ModelError } {
+    if file.len() - at < 8 { fail .Truncated { at, need: 8, have: file.len() - at } }
+    let len = std.bytes.load_u32_le(file, at).to_u64()
+    let have = file.len() - at - 8
+    if len > have { fail .Truncated { at, need: len, have } }
+    let from = at + 8
+    // The next chunk begins at a multiple of 4, but some writers count the filling in and some don't.
+    let next = std.num.min((from + len + 3) / 4 * 4, file.len())
+    (std.bytes.load_u32_le(file, at + 4), file[from..from + len], next)
+}
+
+// ---------------------------------------------------------------------------
+// Materials and pictures
+// ---------------------------------------------------------------------------
+
+/// Each image, once for each kind of use.
+priv struct PictureUses { slots: Vec<Option<PictureId>>, list: Vec<ModelPicture> }
+
+priv fn PictureUses.use_image(mut p: PictureUses, f: GltfFile, index: u32, kind: PictureKind) -> PictureId fails { ModelError } {
+    let slot = index.to_u64() * 3 + match kind { .Color => 0, .Data => 1, .Normal => 2 }
+    if p.slots[slot] is .Some(id) { return id }
+    let x = f.doc.images[index]
+    let here = ModelSpot { part: .Image, index }
+    let .Some(v) = x.buffer_view else { fail .Unsupported { spot: here, feature: "an image outside of the file" } }
+    let (bytes, from) = gltf_view(f, v, here)?
+    let id = PictureId { i: p.list.len().to_u32() }
+    p.list.push(ModelPicture { name: x.name.clone(), kind, from, to: from + bytes.len(), file_len: 0 })
+    p.slots[slot] = .Some(id)
+    id
+}
+
+priv fn read_map(f: GltfFile, map: Option<GltfMap>, kind: PictureKind, spot: ModelSpot, mut pictures: PictureUses) -> Option<MaterialMap> fails { ModelError } {
+    let .Some(m) = map else { return .None }
+    let .Some(t) = f.doc.textures.get_view(m.index.to_u64()) else { fail .Missing { spot, part: .Texture, index: m.index } }
+    let here = ModelSpot { part: .Texture, index: m.index }
+    if m.tex_coord > 1 { fail .Unsupported { spot, feature: "a third set of UVs" } }
+    let .Some(source) = t.source else { fail .Unsupported { spot: here, feature: "a texture without a PNG or JPEG" } }
+    if source.to_u64() >= f.doc.images.len() { fail .Missing { spot: here, part: .Image, index: source } }
+    let s = GltfSampler {}
+    if t.sampler is .Some(i) {
+        let .Some(given) = f.doc.samplers.get_view(i.to_u64()) else { fail .Missing { spot: here, part: .Sampler, index: i } }
+        s = given
+    }
+    let at = ModelSpot { part: .Sampler, index: t.sampler ?? 0 }
+    let (minify, between_mips) = read_min_filter(s.min_filter, at)?
+    .Some(MaterialMap {
+        picture: pictures.use_image(f, source, kind)?
+        second_uvs: m.tex_coord == 1
+        wrap_u: read_wrap(s.wrap_s, at)?
+        wrap_v: read_wrap(s.wrap_t, at)?
+        magnify: match s.mag_filter { 9728 => .Nearest, 9729 => .Linear, _ => fail .Invalid { spot: at, expected: "a magFilter of 9728 or 9729" } }
+        minify
+        between_mips
+    })
+}
+
+priv fn read_wrap(code: u32, spot: ModelSpot) -> MapWrap fails { ModelError } {
+    match code {
+        10497 => .Repeat
+        33071 => .Clamp
+        33648 => .Mirror
+        _ => fail .Invalid { spot, expected: "a wrap of 10497, 33071 or 33648" }
+    }
+}
+
+priv fn read_min_filter(code: u32, spot: ModelSpot) -> (MapFilter, Option<MapFilter>) fails { ModelError } {
+    match code {
+        9728 => (.Nearest, .None)
+        9729 => (.Linear, .None)
+        9984 => (.Nearest, .Some(.Nearest))
+        9985 => (.Linear, .Some(.Nearest))
+        9986 => (.Nearest, .Some(.Linear))
+        9987 => (.Linear, .Some(.Linear))
+        _ => fail .Invalid { spot, expected: "a minFilter of 9728, 9729 or 9984 to 9987" }
+    }
+}
+
+priv fn read_material(f: GltfFile, i: u64, mut pictures: PictureUses) -> Material fails { ModelError } {
+    let m = f.doc.materials[i]
+    let spot = ModelSpot { part: .Material, index: i.to_u32() }
+    let pbr = m.pbr_metallic_roughness
+    let c = read_floats(pbr.base_color_factor, 4, "4 color factors", spot)?
+    let e = read_floats(m.emissive_factor, 3, "3 emissive factors", spot)?
+    let strength = if m.extensions.emissive is .Some(x) { x.emissive_strength } else { 1.0 }
+    let normal_scale = if m.normal_texture is .Some(t) { t.scale } else { 1.0 }
+    let occlusion_strength = if m.occlusion_texture is .Some(t) { t.strength } else { 1.0 }
+    let _ = read_floats([pbr.metallic_factor, pbr.roughness_factor, strength, normal_scale, occlusion_strength, m.alpha_cutoff], 6, "finite factors", spot)?
+    let glow = [e[0] * strength, e[1] * strength, e[2] * strength]
+    let _ = read_floats(glow, 3, "finite factors", spot)?
+    Material {
+        name: m.name.clone()
+        color: [c[0], c[1], c[2], c[3]]
+        metalness: pbr.metallic_factor
+        roughness: pbr.roughness_factor
+        glow
+        normal_scale
+        occlusion_strength
+        color_map: read_map(f, pbr.base_color_texture, .Color, spot, mut pictures)?
+        metal_rough_map: read_map(f, pbr.metallic_roughness_texture, .Data, spot, mut pictures)?
+        normal_map: read_map(f, m.normal_texture, .Normal, spot, mut pictures)?
+        occlusion_map: read_map(f, m.occlusion_texture, .Data, spot, mut pictures)?
+        glow_map: read_map(f, m.emissive_texture, .Color, spot, mut pictures)?
+        alpha: match m.alpha_mode { .Opaque => .Opaque, .Mask => .Mask { cutoff: m.alpha_cutoff }, .Blend => .Blend }
+        double_sided: m.double_sided
+        extras: extras_of(m.extras)
+    }
+}
+
+/// A list from the JSON that has to have `count` finite numbers.
+priv fn read_floats(xs: [f32], count: u64, expected: str, spot: ModelSpot) -> [f32] from { xs } fails { ModelError } {
+    if xs.len() != count || !xs.all({ x => std.f32.is_finite(x) }) { fail .Invalid { spot, expected: expected.clone() } }
+    xs
+}
+
+// ---------------------------------------------------------------------------
+// Meshes
+// ---------------------------------------------------------------------------
+
+priv fn read_mesh(f: GltfFile, i: u64, limits: ModelLimits, mut left: Allowance) -> ModelMesh fails { ModelError } {
+    let m = f.doc.meshes[i]
+    ModelMesh {
+        name: m.name.clone()
+        parts: [read_part(f, i, k, limits, mut left)? for k in 0..m.primitives.len()]
+        extras: extras_of(m.extras)
+    }
+}
+
+priv fn read_part(f: GltfFile, of: u64, k: u64, limits: ModelLimits, mut left: Allowance) -> MeshPart fails { ModelError } {
+    let p = f.doc.meshes[of].primitives[k]
+    let spot = ModelSpot { part: .Primitive, index: of.to_u32(), item: k.to_u32() }
+    if !(p.targets is "" | "null" | "[]") { fail .Unsupported { spot, feature: "morph targets" } }
+    let a = p.attributes
+    let .Some(position) = a.position else { fail .Invalid { spot, expected: "a POSITION" } }
+    if a.more_joints.is_some() { fail .Unsupported { spot, feature: "more than four joints for each vertex" } }
+    let places = gltf_numbers(f, position, .Vec3, spot)?
+    let count = places.count
+    spend(mut left.vertices, count, limits.vertices, .Vertex)?
+    let mesh = Mesh {}
+    push_floats(places, mut mesh.positions)?
+    push_attribute(f, a.normal, .Vec3, count, spot, mut mesh.normals)?
+    push_attribute(f, a.tangent, .Vec4, count, spot, mut mesh.tangents)?
+    even_lengths(mut mesh.normals, 3)
+    even_lengths(mut mesh.tangents, 4)
+    push_attribute(f, a.uvs, .Vec2, count, spot, mut mesh.uvs)?
+    push_attribute(f, a.uvs2, .Vec2, count, spot, mut mesh.uvs2)?
+    if a.color is .Some(c) { read_colors(f, c, count, spot, mut mesh.colors)? }
+    match (a.joints, a.weights) {
+        (.Some(j), .Some(w)) => {
+            let joints: Vec<u32> = []
+            push_wholes(gltf_attribute(f, j, .Vec4, count, spot)?, mut joints)?
+            for x in joints {
+                if x > 255 { fail .Invalid { spot, expected: "joints below 256" } }
+                mesh.joints.push(x.to_u8())
+            }
+            push_floats(gltf_attribute(f, w, .Vec4, count, spot)?, mut mesh.weights)?
+            even_weights(mut mesh.weights, spot)?
+        }
+        (.None, .None) => {}
+        _ => fail .Invalid { spot, expected: "JOINTS_0 and WEIGHTS_0 together" }
+    }
+    mesh.indices = read_indices(f, p, count, spot, limits, mut left)?
+    let material: Option<MaterialId> = .None
+    if p.material is .Some(m) {
+        if m.to_u64() >= f.doc.materials.len() { fail .Missing { spot, part: .Material, index: m } }
+        material = .Some(MaterialId { i: m })
+    }
+    MeshPart { mesh, material }
+}
+
+/// An accessor with one element for each vertex.
+priv fn gltf_attribute(f: GltfFile, index: u32, shape: GltfShape, count: u64, spot: ModelSpot) -> NumberList from { f } fails { ModelError } {
+    let l = gltf_numbers(f, index, shape, spot)?
+    if l.count != count { fail .Invalid { spot, expected: "as many of each attribute as positions" } }
+    l
+}
+
+priv fn push_attribute(f: GltfFile, index: Option<u32>, shape: GltfShape, count: u64, spot: ModelSpot, mut out: Vec<f32>) fails { ModelError } {
+    if index is .Some(i) { push_floats(gltf_attribute(f, i, shape, count, spot)?, mut out)? }
+}
+
+/// Colors come with alpha or without. Without, it is 1.
+priv fn read_colors(f: GltfFile, index: u32, count: u64, spot: ModelSpot, mut out: Vec<f32>) fails { ModelError } {
+    if f.doc.accessors.get_view(index.to_u64()) is .Some(a) && a.shape is .Vec3 {
+        let rgb: Vec<f32> = []
+        push_floats(gltf_attribute(f, index, .Vec3, count, spot)?, mut rgb)?
+        out.reserve(count * 4)
+        for i in 0..count {
+            for k in 0..3 { out.push(rgb[i * 3 + k]) }
+            out.push(1.0)
+        }
+    } else {
+        push_floats(gltf_attribute(f, index, .Vec4, count, spot)?, mut out)?
+    }
+}
+
+/// Gives the first three of every `width` numbers length 1. Stored as small whole numbers, they miss it by a little.
+/// One without a direction points up.
+priv fn even_lengths(mut xs: Vec<f32>, width: u64) {
+    for i in 0..xs.len() / width {
+        let at = i * width
+        let v = vec3(xs[at], xs[at + 1], xs[at + 2]).unit()
+        xs[at] = v.x
+        xs[at + 1] = v.y
+        xs[at + 2] = v.z
+    }
+}
+
+/// Makes the four weights of each vertex add up to 1. Rounded to bytes, they often miss it by a little.
+/// A vertex nobody gave a weight hangs on its first joint.
+priv fn even_weights(mut w: Vec<f32>, spot: ModelSpot) fails { ModelError } {
+    for v in 0..w.len() / 4 {
+        let sum: f32 = 0.0
+        for k in 0..4 {
+            if w[v * 4 + k] < 0.0 { fail .Invalid { spot, expected: "weights of 0 or more" } }
+            sum += w[v * 4 + k]
+        }
+        if !std.f32.is_finite(sum) { fail .Invalid { spot, expected: "weights that add up to 1" } }
+        if sum < 0.000001 {
+            for k in 0..4 { w[v * 4 + k] = if k == 0 { 1.0 } else { 0.0 } }
+        } else {
+            for k in 0..4 { w[v * 4 + k] /= sum }
+        }
+    }
+}
+
+priv fn read_indices(f: GltfFile, p: GltfPrimitive, vertices: u64, spot: ModelSpot, limits: ModelLimits, mut left: Allowance) -> Vec<u32> fails { ModelError } {
+    let raw: Vec<u32> = []
+    if p.indices is .Some(i) {
+        let l = gltf_numbers(f, i, .Scalar, spot)?
+        spend(mut left.indices, l.count, limits.indices, .Index)?
+        push_wholes(l, mut raw)?
+        if !raw.all({ x => x < vertices }) { fail .Invalid { spot, expected: "indices of vertices that are there" } }
+    } else {
+        spend(mut left.indices, vertices, limits.indices, .Index)?
+        raw = Vec.from_fn(vertices, { x => x.to_u32() })
+    }
+    let corners = raw.len()
+    match p.mode {
+        4 => {
+            if corners % 3 != 0 { fail .Invalid { spot, expected: "three indices for each triangle" } }
+            return raw
+        }
+        5 | 6 => {}
+        0 | 1 | 2 | 3 => fail .Unsupported { spot, feature: "points and lines" }
+        _ => fail .Invalid { spot, expected: "a mode from 0 to 6" }
+    }
+    if corners < 3 { fail .Invalid { spot, expected: "at least three indices" } }
+    // `raw` is already paid for; the list of triangles is up to three times as long.
+    spend(mut left.indices, (corners - 2) * 3, limits.indices, .Index)?
+    let out: Vec<u32> = Vec.with_capacity((corners - 2) * 3)
+    for i in 0..corners - 2 {
+        // In a strip every second triangle is turned over, so its last two corners change places.
+        let (a, b, c) = if p.mode == 6 { (0u64, i + 1, i + 2) } else if i % 2 == 0 { (i, i + 1, i + 2) } else { (i, i + 2, i + 1) }
+        out.push(raw[a])
+        out.push(raw[b])
+        out.push(raw[c])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+// ---------------------------------------------------------------------------
+
+/// The nodes in the order the model has them. `order` gives the file's number for each, `place` the other way around.
+priv struct NodeTree { order: Vec<u32>, place: Vec<u32>, parent: Vec<Option<u32>>, shown: Vec<bool> }
+
+priv fn read_tree(f: GltfFile, limits: ModelLimits) -> NodeTree fails { ModelError } {
+    let nodes = f.doc.nodes
+    let count = nodes.len()
+    if count > limits.nodes { fail .TooMuch { of: .Node, limit: limits.nodes.to_u64() } }
+    let parent: Vec<Option<u32>> = Vec.filled(count, .None)
+    for i in 0..count {
+        let spot = ModelSpot { part: .Node, index: i.to_u32() }
+        for c in nodes[i].children {
+            if c.to_u64() >= count { fail .Missing { spot, part: .Node, index: c } }
+            if parent[c].is_some() { fail .Invalid { spot, expected: "children that have no other parent" } }
+            parent[c] = .Some(i.to_u32())
+        }
+    }
+    // Roots first, then their children, and so on: a parent always comes before its children.
+    let order: Vec<u32> = [i.to_u32() for i in 0..count if parent[i].is_none()]
+    let next: u64 = 0
+    while next < order.len() {
+        for c in nodes[order[next]].children { order.push(c) }
+        next += 1
+    }
+    if order.len() < count {
+        // Whoever has a parent but can't be reached from a root is in a circle or below one.
+        fail .Invalid { spot: ModelSpot { part: .Node }, expected: "no node that is its own ancestor" }
+    }
+    let place: Vec<u32> = Vec.filled(count, 0)
+    for i in 0..count { place[order[i]] = i.to_u32() }
+    NodeTree { shown: read_scene(f, order, parent)?, order, place, parent }
+}
+
+/// Which nodes the file's scene shows, by the file's numbers. Without any scene, all of them.
+priv fn read_scene(f: GltfFile, order: [u32], parent: [Option<u32>]) -> Vec<bool> fails { ModelError } {
+    let shown: Vec<bool> = Vec.filled(order.len(), f.doc.scenes.is_empty())
+    if f.doc.scenes.is_empty() { return shown }
+    let index = f.doc.scene ?? 0
+    let .Some(scene) = f.doc.scenes.get_view(index.to_u64()) else { fail .Missing { spot: ModelSpot { part: .File }, part: .Scene, index } }
+    for n in scene.nodes {
+        if n.to_u64() >= shown.len() { fail .Missing { spot: ModelSpot { part: .Scene, index }, part: .Node, index: n } }
+        shown[n] = true
+    }
+    for i in order {
+        if parent[i] is .Some(p) && shown[p] { shown[i] = true }
+    }
+    shown
+}
+
+/// How many joints a skin needs for a mesh: 0 when a part of it doesn't hang on any. Found once for each mesh, because
+/// thousands of nodes may share one.
+priv fn joints_needed(m: ModelMesh) -> u32 {
+    let most: u32 = 0
+    for part in m.parts {
+        if part.mesh.joints.is_empty() { return 0 }
+        for j in part.mesh.joints { most = std.num.max(most, j.to_u32() + 1) }
+    }
+    most
+}
+
+priv fn read_node(f: GltfFile, tree: NodeTree, i: u64, hangs: [u32], skins: [Skin]) -> ModelNode fails { ModelError } {
+    let index = tree.order[i]
+    let n = f.doc.nodes[index]
+    let spot = ModelSpot { part: .Node, index }
+    if n.mesh is .Some(m) {
+        if m.to_u64() >= hangs.len() { fail .Missing { spot, part: .Mesh, index: m } }
+    }
+    if n.skin is .Some(s) {
+        if s.to_u64() >= skins.len() { fail .Missing { spot, part: .Skin, index: s } }
+        let .Some(m) = n.mesh else { fail .Invalid { spot, expected: "a mesh beside the skin" } }
+        if hangs[m] == 0 { fail .Invalid { spot, expected: "joints and weights in a mesh with a skin" } }
+        if hangs[m] > skins[s].joints.len() { fail .Invalid { spot, expected: "a mesh whose joints are all in its skin" } }
+    }
+    let parent: Option<NodeId> = .None
+    if tree.parent[index] is .Some(p) { parent = .Some(NodeId { i: tree.place[p] }) }
+    let mesh: Option<MeshId> = .None
+    if n.mesh is .Some(m) { mesh = .Some(MeshId { i: m }) }
+    let skin: Option<SkinId> = .None
+    if n.skin is .Some(s) { skin = .Some(SkinId { i: s }) }
+    ModelNode { name: n.name.clone(), parent, rest: read_place_of(n, spot)?, mesh, skin, in_scene: tree.shown[index], extras: extras_of(n.extras) }
+}
+
+priv fn read_place_of(n: GltfNode, spot: ModelSpot) -> NodePlace fails { ModelError } {
+    if n.matrix is .Some(m) {
+        if n.translation.is_some() || n.rotation.is_some() || n.scale.is_some() {
+            fail .Invalid { spot, expected: "a matrix or a translation, rotation and scale, not both" }
+        }
+        return split_matrix(read_floats(m, 16, "a matrix of 16 numbers", spot)?, spot)?
+    }
+    let t = NodePlace {}
+    if n.translation is .Some(v) {
+        let x = read_floats(v, 3, "a translation of 3 numbers", spot)?
+        t.at = vec3(x[0], x[1], x[2])
+    }
+    if n.rotation is .Some(v) {
+        let x = read_floats(v, 4, "a rotation of 4 numbers", spot)?
+        t.turn = read_turn(Quat { x: x[0], y: x[1], z: x[2], w: x[3] }, spot)?
+    }
+    if n.scale is .Some(v) {
+        let x = read_floats(v, 3, "a scale of 3 numbers", spot)?
+        t.scale = vec3(x[0], x[1], x[2])
+    }
+    t
+}
+
+/// A rotation of length 1, from one that is near it. Rounding leaves most of them a little off.
+priv fn read_turn(q: Quat, spot: ModelSpot) -> Quat fails { ModelError } {
+    let square = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if square > 0.81 && square < 1.21 { q.unit() } else { fail .Invalid { spot, expected: "a rotation of length 1" } }
+}
+
+/// The move, turn and scale a matrix is made of. One that also leans can't be split, and glTF forbids it.
+priv fn split_matrix(m: [f32], spot: ModelSpot) -> NodePlace fails { ModelError } {
+    let (a, b, c) = (vec3(m[0], m[1], m[2]), vec3(m[4], m[5], m[6]), vec3(m[8], m[9], m[10]))
+    let scale = vec3(a.length(), b.length(), c.length())
+    if !ends_plainly(m) || !std.f32.is_finite(scale.x + scale.y + scale.z) { fail .Invalid { spot, expected: "a matrix that moves, turns and scales" } }
+    let axes: [Vec3; 3] = [a, b, c]
+    fill_axes(mut axes)
+    a = axes[0]
+    b = axes[1]
+    c = axes[2]
+    let lean = std.f32.max(std.f32.abs(a.dot(b)), std.f32.max(std.f32.abs(b.dot(c)), std.f32.abs(c.dot(a))))
+    if !(lean < 0.001) { fail .Invalid { spot, expected: "a matrix that moves, turns and scales" } }
+    if a.cross(b).dot(c) < 0.0 {
+        // A mirror: turning the x axis around leaves a plain rotation.
+        a = a.scale(-1.0)
+        scale.x = -scale.x
+    }
+    NodePlace { at: vec3(m[12], m[13], m[14]), turn: turn_from_axes(a, b, c), scale }
+}
+
+/// Whether the last row is 0, 0, 0, 1, but for the rounding of tools that worked it out.
+priv fn ends_plainly(m: [f32]) -> bool {
+    let off = std.f32.abs(m[3]) + std.f32.abs(m[7]) + std.f32.abs(m[11]) + std.f32.abs(m[15] - 1.0)
+    off < 0.0001
+}
+
+/// Makes the axes of a matrix 1 long. One that is 0 long, as in a node hidden by its scale, gets any direction that is
+/// square to the others.
+priv fn fill_axes(mut axes: [Vec3; 3]) {
+    let long: [bool; 3] = [false; 3]
+    for k in 0..3 {
+        let l = axes[k].length()
+        if l > 0.0 {
+            axes[k] = axes[k].scale(1.0 / l)
+            long[k] = true
+        }
+    }
+    let first: u64 = if long[0] { 0 } else if long[1] { 1 } else { 2 }
+    if !long[first] { axes[first] = vec3(0.0, 0.0, 1.0) }
+    let (next, last) = ((first + 1) % 3, (first + 2) % 3)
+    if !long[next] {
+        let beside = if std.f32.abs(axes[first].x) < 0.9 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 1.0, 0.0) }
+        axes[next] = if long[last] { axes[last].cross(axes[first]) } else { axes[first].cross(beside).unit() }
+    }
+    if !long[last] { axes[last] = axes[first].cross(axes[next]) }
+}
+
+/// The rotation that takes x, y and z to these three. Starts from the largest part, so that nothing small divides.
+priv fn turn_from_axes(a: Vec3, b: Vec3, c: Vec3) -> Quat {
+    let sum = a.x + b.y + c.z
+    let q = if sum > 0.0 {
+        Quat { x: b.z - c.y, y: c.x - a.z, z: a.y - b.x, w: 1.0 + sum }
+    } else if a.x > b.y && a.x > c.z {
+        Quat { x: 1.0 + a.x - b.y - c.z, y: a.y + b.x, z: a.z + c.x, w: b.z - c.y }
+    } else if b.y > c.z {
+        Quat { x: a.y + b.x, y: 1.0 + b.y - a.x - c.z, z: b.z + c.y, w: c.x - a.z }
+    } else {
+        Quat { x: a.z + c.x, y: b.z + c.y, z: 1.0 + c.z - a.x - b.y, w: a.y - b.x }
+    }
+    q.unit()
+}
+
+// ---------------------------------------------------------------------------
+// Skins and clips
+// ---------------------------------------------------------------------------
+
+priv fn read_skin(f: GltfFile, i: u64, tree: NodeTree, limits: ModelLimits) -> Skin fails { ModelError } {
+    let s = f.doc.skins[i]
+    let spot = ModelSpot { part: .Skin, index: i.to_u32() }
+    if s.joints.is_empty() { fail .Invalid { spot, expected: "at least one joint" } }
+    if s.joints.len() > limits.joints { fail .TooMuch { of: .Skin, limit: limits.joints.to_u64() } }
+    let joints: Vec<NodeId> = Vec.with_capacity(s.joints.len())
+    for j in s.joints {
+        if j.to_u64() >= tree.place.len() { fail .Missing { spot, part: .Node, index: j } }
+        joints.push(NodeId { i: tree.place[j] })
+    }
+    let inverse_binds: Vec<Mat4> = Vec.filled(joints.len(), Mat4.identity())
+    if s.inverse_bind_matrices is .Some(a) {
+        let l = gltf_numbers(f, a, .Mat4, spot)?
+        // More are allowed, but not read: a file could name a million.
+        if l.count < joints.len() { fail .Invalid { spot, expected: "a matrix for each joint" } }
+        l.wanted = joints.len()
+        let xs: Vec<f32> = []
+        push_floats(l, mut xs)?
+        for k in 0..joints.len() {
+            for n in 0..16 { inverse_binds[k].m[n] = xs[k * 16 + n] }
+            let m = inverse_binds[k].m
+            if !ends_plainly(m) { fail .Invalid { spot, expected: "matrices whose last row is 0, 0, 0, 1" } }
+            for n in 0..4 { inverse_binds[k].m[n * 4 + 3] = if n == 3 { 1.0 } else { 0.0 } }
+        }
+    }
+    Skin { name: s.name.clone(), joints, inverse_binds }
+}
+
+/// Where a clip has put the times of an accessor. `clip` tells this clip's entries from older ones, so that the table is
+/// made once for the file and not once for each clip.
+@derive(Copy)
+priv struct TimesAt { clip: u32, first: u32, keys: u32 }
+
+priv fn read_clips(f: GltfFile, tree: NodeTree, limits: ModelLimits, mut left: Allowance) -> Vec<Clip> fails { ModelError } {
+    let shared: Vec<TimesAt> = Vec.filled(f.doc.accessors.len(), TimesAt { clip: std.u32.MAX, first: 0, keys: 0 })
+    [read_clip(f, i.to_u32(), tree, limits, mut shared, mut left)? for i in 0..f.doc.animations.len()]
+}
+
+priv fn read_clip(f: GltfFile, index: u32, tree: NodeTree, limits: ModelLimits, mut shared: Vec<TimesAt>, mut left: Allowance) -> Clip fails { ModelError } {
+    let a = f.doc.animations[index]
+    let clip = Clip { name: a.name.clone(), duration: 0.0, channels: [], extras: extras_of(a.extras), times: [], values: [], skeleton: SkeletonId {} }
+    for k in 0..a.channels.len() {
+        let ch = a.channels[k]
+        let spot = ModelSpot { part: .Channel, index, item: k.to_u32() }
+        // A channel without a node belongs to an extension, and glTF says to skip it.
+        let .Some(node) = ch.target.node else { continue }
+        if node.to_u64() >= tree.place.len() { fail .Missing { spot, part: .Node, index: node } }
+        let .Some(keys) = a.samplers.get_view(ch.sampler.to_u64()) else { fail .Missing { spot, part: .Sampler, index: ch.sampler } }
+        let (path, shape) = read_path(ch.target.path, spot)?
+        let mode: KeyMode = match keys.interpolation { .Step => .Step, .Linear => .Linear, .CubicSpline => .Cubic }
+        let at = read_times(f, keys.input, index, spot, limits, mut shared, mut clip, mut left)?
+        let values = gltf_numbers(f, keys.output, shape, spot)?
+        let each: u64 = if mode is .Cubic { 3 } else { 1 }
+        if values.count != at.keys.to_u64() * each { fail .Invalid { spot, expected: "as many values as times" } }
+        spend(mut left.key_numbers, values.count * values.width, limits.key_numbers, .Key)?
+        let first_value = clip.values.len()
+        push_floats(values, mut clip.values)?
+        if path is .Turn {
+            for i in 0..at.keys {
+                let v = first_value + (i.to_u64() * each + each / 2) * 4
+                let q = read_turn(Quat { x: clip.values[v], y: clip.values[v + 1], z: clip.values[v + 2], w: clip.values[v + 3] }, spot)?
+                clip.values[v] = q.x
+                clip.values[v + 1] = q.y
+                clip.values[v + 2] = q.z
+                clip.values[v + 3] = q.w
+            }
+        }
+        clip.channels.push(ClipChannel { node: NodeId { i: tree.place[node] }, path, mode, first_time: at.first, keys: at.keys, first_value: first_value.to_u32() })
+    }
+    clip
+}
+
+priv fn read_path(path: str, spot: ModelSpot) -> (ClipPath, GltfShape) fails { ModelError } {
+    match path {
+        "translation" => (.Move, .Vec3)
+        "rotation" => (.Turn, .Vec4)
+        "scale" => (.Scale, .Vec3)
+        "weights" => fail .Unsupported { spot, feature: "morph targets" }
+        _ => fail .Invalid { spot, expected: "a path of translation, rotation or scale" }
+    }
+}
+
+/// The times of a channel, from the clip if another channel already brought them.
+priv fn read_times(f: GltfFile, input: u32, index: u32, spot: ModelSpot, limits: ModelLimits, mut shared: Vec<TimesAt>, mut clip: Clip, mut left: Allowance) -> TimesAt fails { ModelError } {
+    let l = gltf_numbers(f, input, .Scalar, spot)?
+    if shared[input].clip == index { return shared[input] }
+    if !(l.component is .F32) { fail .Invalid { spot, expected: "times as floats" } }
+    spend(mut left.key_numbers, l.count, limits.key_numbers, .Key)?
+    let first = clip.times.len()
+    push_floats(l, mut clip.times)?
+    for i in first..clip.times.len() {
+        let rising = if i == first { clip.times[i] >= 0.0 } else { clip.times[i] > clip.times[i - 1] }
+        if !rising { fail .Invalid { spot, expected: "times that rise from 0 or later" } }
+    }
+    clip.duration = std.f32.max(clip.duration, clip.times[clip.times.len() - 1])
+    let at = TimesAt { clip: index, first: first.to_u32(), keys: l.count.to_u32() }
+    shared[input] = at
+    at
+}

@@ -1,0 +1,312 @@
+/// Clips and poses. Everything here runs each frame: once a pose has been made, nothing allocates.
+///
+/// A `Pose` is where each node is in its parent; a clip writes into it, another pose is blended over it, a joint is bent
+/// on top. `WorldPose` follows from it: where each node is in the model, and from that the matrices for the GPU.
+namespace bgame
+
+@derive(Copy, Eq, Show)
+pub enum ClipPath { Move, Turn, Scale }
+
+/// How a clip gets from one key to the next.
+@derive(Copy, Eq, Show)
+pub enum KeyMode { Step, Linear, Cubic }
+
+/// One node's movement in a clip. Its keys lie in the clip's lists.
+@derive(Copy, Eq, Show)
+pub struct ClipChannel {
+    pub node: NodeId
+    pub path: ClipPath
+    pub mode: KeyMode
+    priv first_time: u32
+    priv keys: u32
+    priv first_value: u32
+}
+
+pub struct Clip {
+    pub name: str
+    /// Seconds
+    pub duration: f32
+    pub channels: Vec<ClipChannel>
+    pub extras: Extras
+    priv times: Vec<f32>
+    priv values: Vec<f32>
+    priv skeleton: SkeletonId
+}
+
+/// Where each node of a model is in its parent.
+pub struct Pose { priv nodes: Vec<NodePlace>, priv skeleton: SkeletonId }
+
+/// A model at rest.
+pub fn Pose.new(m: Model) -> Pose { Pose { nodes: [n.rest for n in m.nodes], skeleton: m.skeleton } }
+
+/// Back to rest. A clip only moves the nodes it has keys for, so do this first when clips change.
+pub fn Pose.set_rest(mut p: Pose, m: Model) requires p.skeleton == m.skeleton {
+    for i in 0..m.nodes.len() { p.nodes[i] = m.nodes[i].rest }
+}
+
+/// Becomes the same as `from`.
+pub fn Pose.set(mut p: Pose, from: Pose) requires p.skeleton == from.skeleton {
+    for i in 0..from.nodes.len() { p.nodes[i] = from.nodes[i] }
+}
+
+pub fn Pose.local(p: Pose, id: NodeId) -> NodePlace { p.nodes[id.i] }
+pub fn Pose.set_local(mut p: Pose, id: NodeId, t: NodePlace) { p.nodes[id.i] = t }
+
+/// Turns one joint further, about its own axes, on top of what clips made of it.
+pub fn Pose.bend(mut p: Pose, id: NodeId, turn: Quat) { p.nodes[id.i].turn = p.nodes[id.i].turn.times(turn).unit() }
+
+priv fn between(a: NodePlace, b: NodePlace, t: f32) -> NodePlace {
+    NodePlace { at: a.at.mix(b.at, t), turn: a.turn.toward(b.turn, t), scale: a.scale.mix(b.scale, t) }
+}
+
+/// Goes `amount` of the way to `other`: 0 changes nothing, 1 becomes `other`.
+pub fn Pose.blend(mut p: Pose, other: Pose, amount: f32) requires p.skeleton == other.skeleton {
+    let t = saturate(amount)
+    for i in 0..other.nodes.len() { p.nodes[i] = between(p.nodes[i], other.nodes[i], t) }
+}
+
+/// How much each node takes part in a blend, for example only the upper body.
+pub struct PoseMask { priv amount: Vec<f32>, priv skeleton: SkeletonId }
+
+/// `top` and everything below it takes part, the rest doesn't.
+pub fn PoseMask.below(m: Model, top: NodeId) -> PoseMask {
+    let amount: Vec<f32> = Vec.filled(m.nodes.len(), 0.0)
+    for i in 0..m.nodes.len() {
+        // A parent has its amount before its children ask for it.
+        let inside = i == top.i || (m.nodes[i].parent is .Some(p) && amount[p.i] == 1.0)
+        if inside { amount[i] = 1.0 }
+    }
+    PoseMask { amount, skeleton: m.skeleton }
+}
+
+/// `blend`, times how much each node takes part.
+pub fn Pose.blend_masked(mut p: Pose, other: Pose, amount: f32, mask: PoseMask)
+    requires p.skeleton == other.skeleton && p.skeleton == mask.skeleton
+{
+    for i in 0..other.nodes.len() {
+        let t = saturate(amount * mask.amount[i])
+        if t > 0.0 { p.nodes[i] = between(p.nodes[i], other.nodes[i], t) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clips
+// ---------------------------------------------------------------------------
+
+/// A time in a clip that starts over at its end.
+pub fn Clip.wrap(c: Clip, seconds: f32) -> f32 {
+    if c.duration > 0.0 { std.f32.rem_euclid(seconds, c.duration) } else { 0.0 }
+}
+
+/// The keys around a time: `at` and the next one, and how far it is between them.
+@derive(Copy)
+priv struct KeySpan { at: u64, part: f32, seconds: f32 }
+
+/// Before the first key it is the first, after the last the last.
+priv fn find_span(times: [f32], t: f32) -> KeySpan {
+    let after = times.partition_point { k => k <= t }
+    if after == 0 { return KeySpan { at: 0, part: 0.0, seconds: 0.0 } }
+    if after == times.len() { return KeySpan { at: after - 1, part: 0.0, seconds: 0.0 } }
+    let seconds = times[after] - times[after - 1]
+    KeySpan { at: after - 1, part: (t - times[after - 1]) / seconds, seconds }
+}
+
+/// Moves the nodes the clip has keys for to where they are at `seconds`. The others stay.
+pub fn Clip.sample(c: Clip, seconds: f32, mut pose: Pose) requires pose.skeleton == c.skeleton {
+    let last = c.first_channel_span(seconds)
+    for ch in c.channels {
+        last = c.span_for(ch, last, seconds)
+        let i = ch.node.i
+        match ch.path {
+            .Move => pose.nodes[i].at = c.vector_at(ch, last.1)
+            .Scale => pose.nodes[i].scale = c.vector_at(ch, last.1)
+            .Turn => pose.nodes[i].turn = c.turn_at(ch, last.1)
+        }
+    }
+}
+
+/// `sample` on a model the clip wasn't made for, by way of `map`. Nodes the other model doesn't have are left out.
+pub fn Clip.sample_mapped(c: Clip, map: ClipMap, seconds: f32, mut pose: Pose)
+    requires c.skeleton == map.from && pose.skeleton == map.onto
+{
+    let last = c.first_channel_span(seconds)
+    for ch in c.channels {
+        let .Some(to) = map.to[ch.node.i] else { continue }
+        last = c.span_for(ch, last, seconds)
+        let i = to.node.i
+        match ch.path {
+            .Move => pose.nodes[i].at = c.vector_at(ch, last.1).scale(to.stretch).add(to.shift)
+            .Scale => pose.nodes[i].scale = c.vector_at(ch, last.1)
+            .Turn => pose.nodes[i].turn = c.turn_at(ch, last.1)
+        }
+    }
+}
+
+/// Channels made together share their times, so the last search often answers the next one too.
+priv fn Clip.first_channel_span(c: Clip, t: f32) -> (u32, KeySpan) {
+    if c.channels.is_empty() { return (0, KeySpan { at: 0, part: 0.0, seconds: 0.0 }) }
+    (c.channels[0].first_time, find_span(c.times_of(c.channels[0]), t))
+}
+
+@inline
+priv fn Clip.span_for(c: Clip, ch: ClipChannel, last: (u32, KeySpan), t: f32) -> (u32, KeySpan) {
+    if ch.first_time == last.0 { last } else { (ch.first_time, find_span(c.times_of(ch), t)) }
+}
+
+@inline
+priv fn Clip.times_of(c: Clip, ch: ClipChannel) -> [f32] {
+    let from = ch.first_time.to_u64()
+    c.times.view_of()[from..from + ch.keys.to_u64()]
+}
+
+@inline
+priv fn Clip.vector(c: Clip, i: u64) -> Vec3 { vec3(c.values[i], c.values[i + 1], c.values[i + 2]) }
+
+@inline
+priv fn Clip.quat(c: Clip, i: u64) -> Quat {
+    Quat { x: c.values[i], y: c.values[i + 1], z: c.values[i + 2], w: c.values[i + 3] }
+}
+
+/// The four weights of a cubic Hermite curve: value, outgoing slope, next value, its incoming slope.
+priv fn hermite(s: KeySpan) -> (f32, f32, f32, f32) {
+    let t = s.part
+    let t2 = t * t
+    let t3 = t2 * t
+    (2.0 * t3 - 3.0 * t2 + 1.0, s.seconds * (t3 - 2.0 * t2 + t), 3.0 * t2 - 2.0 * t3, s.seconds * (t3 - t2))
+}
+
+priv fn Clip.vector_at(c: Clip, ch: ClipChannel, s: KeySpan) -> Vec3 {
+    let base = ch.first_value.to_u64()
+    match ch.mode {
+        .Step => c.vector(base + s.at * 3)
+        .Linear => {
+            let a = c.vector(base + s.at * 3)
+            if s.part == 0.0 { a } else { a.mix(c.vector(base + s.at * 3 + 3), s.part) }
+        }
+        .Cubic => {
+            // For each key: the slope coming in, the value, the slope going out.
+            let k = base + s.at * 9
+            if s.part == 0.0 { return c.vector(k + 3) }
+            let (a, da, b, db) = hermite(s)
+            c.vector(k + 3).scale(a).add(c.vector(k + 6).scale(da)).add(c.vector(k + 12).scale(b)).add(c.vector(k + 9).scale(db))
+        }
+    }
+}
+
+priv fn Clip.turn_at(c: Clip, ch: ClipChannel, s: KeySpan) -> Quat {
+    let base = ch.first_value.to_u64()
+    match ch.mode {
+        .Step => c.quat(base + s.at * 4)
+        .Linear => {
+            let a = c.quat(base + s.at * 4)
+            if s.part == 0.0 { a } else { slerp(a, c.quat(base + s.at * 4 + 4), s.part) }
+        }
+        .Cubic => {
+            let k = base + s.at * 12
+            if s.part == 0.0 { return c.quat(k + 4) }
+            let (wa, wda, wb, wdb) = hermite(s)
+            let (a, da, b, db) = (c.quat(k + 4), c.quat(k + 8), c.quat(k + 16), c.quat(k + 12))
+            Quat {
+                x: a.x * wa + da.x * wda + b.x * wb + db.x * wdb
+                y: a.y * wa + da.y * wda + b.y * wb + db.y * wdb
+                z: a.z * wa + da.z * wda + b.z * wb + db.z * wdb
+                w: a.w * wa + da.w * wda + b.w * wb + db.w * wdb
+            }.unit()
+        }
+    }
+}
+
+/// From `a` to `b` at an even speed, the short way round, as glTF asks for between two keys. `Quat.toward` is a little
+/// uneven over large angles, which nobody sees in a blend.
+priv fn slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let same = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let near = std.f32.abs(same)
+    // Closer than two degrees the even speed can't be told from the straight line, and the sine would lose digits.
+    if near > 0.9995 { return a.toward(b, t) }
+    let angle = std.f32.acos(near)
+    let below = 1.0 / std.f32.sin(angle)
+    let r = std.f32.sin((1.0 - t) * angle) * below
+    let s = std.f32.sin(t * angle) * below * (if same < 0.0 { -1.0 } else { 1.0 })
+    Quat { x: a.x * r + b.x * s, y: a.y * r + b.y * s, z: a.z * r + b.z * s, w: a.w * r + b.w * s }.unit()
+}
+
+// ---------------------------------------------------------------------------
+// One model's clips on another
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct MappedNode { node: NodeId, stretch: f32, shift: Vec3 }
+
+/// Which node of one model is which of another: those with the same name, if each has it
+/// only once. Make it once for each pair of models.
+///
+/// Turns and scales are taken as they are, so both skeletons need the same axes at rest. Movements are stretched by how
+/// long the bone is in each model, so a tall figure's walk fits a small one.
+pub struct ClipMap {
+    priv to: Vec<Option<MappedNode>>
+    priv from: SkeletonId
+    priv onto: SkeletonId
+}
+
+pub fn ClipMap.new(from: Model, to: Model) -> ClipMap {
+    ClipMap { to: [map_node(n, from, to) for n in from.nodes], from: from.skeleton, onto: to.skeleton }
+}
+
+priv fn map_node(n: ModelNode, from: Model, to: Model) -> Option<MappedNode> {
+    if n.name.is_empty() || find_only_node(from, n.name).is_none() { return .None }
+    let id = find_only_node(to, n.name)?
+    let (a, b) = (n.rest.at, to.node(id).rest.at)
+    let long = a.length()
+    let stretch = if long > 0.000001 { b.length() / long } else { 1.0 }
+    // With the same bone in both, stretch is 1 and shift 0: the clip's numbers go through unchanged.
+    .Some(MappedNode { node: id, stretch, shift: b.sub(a.scale(stretch)) })
+}
+
+/// Whether every node the clip moves has its twin.
+pub fn ClipMap.covers(map: ClipMap, c: Clip) -> bool requires c.skeleton == map.from {
+    c.channels.all { ch => map.to[ch.node.i].is_some() }
+}
+
+// ---------------------------------------------------------------------------
+// The model's space, and the GPU
+// ---------------------------------------------------------------------------
+
+/// Where each node of a posed model is in the model.
+pub struct WorldPose { priv nodes: Vec<Mat4>, priv skeleton: SkeletonId }
+
+pub fn WorldPose.new(m: Model) -> WorldPose {
+    let w = WorldPose { nodes: Vec.filled(m.nodes.len(), Mat4.identity()), skeleton: m.skeleton }
+    w.follow(m, Pose.new(m))
+    w
+}
+
+/// Works out all places anew. Call it after the last change to the pose.
+pub fn WorldPose.follow(mut w: WorldPose, m: Model, pose: Pose)
+    requires pose.skeleton == m.skeleton && w.skeleton == m.skeleton
+{
+    for i in 0..m.nodes.len() {
+        let local = pose.nodes[i].matrix()
+        // Parents come first, so theirs is done.
+        w.nodes[i] = if m.nodes[i].parent is .Some(p) { times_affine(w.nodes[p.i], local) } else { local }
+    }
+}
+
+/// Where a node is, for example an empty in a hand that a tool is held at.
+pub fn WorldPose.at(w: WorldPose, id: NodeId) -> Mat4 { w.nodes[id.i] }
+
+/// For each joint of a skin, from the mesh as it was modeled to where the pose takes it. `store_matrices` makes bytes of them.
+pub fn WorldPose.joint_matrices(w: WorldPose, skin: Skin, mut out: [Mat4]) requires out.len() >= skin.joints.len() {
+    for i in 0..skin.joints.len() { out[i] = times_affine(w.nodes[skin.joints[i].i], skin.inverse_binds[i]) }
+}
+
+/// `a.mul(b)` for matrices whose last row is 0, 0, 0, 1: 36 multiplications instead of 64.
+priv fn times_affine(a: Mat4, b: Mat4) -> Mat4 {
+    let m = a.m
+    let n = b.m
+    mat4([
+        m[0] * n[0] + m[4] * n[1] + m[8] * n[2], m[1] * n[0] + m[5] * n[1] + m[9] * n[2], m[2] * n[0] + m[6] * n[1] + m[10] * n[2], 0.0,
+        m[0] * n[4] + m[4] * n[5] + m[8] * n[6], m[1] * n[4] + m[5] * n[5] + m[9] * n[6], m[2] * n[4] + m[6] * n[5] + m[10] * n[6], 0.0,
+        m[0] * n[8] + m[4] * n[9] + m[8] * n[10], m[1] * n[8] + m[5] * n[9] + m[9] * n[10], m[2] * n[8] + m[6] * n[9] + m[10] * n[10], 0.0,
+        m[0] * n[12] + m[4] * n[13] + m[8] * n[14] + m[12], m[1] * n[12] + m[5] * n[13] + m[9] * n[14] + m[13], m[2] * n[12] + m[6] * n[13] + m[10] * n[14] + m[14], 1.0,
+    ])
+}

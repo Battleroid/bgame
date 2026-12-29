@@ -1,229 +1,292 @@
-/// The deterministic lockstep sync page: every system's state, as one long row of whole numbers,
-/// written and read in one fixed order. Each value carries a "way" — stays, moves at a speed, runs
-/// down/up, or is raw — so `tell` can send only what differs from a base row (delta compression,
-/// one bit when nothing changed), and `hear` can rebuild it. This is roundup2's `net.Page`, the
-/// core of host/guest determinism: whoever goes ahead draws the same as the host. Ported verbatim.
+/// The whole state of a game as one long row of whole numbers, always in one order. Every number has a
+/// way: it stays, moves at a speed, or runs down or up. So `Layout.tell` sends only what goes otherwise
+/// than expected since an older row, one bit where nothing does, and `Layout.hear` builds the row again.
+///
+/// A game names its state once, in a function over any `Walk`. `Telling` takes the row from the systems,
+/// `Reading` fills the systems from the row, so the two can't get out of order:
+///
+///     fn Ball.walk<W: Walk + ?Discard>(mut b: Ball, mut w: W) {
+///         w.part()
+///         let speed = w.vec(mut b.speed, 1024.0)
+///         w.moved(mut b.at, speed, 1024.0)
+///     }
+///
+/// How many numbers there are and what each is may not depend on the state: both ends have to know
+/// it before anything arrives. The first walk fixes it, and a later one that differs traps.
 namespace bgame
 
-const MOST: u64 = 4096
-const MOST_BLOCKS: u64 = 272
+const MOST_NUMBERS: u64 = 4096
+const MOST_PARTS: u64 = 272
+/// The furthest a number in a row is from 0. The difference of any two can still be written, so a row
+/// always arrives as it was told.
+const MOST_STEPS: i64 = 0x3f_ffff_ffff
+/// Timers count in steps of 1/960 s, 16 to a step.
+const TIMER: f32 = 960.0
 
-/// A page as it is kept and compared.
+/// How a number goes on by itself.
+@derive(Copy, Eq)
+priv enum Way { Stays, Moves { speed: u32 }, RunsDown, RunsUp { top: i64 }, Raw }
+
+/// The state at one step, as it is kept and compared.
+@derive(Default)
+pub struct Row { pub step: Step = Step {}, priv v: Vec<i64> = [] }
+
+/// What the numbers of a row are, in order.
+@derive(Default)
+pub struct Layout { priv ways: Vec<Way> = [], priv parts: Vec<u32> = [], priv fixed: bool = false, priv print: StateHash = StateHash {} }
+
+@derive(Default)
+pub struct Page { pub layout: Layout = Layout {}, pub row: Row = Row {} }
+
+/// Where a number stands in the row, for what moves at its speed.
 @derive(Copy)
-pub struct Row { pub tick: u32 = 0, v: [i64; 4096] = [0; 4096] }
+pub struct Spot { priv at: u32 }
 
-/// How a number moves on by itself, so that what goes as expected costs one bit.
-const STAYS: u8 = 0
-const MOVES: u8 = 1
-const RUNS_DOWN: u8 = 2
-const RUNS_UP: u8 = 3
-const RAW: u8 = 4
+pub fn Spot.next(s: Spot) -> Spot { Spot { at: s.at + 1 } }
 
-pub struct Page {
-    pub row: Row = Row {}
-    n: u64 = 0
-    ways: [u8; 4096] = [0; 4096]
-    with: [i64; 4096] = [0; 4096]
-    parts: [u64; 273] = [0; 273]
-    many: u64 = 0
-    /// It fills the systems from the row, instead of the row from the systems.
-    pub reading: bool = false
+/// Goes through the state in its order. A game only calls it; `Telling` and `Reading` are the two there are.
+pub trait Walk {
+    /// Each system begins with this. A part in which nothing changed costs one bit.
+    fn part(mut w: Self)
+    /// Where the next number will stand, for `moved_num`.
+    fn here(w: Self) -> Spot
+    /// A number in steps of 1/q.
+    fn num(mut w: Self, mut x: f32, q: f32)
+    /// A number that changes by the speed at `speed`, a second. Both in the same steps.
+    fn moved_num(mut w: Self, mut x: f32, speed: Spot, q: f32)
+    /// Seconds that run down to 0.
+    fn timer(mut w: Self, mut x: f32)
+    /// Seconds that run up to `top` and stay there. `top` is the same on both ends.
+    fn clock(mut w: Self, mut x: f32, top: f32)
+    /// A whole number that is at most `most`. More than that is pulled in, on both ends, so it is safe as an index.
+    fn whole(mut w: Self, mut x: u32, most: u32)
+    fn flag(mut w: Self, mut x: bool)
+    /// A rotation.
+    fn turn(mut w: Self, mut r: Quat, q: f32)
+    /// The state of a system's chance: whoever goes ahead then draws the same as the host.
+    fn chance(mut w: Self, mut r: Rng)
+    /// Three numbers. Returns where they stand, for `moved`.
+    fn vec(mut w: Self, mut x: Vec3, q: f32) -> Spot {
+        let at = w.here()
+        w.num(mut x.x, q)
+        w.num(mut x.y, q)
+        w.num(mut x.z, q)
+        at
+    }
+    fn moved(mut w: Self, mut x: Vec3, speed: Spot, q: f32) {
+        w.moved_num(mut x.x, speed, q)
+        w.moved_num(mut x.y, speed.next(), q)
+        w.moved_num(mut x.z, speed.next().next(), q)
+    }
 }
 
-pub fn Page.begin(mut p: Page, tick: u32, reading: bool) {
-    p.row.tick = tick
-    p.reading = reading
-    p.n = 0
-    p.many = 0
+/// Fills the row from the systems.
+pub linear struct Telling { priv page: Page, priv parts: u64 }
+
+/// Fills the systems from the row.
+pub linear struct Reading { priv page: Page, priv n: u64 }
+
+pub fn Page.new() -> Page { Page {} }
+
+pub fn Page.tell(move p: Page, step: Step) -> Telling {
+    p.row.step = step
+    p.row.v.clear()
+    Telling { page: move p, parts: 0 }
 }
 
-/// Each system begins with this. A part in which nothing changed costs one bit.
-pub fn Page.part(mut p: Page) requires p.many < 272 {
-    p.parts[p.many] = p.n
-    p.many += 1
-    p.parts[p.many] = p.n
+pub fn Page.read(move p: Page) -> Reading { Reading { page: move p, n: 0 } }
+
+pub fn Telling.done(move w: Telling) -> Page {
+    let Telling { page, parts } = move w
+    // A walk that left something out would be heard as something else.
+    assert !page.layout.fixed || (page.row.v.len() == page.layout.ways.len() && parts == page.layout.parts.len())
+    page.layout.fixed = true
+    page
 }
 
-priv fn Page.one(mut p: Page, v: i64, way: u8, more: i64) -> i64 requires p.n < 4096 {
-    let i = p.n
-    p.n += 1
-    p.parts[p.many] = p.n
-    p.ways[i] = way
-    p.with[i] = more
-    if !p.reading { p.row.v[i] = v }
-    p.row.v[i]
+pub fn Reading.done(move w: Reading) -> Page {
+    let Reading { page, n } = move w
+    assert n == page.row.v.len()
+    page
 }
 
-priv fn steps_of(x: f32, q: f32) -> i64 { std.f64.round(x.to_f64() * q.to_f64()).to_i64() }
+/// `unit` is what the number is counted in, or its limit: what else has to be the same on both ends.
+priv fn Telling.one(mut w: Telling, v: i64, way: Way, unit: u32) {
+    let at = w.page.row.v.len()
+    if w.page.layout.fixed {
+        assert w.page.layout.ways[at] == way
+    } else {
+        // Before the first part it would never be told.
+        assert w.parts > 0 && at < MOST_NUMBERS
+        w.page.layout.ways.push(way)
+        w.page.layout.print = way.mixed_into(w.page.layout.print).mix(unit.to_u64())
+    }
+    w.page.row.v.push(v)
+}
+
+priv fn Reading.one(mut w: Reading) -> i64 {
+    w.n += 1
+    w.page.row.v[w.n - 1]
+}
+
+priv fn steps_of(x: f32, q: f32) -> i64 { std.num.clamp(std.f64.round(x.to_f64() * q.to_f64()).to_i64(), -MOST_STEPS, MOST_STEPS) }
 priv fn back(v: i64, q: f32) -> f32 { (v.to_f64() / q.to_f64()).to_f32() }
 
-/// A number in steps of 1/q.
-pub fn Page.num(mut p: Page, mut x: f32, q: f32) {
-    let v = p.one(if p.reading { 0i64 } else { steps_of(x, q) }, STAYS, 0)
-    if p.reading { x = back(v, q) }
+impl Walk for Telling {
+    fn part(mut w: Telling) {
+        let at = w.page.row.v.len().to_u32()
+        if w.page.layout.fixed {
+            assert w.page.layout.parts[w.parts] == at
+        } else {
+            assert w.parts < MOST_PARTS
+            w.page.layout.parts.push(at)
+            w.page.layout.print = w.page.layout.print.mix(at.to_u64())
+        }
+        w.parts += 1
+    }
+    fn here(w: Telling) -> Spot { Spot { at: w.page.row.v.len().to_u32() } }
+    fn num(mut w: Telling, mut x: f32, q: f32) { w.one(steps_of(x, q), .Stays, q.to_bits()) }
+    fn moved_num(mut w: Telling, mut x: f32, speed: Spot, q: f32) { w.one(steps_of(x, q), .Moves(speed.at), q.to_bits()) }
+    fn timer(mut w: Telling, mut x: f32) { w.one(steps_of(x, TIMER), .RunsDown, 0) }
+    fn clock(mut w: Telling, mut x: f32, top: f32) { w.one(steps_of(x, TIMER), .RunsUp(steps_of(top, TIMER)), 0) }
+    fn whole(mut w: Telling, mut x: u32, most: u32) {
+        x = std.num.min(x, most)
+        w.one(x.to_i64(), .Stays, most)
+    }
+    fn flag(mut w: Telling, mut x: bool) { w.one(if x { 1 } else { 0 }, .Stays, 0) }
+    fn turn(mut w: Telling, mut r: Quat, q: f32) { for x in [r.x, r.y, r.z, r.w] { w.one(steps_of(x, q), .Stays, q.to_bits()) } }
+    fn chance(mut w: Telling, mut r: Rng) {
+        w.one((r.state >> 32).to_i64(), .Raw, 0)
+        w.one((r.state & 0xffffffff).to_i64(), .Raw, 0)
+    }
 }
 
-/// Three numbers. Returns where they stand, for `moved`.
-pub fn Page.vec(mut p: Page, mut x: Vec3, q: f32) -> u64 {
-    let at = p.n
-    p.num(mut x.x, q)
-    p.num(mut x.y, q)
-    p.num(mut x.z, q)
-    at
+impl Walk for Reading {
+    fn part(mut w: Reading) {}
+    fn here(w: Reading) -> Spot { Spot { at: w.n.to_u32() } }
+    fn num(mut w: Reading, mut x: f32, q: f32) { x = back(w.one(), q) }
+    fn moved_num(mut w: Reading, mut x: f32, speed: Spot, q: f32) { x = back(w.one(), q) }
+    fn timer(mut w: Reading, mut x: f32) { x = back(w.one(), TIMER) }
+    fn clock(mut w: Reading, mut x: f32, top: f32) { x = back(w.one(), TIMER) }
+    fn whole(mut w: Reading, mut x: u32, most: u32) { x = std.num.clamp(w.one(), 0, most.to_i64()).to_u32() }
+    fn flag(mut w: Reading, mut x: bool) { x = w.one() != 0 }
+    fn turn(mut w: Reading, mut r: Quat, q: f32) {
+        w.num(mut r.x, q)
+        w.num(mut r.y, q)
+        w.num(mut r.z, q)
+        w.num(mut r.w, q)
+        r = r.unit()
+    }
+    fn chance(mut w: Reading, mut r: Rng) {
+        let high = w.one().to_u64() & 0xffffffff
+        r.state = (high << 32) | (w.one().to_u64() & 0xffffffff)
+    }
 }
 
-/// A number that changes by the speed at `with`, a second. Both in the same steps.
-pub fn Page.moved_num(mut p: Page, mut x: f32, speed_at: u64, q: f32) {
-    let v = p.one(if p.reading { 0i64 } else { steps_of(x, q) }, MOVES, speed_at.to_i64())
-    if p.reading { x = back(v, q) }
+/// A row for this layout that has all the room it will need.
+pub fn Layout.blank(l: Layout) -> Row { Row { step: Step {}, v: Vec.filled(l.ways.len(), 0) } }
+
+/// Two builds of a game whose rows mean the same have the same one.
+pub fn Layout.fingerprint(l: Layout) -> StateHash { l.print }
+
+priv fn Way.mixed_into(way: Way, h: StateHash) -> StateHash {
+    match way {
+        .Stays => h.mix(1)
+        .Moves(speed) => h.mix(2).mix(speed.to_u64())
+        .RunsDown => h.mix(3)
+        .RunsUp(top) => h.mix(4).mix(top.to_u64())
+        .Raw => h.mix(5)
+    }
 }
 
-pub fn Page.moved(mut p: Page, mut x: Vec3, speed_at: u64, q: f32) {
-    p.moved_num(mut x.x, speed_at, q)
-    p.moved_num(mut x.y, speed_at + 1, q)
-    p.moved_num(mut x.z, speed_at + 2, q)
+pub fn Row.hash(r: Row) -> StateHash {
+    let h = StateHash {}
+    for v in r.v { h = h.mix(v.to_u64()) }
+    h
 }
 
-/// Where the next number will stand, for `moved_num`.
-pub fn Page.here(p: Page) -> u64 { p.n }
-
-/// Seconds that run down to 0.
-pub fn Page.timer(mut p: Page, mut x: f32) {
-    let v = p.one(if p.reading { 0i64 } else { steps_of(x, 960.0) }, RUNS_DOWN, 0)
-    if p.reading { x = back(v, 960.0) }
-}
-
-/// Seconds that run up to `top` and stay there.
-pub fn Page.clock(mut p: Page, mut x: f32, top: f32) {
-    let v = p.one(if p.reading { 0i64 } else { steps_of(x, 960.0) }, RUNS_UP, steps_of(top, 960.0))
-    if p.reading { x = back(v, 960.0) }
-}
-
-pub fn Page.turn(mut p: Page, mut r: Quat, q: f32) {
-    p.num(mut r.x, q)
-    p.num(mut r.y, q)
-    p.num(mut r.z, q)
-    p.num(mut r.w, q)
-    if p.reading { r = r.unit() }
-}
-
-/// A whole number that is at most `most`. More than that is pulled in, so it is safe as an index.
-pub fn Page.whole(mut p: Page, mut x: u32, most: u32) {
-    let v = p.one(x.to_i64(), STAYS, 0)
-    if p.reading { x = if v < 0 { 0u32 } else if v > most.to_i64() { most } else { v.to_u32() } }
-}
-
-pub fn Page.flag(mut p: Page, mut x: bool) {
-    let v = p.one(if x { 1i64 } else { 0i64 }, STAYS, 0)
-    if p.reading { x = v != 0 }
-}
-
-/// The state of a system's chance: whoever goes ahead then draws the same as the host.
-pub fn Page.chance(mut p: Page, mut r: Rng) {
-    let high = p.one((r.state >> 32).to_i64(), RAW, 0)
-    let low = p.one((r.state & 0xffffffff).to_i64(), RAW, 0)
-    if p.reading { r.state = (high.to_u64() & 0xffffffff) << 32 | low.to_u64() & 0xffffffff }
-}
-
-/// What a number is expected to be `age` steps after `base`.
-priv fn Page.expected(p: Page, base: Row, i: u64, age: i64) -> i64 {
-    let v = base.v[i]
+/// What a number is expected to be `age` steps after `base`. An age of 0 expects nothing.
+priv fn expected(way: Way, base: [i64], i: u64, age: i64) -> i64 {
     if age == 0 { return 0 }
-    match p.ways[i] {
-        MOVES => v + base.v[p.with[i].to_u64()] * age / 60
-        RUNS_DOWN => std.num.max(v - 16 * age, 0i64)
-        RUNS_UP => std.num.min(v + 16 * age, std.num.max(p.with[i], v))
-        _ => v
+    let v = base[i]
+    match way {
+        .Stays | .Raw => v
+        .Moves(speed) => std.num.clamp(v + base[speed.to_u64()] * age / 60, -MOST_STEPS, MOST_STEPS)
+        .RunsDown => std.num.max(v - 16 * age, 0)
+        .RunsUp(top) => std.num.min(v + 16 * age, std.num.max(top, v))
     }
 }
 
-/// Predict the whole row `age` steps ahead of `base`: what the host is expected to be, so a guest
-/// can run its simulation ahead of the host between deltas, and only the differences travel.
-pub fn Page.predict(p: Page, base: Row, age: u32) -> Row {
-    let to = Row {}
-    for i in 0u64..p.n { to.v[i] = p.expected(base, i, age.to_i64()) }
-    to
+priv fn Layout.end_of(l: Layout, part: u64) -> u64 { if part + 1 < l.parts.len() { l.parts[part + 1].to_u64() } else { l.ways.len() } }
+
+/// Writes into `to` what the state is expected to be `age` steps after `base`, for whoever shows
+/// something without running the game ahead.
+pub fn Layout.predict(l: Layout, base: Row, age: Age, mut to: Row) requires to.v.len() == l.ways.len() && base.v.len() == l.ways.len() {
+    to.step = Step { n: base.step.n + age }
+    for i in 0..l.ways.len() { to.v[i] = expected(l.ways[i], base.v, i, age.to_i64()) }
 }
 
-/// Writes the row against `base`, which is `age` steps older. With an age of 0 it is told whole.
-pub fn Page.tell(p: Page, base: Row, age: u32, mut o: Pen) {
-    let old = age.to_i64()
-    for part in 0u64..p.many {
-        let changed = false
-        for i in p.parts[part]..p.parts[part + 1] { if p.row.v[i] != p.expected(base, i, old) { changed = true } }
-        o.bit(changed)
-        if !changed { continue }
-        for i in p.parts[part]..p.parts[part + 1] {
-            let by = p.row.v[i] - p.expected(base, i, old)
-            o.bit(by != 0)
-            if by == 0 { continue }
-            if p.ways[i] == RAW { o.put(p.row.v[i].to_u64(), 32) } else { o.int(by, 3) }
+/// How many steps `row` is newer than `base`, for `tell` and `hear`.
+priv fn age_of(step: Step, base: Row) -> i64 { steps_after(step, base.step).to_i64() }
+
+/// Whether a row of this step can be told against `base`: one of the same layout, older, but not too old.
+priv fn Layout.fits(l: Layout, step: Step, base: Row) -> bool { base.v.len() == l.ways.len() && step.since(base.step).is_some() }
+
+/// Writes a row against an older one, which the other end has.
+pub fn Layout.tell(l: Layout, row: Row, base: Row, mut o: Pen) requires l.fits(row.step, base) { l.write(row, base.v, age_of(row.step, base), mut o) }
+
+/// Writes a row for somebody who has none.
+pub fn Layout.tell_whole(l: Layout, row: Row, mut o: Pen) { l.write(row, [], 0, mut o) }
+
+priv fn Layout.write(l: Layout, row: Row, base: [i64], age: i64, mut o: Pen) requires row.v.len() == l.ways.len() {
+    for part in 0..l.parts.len() {
+        let from = l.parts[part].to_u64()
+        let end = l.end_of(part)
+        let same = from
+        while same < end && row.v[same] == expected(l.ways[same], base, same, age) { same += 1 }
+        o.bit(same < end)
+        if same == end { continue }
+        // Most numbers go as expected, a zero for each, so those are written many at once.
+        let zeros = same - from
+        for i in same..end {
+            let by = row.v[i] - expected(l.ways[i], base, i, age)
+            if by == 0 {
+                zeros += 1
+                continue
+            }
+            pen_zeros(mut o, zeros)
+            zeros = 0
+            o.bit(true)
+            if l.ways[i] is .Raw { o.put(row.v[i].to_u64(), 32) } else { o.int(by, 3) }
+        }
+        pen_zeros(mut o, zeros)
+    }
+}
+
+/// Reads into `to` what `tell` wrote for this step against the same `base`. After a failure `to` holds nothing of use.
+pub fn Layout.hear(l: Layout, step: Step, base: Row, mut i: Reader, mut to: Row) fails { WireError } requires l.fits(step, base) {
+    to.step = step
+    l.take(base.v, age_of(step, base), mut i, mut to)?
+}
+
+/// Reads into `to` what `tell_whole` wrote for this step.
+pub fn Layout.hear_whole(l: Layout, step: Step, mut i: Reader, mut to: Row) fails { WireError } {
+    to.step = step
+    l.take([], 0, mut i, mut to)?
+}
+
+priv fn Layout.take(l: Layout, base: [i64], age: i64, mut i: Reader, mut to: Row) fails { WireError } requires to.v.len() == l.ways.len() {
+    for part in 0..l.parts.len() {
+        let changed = i.bit()?
+        for k in l.parts[part].to_u64()..l.end_of(part) {
+            let e = expected(l.ways[k], base, k, age)
+            if !changed || !i.bit()? {
+                to.v[k] = e
+                continue
+            }
+            let v = if l.ways[k] is .Raw { i.get(32)?.to_i64() } else { e + i.int(3)? }
+            if v > MOST_STEPS || v < -MOST_STEPS { fail .Nonsense }
+            to.v[k] = v
         }
     }
-}
-
-/// Reads one into `to`. The page itself only gives the order. False when the bits make no sense.
-pub fn Page.hear(p: Page, base: Row, age: u32, mut i: Reader, mut to: Row) -> bool {
-    let old = age.to_i64()
-    for part in 0u64..p.many {
-        let changed = i.bit()
-        for k in p.parts[part]..p.parts[part + 1] {
-            let e = p.expected(base, k, old)
-            to.v[k] = if !changed || !i.bit() { e } else if p.ways[k] == RAW { i.get(32).to_i64() } else { e + i.int(3) }
-            if to.v[k] > 0x7fffffffffff || to.v[k] < -0x7fffffffffff { i.bad = true }
-            if i.bad { return false }
-        }
-    }
-    true
-}
-
-priv fn sample(mut p: Page, mut a: Vec3, mut v: Vec3, mut t: f32, mut r: Rng, mut n: u32, mut on: bool) {
-    p.part()
-    let at = p.vec(mut v, 1024.0)
-    p.moved(mut a, at, 1024.0)
-    p.timer(mut t)
-    p.part()
-    p.chance(mut r)
-    p.whole(mut n, 9)
-    p.flag(mut on)
-}
-
-test "a row comes back, and one that goes as expected costs hardly anything" {
-    let a = vec3(-1203.25, 7.5, 88.125)
-    let v = vec3(7.5, 0.0, -15.0)
-    let t: f32 = 3.0
-    let r = Rng.new(9)
-    let n: u32 = 5
-    let on = true
-    let p = Page {}
-    p.begin(100, false)
-    sample(mut p, mut a, mut v, mut t, mut r, mut n, mut on)
-    let first = p.row
-    let o = Pen.new(400)
-    p.tell(first, 0, mut o)
-    o.finish()
-    let got = Row {}
-    let i = Reader.of(std.Vec.view_of(o.bytes))
-    assert p.hear(first, 0, mut i, mut got)
-    a = a.add(v.scale(1.0 / 30.0))
-    t -= 1.0 / 30.0
-    p.begin(102, false)
-    sample(mut p, mut a, mut v, mut t, mut r, mut n, mut on)
-    o.clear()
-    p.tell(first, 2, mut o)
-    o.finish()
-    assert o.bytes.len() <= 2
-    let next = Row {}
-    let j = Reader.of(std.Vec.view_of(o.bytes))
-    assert p.hear(got, 2, mut j, mut next)
-    let b = Vec3 {}
-    let bv = Vec3 {}
-    let bt: f32 = 0.0
-    let br = Rng.new(1)
-    let bn: u32 = 0
-    let bon = false
-    p.row = next
-    p.begin(102, true)
-    sample(mut p, mut b, mut bv, mut bt, mut br, mut bn, mut bon)
-    assert b.distance(a) < 0.002 && bv == v && std.f32.abs(bt - t) < 0.002 && br == r && bn == 5 && bon
 }

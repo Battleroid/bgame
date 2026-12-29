@@ -4,6 +4,7 @@
 |---|---|---|
 | `bgame` | `/` | the core: contracts, math, chance, netcode, entities. Pure |
 | `triangle` | `examples/triangle/` | a program: the first four backends, Windows only |
+| `bgame_macos` | `pkg/macos/` | a skeleton: `open()` fails with `Unsupported`, on every machine. Nobody has a Mac to build it on |
 
 `workspace.blood` ties them together, so `blood check` and `blood test` cover all of them.
 
@@ -36,5 +37,5 @@ A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } {
 
 ## A new package
 
-- A `///` description above `Package`: Blood Bank leaves a library without one out, since this repository also holds programs. At most 12 libraries.
+- A `///` description above `Package`: Blood Bank leaves a library without one out as soon as a program lives outside `examples/`, and then takes at most 12 packages.
 - `caps` always written, as few as it needs. FFI symbols one on a line, grouped by folder, so that branches merge.
