@@ -121,7 +121,7 @@ jobs:
         run: |
           "$BLOOD" build conformance.main -o build/conformance.exe
       - shell: bash
-        run: build/conformance.exe d3d12 software --save captures
+        run: build/conformance.exe d3d12 software --need-rays --save captures
       - if: ${{ !cancelled() }}
         shell: bash
         run: build/conformance.exe d3d11 software --save captures
