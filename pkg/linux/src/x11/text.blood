@@ -1,0 +1,120 @@
+/// What a key writes, through libxkbcommon: with the person's layout, and with accents that wait for the next letter.
+/// Input methods for scripts that need more than that aren't asked.
+namespace bgame_linux
+
+priv linear struct Text {
+    priv lib: Xkb
+    priv x11: XkbX11
+    priv context: XkbContext
+    priv layout: Option<Layout>
+    priv accents: Option<Accents>
+}
+@derive(Copy)
+priv struct Layout { priv map: XkbKeymap, priv state: XkbState }
+@derive(Copy)
+priv struct Accents { priv table: ComposeTable, priv state: ComposeState }
+
+/// `None` where the system has no libxkbcommon for X11: then keys are only keys.
+priv fn text_open(at: Places, link: Link) -> Option<Text> needs { X11, Kernel } {
+    let .Some(lib) = X11.xkb_load(at.xkb) else { return .None }
+    let .Some(x11) = X11.xkb_x11_load(at.xkb_x11) else { return .None }
+    if X11.xkb_setup(x11, link.server) == 0 { return .None }
+    let .Some(context) = X11.context(lib) else { return .None }
+    X11.context_quiet(lib, context)
+    let t = Text { lib, x11, context, layout: .None, accents: .None }
+    text_learn(mut t, link)
+    t.accents = accents_open(lib, context)
+    .Some(move t)
+}
+
+priv fn accents_open(lib: Xkb, context: XkbContext) -> Option<Accents> needs { X11, Kernel } {
+    let .Some(table) = X11.compose_table(lib, context, locale()) else { return .None }
+    let .Some(state) = X11.compose(lib, table) else {
+        X11.compose_table_free(lib, table)
+        return .None
+    }
+    .Some(Accents { table, state })
+}
+
+/// As the C library decides it.
+priv fn locale() -> std.ffi.CStr needs { Kernel } {
+    for name in [c"LC_ALL", c"LC_CTYPE", c"LANG"] { if Kernel.variable(name) is .Some(v) && v.len() > 0 { return v } }
+    c"C"
+}
+
+priv fn text_close(move t: Text) needs { X11 } {
+    text_forget(mut t)
+    let Text { lib, context, accents, .. } = move t
+    if accents is .Some(a) {
+        X11.compose_free(lib, a.state)
+        X11.compose_table_free(lib, a.table)
+    }
+    X11.context_free(lib, context)
+}
+
+priv fn text_forget(mut t: Text) needs { X11 } {
+    let .Some(l) = t.layout else { return }
+    t.layout = .None
+    X11.state_free(t.lib, l.state)
+    X11.keymap_free(t.lib, l.map)
+}
+
+/// Asks the server for the layouts, at the start and when the person changed them.
+priv fn text_learn(mut t: Text, link: Link) needs { X11 } {
+    text_forget(mut t)
+    let .Some(map) = X11.keymap(t.x11, t.context, link.server, X11.keyboard(t.x11, link.server)) else { return }
+    match X11.state(t.lib, map) {
+        .Some(state) => t.layout = .Some(Layout { map, state })
+        .None => X11.keymap_free(t.lib, map)
+    }
+}
+
+/// Puts what the key writes into the line of `f`.
+priv fn text_type(t: Text, p: Press, mut f: Front) needs { X11 } {
+    let .Some(l) = t.layout else { return }
+    X11.state_set(t.lib, l.state, p.mods.0, p.mods.1, p.mods.2, p.groups.0, p.groups.1, p.groups.2)
+    if t.accents is .Some(a) {
+        X11.compose_feed(t.lib, a.state, X11.keysym(t.lib, l.state, p.key))
+        match X11.compose_status(t.lib, a.state) {
+            // Nothing: the key has no part in it.
+            0 => {}
+            2 => {
+                let bytes: [u8; 64] = [0; 64]
+                let len = X11.compose_text(t.lib, a.state, mut bytes)
+                X11.compose_reset(t.lib, a.state)
+                text_say(mut f, bytes[0..std.num.clamp<i32>(len, 0, 63).to_u64()])
+                return
+            }
+            // It waits for the next key, or this one didn't go with the last.
+            1 => return
+            _ => {
+                X11.compose_reset(t.lib, a.state)
+                return
+            }
+        }
+    }
+    say_character(mut f, X11.character(t.lib, l.state, p.key))
+}
+
+priv fn text_say(mut f: Front, bytes: [u8]) {
+    if !bytes.is_valid_utf8() { return }
+    let at: u64 = 0
+    while at < bytes.len() {
+        let (character, len) = utf8_at(bytes, at)
+        say_character(mut f, character)
+        at += len
+    }
+}
+/// The character at `at` in UTF-8 that is known to be right.
+priv fn utf8_at(b: [u8], at: u64) -> (u32, u64) {
+    let first = b[at].to_u32()
+    if first < 0x80 { return (first, 1) }
+    let (len, bits) = if first < 0xe0 { (2u64, first & 0x1f) } else if first < 0xf0 { (3u64, first & 0xf) } else { (4u64, first & 7) }
+    for i in 1..len { bits = bits << 6 | b[at + i].to_u32() & 0x3f }
+    (bits, len)
+}
+
+priv fn say_character(mut f: Front, character: u32) {
+    if character < 32 || (character >= 127 && character < 160) { return }
+    front_say(mut f, .Typed { character })
+}

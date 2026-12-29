@@ -1,0 +1,216 @@
+/// The sound thread: it takes samples from the ring and gives them to ALSA, a period at a time.
+///
+/// It is a thread of its own and not one of `std.tasks`, whose tasks end with the block they were started in: this one
+/// goes on while `open` has long returned. While it plays it looks at atomic numbers and otherwise only asks ALSA, so it
+/// never waits for the game, locks or allocates. While it is paused it sleeps until the bell rings.
+namespace bgame_linux
+
+/// What the game wants of the thread.
+const PAUSED: u32 = 0
+const PLAYING: u32 = 1
+const ENDED: u32 = 2
+
+/// What both sides see.
+priv struct Desired {
+    priv want: std.sync.Atomic<u32>
+    /// The device is gone, and why: ALSA's number, below 0.
+    priv lost: std.sync.Atomic<i32>
+    /// How often the device ran dry.
+    priv dry: std.sync.Atomic<u64>
+}
+priv fn desired_new() -> std.sync.Shared<Desired> {
+    std.sync.Shared.new(Desired { want: std.sync.Atomic.new(PAUSED), lost: std.sync.Atomic.new(0i32), dry: std.sync.Atomic.new(0u64) })
+}
+
+/// How much lies in the device, in microseconds: 4 periods of 10 ms. The ring comes on top.
+const LATENCY_US: u32 = 40_000
+/// How long the thread waits for the device before it looks whether it is still wanted.
+const LOOK_MS: i32 = 100
+/// How long it waits before it asks again whether there is a device.
+const AGAIN_MS: i32 = 500
+
+const EAGAIN: i64 = -11
+const EPIPE: i64 = -32
+const ENODEV: i32 = -19
+const STATE_PREPARED: i32 = 2
+const STATE_DRAINING: i32 = 5
+const STATE_DISCONNECTED: i32 = 8
+
+/// ALSA's number for what went wrong, below 0.
+@derive(Copy)
+priv struct AlsaError { priv code: i32 }
+
+/// The device, opened and ready.
+priv linear struct Device { priv lib: AlsaLib, priv pcm: Pcm, priv buffer: u64, priv period: u64 }
+
+/// `name` ends with a 0.
+priv fn device_open(lib: AlsaLib, name: [u8], desc: bgame.AudioDesc) -> Device needs { Alsa } fails { AlsaError } {
+    let error: i32 = 0
+    let .Some(pcm) = Alsa.open(lib, name, mut error) else { fail AlsaError { code: error } }
+    let d = Device { lib, pcm, buffer: 0, period: 0 }
+    errdefer device_close(move d)
+    error = Alsa.set(lib, pcm, desc.channels, desc.rate, LATENCY_US)
+    if error < 0 { fail AlsaError { code: error } }
+    let (buffer, period) = (0u64, 0u64)
+    error = Alsa.sizes(lib, pcm, mut buffer, mut period)
+    if error < 0 { fail AlsaError { code: error } }
+    d.buffer = buffer
+    d.period = period
+    d
+}
+priv fn device_close(move d: Device) needs { Alsa } {
+    let Device { lib, pcm, .. } = move d
+    Alsa.close(lib, pcm)
+}
+
+priv linear struct Voice {
+    priv lib: AlsaLib
+    priv name: Vec<u8>
+    priv desc: bgame.AudioDesc
+    /// The device, or nothing while there is none.
+    priv device: Vec<Device>
+    priv tap: bgame.AudioTap
+    priv shared: std.sync.Shared<Desired>
+    priv bell: i32
+    /// One period, and how many samples of it the device has.
+    priv block: Vec<f32>
+    priv given: u64
+    priv filled: u64
+    priv running: bool
+    /// Since when it runs, and how many frames went out since: a device that takes them faster than it plays, as ALSA's
+    /// "null" does, would otherwise eat the ring and a whole processor.
+    priv since: u64
+    priv frames: u64
+}
+
+priv fn voice_new(move d: Device, name: [u8], desc: bgame.AudioDesc, move tap: bgame.AudioTap, move shared: std.sync.Shared<Desired>, bell: i32) -> Voice {
+    let block: Vec<f32> = Vec.filled(d.period * desc.channels.to_u64(), 0.0f32)
+    let lib = d.lib
+    let device = Vec.new_linear<Device>()
+    device.push_linear(move d)
+    Voice { lib, name: name.to_vec(), desc, device: move device, tap: move tap, shared: move shared, bell, block, given: 0, filled: 0, running: false, since: 0, frames: 0 }
+}
+
+priv fn voice_close(move v: Voice) needs { Alsa } {
+    let Voice { device, tap, shared, .. } = move v
+    Vec.drain_with(move device) { move d => device_close(move d) }
+    tap.close()
+    std.sync.Shared.release(move shared)
+}
+
+priv fn voice_want(v: Voice) -> u32 { v.shared.with { s => s.want.load(.Acquire) } }
+
+/// Until the stream is closed. The sound ends at once then.
+priv fn voice_run(move v: Voice) needs { Alsa, Kernel } {
+    loop {
+        match voice_want(v) {
+            ENDED => break
+            PLAYING => if v.device.is_empty() {
+                voice_wait(v, AGAIN_MS)
+                if voice_want(v) == PLAYING { voice_again(mut v) }
+            } else {
+                if !v.running { voice_start(mut v) }
+                voice_step(mut v)
+            }
+            _ => {
+                if v.running { voice_stop(mut v) }
+                voice_wait(v, -1)
+            }
+        }
+    }
+    voice_close(move v)
+}
+
+priv fn voice_wait(v: Voice, timeout_ms: i32) needs { Kernel } {
+    if Kernel.bell_wait(v.bell, timeout_ms) > 0 { let _ = Kernel.bell_clear(v.bell) }
+}
+
+/// Looks for a device after the last one went.
+priv fn voice_again(mut v: Voice) needs { Alsa } {
+    match try device_open(v.lib, v.name, v.desc) {
+        .Ok(d) => {
+            let need = d.period * v.desc.channels.to_u64()
+            if v.block.len() < need {
+                v.block.reserve(need - v.block.len())
+                while v.block.len() < need { v.block.push(0.0) }
+            }
+            v.device.push_linear(move d)
+            v.running = false
+            v.shared.with { s => s.lost.store(0, .Release) }
+        }
+        .Err(e) => v.shared.with { s => s.lost.store(e.code, .Release) }
+    }
+}
+
+priv fn voice_loses(mut v: Voice, code: i32) needs { Alsa } {
+    match move try v.device.pop_linear() { .Ok(d) => device_close(move d), .Err(_) => {} }
+    v.running = false
+    v.shared.with { s => s.lost.store(code, .Release) }
+}
+
+/// Lets what the device has be heard to its end after a pause that was shorter than that, and makes it ready again.
+priv fn voice_start(mut v: Voice) needs { Alsa, Kernel } {
+    let pcm = v.device[0].pcm
+    for _ in 0..20 {
+        if Alsa.state(v.lib, pcm) != STATE_DRAINING { break }
+        let _ = Kernel.sleep_until(Kernel.now() + 5_000_000)
+    }
+    v.running = true
+    v.since = Kernel.now()
+    v.frames = 0
+    if Alsa.state(v.lib, pcm) == STATE_PREPARED { return }
+    let _ = Alsa.drop(v.lib, pcm)
+    let error = Alsa.prepare(v.lib, pcm)
+    if error < 0 { voice_loses(mut v, error) }
+}
+
+/// The device plays what it has, and then rests. What is in the ring stays there.
+priv fn voice_stop(mut v: Voice) needs { Alsa } {
+    v.running = false
+    if !v.device.is_empty() { let _ = Alsa.drain(v.lib, v.device[0].pcm) }
+}
+
+/// Goes on after `code`, or gives the device up.
+priv fn voice_mend(mut v: Voice, code: i64) needs { Alsa, Kernel } {
+    if code == EPIPE { v.shared.with { s => let _ = s.dry.fetch_add(1, .Relaxed) } }
+    let after = Alsa.recover(v.lib, v.device[0].pcm, code.to_i32())
+    v.since = Kernel.now()
+    v.frames = 0
+    if after < 0 { voice_loses(mut v, after) }
+}
+
+/// Waits until the device takes a period, and gives it one. Comes back sooner when something is amiss.
+priv fn voice_step(mut v: Voice) needs { Alsa, Kernel } {
+    if v.device.is_empty() { return }
+    let (pcm, period, channels) = (v.device[0].pcm, v.device[0].period, v.desc.channels.to_u64())
+    let room = Alsa.room(v.lib, pcm)
+    if room < 0 {
+        voice_mend(mut v, room)
+        return
+    }
+    if room.to_u64() < period {
+        let ready = Alsa.wait(v.lib, pcm, LOOK_MS)
+        if ready < 0 { voice_mend(mut v, ready.to_i64()) }
+        if ready == 0 && Alsa.state(v.lib, pcm) == STATE_DISCONNECTED { voice_loses(mut v, ENODEV) }
+        return
+    }
+    let played = (Kernel.now() - v.since) / 1000 * v.desc.rate.to_u64() / 1_000_000
+    if v.frames > played + v.device[0].buffer + v.desc.rate.to_u64() / 10 {
+        let _ = Kernel.sleep_until(Kernel.now() + 10_000_000)
+        return
+    }
+    // What the device didn't take the last time comes first.
+    if v.given == v.filled {
+        v.filled = period * channels
+        v.given = 0
+        let _ = v.tap.read(mut v.block.items.slice_mut(0, v.filled))
+    }
+    let sent = Alsa.write(v.lib, pcm, v.block[v.given..v.filled], (v.filled - v.given) / channels)
+    if sent == EAGAIN { return }
+    if sent < 0 {
+        voice_mend(mut v, sent)
+        return
+    }
+    v.given += sent.to_u64() * channels
+    v.frames += sent.to_u64()
+}

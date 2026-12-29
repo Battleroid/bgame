@@ -1,0 +1,108 @@
+/// Gamepads by the bytes the kernel gives. No real one was here: a virtual one needs rights this computer doesn't give.
+namespace bgame_linux
+
+priv fn with_bits(len: u64, bits: [u32]) -> Vec<u8> {
+    let b = Vec.zeroed_u8(len)
+    for n in bits { b[(n / 8).to_u64()] |= 1u8 << (n % 8).to_u8() }
+    b
+}
+priv fn some(move p: Option<Pad>) -> Pad fails { std.NotFound } { match move p { .Some(it) => move it, .None => fail std.NotFound {} } }
+/// As the kernel's xpad driver has it: sticks of 16 bits, triggers of 8, the cross on two axes.
+priv fn xbox(maker: u32) -> Pad fails { std.NotFound } {
+    let spans: [Span; 18] = [Span { min: -32768, max: 32767 }; 18]
+    spans[2] = Span { min: 0, max: 255 }
+    spans[5] = Span { min: 0, max: 255 }
+    spans[16] = Span { min: -1, max: 1 }
+    spans[17] = Span { min: -1, max: 1 }
+    some(pad_new(1, maker, with_bits(96, [0x130, 0x131, 0x133, 0x134]), with_bits(8, [0, 1, 2, 3, 4, 5, 16, 17]), spans))?
+}
+priv fn kernel_event(kind: u32, code: u32, value: i32) -> Vec<u8> {
+    let b = Vec.zeroed_u8(24)
+    numbers(mut b, 16, [kind | code << 16, signed(value)])
+    b
+}
+/// The events, and the report that ends them.
+priv fn happens(mut p: Pad, mut f: Front, awake: bool, events: [(u32, u32, i32)]) -> Vec<bgame.InputEvent> {
+    for (kind, code, value) in events { pad_take(mut p, kernel_event(kind, code, value), awake, mut f) }
+    pad_take(mut p, kernel_event(0, 0, 0), awake, mut f)
+    said(mut f)
+}
+
+test "buttons by place, whoever made the pad" {
+    let f = focused()
+    let microsoft = xbox(0x045e)?
+    assert happens(mut microsoft, mut f, true, [(1, 0x133, 1)]) == [bgame.InputEvent.PadDown { pad: 1, button: .West }]
+    assert happens(mut microsoft, mut f, true, [(1, 0x133, 2), (1, 0x133, 1), (1, 0x133, 0), (1, 0x133, 0)]) == [bgame.InputEvent.PadUp { pad: 1, button: .West }]
+    let sony = xbox(0x054c)?
+    assert happens(mut sony, mut f, true, [(1, 0x133, 1), (1, 0x134, 1)]) == [bgame.InputEvent.PadDown { pad: 1, button: .North }, .PadDown { pad: 1, button: .West }]
+}
+
+test "sticks reach both ends, up is positive, and the middle is 0" {
+    let (f, p) = (focused(), xbox(0x045e)?)
+    assert happens(mut p, mut f, true, [(3, 0, -32768), (3, 1, -32768), (3, 5, 255)]) == [
+        bgame.InputEvent.PadMoved { pad: 1, axis: .LeftX, value: -1.0 }
+        .PadMoved { pad: 1, axis: .LeftY, value: 1.0 }
+        .PadMoved { pad: 1, axis: .TriggerRight, value: 1.0 }
+    ]
+    assert happens(mut p, mut f, true, [(3, 0, 0), (3, 1, 32767)]) == [bgame.InputEvent.PadMoved { pad: 1, axis: .LeftX, value: 0.0 }, .PadMoved { pad: 1, axis: .LeftY, value: -1.0 }]
+    // An axis that goes nowhere, and one from 0 to 255.
+    assert pad_value(Span {}, 5, false) == 0.0
+    assert pad_value(Span { min: 0, max: 255 }, 128, false) == 0.0 && pad_value(Span { min: 0, max: 255 }, 0, false) == -1.0
+}
+
+test "a cross on an axis lets go of the one side before it presses the other" {
+    let (f, p) = (focused(), xbox(0x045e)?)
+    assert happens(mut p, mut f, true, [(3, 16, -1), (3, 16, 1), (3, 17, -1)]) == [
+        bgame.InputEvent.PadDown { pad: 1, button: .Left }, .PadUp { pad: 1, button: .Left }, .PadDown { pad: 1, button: .Right }, .PadDown { pad: 1, button: .Up }
+    ]
+}
+
+test "without the focus a pad is silent, and a stick that is held then is told afterwards" {
+    let (f, p) = (focused(), xbox(0x045e)?)
+    let _ = happens(mut p, mut f, true, [(1, 0x130, 1), (3, 0, 32767)])
+    pad_let_go(mut p)
+    assert happens(mut p, mut f, false, [(1, 0x130, 0), (1, 0x131, 1), (3, 1, 32767)]) == []
+    pad_tell(mut p, mut f)
+    assert said(mut f) == [bgame.InputEvent.PadMoved { pad: 1, axis: .LeftX, value: 1.0 }, .PadMoved { pad: 1, axis: .LeftY, value: -1.0 }]
+    assert happens(mut p, mut f, true, [(1, 0x131, 0), (1, 0x131, 1)]) == [bgame.InputEvent.PadDown { pad: 1, button: .East }]
+}
+
+test "after lost events everything is asked for" {
+    let (f, p) = (focused(), xbox(0x045e)?)
+    pad_take(mut p, kernel_event(0, 3, 0), true, mut f)
+    pad_take(mut p, kernel_event(1, 0x130, 1), true, mut f)
+    assert !p.ask
+    assert happens(mut p, mut f, true, []) == []
+    assert p.ask
+}
+
+test "triggers over Bluetooth, triggers that are buttons, and what is no pad" {
+    let spans: [Span; 18] = [Span { min: 0, max: 1023 }; 18]
+    let far = some(pad_new(0, 0x045e, with_bits(96, [0x130]), with_bits(8, [0, 1, 2, 5, 9, 10]), spans))?
+    assert far.axes == [Option<u32>.Some(0), .Some(1), .Some(2), .Some(5), .Some(10), .Some(9)]
+    let (f, simple) = (focused(), some(pad_new(0, 0x057e, with_bits(96, [0x130, 0x138]), with_bits(8, [0, 1]), spans))?)
+    assert happens(mut simple, mut f, true, [(1, 0x138, 1)]) == [bgame.InputEvent.PadMoved { pad: 0, axis: .TriggerLeft, value: 1.0 }]
+    assert pad_new(0, 1, with_bits(96, [0x110]), with_bits(8, [0, 1]), spans) is .None
+    assert pad_new(0, 1, with_bits(96, [0x130]), with_bits(8, [0]), spans) is .None
+}
+
+test "whatever a pad sends, what goes down comes up" (seed: u64, mut t: std.Tape) {
+    let (f, p) = (focused(), xbox(if t.pick(2) == 0 { 0x045e } else { 0x054c })?)
+    let down: Vec<bgame.InputEvent> = []
+    let awake = true
+    for _ in 0..60 {
+        if t.pick(12) == 0 {
+            awake = !awake
+            if !awake {
+                pad_let_go(mut p)
+                down.clear()
+            }
+        }
+        let (kind, code) = if t.pick(2) == 0 { (1u32, 0x12e + t.pick(20).to_u32()) } else { (3u32, t.pick(20).to_u32()) }
+        for e in happens(mut p, mut f, awake, [(kind, code, t.pick(3).to_i32() - 1)]) {
+            assert awake
+            check_pairs(mut down, e)
+            if e is .PadMoved { value, .. } { assert value >= -1.0 && value <= 1.0 }
+        }
+    }
+}

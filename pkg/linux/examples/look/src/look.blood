@@ -1,0 +1,169 @@
+namespace look
+
+shareable extern service Vulkan {
+    fn instance(loader: bgame.VkLoader, first: std.ffi.CStr, second: std.ffi.CStr) -> Option<bgame.VkInstance> = "look_instance"
+    fn instance_end(loader: bgame.VkLoader, instance: bgame.VkInstance, surface: bgame.VkSurface, mut width: u32, mut height: u32) -> i32 = "look_instance_end"
+}
+
+pub fn main() -> u8 {
+    provide { bgame_linux.System, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.SystemEnv, Vulkan } {
+        provide { bgame_linux.Desktop, bgame.Window.Hosted, bgame_linux.Sound, bgame.Audio.Hosted, bgame_linux.Time } {
+            let args = std.os.args()
+            let what: view str = if args.is_empty() { "window" } else { args[0] }
+            let seconds = if args.len() > 1 { std.num.parse_u64(args[1]) ?? 5 } else { 5 }
+            let good = match what {
+                "surface" => surface()
+                "tone" => tone(seconds)
+                "tour" => tour()
+                _ => window(seconds)
+            }
+            if good { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// A surface for the window, and what the card says of it.
+priv fn surface() -> bool needs { bgame.Window, bgame.VkPlatform, Vulkan, std.sys.Stdio } {
+    let desc = bgame.WindowDesc { title: "bgame: surface", width: 320, height: 200 }
+    // The id of a window that is closed, to see it refused.
+    let gone: Option<bgame.WindowId> = .None
+    match move try bgame.Window.open(desc) {
+        .Ok(w) => {
+            gone = .Some(w.id())
+            bgame.Window.close(move w)
+        }
+        .Err(_) => {}
+    }
+    match move try bgame.Window.open(desc) {
+        .Ok(w) => {
+            let good = try { surface_of(w.id(), gone ?? w.id())? } catch { e => {
+                say("no: $e. ${bgame.Window.message()}")
+                false
+            } }
+            bgame.Window.close(move w)
+            good
+        }
+        .Err(e) => {
+            say("no window: $e. ${bgame.Window.message()}")
+            false
+        }
+    }
+}
+priv fn surface_of(id: bgame.WindowId, gone: bgame.WindowId) -> bool needs { bgame.VkPlatform, Vulkan, std.sys.Stdio } fails { bgame.VkPlatformError } {
+    let loader = bgame.VkPlatform.loader()?
+    assert bgame.VkPlatform.instance_extensions() == ["VK_KHR_surface", "VK_KHR_xcb_surface"]
+    let .Some(instance) = Vulkan.instance(loader, c"VK_KHR_surface", c"VK_KHR_xcb_surface") else {
+        say("no instance: is there a driver?")
+        return false
+    }
+    let made = bgame.VkPlatform.create_surface(instance, id)?
+    let refused = (try bgame.VkPlatform.create_surface(instance, gone)) == .Err(.SurfaceRefused)
+    let (width, height) = (0u32, 0u32)
+    let good = Vulkan.instance_end(loader, instance, made, mut width, mut height) != 0
+    say("the card draws to it: $good, $width by $height; a closed window is refused: $refused")
+    good && refused && width == 320 && height == 200
+}
+
+/// Says what happens at a window. F is fullscreen, C holds the cursor, Escape ends.
+priv fn window(seconds: u64) -> bool needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } {
+    match move try bgame.Window.open(bgame.WindowDesc { title: "bgame on Linux – Größe 窓" }) {
+        .Ok(w) => {
+            window_runs(w, bgame.Clock.now().ns + seconds * 1_000_000_000)
+            bgame.Window.close(move w)
+            true
+        }
+        .Err(e) => {
+            say("no window: $e. ${bgame.Window.message()}")
+            false
+        }
+    }
+}
+priv fn window_runs(w: bgame.OpenWindow, until: u64) needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } {
+    let next = bgame.Clock.now().ns
+    while bgame.Clock.now().ns < until {
+        while bgame.Window.poll(w) is .Some(e) {
+            say("$e")
+            if e == .CloseAsked { return }
+        }
+        while bgame.InputEvents.next() is .Some(e) {
+            say("$e")
+            let state = bgame.Window.state(w)
+            let done = match e {
+                .KeyDown { key: .Escape, .. } => return
+                .KeyDown { key: .F, repeat: false } => try bgame.Window.set_fullscreen(w, !state.fullscreen)
+                .KeyDown { key: .C, repeat: false } => try bgame.Window.capture_cursor(w, !state.captured)
+                _ => std.Result<(), bgame.WindowError>.Ok(())
+            }
+            if done is .Err(why) { say("$why: ${bgame.Window.message()}") }
+        }
+        next += 16_666_667
+        bgame.Clock.wait_until(std.time.Instant { ns: next })
+    }
+}
+
+/// Fullscreen and back, then the cursor held and let go, by itself: for a desktop with a window manager.
+priv fn tour() -> bool needs { bgame.Window, bgame.Clock, std.sys.Stdio } {
+    match move try bgame.Window.open(bgame.WindowDesc { title: "bgame: tour", width: 640, height: 480 }) {
+        .Ok(w) => {
+            let good = tour_step(w, "open")
+            for on in [true, false] {
+                if (try bgame.Window.set_fullscreen(w, on)) is .Err(e) { say("$e: ${bgame.Window.message()}"); good = false }
+                good = tour_step(w, "fullscreen $on") && good && (bgame.Window.state(w).width != 640) == on
+            }
+            for on in [true, false] {
+                if (try bgame.Window.capture_cursor(w, on)) is .Err(e) { say("$e: ${bgame.Window.message()}"); good = false }
+                good = tour_step(w, "captured $on") && good
+            }
+            bgame.Window.close(move w)
+            good
+        }
+        .Err(e) => {
+            say("no window: $e. ${bgame.Window.message()}")
+            false
+        }
+    }
+}
+/// Listens for 0.7 seconds. False if the window was asked to close.
+priv fn tour_step(w: bgame.OpenWindow, what: str) -> bool needs { bgame.Window, bgame.Clock, std.sys.Stdio } {
+    say("-- $what")
+    for _ in 0..70 {
+        while bgame.Window.poll(w) is .Some(e) {
+            say("$e")
+            if e == .CloseAsked { return false }
+        }
+        bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + 10_000_000 })
+    }
+    let s = bgame.Window.state(w)
+    say("${s.width} by ${s.height}, fullscreen ${s.fullscreen}, captured ${s.captured}, focused ${s.focused}")
+    true
+}
+
+/// 440 Hz at the default speakers.
+priv fn tone(seconds: u64) -> bool needs { bgame.Audio, bgame.Clock, std.sys.Stdio } {
+    match move try bgame.Audio.open(bgame.AudioDesc {}) {
+        .Ok((s, feed)) => {
+            if (try bgame.Audio.start(s)) is .Err(e) { say("no start: $e") }
+            let at: u64 = 0
+            let block: Vec<f32> = Vec.filled(512, 0.0f32)
+            while at < seconds * 48_000 {
+                for i in 0..256u64 {
+                    let v = std.f32.sin((at + i).to_f32() % 1200.0 * 0.057595864) * 0.2
+                    block[i * 2] = v
+                    block[i * 2 + 1] = v
+                }
+                while feed.room() < 256 { bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + 1_000_000 }) }
+                at += feed.write(block)
+            }
+            say("${bgame.Audio.state(s)}: ${feed.played()} frames, ${feed.starved()} too late. ${bgame.Audio.message()}")
+            feed.close()
+            bgame.Audio.close(move s)
+            true
+        }
+        .Err(e) => {
+            say("no sound: $e. ${bgame.Audio.message()}")
+            false
+        }
+    }
+}

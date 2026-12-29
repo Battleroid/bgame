@@ -1,0 +1,182 @@
+/// A gamepad as the kernel describes it: what its numbers mean, and what its events change. Pure. The layout is that of
+/// the kernel's "Linux Gamepad Specification", with the one exception there is (`pad_button`).
+namespace bgame_linux
+
+const EV_KEY: u32 = 1
+const EV_ABS: u32 = 3
+const SYN_REPORT: u32 = 0
+const SYN_DROPPED: u32 = 3
+
+/// `BTN_GAMEPAD`: every gamepad has this one, and nothing else does.
+const BTN_SOUTH: u32 = 0x130
+const BTN_TL2: u32 = 0x138
+const BTN_TR2: u32 = 0x139
+
+const ABS_X: u32 = 0
+const ABS_Y: u32 = 1
+const ABS_Z: u32 = 2
+const ABS_RX: u32 = 3
+const ABS_RY: u32 = 4
+const ABS_RZ: u32 = 5
+const ABS_GAS: u32 = 9
+const ABS_BRAKE: u32 = 10
+const ABS_HAT0X: u32 = 16
+const ABS_HAT0Y: u32 = 17
+/// Those above and all before them.
+const AXES: u32 = 18
+
+/// Bytes of a bit for every key there is, and of `struct input_event`.
+const KEY_BYTES: u64 = 96
+const EVENT_BYTES: u64 = 24
+
+@derive(Copy, Eq, Show)
+priv struct Span { priv min: i32 = 0, priv max: i32 = 0 }
+
+/// What an axis moves, in the order of `bgame.PadAxis`.
+priv const PAD_AXES: [bgame.PadAxis; 6] = [.LeftX, .LeftY, .RightX, .RightY, .TriggerLeft, .TriggerRight]
+
+/// In the order of the bits in `Pad.down`.
+priv const PAD_BUTTONS: [bgame.PadButton; 14] = [
+    .South, .East, .West, .North, .ShoulderLeft, .ShoulderRight, .Select, .Start, .StickLeft, .StickRight, .Up, .Down, .Left, .Right,
+]
+
+priv struct Pad {
+    /// 0 to `bgame.MAX_PADS - 1`.
+    priv slot: u32
+    /// The kernel's number of X and Y are swapped on this one.
+    priv lettered: bool
+    /// The cross is four buttons, and not two axes.
+    priv crossed: bool
+    /// Which of the kernel's axes moves which of `PAD_AXES`.
+    priv axes: [Option<u32>; 6]
+    priv spans: [Span; 18]
+    priv now: [f32; 6] = [0.0; 6]
+    /// What the game was told.
+    priv told: [f32; 6] = [0.0; 6]
+    priv held: u32 = 0
+    /// Events were lost: nothing counts until the next report, and then everything is asked for.
+    priv lost: bool = false
+    priv ask: bool = false
+}
+
+priv fn bit_in(bits: [u8], n: u32) -> bool { (bits[(n / 8).to_u64()] >> (n % 8).to_u8()) & 1 == 1 }
+
+priv fn axis_in(axes: [u8], n: u32) -> Option<u32> { if bit_in(axes, n) { .Some(n) } else { .None } }
+
+/// `None` for whatever isn't a gamepad: a keyboard, a mouse, the motion sensor in a gamepad.
+priv fn pad_new(slot: u32, maker: u32, keys: [u8], axes: [u8], spans: [Span; 18]) -> Option<Pad> requires keys.len() >= KEY_BYTES && axes.len() >= 8 {
+    if !bit_in(keys, BTN_SOUTH) || !bit_in(axes, ABS_X) || !bit_in(axes, ABS_Y) { return .None }
+    // Over Bluetooth some have the triggers here, and then the right stick is where the triggers usually are.
+    let pedals = bit_in(axes, ABS_GAS) && bit_in(axes, ABS_BRAKE)
+    let (right_x, right_y) = if bit_in(axes, ABS_RX) || !pedals { (axis_in(axes, ABS_RX), axis_in(axes, ABS_RY)) } else { (axis_in(axes, ABS_Z), axis_in(axes, ABS_RZ)) }
+    let (left, right) = if pedals { (axis_in(axes, ABS_BRAKE), axis_in(axes, ABS_GAS)) } else { (axis_in(axes, ABS_Z), axis_in(axes, ABS_RZ)) }
+    // Sony's and Nintendo's drivers go by place, all others by the letter on it.
+    let lettered = maker != 0x054c && maker != 0x057e
+    .Some(Pad { slot, lettered, crossed: bit_in(keys, 0x220), axes: [axis_in(axes, ABS_X), axis_in(axes, ABS_Y), right_x, right_y, left, right], spans })
+}
+
+/// The bit of a button. The kernel says "north" for the place, but its drivers for Xbox pads give that number to the
+/// button with an X on it, which is in the west there.
+priv fn pad_button(p: Pad, code: u32) -> Option<u32> {
+    match code {
+        0x130 => .Some(0)
+        0x131 => .Some(1)
+        0x133 => .Some(if p.lettered { 2 } else { 3 })
+        0x134 => .Some(if p.lettered { 3 } else { 2 })
+        0x136 => .Some(4)
+        0x137 => .Some(5)
+        0x13a => .Some(6)
+        0x13b => .Some(7)
+        0x13d => .Some(8)
+        0x13e => .Some(9)
+        0x220 => .Some(10)
+        0x221 => .Some(11)
+        0x222 => .Some(12)
+        0x223 => .Some(13)
+        _ => .None
+    }
+}
+
+/// -1 to 1 with 0 exactly in the middle, or 0 to 1 for a trigger.
+priv fn pad_value(s: Span, value: i32, trigger: bool) -> f32 {
+    let (min, max, v) = (s.min.to_i64(), s.max.to_i64(), value.to_i64())
+    if max <= min { return 0.0 }
+    let v = std.num.clamp<i64>(v, min, max)
+    if trigger { return ((v - min).to_f64() / (max - min).to_f64()).to_f32() }
+    let middle = min + (max - min + 1) / 2
+    let reach = if v >= middle { max - middle } else { middle - min }
+    if reach == 0 { return 0.0 }
+    ((v - middle).to_f64() / reach.to_f64()).to_f32()
+}
+
+/// Presses or lets go of a button. While the window has no focus (`awake` is false) nobody hears of it, and what went down
+/// then never counts as pressed.
+priv fn pad_press(mut p: Pad, bit: u32, down: bool, awake: bool, mut f: Front) {
+    let mask = 1u32 << bit
+    if !awake || down == (p.held & mask != 0) { return }
+    let button = PAD_BUTTONS[bit.to_u64()]
+    if down {
+        p.held |= mask
+        front_say(mut f, .PadDown { pad: p.slot, button })
+    } else {
+        p.held &= ~mask
+        front_say(mut f, .PadUp { pad: p.slot, button })
+    }
+}
+
+/// Says where the sticks and triggers are, as far as the game doesn't know it.
+priv fn pad_tell(mut p: Pad, mut f: Front) {
+    for i in 0..6u64 {
+        if p.now[i] == p.told[i] { continue }
+        p.told[i] = p.now[i]
+        front_say(mut f, .PadMoved { pad: p.slot, axis: PAD_AXES[i], value: p.now[i] })
+    }
+}
+
+/// `AllReleased` was said, which counts for this, too.
+priv fn pad_let_go(mut p: Pad) {
+    p.held = 0
+    p.told = [0.0; 6]
+}
+
+priv fn pad_key(mut p: Pad, code: u32, down: bool, awake: bool, mut f: Front) {
+    if pad_button(p, code) is .Some(bit) { pad_press(mut p, bit, down, awake, mut f) }
+    // Triggers that are only buttons.
+    if code == BTN_TL2 && p.axes[4] is .None { p.now[4] = if down { 1.0 } else { 0.0 } }
+    if code == BTN_TR2 && p.axes[5] is .None { p.now[5] = if down { 1.0 } else { 0.0 } }
+}
+
+priv fn pad_move(mut p: Pad, code: u32, value: i32, awake: bool, mut f: Front) {
+    if code == ABS_HAT0X || code == ABS_HAT0Y {
+        let (less, more) = if code == ABS_HAT0X { (12u32, 13u32) } else { (10u32, 11u32) }
+        // First what is let go: from left to right in one step.
+        if value >= 0 { pad_press(mut p, less, false, awake, mut f) }
+        if value <= 0 { pad_press(mut p, more, false, awake, mut f) }
+        if value < 0 { pad_press(mut p, less, true, awake, mut f) }
+        if value > 0 { pad_press(mut p, more, true, awake, mut f) }
+        return
+    }
+    if code >= AXES { return }
+    for i in 0..6u64 {
+        if p.axes[i] != .Some(code) { continue }
+        let v = pad_value(p.spans[code.to_u64()], value, i >= 4)
+        // Down is more for the kernel, up for bgame.
+        p.now[i] = if i == 1 || i == 3 { 0.0 - v } else { v }
+    }
+}
+
+/// One `struct input_event`.
+priv fn pad_take(mut p: Pad, b: [u8], awake: bool, mut f: Front) requires b.len() >= EVENT_BYTES {
+    let (kind, code, value) = (u16_at(b, 16), u16_at(b, 18), std.bytes.load_i32_le(b, 20))
+    if kind == 0 && code == SYN_DROPPED { p.lost = true }
+    if kind == 0 && code == SYN_REPORT {
+        if p.lost {
+            p.lost = false
+            p.ask = true
+        } else if awake { pad_tell(mut p, mut f) }
+    }
+    if p.lost { return }
+    // 2: it is still held.
+    if kind == EV_KEY && value != 2 { pad_key(mut p, code, value != 0, awake, mut f) }
+    if kind == EV_ABS { pad_move(mut p, code, value, awake, mut f) }
+}

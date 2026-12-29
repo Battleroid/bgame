@@ -1,0 +1,361 @@
+/// The X11 protocol as bytes: requests on their way to the server, and where to find what in its answers and events. Pure,
+/// so it is tested without a server. `proof/headers.sh` compares the numbers with the real headers.
+namespace bgame_linux
+
+// Atoms that every server has.
+const ATOM: u32 = 4
+const CARDINAL: u32 = 6
+const RESOURCE_MANAGER: u32 = 23
+const STRING: u32 = 31
+const WINDOW: u32 = 33
+const WM_CLIENT_MACHINE: u32 = 36
+const WM_HINTS: u32 = 35
+const WM_NAME: u32 = 39
+const WM_NORMAL_HINTS: u32 = 40
+const WM_SIZE_HINTS: u32 = 41
+const WM_CLASS: u32 = 67
+
+const FOCUS_IN: u8 = 9
+const FOCUS_OUT: u8 = 10
+const DESTROY_NOTIFY: u8 = 17
+const UNMAP_NOTIFY: u8 = 18
+const MAP_NOTIFY: u8 = 19
+const CONFIGURE_NOTIFY: u8 = 22
+const PROPERTY_NOTIFY: u8 = 28
+const CLIENT_MESSAGE: u8 = 33
+const MAPPING_NOTIFY: u8 = 34
+const GENERIC_EVENT: u8 = 35
+
+const STRUCTURE_NOTIFY: u32 = 0x2_0000
+const SUBSTRUCTURE_BOTH: u32 = 0x18_0000
+const FOCUS_CHANGE: u32 = 0x20_0000
+const PROPERTY_CHANGE: u32 = 0x40_0000
+
+// Events of XInput 2, by their number in a mask.
+const XI_DEVICE_CHANGED: u32 = 1
+const XI_KEY_PRESS: u32 = 2
+const XI_KEY_RELEASE: u32 = 3
+const XI_BUTTON_PRESS: u32 = 4
+const XI_BUTTON_RELEASE: u32 = 5
+const XI_MOTION: u32 = 6
+const XI_ENTER: u32 = 7
+const XI_RAW_MOTION: u32 = 17
+
+/// In the flags of an event: a key that is still held, or a button that stands for a turn of the wheel.
+const XI_REPEAT_OR_EMULATED: u32 = 0x1_0000
+
+/// What an answer is for that nobody waits for.
+@derive(Copy, Eq, Show)
+priv enum Ask {
+    /// The keys that are down.
+    Keys
+    /// The devices of the pointer, for where its wheels stand.
+    Pointer
+    /// Whether the window manager hides the window.
+    Hidden
+    /// The settings that hold the scale.
+    Settings
+}
+
+@derive(Copy)
+priv struct Written { priv from: u64, priv to: u64, priv ask: Option<Ask> }
+
+/// Requests that wait to be sent. It keeps its room, so writing one allocates nothing after the first few.
+priv struct Outbox { priv bytes: Vec<u8> = [], priv requests: Vec<Written> = [], priv start: u64 = 0 }
+
+priv fn out_begin(mut o: Outbox, code: u8, data: u8) {
+    o.start = o.bytes.len()
+    o.bytes.push(code)
+    o.bytes.push(data)
+    // The length, which libxcb writes.
+    o.bytes.push_u16_le(0)
+}
+priv fn out_pad(mut o: Outbox) { while o.bytes.len() % 4 != 0 { o.bytes.push(0) } }
+priv fn out_end(mut o: Outbox, ask: Option<Ask>) {
+    out_pad(mut o)
+    o.requests.push(Written { from: o.start, to: o.bytes.len(), ask })
+}
+priv fn out_u32s(mut o: Outbox, values: [u32]) { for v in values { o.bytes.push_u32_le(v) } }
+priv fn out_i16s(mut o: Outbox, values: [i32]) { for v in values { o.bytes.push_u16_le(low_16(v)) } }
+priv fn low_16(v: i32) -> u16 { ((v.to_i64() + 0x1_0000) % 0x1_0000).to_u16() }
+
+priv fn out_clear(mut o: Outbox) {
+    o.bytes.clear()
+    o.requests.clear()
+}
+
+/// A request of a few numbers of 4 bytes each, which most are.
+priv fn put(mut o: Outbox, code: u8, data: u8, values: [u32]) {
+    out_begin(mut o, code, data)
+    out_u32s(mut o, values)
+    out_end(mut o, .None)
+}
+priv fn put_ask(mut o: Outbox, code: u8, data: u8, values: [u32], ask: Option<Ask>) {
+    out_begin(mut o, code, data)
+    out_u32s(mut o, values)
+    out_end(mut o, ask)
+}
+
+// --- Windows ---------------------------------------------------------------------------------
+
+priv fn put_create_window(mut o: Outbox, window: u32, parent: u32, width: u32, height: u32, events: u32) {
+    out_begin(mut o, 1, 0)
+    out_u32s(mut o, [window, parent])
+    // At 0, 0 without a border; the class, depth and visual of its parent.
+    out_i16s(mut o, [0, 0, width.to_i32(), height.to_i32(), 0, 0])
+    out_u32s(mut o, [0, 0x800, events])
+    out_end(mut o, .None)
+}
+priv fn put_events(mut o: Outbox, window: u32, events: u32) { put(mut o, 2, 0, [window, 0x800, events]) }
+priv fn put_map(mut o: Outbox, window: u32) { put(mut o, 8, 0, [window]) }
+/// Its place and size at once.
+priv fn put_place(mut o: Outbox, window: u32, x: i32, y: i32, width: u32, height: u32) {
+    put(mut o, 12, 0, [window, 0xf, signed(x), signed(y), width, height])
+}
+priv fn signed(v: i32) -> u32 { ((v.to_i64() + 0x1_0000_0000) % 0x1_0000_0000).to_u32() }
+priv fn put_focus(mut o: Outbox, window: u32) { put(mut o, 42, 1, [window, 0]) }
+priv fn put_warp(mut o: Outbox, window: u32, x: i32, y: i32) {
+    out_begin(mut o, 41, 0)
+    out_u32s(mut o, [0, window, 0, 0])
+    out_i16s(mut o, [x, y])
+    out_end(mut o, .None)
+}
+
+// --- Properties ------------------------------------------------------------------------------
+
+priv fn put_property(mut o: Outbox, window: u32, name: u32, kind: u32, values: [u32]) {
+    out_begin(mut o, 18, 0)
+    out_u32s(mut o, [window, name, kind, 32, values.len().to_u32()])
+    out_u32s(mut o, values)
+    out_end(mut o, .None)
+}
+priv fn put_text(mut o: Outbox, window: u32, name: u32, kind: u32, text: [u8]) {
+    out_begin(mut o, 18, 0)
+    out_u32s(mut o, [window, name, kind, 8, text.len().to_u32()])
+    o.bytes.push_bytes(text)
+    out_end(mut o, .None)
+}
+/// Adds nothing to a property, for the event with the server's time that this makes.
+priv fn put_stamp(mut o: Outbox, window: u32, name: u32) { put(mut o, 18, 2, [window, name, CARDINAL, 32, 0]) }
+/// `units` of 4 bytes at most.
+priv fn put_ask_property(mut o: Outbox, window: u32, name: u32, kind: u32, units: u32, ask: Option<Ask>) {
+    put_ask(mut o, 20, 0, [window, name, kind, 0, units], ask)
+}
+priv fn put_ask_atom(mut o: Outbox, name: str) { put_ask_name(mut o, 16, name) }
+priv fn put_ask_extension(mut o: Outbox, name: str) { put_ask_name(mut o, 98, name) }
+priv fn put_ask_name(mut o: Outbox, code: u8, name: str) {
+    out_begin(mut o, code, 0)
+    out_u32s(mut o, [name.len().to_u32()])
+    o.bytes.push_str(name)
+    out_end(mut o, .None)
+}
+/// A message for a window manager, or its answer.
+priv fn put_message(mut o: Outbox, to: u32, events: u32, about: u32, kind: u32, data: [u32; 5]) {
+    out_begin(mut o, 25, 0)
+    out_u32s(mut o, [to, events])
+    o.bytes.push(CLIENT_MESSAGE)
+    o.bytes.push(32)
+    o.bytes.push_u16_le(0)
+    out_u32s(mut o, [about, kind])
+    out_u32s(mut o, data)
+    out_end(mut o, .None)
+}
+
+// --- The pointer -----------------------------------------------------------------------------
+
+/// A cursor nobody sees: one point, not drawn. `ids` are three new ones, the first for the cursor.
+priv fn put_no_cursor(mut o: Outbox, root: u32, ids: (u32, u32, u32)) {
+    let (cursor, picture, pen) = ids
+    put(mut o, 53, 1, [picture, root, 0x1_0001])
+    put(mut o, 55, 0, [pen, picture, 0])
+    put(mut o, 70, 0, [picture, pen, 0, 0x1_0001])
+    put(mut o, 93, 0, [cursor, picture, picture, 0, 0, 0, 0])
+    put(mut o, 60, 0, [pen])
+    put(mut o, 54, 0, [picture])
+}
+/// Holds the pointer inside of the window. The answer's second byte is 0 when that worked.
+priv fn put_ask_grab(mut o: Outbox, window: u32, cursor: u32) {
+    out_begin(mut o, 26, 1)
+    out_u32s(mut o, [window])
+    // Buttons and motion, and nothing stands still meanwhile.
+    o.bytes.push_u16_le(0x4c)
+    o.bytes.push(1)
+    o.bytes.push(1)
+    out_u32s(mut o, [window, cursor, 0])
+    out_end(mut o, .None)
+}
+priv fn put_ungrab(mut o: Outbox) { put(mut o, 27, 0, [0]) }
+
+/// The events of XInput 2 that the window gets from the pointer and keyboard as a whole, numbered as `XI_` has them.
+priv fn put_xi_events(mut o: Outbox, xi: u8, window: u32, numbers: [u32]) {
+    let mask: u32 = 0
+    for n in numbers { mask |= 1u32 << n }
+    // One mask of 4 bytes for device 1: all masters.
+    put(mut o, xi, 46, [window, 1, 0x1_0001, mask])
+}
+/// Asks to be told of another keyboard and another layout. The server stops telling it in the old way as soon as a
+/// program asks for the layout in the new one.
+priv fn put_xkb_events(mut o: Outbox, xkb: u8) {
+    out_begin(mut o, xkb, 1)
+    // The keyboard as a whole; both events, with all there is to them.
+    out_i16s(mut o, [0x100, 3, 0, 3, 0xff, 0xff])
+    out_end(mut o, .None)
+}
+priv fn put_ask_xi_version(mut o: Outbox, xi: u8) { put(mut o, xi, 47, [0x2_0002]) }
+priv fn put_ask_pointer(mut o: Outbox, xi: u8, ask: Option<Ask>) { put_ask(mut o, xi, 48, [1], ask) }
+
+// --- What comes back -------------------------------------------------------------------------
+
+priv fn u16_at(b: [u8], at: u64) -> u32 { std.bytes.load_u16_le(b, at).to_u32() }
+priv fn u32_at(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+priv fn i16_at(b: [u8], at: u64) -> i32 { std.bytes.load_i16_le(b, at).to_i32() }
+/// 16 bits before the point and 16 behind it.
+priv fn fixed_at(b: [u8], at: u64) -> f64 { std.bytes.load_i32_le(b, at).to_f64() / 65_536.0 }
+/// 32 bits before the point, then 32 behind it.
+priv fn long_fixed_at(b: [u8], at: u64) -> f64 {
+    std.bytes.load_i32_le(b, at).to_f64() + u32_at(b, at + 4).to_f64() / 4_294_967_296.0
+}
+priv fn fits(b: [u8], at: u64, len: u64) -> bool { at <= b.len() && len <= b.len() - at }
+
+/// Whether `a` came at the same time as `b` or later: both start again at 0 after a while.
+priv fn not_before(a: u32, b: u32) -> bool { (a.to_u64() + 0x1_0000_0000 - b.to_u64()) % 0x1_0000_0000 < 0x8000_0000 }
+
+/// How long an answer or event is, by its first 32 bytes.
+priv fn whole_len(head: [u8; 32]) -> u64 {
+    if head[0] == 1 || head[0] % 128 == GENERIC_EVENT { 32 + u32_at(head, 4).to_u64() * 4 } else { 32 }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Screen { priv root: u32, priv width: u32, priv height: u32 }
+
+/// Screen `number` in what the server says when somebody connects.
+priv fn screen_in(b: [u8], number: u64) -> Option<Screen> {
+    if !fits(b, 0, 40) { return .None }
+    let maker = u16_at(b, 24).to_u64()
+    let at = 40 + (maker + 3) / 4 * 4 + b[29].to_u64() * 8
+    if number >= b[28].to_u64() { return .None }
+    for i in 0..=number {
+        if !fits(b, at, 40) { return .None }
+        if i == number { return .Some(Screen { root: u32_at(b, at), width: u16_at(b, at + 20), height: u16_at(b, at + 22) }) }
+        let depths = b[at + 39]
+        at += 40
+        for _ in 0..depths {
+            if !fits(b, at, 8) { return .None }
+            at += 8 + u16_at(b, at + 2).to_u64() * 24
+        }
+    }
+    .None
+}
+
+/// The numbers of a property, and none when it isn't there or has another format.
+priv fn property_has(b: [u8], value: u32) -> bool {
+    for i in 0..property_len(b, 32) / 4 { if u32_at(b, 32 + i * 4) == value { return true } }
+    false
+}
+/// The bytes of a property of that format in an answer.
+priv fn property_len(b: [u8], format: u8) -> u64 {
+    if !fits(b, 0, 32) || b[0] != 1 || b[1] != format { return 0 }
+    std.num.min<u64>(u32_at(b, 16).to_u64() * (format / 8).to_u64(), b.len() - 32)
+}
+
+/// `Xft.dpi` in the settings of the desktop, as a scale. 1 where it says nothing one can use.
+priv fn scale_in(settings: [u8]) -> f32 {
+    let name = std.bytes.of_str("Xft.dpi:")
+    let start: u64 = 0
+    while start < settings.len() {
+        let end = start
+        while end < settings.len() && settings[end] != '\n' { end += 1 }
+        let line = settings[start..end]
+        if line.len() > name.len() && line[0..name.len()].eq(name) { return scale_of(line[name.len()..line.len()]) }
+        start = end + 1
+    }
+    1.0
+}
+priv fn scale_of(text: [u8]) -> f32 {
+    let owned = std.bytes.to_str(text) ?? ""
+    let dpi = std.num.parse_f64(owned.trim()) ?? 96.0
+    if !(dpi >= 48.0 && dpi <= 960.0) { return 1.0 }
+    (dpi / 96.0).to_f32()
+}
+
+// --- The mouse as XInput 2 describes it ------------------------------------------------------
+
+/// A wheel's place, which only grows or shrinks; `step` of it is a notch.
+@derive(Copy)
+priv struct Wheel { priv number: u32, priv across: bool, priv step: f64, priv at: f64 = 0.0 }
+
+/// How a device tells its motion. A tablet, or the mouse of a virtual machine, says where it is and not how far it went.
+@derive(Copy)
+priv struct Along { priv absolute: bool = false, priv span: f64 = 1.0, priv last: Option<f64> = .None }
+
+priv struct Mouse { priv x: Along = Along {}, priv y: Along = Along {}, priv wheels: Vec<Wheel> = [] }
+
+/// Takes in the classes of a device from `at` on. Wheels come first or last, so where they stand is looked up at the end.
+priv fn mouse_learn(mut m: Mouse, b: [u8], from: u64, count: u32) {
+    m.x = Along {}
+    m.y = Along {}
+    m.wheels.clear()
+    let at = from
+    for _ in 0..count {
+        if !fits(b, at, 8) { return }
+        let len = u16_at(b, at + 2).to_u64() * 4
+        if len < 8 || !fits(b, at, len) { return }
+        if u16_at(b, at) == 3 && len >= 24 {
+            let step = long_fixed_at(b, at + 16)
+            if step != 0.0 { m.wheels.push(Wheel { number: u16_at(b, at + 6), across: u16_at(b, at + 8) == 2, step }) }
+        }
+        at += len
+    }
+    at = from
+    for _ in 0..count {
+        let len = u16_at(b, at + 2).to_u64() * 4
+        if u16_at(b, at) == 2 && len >= 44 {
+            let number = u16_at(b, at + 6)
+            let along = Along { absolute: b[at + 40] == 1, span: long_fixed_at(b, at + 20) - long_fixed_at(b, at + 12) + 1.0 }
+            if number == 0 { m.x = along }
+            if number == 1 { m.y = along }
+            for w in mut m.wheels { if w.number == number { w.at = long_fixed_at(b, at + 28) } }
+        }
+        at += len
+    }
+}
+
+/// The first pointer in the answer to `put_ask_pointer`.
+priv fn mouse_learn_all(mut m: Mouse, b: [u8]) {
+    if !fits(b, 0, 32) || b[0] != 1 { return }
+    let at: u64 = 32
+    for _ in 0..u16_at(b, 8) {
+        if !fits(b, at, 12) { return }
+        let classes = at + 12 + (u16_at(b, at + 8).to_u64() + 3) / 4 * 4
+        let count = u16_at(b, at + 6)
+        if u16_at(b, at + 2) == 1 {
+            mouse_learn(mut m, b, classes, count)
+            return
+        }
+        at = classes
+        for _ in 0..count {
+            if !fits(b, at, 4) { return }
+            at += u16_at(b, at + 2).to_u64() * 4
+        }
+    }
+}
+
+/// Value `number` of an event: a mask says which it has, and they follow each other in that order.
+priv fn value_at(b: [u8], mask: u64, mask_len: u64, values: u64, number: u32) -> Option<f64> {
+    let (word, bit) = ((number / 32).to_u64(), number % 32)
+    if word >= mask_len || !fits(b, mask, mask_len * 4) { return .None }
+    if (u32_at(b, mask + word * 4) >> bit) & 1 == 0 { return .None }
+    let before: u64 = 0
+    for i in 0..number { before += ((u32_at(b, mask + (i / 32).to_u64() * 4) >> (i % 32)) & 1).to_u64() }
+    if !fits(b, values + before * 8, 8) { return .None }
+    .Some(long_fixed_at(b, values + before * 8))
+}
+
+/// How far it went in its own steps, or in points of the screen for a device that says where it is.
+priv fn along_step(mut a: Along, value: Option<f64>, screen: u32) -> f32 {
+    let .Some(v) = value else { return 0.0 }
+    if !a.absolute { return v.to_f32() }
+    let before = a.last ?? v
+    a.last = .Some(v)
+    ((v - before) / std.num.max<f64>(a.span, 1.0) * screen.to_f64()).to_f32()
+}

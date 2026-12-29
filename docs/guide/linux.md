@@ -1,0 +1,65 @@
+# Linux
+
+`pkg/linux/`: layers for the window, input, gamepads, sound, the clock and Vulkan's surface. X11, also on Wayland through Xwayland, and ALSA. The libraries are opened while the program runs, so building needs no development packages.
+
+```blood
+provide { bgame_linux.System, std.sys.Threads.Live } {
+    provide { bgame_linux.Desktop, bgame.Window.Hosted, bgame_linux.Sound, bgame.Audio.Hosted, bgame_linux.Time } { game() }
+}
+```
+
+| Where | What |
+|---|---|
+| `c/` | one short function for each call, and the tables of the opened libraries. A new one goes into `symbols` in `package.blood`, too |
+| `src/x11/wire.blood`, `front.blood` | bytes to and from the server, and what they mean for the game. Pure, tested without a server |
+| `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
+| `src/pads/` | `pad.blood` turns the kernel's events into the contract's, `pads.blood` reads them |
+| `src/sound/` | `voice.blood` is the thread, `sound.blood` the layer |
+| `examples/look/` | a program to see and hear it: `look window 10`, `tour`, `tone 2`, `surface` |
+
+## Window and input
+
+- **Blood speaks X11 itself.** libxcb only carries the bytes. Structures from Xlib or xcb never cross into Blood.
+- **Keys, buttons, wheels and motion come from XInput 2.2.** Without it the window doesn't open (`Unsupported`).
+- **Text needs libxkbcommon and libxkbcommon-x11.** Without them, keys work and `Typed` never comes. Accents that wait for the next letter work; input methods, as for Chinese or Japanese, don't.
+- **The server sends raw motion twice** while the pointer is held. `Twins` drops the second copy.
+- **The click that brings the focus** isn't told to the game.
+- **Fullscreen** asks the window manager, or fills the screen itself where there is none. When a window manager changes it by itself, the game sees only `Resized`: the contract has no event for it.
+- **Scale** is `Xft.dpi` divided by 96.
+- **Gamepads** are read from `/dev/input/event*` where the person may, and found when plugged in. X and Y are swapped for all but Sony's and Nintendo's, since the kernel's names for them don't agree with where they lie. Only made-up events have tested this, never a real gamepad.
+
+## Sound
+
+- **A `std.sys.Thread`, not a task of `std.tasks`,** which ends with the block that started it. While it plays it only looks at atomic numbers and asks ALSA. While it is paused it sleeps on an eventfd.
+- 40 ms lie in the device, in periods of about 10 ms. The ring of `bgame.Audio` comes on top.
+- After an underrun it goes on and counts it. When the device goes, the state is `Lost`, the ring is kept, and it looks for a device twice a second.
+- ALSA's `null` takes everything at once, so the thread also goes by the clock, or it would eat the ring and a whole processor.
+
+## The clock
+
+`wait_until` sleeps until 0.5 ms before the time, with the thread's timer slack at 1 ns, and then asks for the time until it has come. 200 waits of 2.5 ms, in WSL 2 on a busy desktop, how late in microseconds:
+
+| | middle | 99th of 100 | last |
+|---|---|---|---|
+| the kernel alone | 106 | 316 | 351 |
+| slack 1 ns, no asking | 54 | 126 | 142 |
+| asking for 0.1 ms | 0.06 | 85 | 90 |
+| **asking for 0.5 ms** | **0.06** | **9** | **53** |
+
+At 60 frames a second that is 3% of a core. A computer with more to do than it has cores for is late by milliseconds either way. Measure again: `blood test --tag measure --show-output`.
+
+## Proving it
+
+`bash pkg/linux/proof/prove.sh` runs everything that needs a screen, speakers or Vulkan, on ones that exist only in memory. A name runs one part: `window`, `sound`, `surface`, `headers`. `BLOOD`, `BLOOD_CC` and `VK_DRIVER_FILES` say what to use.
+
+- Tests for a screen have `@tag("desktop")`, for sound `@tag("sound")`, both with `@target(os: "linux")`. A plain `blood test` on Linux needs `--skip-tag` for each of them and for `measure`.
+- Desktop tests share the server's keyboard, so `hand_open` lets one run at a time.
+- `speaker.c` is a sound card that writes down what it is given. ALSA loads it as a plugin.
+- `headers.sh` compares what is declared here with the real headers, and says which it didn't find. `--all` makes that a failure.
+
+## Traps
+
+- **What `dlerror` returned doesn't live until Blood has copied it:** Blood's runtime may call `dlsym` in between, which frees it. `bgame_linux_library_words` copies it in C.
+- A client that uses XKB gets no `MappingNotify` from the core protocol any more, only XKB's own events.
+- With a display such as `:9` that isn't there, libxcb tries the network next, which can take a minute. `unix/:9` doesn't.
+- An opened library stays open until the program ends, since other code may use it.

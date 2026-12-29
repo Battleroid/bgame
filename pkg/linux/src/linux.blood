@@ -1,2 +1,110 @@
-/// Layers for `bgame.WindowDriver`, `InputEvents`, `AudioDriver`, `Clock` and `VkPlatform` on Linux.
+/// Layers for `bgame.WindowDriver`, `InputEvents`, `VkPlatform`, `AudioDriver` and `Clock` on Linux. A game's `main`
+/// provides them:
+///
+///     provide { bgame_linux.System, bgame_linux.Desktop, bgame.Window.Hosted } { game() }
 namespace bgame_linux
+
+/// The calls into the system that the layers here need.
+pub bundle System = { X11, Alsa, Kernel }
+
+/// `desks` has the open window or nothing: what lies in a list can be changed in its place, in an `Option` it can't.
+priv linear struct Room { priv desks: Vec<Desk>, priv words: str, priv loader: Option<bgame.VkLoader> }
+
+priv fn room_new() -> std.sync.Mutex<Room> { std.sync.Mutex.new(Room { desks: Vec.new_linear<Desk>(), words: "", loader: .None }) }
+/// `bgame.OpenWindow` is linear, so the window was closed.
+priv fn room_close(move st: std.sync.Mutex<Room>) needs { X11, Kernel } {
+    let Room { desks, .. } = std.sync.Mutex.into_inner(move st)
+    desks_close(move desks)
+}
+priv fn desks_close(move desks: Vec<Desk>) needs { X11, Kernel } { Vec.drain_with(move desks) { move d => desk_close(move d) } }
+priv fn room_empty(mut r: Room) -> Vec<Desk> { std.mem.replace(mut r.desks, Vec.new_linear<Desk>()) }
+
+/// Keeps the words of a failure for `message`.
+priv fn room_fails(mut r: Room, move t: Trouble) -> bgame.WindowError {
+    let Trouble { error, words } = move t
+    r.words = move words
+    error
+}
+
+priv fn room_fill(mut r: Room, on: bool) needs { X11 } fails { bgame.WindowError } {
+    if r.desks.is_empty() { return }
+    match try desk_fill(mut r.desks[0], on) { .Ok(_) => {}, .Err(t) => fail room_fails(mut r, move t) }
+}
+priv fn room_capture(mut r: Room, on: bool) needs { X11, Kernel } fails { bgame.WindowError } {
+    if r.desks.is_empty() { return }
+    match try desk_capture(mut r.desks[0], on) { .Ok(_) => {}, .Err(t) => fail room_fails(mut r, move t) }
+}
+
+/// The window, keyboard, mouse and gamepads, and Vulkan's way to the window. X11, also under Wayland.
+pub layer Desktop: bgame.WindowDriver, bgame.InputEvents, bgame.VkPlatform needs { X11, Kernel } {
+    let st: std.sync.Mutex<Room> = room_new()
+    defer room_close(move st)
+
+    // --- WindowDriver ---
+    fn message() -> str { st.with { mut r => room_words(r) } }
+    fn open(id: bgame.WindowId, desc: bgame.WindowDesc) fails { bgame.WindowError } {
+        let made = try desk_open(places(), id, desc)
+        match move made {
+            .Ok(d) => st.with { mut r => r.desks.push_linear(move d) }
+            .Err(t) => fail st.with { mut r => room_fails(mut r, move t) }
+        }
+    }
+    fn close(id: bgame.WindowId) { desks_close(st.with { mut r => room_empty(mut r) }) }
+    fn poll(id: bgame.WindowId) -> Option<bgame.WindowEvent> {
+        st.with { mut r => if r.desks.is_empty() { .None } else { desk_poll(mut r.desks[0]) } }
+    }
+    fn set_title(id: bgame.WindowId, title: str) {
+        st.with { mut r =>
+            if !r.desks.is_empty() { desk_name(mut r.desks[0], title) }
+        }
+    }
+    fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } {
+        st.with { mut r => room_fill(mut r, on)? }
+    }
+    fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } {
+        st.with { mut r => room_capture(mut r, on)? }
+    }
+
+    // --- InputEvents ---
+    fn next() -> Option<bgame.InputEvent> {
+        st.with { mut r => if r.desks.is_empty() { .None } else { line_next(mut r.desks[0].front.input) } }
+    }
+
+    // --- VkPlatform ---
+    fn loader() -> bgame.VkLoader fails { bgame.VkPlatformError } { st.with { mut r => room_loader(mut r, c"libvulkan.so.1")? } }
+    fn instance_extensions() -> Vec<str> { ["VK_KHR_surface", "VK_KHR_xcb_surface"] }
+    fn create_surface(instance: bgame.VkInstance, window: bgame.WindowId) -> bgame.VkSurface fails { bgame.VkPlatformError } {
+        st.with { mut r => room_surface(mut r, instance, window)? }
+    }
+}
+
+priv fn room_loader(mut r: Room, file: std.ffi.CStr) -> bgame.VkLoader needs { Kernel } fails { bgame.VkPlatformError } {
+    if r.loader is .Some(l) { return l }
+    let .Some(l) = Kernel.vulkan(file) else {
+        r.words = library_words()
+        fail .NoLoader
+    }
+    r.loader = .Some(l)
+    l
+}
+priv fn room_surface(mut r: Room, instance: bgame.VkInstance, window: bgame.WindowId) -> bgame.VkSurface needs { Kernel } fails { bgame.VkPlatformError } {
+    let loader = room_loader(mut r, c"libvulkan.so.1")?
+    if r.desks.is_empty() || r.desks[0].id != window {
+        r.words = "that window isn't open"
+        fail .SurfaceRefused
+    }
+    let result: i32 = 0
+    let made = Kernel.vulkan_surface(loader, instance, r.desks[0].link.server, r.desks[0].front.window, mut result)
+    let .Some(surface) = made else {
+        r.words = "vkCreateXcbSurfaceKHR answered $result"
+        fail .SurfaceRefused
+    }
+    surface
+}
+
+priv fn room_words(r: Room) -> str {
+    if r.words.is_empty() && !r.desks.is_empty() && r.desks[0].front.fault is .Some((code, request)) {
+        return "the X server answered request $request with error $code"
+    }
+    r.words.clone()
+}

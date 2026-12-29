@@ -1,0 +1,404 @@
+/// What happens to the window and what the person does, from the server's events to bgame's. Pure: events come in as bytes,
+/// what it wants from the server goes into an `Outbox`, and `desk.blood` carries both.
+namespace bgame_linux
+
+/// Things in the order they happened, taken from the front. It keeps its room.
+priv struct Line<T> { priv items: Vec<T> = [], priv at: u64 = 0 }
+priv fn line_next<T: std.Copy + std.Clone>(mut l: Line<T>) -> Option<T> {
+    if l.at == l.items.len() { return .None }
+    let first = l.items[l.at].clone()
+    l.at += 1
+    if l.at == l.items.len() { line_clear(mut l) }
+    .Some(first)
+}
+priv fn line_clear<T>(mut l: Line<T>) {
+    l.items.clear()
+    l.at = 0
+}
+
+/// Names the server has a number for, in the order of `ATOM_NAMES`.
+@derive(Copy)
+priv struct Atoms {
+    priv protocols: u32 = 0
+    priv delete: u32 = 0
+    priv ping: u32 = 0
+    priv state: u32 = 0
+    priv hidden: u32 = 0
+    priv fullscreen: u32 = 0
+    priv name: u32 = 0
+    priv utf8: u32 = 0
+    priv check: u32 = 0
+    priv supported: u32 = 0
+    priv pid: u32 = 0
+    priv stamp: u32 = 0
+}
+priv const ATOM_NAMES: [str; 12] = [
+    "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_STATE", "_NET_WM_STATE_HIDDEN", "_NET_WM_STATE_FULLSCREEN",
+    "_NET_WM_NAME", "UTF8_STRING", "_NET_SUPPORTING_WM_CHECK", "_NET_SUPPORTED", "_NET_WM_PID", "_BGAME_NOW",
+]
+priv fn atoms_of(a: [u32; 12]) -> Atoms {
+    Atoms {
+        protocols: a[0], delete: a[1], ping: a[2], state: a[3], hidden: a[4], fullscreen: a[5]
+        name: a[6], utf8: a[7], check: a[8], supported: a[9], pid: a[10], stamp: a[11]
+    }
+}
+
+/// Which clicks only give the window the focus: those from before the server's time at which it had it. That time is
+/// asked for, and what comes before the answer is from before it.
+@derive(Copy, Eq, Show)
+priv enum Focus { None, New, Since(u32) }
+
+/// A key that went down, for `Text`: with the modifiers and layouts as XInput 2 gives them.
+@derive(Copy)
+priv struct Press { priv key: u32, priv mods: (u32, u32, u32), priv groups: (u32, u32, u32) }
+
+/// How many events wait for a game that doesn't ask for them.
+const PATIENCE: u64 = 4096
+
+priv struct Front {
+    priv window: u32
+    priv screen: Screen
+    /// What requests to XInput begin with, and its events have in their second byte.
+    priv xi: u8
+    /// What tells that a keyboard or its layout is another one now. 0, an error's number, where there is no such event.
+    priv xkb: u8 = 0
+    /// Whether there is a window manager.
+    priv managed: bool
+    priv atoms: Atoms
+    priv size: (u32, u32)
+    /// What the game was told last.
+    priv told: (u32, u32)
+    priv unmapped: bool = false
+    priv hidden: bool = false
+    priv scale: f32
+    priv focus: Focus = .None
+    /// Where the pointer was before it was captured, on the screen.
+    priv captured: Option<(i32, i32)> = .None
+    /// Where it was in the window, as the game was told.
+    priv pointer: Option<(f32, f32)> = .None
+    priv table: Vec<Option<bgame.Key>>
+    /// By the server's number.
+    priv keys: [bool; 256] = [false; 256]
+    priv buttons: u32 = 0
+    priv mouse: Mouse = Mouse {}
+    priv twins: Twins = Twins {}
+    priv events: Line<bgame.WindowEvent> = Line {}
+    priv input: Line<bgame.InputEvent> = Line {}
+    /// How often `AllReleased` was said, for the pads.
+    priv releases: u64 = 0
+    /// Keys write something else now.
+    priv relearn: bool = false
+    /// An error of the server that nobody waited for, and the request it was about.
+    priv fault: Option<(u8, u8)> = .None
+    /// The window or the connection is gone, and the game knows.
+    priv lost: bool = false
+}
+
+priv fn front_focused(f: Front) -> bool { f.focus != .None }
+
+/// Puts an event in the line. One step of the mouse after another becomes one.
+priv fn front_say(mut f: Front, e: bgame.InputEvent) {
+    let n = f.input.items.len()
+    if n > f.input.at {
+        match (f.input.items[n - 1], e) {
+            (.Motion { x, y }, .Motion { x: dx, y: dy }) => {
+                f.input.items[n - 1] = .Motion { x: x + dx, y: y + dy }
+                return
+            }
+            (.Pointer { .. }, .Pointer { .. }) => {
+                f.input.items[n - 1] = e
+                return
+            }
+            _ => {}
+        }
+    }
+    if n - f.input.at >= PATIENCE {
+        // Losing one of them could leave a key down for good.
+        line_clear(mut f.input)
+        front_let_go(mut f)
+        f.input.items.push(.AllReleased)
+    } else if f.input.at > 0 && n >= PATIENCE {
+        // A game that takes a few each time never gets to the end.
+        for i in f.input.at..n { f.input.items[i - f.input.at] = f.input.items[i] }
+        f.input.items.truncate(n - f.input.at)
+        f.input.at = 0
+    }
+    f.input.items.push(e)
+}
+
+priv fn front_let_go(mut f: Front) {
+    f.releases += 1
+    f.keys = [false; 256]
+    f.buttons = 0
+}
+
+/// Says the size, if the game doesn't know it. Of several in a row only the last counts.
+priv fn front_tell_size(mut f: Front) {
+    let now = if f.unmapped || f.hidden { (0u32, 0u32) } else { f.size }
+    if now == f.told { return }
+    f.told = now
+    let e = bgame.WindowEvent.Resized { width: now.0, height: now.1 }
+    let n = f.events.items.len()
+    if n > f.events.at && f.events.items[n - 1] is .Resized { .. } { f.events.items[n - 1] = e } else { f.events.items.push(e) }
+}
+
+/// Lets go of the pointer, and puts it back to where it was.
+priv fn front_free_pointer(mut f: Front, mut out: Outbox) {
+    let .Some((x, y)) = f.captured else { return }
+    f.captured = .None
+    put_xi_events(mut out, f.xi, f.screen.root, [])
+    put_ungrab(mut out)
+    put_warp(mut out, f.screen.root, x, y)
+}
+
+priv fn front_gain(mut f: Front, mut out: Outbox) {
+    if front_focused(f) { return }
+    f.focus = .New
+    put_stamp(mut out, f.window, f.atoms.stamp)
+    f.events.items.push(.FocusGained)
+}
+priv fn front_lose(mut f: Front, mut out: Outbox) {
+    if !front_focused(f) { return }
+    f.focus = .None
+    front_free_pointer(mut f, mut out)
+    front_let_go(mut f)
+    front_say(mut f, .AllReleased)
+    f.events.items.push(.FocusLost)
+}
+
+/// The window is gone without having been closed, or the server is: the game can only close it.
+priv fn front_end(mut f: Front, mut out: Outbox) {
+    if f.lost { return }
+    front_lose(mut f, mut out)
+    f.lost = true
+    f.events.items.push(.CloseAsked)
+}
+
+/// One event of the server, whole. Gives back a key that may write something.
+priv fn front_take(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> requires b.len() >= 32 {
+    match b[0] % 128 {
+        0 => f.fault = .Some((b[1], b[10]))
+        FOCUS_IN | FOCUS_OUT => front_focus(mut f, b, mut out)
+        DESTROY_NOTIFY => if u32_at(b, 8) == f.window { front_end(mut f, mut out) }
+        UNMAP_NOTIFY => if u32_at(b, 8) == f.window {
+            f.unmapped = true
+            front_tell_size(mut f)
+        }
+        MAP_NOTIFY => if u32_at(b, 8) == f.window {
+            f.unmapped = false
+            front_tell_size(mut f)
+            // Without a window manager nobody else does it.
+            if !f.managed { put_focus(mut out, f.window) }
+        }
+        CONFIGURE_NOTIFY => if u32_at(b, 8) == f.window {
+            f.size = (u16_at(b, 20), u16_at(b, 22))
+            front_tell_size(mut f)
+        }
+        PROPERTY_NOTIFY => front_property(mut f, u32_at(b, 4), u32_at(b, 8), u32_at(b, 12), mut out)
+        CLIENT_MESSAGE => if u32_at(b, 8) == f.atoms.protocols && b[1] == 32 {
+            let what = u32_at(b, 12)
+            if what == f.atoms.delete { f.events.items.push(.CloseAsked) }
+            if what == f.atoms.ping {
+                let data: [u32; 5] = [what, u32_at(b, 16), u32_at(b, 20), u32_at(b, 24), u32_at(b, 28)]
+                put_message(mut out, f.screen.root, SUBSTRUCTURE_BOTH, f.screen.root, f.atoms.protocols, data)
+            }
+        }
+        MAPPING_NOTIFY => f.relearn = true
+        GENERIC_EVENT => if b[1] == f.xi { return front_xi(mut f, b, mut out) }
+        other => if other == f.xkb { f.relearn = true }
+    }
+    .None
+}
+
+/// Somebody who grabs the keyboard, such as a window manager while it shows its list of windows, doesn't take the focus.
+/// What is let go meanwhile nobody tells, so afterwards the keys are asked for.
+priv fn front_focus(mut f: Front, b: [u8], mut out: Outbox) {
+    let (detail, mode, gained) = (b[1], b[8], b[0] % 128 == FOCUS_IN)
+    if mode == 2 && gained && front_focused(f) { put_ask(mut out, 44, 0, [], .Some(.Keys)) }
+    // 5: the focus follows the pointer from outside, and is not really the window's.
+    if mode == 1 || mode == 2 || detail == 5 { return }
+    if gained { front_gain(mut f, mut out) } else { front_lose(mut f, mut out) }
+}
+
+priv fn front_property(mut f: Front, window: u32, name: u32, time: u32, mut out: Outbox) {
+    if window == f.screen.root && name == RESOURCE_MANAGER { put_ask_property(mut out, window, name, STRING, 65_536, .Some(.Settings)) }
+    if window != f.window { return }
+    if name == f.atoms.state { put_ask_property(mut out, window, name, ATOM, 64, .Some(.Hidden)) }
+    if name == f.atoms.stamp && f.focus == .New { f.focus = .Since(time) }
+}
+
+priv fn front_answer(mut f: Front, ask: Ask, b: [u8]) {
+    match ask {
+        .Keys => {
+            if !fits(b, 0, 40) || b[0] != 1 { return }
+            for i in 0..256u64 { if f.keys[i] && (b[8 + i / 8] >> (i % 8).to_u8()) & 1 == 0 { front_key_up(mut f, i) } }
+        }
+        .Pointer => mouse_learn_all(mut f.mouse, b)
+        .Hidden => {
+            f.hidden = property_has(b, f.atoms.hidden)
+            front_tell_size(mut f)
+        }
+        .Settings => {
+            let len = property_len(b, 8)
+            let scale = if len == 0 { 1.0f32 } else { scale_in(b[32..32 + len]) }
+            if scale != f.scale {
+                f.scale = scale
+                f.events.items.push(.Scaled { scale })
+            }
+        }
+    }
+}
+
+priv fn front_key_up(mut f: Front, key: u64) {
+    f.keys[key] = false
+    if f.table[key] is .Some(k) { front_say(mut f, .KeyUp { key: k }) }
+}
+
+priv fn button_of(number: u32) -> Option<bgame.MouseButton> {
+    match number {
+        1 => .Some(.Left)
+        2 => .Some(.Middle)
+        3 => .Some(.Right)
+        8 => .Some(.Back)
+        9 => .Some(.Forward)
+        _ => .None
+    }
+}
+
+/// An event of XInput 2.
+priv fn front_xi(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> {
+    let kind = u16_at(b, 8)
+    if kind == XI_DEVICE_CHANGED {
+        // Only the pointer has wheels and places. A keyboard changes, too, and says nothing of that.
+        if has_place(b) { mouse_learn(mut f.mouse, b, 32, u16_at(b, 16)) }
+        return .None
+    }
+    if kind == XI_RAW_MOTION {
+        front_raw(mut f, b)
+        return .None
+    }
+    // While the pointer was elsewhere the wheels turned for others.
+    if kind == XI_ENTER {
+        put_ask_pointer(mut out, f.xi, .Some(.Pointer))
+        return .None
+    }
+    if !fits(b, 0, 80) || u32_at(b, 24) != f.window { return .None }
+    let (time, detail, flags) = (u32_at(b, 12), u32_at(b, 16), u32_at(b, 56))
+    match kind {
+        XI_KEY_PRESS => return front_key(mut f, b, detail, flags)
+        XI_KEY_RELEASE => if detail < 256 && f.keys[detail.to_u64()] { front_key_up(mut f, detail.to_u64()) }
+        XI_BUTTON_PRESS => front_button(mut f, time, detail, flags)
+        XI_BUTTON_RELEASE => if detail < 32 && (f.buttons >> detail) & 1 == 1 {
+            f.buttons &= ~(1u32 << detail)
+            if button_of(detail) is .Some(button) { front_say(mut f, .ButtonUp { button }) }
+        }
+        XI_MOTION => front_motion(mut f, b)
+        _ => {}
+    }
+    .None
+}
+
+priv fn front_key(mut f: Front, b: [u8], detail: u32, flags: u32) -> Option<Press> {
+    if !front_focused(f) || detail >= 256 { return .None }
+    let place = detail.to_u64()
+    let repeat = f.keys[place]
+    // It went down before the window had the focus.
+    if flags & XI_REPEAT_OR_EMULATED != 0 && !repeat { return .None }
+    f.keys[place] = true
+    if f.table[place] is .Some(key) { front_say(mut f, .KeyDown { key, repeat }) }
+    // With Alt or the key with the logo it is a command and not a text.
+    if u32_at(b, 72) & 0x48 != 0 { return .None }
+    .Some(Press {
+        key: detail
+        mods: (u32_at(b, 60), u32_at(b, 64), u32_at(b, 68))
+        groups: (b[76].to_u32(), b[77].to_u32(), b[78].to_u32())
+    })
+}
+
+priv fn front_button(mut f: Front, time: u32, detail: u32, flags: u32) {
+    let since = match f.focus { .Since(t) => t, .None | .New => return }
+    if not_before(since, time) || detail >= 32 { return }
+    if button_of(detail) is .Some(button) {
+        if (f.buttons >> detail) & 1 == 1 { return }
+        f.buttons |= 1u32 << detail
+        front_say(mut f, .ButtonDown { button })
+        return
+    }
+    // A wheel that has no place of its own is four buttons. One that has is both, and then this is the copy.
+    if flags & XI_REPEAT_OR_EMULATED != 0 { return }
+    match detail {
+        4 => front_say(mut f, .Wheel { x: 0.0, y: 1.0 })
+        5 => front_say(mut f, .Wheel { x: 0.0, y: -1.0 })
+        6 => front_say(mut f, .Wheel { x: -1.0, y: 0.0 })
+        7 => front_say(mut f, .Wheel { x: 1.0, y: 0.0 })
+        _ => {}
+    }
+}
+
+/// Where the values of an event with buttons begin, and the mask before them.
+priv fn front_motion(mut f: Front, b: [u8]) {
+    let mask = 80 + u16_at(b, 48).to_u64() * 4
+    let mask_len = u16_at(b, 50).to_u64()
+    let focused = front_focused(f)
+    let place = (fixed_at(b, 40).to_f32(), fixed_at(b, 44).to_f32())
+    if focused && f.captured is .None && f.pointer != .Some(place) {
+        f.pointer = .Some(place)
+        front_say(mut f, .Pointer { x: place.0, y: place.1 })
+    }
+    for i in 0..f.mouse.wheels.len() {
+        let w = f.mouse.wheels[i]
+        let .Some(now) = value_at(b, mask, mask_len, mask + mask_len * 4, w.number) else { continue }
+        f.mouse.wheels[i].at = now
+        let turned = ((now - w.at) / w.step).to_f32()
+        if !focused || turned == 0.0 { continue }
+        // Its place grows down and to the right.
+        front_say(mut f, if w.across { .Wheel { x: turned, y: 0.0 } } else { .Wheel { x: 0.0, y: -turned } })
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RawStep { priv time: u32, priv x: Option<f64>, priv y: Option<f64> }
+
+/// The X.Org server and Xwayland tell each raw step twice to whoever holds the pointer with a window that isn't the root:
+/// once as the holder, once as one who listens at the root. `first` is a step whose twin hasn't come. One that never comes
+/// means that this server doesn't do that, and then two that are alike are two.
+@derive(Copy)
+priv struct Twins { priv first: Option<RawStep> = .None, priv never: bool = false }
+
+priv fn is_twin(mut t: Twins, step: RawStep) -> bool {
+    if t.never { return false }
+    if t.first is .Some(first) {
+        t.first = .None
+        if first == step { return true }
+        t.never = true
+        return false
+    }
+    t.first = .Some(step)
+    false
+}
+
+/// How far the mouse went, before the server made it faster.
+priv fn front_raw(mut f: Front, b: [u8]) {
+    let mask_len = u16_at(b, 22).to_u64()
+    if !fits(b, 32, mask_len * 4) { return }
+    let count: u64 = 0
+    for i in 0..mask_len { count += std.u32.popcount(u32_at(b, 32 + i * 4)).to_u64() }
+    // The values that were made faster come first.
+    let values = 32 + mask_len * 4 + count * 8
+    let step = RawStep { time: u32_at(b, 12), x: value_at(b, 32, mask_len, values, 0), y: value_at(b, 32, mask_len, values, 1) }
+    if is_twin(mut f.twins, step) { return }
+    let x = along_step(mut f.mouse.x, step.x, f.screen.width)
+    let y = along_step(mut f.mouse.y, step.y, f.screen.height)
+    if f.captured is .Some(_) && (x != 0.0 || y != 0.0) { front_say(mut f, .Motion { x, y }) }
+}
+
+/// Whether the classes of a changed device have a place or a wheel among them.
+priv fn has_place(b: [u8]) -> bool {
+    let at: u64 = 32
+    for _ in 0..u16_at(b, 16) {
+        if !fits(b, at, 4) { return false }
+        if u16_at(b, at) == 2 { return true }
+        at += u16_at(b, at + 2).to_u64() * 4
+    }
+    false
+}

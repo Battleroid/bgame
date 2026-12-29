@@ -1,0 +1,260 @@
+/// An open window: the connection, what is known about it, and what its keys write.
+namespace bgame_linux
+
+priv linear struct Desk {
+    priv id: bgame.WindowId
+    priv link: Link
+    priv front: Front
+    priv out: Outbox
+    priv text: Option<Text>
+    priv pads: Pads
+    priv no_cursor: u32
+    priv resizable: bool
+    /// Whether the window manager can do fullscreen. Without one the window does it itself.
+    priv can_fill: bool
+    /// Its place and size from before it filled the screen, where there is no window manager.
+    priv before: Option<(i32, i32, u32, u32)>
+}
+
+priv fn refused(words: str) -> Trouble { Trouble { error: .Refused, words: words.clone() } }
+priv fn unsupported(words: str) -> Trouble { Trouble { error: .Unsupported, words: words.clone() } }
+
+priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Desk needs { X11, Kernel } fails { Trouble } {
+    let link = link_open(at)?
+    errdefer link_close(move link)
+    let out = Outbox {}
+    let xi = find_xinput(mut link, mut out)?
+    let atoms = find_atoms(mut link, mut out)?
+    let root = link.screen.root
+    let (managed, can_fill) = find_manager(mut link, mut out, atoms)
+
+    // Before the first look, so that no change gets lost.
+    put_events(mut out, root, PROPERTY_CHANGE)
+    put_ask_property(mut out, root, RESOURCE_MANAGER, STRING, 65_536, .None)
+    let scale = 1.0f32
+    if link_wait(mut link, mut out) {
+        let len = property_len(link_said(link), 8)
+        if len > 0 { scale = scale_in(link_said(link)[32..32 + len]) }
+    }
+    put_ask_pointer(mut out, xi, .None)
+    let mouse = Mouse {}
+    if link_wait(mut link, mut out) { mouse_learn_all(mut mouse, link_said(link)) }
+
+    let fills = desc.fullscreen && !managed
+    let wanted = (scaled(desc.width, scale), scaled(desc.height, scale))
+    let size = if fills { (link.screen.width, link.screen.height) } else { wanted }
+    let window = link_id(link)
+    put_create_window(mut out, window, root, size.0, size.1, STRUCTURE_NOTIFY | FOCUS_CHANGE | PROPERTY_CHANGE)
+    put_ask(mut out, 14, 0, [window], .None)
+    if !link_wait(mut link, mut out) { fail refused("the X server refused the window") }
+    put_xi_events(mut out, xi, window, [XI_DEVICE_CHANGED, XI_KEY_PRESS, XI_KEY_RELEASE, XI_BUTTON_PRESS, XI_BUTTON_RELEASE, XI_MOTION, XI_ENTER])
+    put_words(mut out, window, atoms, desc.title)
+    put_limits(mut out, window, size, !desc.resizable && !desc.fullscreen)
+    if desc.fullscreen && managed { put_property(mut out, window, atoms.state, ATOM, [atoms.fullscreen]) }
+    let no_cursor = link_id(link)
+    put_no_cursor(mut out, root, (no_cursor, link_id(link), link_id(link)))
+    put_map(mut out, window)
+    link_send(mut link, mut out)
+    link_flush(link)
+
+    let front = Front { window, screen: link.screen, xi, managed, atoms, size, told: size, scale, table: key_table(), mouse: move mouse }
+    front.events.items.push(.Scaled { scale })
+    front.events.items.push(.Resized { width: size.0, height: size.1 })
+    let text = text_open(at, link)
+    put_ask_extension(mut out, "XKEYBOARD")
+    if text is .Some(_) && link_wait(mut link, mut out) && link_said(link)[8] == 1 {
+        front.xkb = link_said(link)[10]
+        put_xkb_events(mut out, link_said(link)[9])
+        link_send(mut link, mut out)
+        link_flush(link)
+    }
+    Desk {
+        id, front: move front, out: move out, text: move text, pads: pads_open(at.pads), no_cursor
+        resizable: desc.resizable, can_fill
+        before: if fills { .Some((0, 0, wanted.0, wanted.1)) } else { .None }
+        link: move link
+    }
+}
+
+priv fn scaled(points: u32, scale: f32) -> u32 {
+    std.f32.round(std.num.clamp<f32>(points.to_f32() * scale, 1.0, 32_767.0)).to_u32()
+}
+
+/// XInput 2 tells how far a mouse went, and keeps what is held apart from what repeats.
+priv fn find_xinput(mut link: Link, mut out: Outbox) -> u8 needs { X11 } fails { Trouble } {
+    put_ask_extension(mut out, "XInputExtension")
+    if !link_wait(mut link, mut out) || link_said(link)[8] == 0 { fail unsupported("the X server has no XInput") }
+    let xi = link_said(link)[9]
+    put_ask_xi_version(mut out, xi)
+    if !link_wait(mut link, mut out) || u16_at(link_said(link), 8) < 2 { fail unsupported("the X server has no XInput 2") }
+    xi
+}
+
+priv fn find_atoms(mut link: Link, mut out: Outbox) -> Atoms needs { X11 } fails { Trouble } {
+    let found: [u32; 12] = [0; 12]
+    for i in 0..12u64 {
+        put_ask_atom(mut out, ATOM_NAMES[i])
+        if !link_wait(mut link, mut out) { fail refused("the X server refused a name") }
+        found[i] = u32_at(link_said(link), 8)
+    }
+    atoms_of(found)
+}
+
+/// Whether there is a window manager, and whether it can do fullscreen. One that ended leaves its name behind, so the
+/// window it names has to say the same.
+priv fn find_manager(mut link: Link, mut out: Outbox, atoms: Atoms) -> (bool, bool) needs { X11 } {
+    let root = link.screen.root
+    put_ask_property(mut out, root, atoms.check, WINDOW, 1, .None)
+    if !link_wait(mut link, mut out) || property_len(link_said(link), 32) < 4 { return (false, true) }
+    let manager = u32_at(link_said(link), 32)
+    put_ask_property(mut out, manager, atoms.check, WINDOW, 1, .None)
+    if !link_wait(mut link, mut out) || !property_has(link_said(link), manager) { return (false, true) }
+    put_ask_property(mut out, root, atoms.supported, ATOM, 4096, .None)
+    (true, link_wait(mut link, mut out) && property_has(link_said(link), atoms.fullscreen))
+}
+
+/// The title, and what a window manager wants to know about a program.
+priv fn put_words(mut out: Outbox, window: u32, atoms: Atoms, title: str) needs { Kernel } {
+    put_title(mut out, window, atoms, title)
+    put_property(mut out, window, atoms.protocols, ATOM, [atoms.delete, atoms.ping])
+    // It wants the keyboard.
+    put_property(mut out, window, WM_HINTS, WM_HINTS, [1, 1, 0, 0, 0, 0, 0, 0, 0])
+    put_text(mut out, window, WM_CLASS, STRING, std.bytes.of_str("bgame\0bgame\0"))
+    // Both, or a window manager doesn't know on which computer the number counts.
+    let machine: [u8; 256] = [0; 256]
+    if Kernel.machine(mut machine) == 0 {
+        let len: u64 = 0
+        while len < 255 && machine[len] != 0 { len += 1 }
+        put_text(mut out, window, WM_CLIENT_MACHINE, STRING, machine[0..len])
+        put_property(mut out, window, atoms.pid, CARDINAL, [Kernel.process()])
+    }
+}
+priv fn put_title(mut out: Outbox, window: u32, atoms: Atoms, title: str) {
+    let bytes = std.bytes.of_str(title)
+    // A request is 256 KB at most, and no title bar shows more than this.
+    let some = bytes[0..title.floor_char_boundary(std.num.min<u64>(bytes.len(), 4096))]
+    put_text(mut out, window, atoms.name, atoms.utf8, some)
+    put_text(mut out, window, WM_NAME, atoms.utf8, some)
+}
+/// The size as the smallest and largest there may be, or no limit.
+priv fn put_limits(mut out: Outbox, window: u32, size: (u32, u32), fixed: bool) {
+    let (w, h) = size
+    put_property(mut out, window, WM_NORMAL_HINTS, WM_SIZE_HINTS, if fixed { [0x30, 0, 0, 0, 0, w, h, w, h, 0, 0, 0, 0, 0, 0, 0, 0, 0] } else { [0; 18] })
+}
+
+priv fn desk_close(move d: Desk) needs { X11, Kernel } {
+    front_free_pointer(mut d.front, mut d.out)
+    // The answer says that the server has seen all of it.
+    put(mut d.out, 43, 0, [])
+    let _ = link_wait(mut d.link, mut d.out)
+    let Desk { link, text, pads, .. } = move d
+    pads_close(move pads)
+    match move text { .Some(t) => text_close(move t), .None => {} }
+    link_close(move link)
+}
+
+priv fn desk_send(mut d: Desk) needs { X11 } {
+    link_send(mut d.link, mut d.out)
+    link_flush(d.link)
+}
+
+/// Takes in what the system has. It never waits, except for the new layout after the person changed it.
+priv fn desk_pump(mut d: Desk) needs { X11, Kernel } {
+    while link_event(mut d.link) is .Some((len, number)) {
+        while link_answered(mut d.link, .Some(number)) is .Some(ask) { front_answer(mut d.front, ask, link_said(d.link)) }
+        let press = front_take(mut d.front, d.link.event[0..len], mut d.out)
+        if press is .Some(p) { desk_type(mut d, p) }
+        if !d.out.requests.is_empty() { link_send(mut d.link, mut d.out) }
+    }
+    while link_answered(mut d.link, .None) is .Some(ask) { front_answer(mut d.front, ask, link_said(d.link)) }
+    if d.front.relearn {
+        d.front.relearn = false
+        match move std.mem.replace(mut d.text, .None) {
+            .Some(t) => {
+                text_learn(mut t, d.link)
+                match move std.mem.replace(mut d.text, .Some(move t)) { .Some(old) => text_close(move old), .None => {} }
+            }
+            .None => {}
+        }
+    }
+    if link_broken(d.link) { front_end(mut d.front, mut d.out) }
+    pads_pump(mut d.pads, mut d.front)
+    link_flush(d.link)
+}
+
+priv fn desk_type(mut d: Desk, p: Press) needs { X11 } {
+    if d.text is .Some(t) { text_type(t, p, mut d.front) }
+}
+
+priv fn desk_poll(mut d: Desk) -> Option<bgame.WindowEvent> needs { X11, Kernel } {
+    if line_next(mut d.front.events) is .Some(e) { return .Some(e) }
+    desk_pump(mut d)
+    line_next(mut d.front.events)
+}
+
+priv fn desk_name(mut d: Desk, title: str) needs { X11 } {
+    put_title(mut d.out, d.front.window, d.front.atoms, title)
+    desk_send(mut d)
+}
+
+priv fn desk_fill(mut d: Desk, on: bool) needs { X11 } fails { Trouble } {
+    if !d.can_fill { fail unsupported("the window manager has no fullscreen") }
+    let f = d.front.window
+    if d.front.managed {
+        // Some refuse to make a window larger that says it can't be.
+        if !d.resizable { put_limits(mut d.out, f, d.front.size, !on) }
+        let data: [u32; 5] = [if on { 1 } else { 0 }, d.front.atoms.fullscreen, 0, 1, 0]
+        put_message(mut d.out, d.front.screen.root, SUBSTRUCTURE_BOTH, f, d.front.atoms.state, data)
+        desk_send(mut d)
+        return
+    }
+    if on {
+        // The screen may have another size than at the start.
+        put_ask(mut d.out, 14, 0, [d.front.screen.root], .None)
+        if !link_wait(mut d.link, mut d.out) { fail refused("the X server didn't say how large the screen is") }
+        let (width, height) = (u16_at(link_said(d.link), 16), u16_at(link_said(d.link), 18))
+        put_ask(mut d.out, 14, 0, [f], .None)
+        if !link_wait(mut d.link, mut d.out) { fail refused("the window is gone") }
+        let b = link_said(d.link)
+        d.before = .Some((i16_at(b, 12), i16_at(b, 14), u16_at(b, 16), u16_at(b, 18)))
+        put_place(mut d.out, f, 0, 0, width, height)
+    } else if d.before is .Some((x, y, width, height)) {
+        d.before = .None
+        put_place(mut d.out, f, x, y, width, height)
+    }
+    desk_send(mut d)
+}
+
+/// How often the pointer is asked for, and how long to wait in between: whoever gave the window the focus with a click
+/// holds the pointer a moment longer.
+const GRAB_TRIES: u32 = 10
+const GRAB_PAUSE_NS: u64 = 5_000_000
+
+priv fn desk_capture(mut d: Desk, on: bool) needs { X11, Kernel } fails { Trouble } {
+    if !on {
+        front_free_pointer(mut d.front, mut d.out)
+        desk_send(mut d)
+        return
+    }
+    if !front_focused(d.front) { fail refused("the window doesn't have the focus") }
+    if d.front.captured is .Some(_) { return }
+    let (window, root) = (d.front.window, d.front.screen.root)
+    put_ask(mut d.out, 38, 0, [root], .None)
+    if !link_wait(mut d.link, mut d.out) { fail refused("the X server didn't say where the pointer is") }
+    let from = (i16_at(link_said(d.link), 16), i16_at(link_said(d.link), 18))
+    for i in 0..GRAB_TRIES {
+        if i > 0 { let _ = Kernel.sleep_until(Kernel.now() + GRAB_PAUSE_NS) }
+        put_ask_grab(mut d.out, window, d.no_cursor)
+        if link_wait(mut d.link, mut d.out) && link_said(d.link)[1] == 0 {
+            d.front.captured = .Some(from)
+            d.front.pointer = .None
+            d.front.twins.first = .None
+            put_xi_events(mut d.out, d.front.xi, root, [XI_RAW_MOTION])
+            // Away from the edge, where a click could still reach something else.
+            put_warp(mut d.out, window, (d.front.size.0 / 2).to_i32(), (d.front.size.1 / 2).to_i32())
+            desk_send(mut d)
+            return
+        }
+    }
+    fail refused("another program holds the pointer")
+}
