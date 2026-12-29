@@ -18,7 +18,7 @@ every system.
 
 | Folder | What |
 |---|---|
-| `pkg/bgame/src/app/` | fixed steps of 1/60 s, a frame graph that orders passes and refuses cycles, layout, frame times |
+| `pkg/bgame/src/app/` | fixed steps of 1/60 s, layout, frame times |
 | `pkg/bgame/src/contract/` | graphics, window, input, sound and time as services, each with a simulated layer to test against |
 | `pkg/bgame/src/number/` | vectors, quaternions, matrices, placement, cameras, distance functions and ray marching, seeded noise, chance that forks by system |
 | `pkg/bgame/src/world/` | entities with sparse columns, a particle pool, events by tick, A* on a grid |
