@@ -30,3 +30,7 @@ every system.
 
 [docs/guide/build-and-test.md](docs/guide/build-and-test.md) says what to install and run, [AGENTS.md](AGENTS.md) how the
 work is organized, and [docs/plans/first-milestone.md](docs/plans/first-milestone.md) where it is going.
+
+## License
+
+[MIT](LICENSE)
