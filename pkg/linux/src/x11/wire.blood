@@ -51,8 +51,8 @@ priv enum Ask {
     Keys
     /// The devices of the pointer, for where its wheels stand.
     Pointer
-    /// Whether the window manager hides the window.
-    Hidden
+    /// Whether the window manager hides the window, and whether it fills the screen.
+    State
     /// The settings that hold the scale.
     Settings
 }

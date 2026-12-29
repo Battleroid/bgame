@@ -1,6 +1,7 @@
 // What only C can do for a window: its procedure, and the thread that Windows wants for it. The procedure puts
-// messages into a ring that Blood empties (`desk.blood`) and answers those that can't wait for that. Below it, one
-// short function for each call.
+// messages into a ring that Blood empties (`desk.blood`) and answers those that can't wait for that. A second thread asks
+// for the pads. So the program's own thread calls nothing of Windows in a frame: every such call can wait for a lock that
+// a program without its turn holds (`docs/guide/windows.md`). Below both, one short function for each call.
 #define UNICODE
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
@@ -8,45 +9,115 @@
 #include <xinput.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 // The messages of our own: `desk.blood` has them too.
-enum { ROOM = 8192, HOLD = WM_APP, LET_GO, MEND, COVER, PROBE, END, NO_FOCUS = -1 };
+enum { ROOM = 8192, PAD_ROOM = 256, PADS = 4, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, END, NO_FOCUS = -1 };
 
 typedef struct { uint32_t id, time; uint64_t w; int64_t l; } Message;
+
+// `head` is written by the one that puts in, `tail` by the one that takes.
+typedef struct {
+    _Alignas(64) uint32_t head;
+    _Alignas(64) uint32_t tail;
+    _Alignas(64) uint32_t lost;
+    uint32_t room;
+    Message* at;
+} Ring;
 
 typedef struct {
     // Written by the window's thread before `ready`, and never again.
     HWND hwnd;
-    HANDLE thread, ready;
+    HANDLE thread, ready, pads, stop;
     HDESK desktop;
     DWORD error, style;
     const wchar_t* title;
     // The window's thread alone: which capture holds the cursor, or 0. A number, so that a late message about an
     // earlier one can't end it.
     uint32_t held;
-    // The ring: `head` is written by the window's thread, `tail` by the one that takes.
-    _Alignas(64) uint32_t head;
-    _Alignas(64) uint32_t tail;
-    _Alignas(64) uint32_t lost;
-    Message ring[ROOM];
+    // Where the cursor was before that, and where it is held.
+    POINT from, middle;
+    // It keeps to its whole screen, because the program said so.
+    BOOL fills;
+    // Whether it was last seen to cover its screen, or -1: a minimized window doesn't say.
+    int full;
+    Ring messages, states;
+    Message message[ROOM], state[PAD_ROOM];
 } Window;
 
+static BOOL put(Ring* r, Message m) {
+    uint32_t head = r->head;
+    if (head - __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) == r->room) return FALSE;
+    r->at[head % r->room] = m;
+    __atomic_store_n(&r->head, head + 1, __ATOMIC_RELEASE);
+    return TRUE;
+}
+static uint32_t take(Ring* r, Message* out, size_t room) {
+    uint32_t tail = r->tail, n = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE) - tail;
+    if (n > room) n = (uint32_t)room;
+    for (uint32_t i = 0; i < n; i++) out[i] = r->at[(tail + i) % r->room];
+    __atomic_store_n(&r->tail, tail + n, __ATOMIC_RELEASE);
+    return n;
+}
 static void push(Window* w, uint32_t id, uint64_t wp, int64_t lp) {
-    uint32_t head = w->head;
-    if (head - __atomic_load_n(&w->tail, __ATOMIC_ACQUIRE) == ROOM) { __atomic_fetch_add(&w->lost, 1, __ATOMIC_RELEASE); return; }
-    w->ring[head % ROOM] = (Message){ id, (uint32_t)GetMessageTime(), wp, lp };
-    __atomic_store_n(&w->head, head + 1, __ATOMIC_RELEASE);
+    if (!put(&w->messages, (Message){ id, (uint32_t)GetMessageTime(), wp, lp })) __atomic_fetch_add(&w->messages.lost, 1, __ATOMIC_RELEASE);
 }
 
-static void let_go(Window* w) { w->held = 0; ClipCursor(NULL); }
+static BOOL raw_mouse(HWND h, BOOL on) {
+    return RegisterRawInputDevices(&(RAWINPUTDEVICE){ 1, 2, on ? 0 : RIDEV_REMOVE, on ? h : NULL }, 1, sizeof(RAWINPUTDEVICE));
+}
+static void let_go(Window* w) { w->held = 0; ClipCursor(NULL); raw_mouse(w->hwnd, FALSE); }
 
 // One pixel in the middle: from there no edge, corner or other window is in reach. The clip alone moves the cursor
 // only when the mouse moves next.
-static BOOL hold(HWND h) {
+static BOOL hold(Window* w, HWND h) {
     RECT r;
     if (!GetClientRect(h, &r)) return FALSE;
     POINT p = { r.right / 2, r.bottom / 2 };
-    return ClientToScreen(h, &p) && ClipCursor(&(RECT){ p.x, p.y, p.x + 1, p.y + 1 }) && SetCursorPos(p.x, p.y);
+    return ClientToScreen(h, &p) && ClipCursor(&(RECT){ p.x, p.y, p.x + 1, p.y + 1 }) && SetCursorPos(p.x, p.y)
+        // Not always there: the middle of the window may be on no screen.
+        && GetCursorPos(&w->middle);
+}
+
+// Fits a window without a frame to its screen.
+static uint32_t cover(HWND h) {
+    MONITORINFO m = { .cbSize = sizeof m };
+    if (IsIconic(h) || !(GetWindowLongPtrW(h, GWL_STYLE) & WS_POPUP)) return 0;
+    return GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)
+        && SetWindowPos(h, NULL, m.rcMonitor.left, m.rcMonitor.top, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) ? 0 : GetLastError();
+}
+
+// Whether the window covers its screen without a frame, or -1. Whoever gave it a frame ended what the program wanted.
+static int is_full(Window* w, HWND h) {
+    RECT r;
+    MONITORINFO m = { .cbSize = sizeof m };
+    if (IsIconic(h) || !GetWindowRect(h, &r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)) return -1;
+    BOOL framed = (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+    if (framed) w->fills = FALSE;
+    return !framed && EqualRect(&r, &m.rcMonitor);
+}
+static void look_full(Window* w, HWND h) {
+    int full = is_full(w, h);
+    if (full >= 0 && full != w->full) { w->full = full; push(w, FILLED, full, 0); }
+}
+// With how it is now, so that nothing that happened before the mark is missed.
+static void mark(Window* w, HWND h, WPARAM number) { w->full = is_full(w, h); push(w, MARK, number, w->full); }
+
+static void push_screens(Window* w) {
+    push(w, SCREENS, MAKELONG(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)), MAKELONG(GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)));
+}
+
+// The first Shift of two that goes up isn't told. So after one goes down both are asked for until one is up, and that is
+// said: the program knows if it's news.
+static void CALLBACK ask_shifts(HWND h, UINT id, UINT_PTR timer, DWORD time) {
+    (void)id; (void)time;
+    BOOL left = GetAsyncKeyState(VK_LSHIFT) < 0, right = GetAsyncKeyState(VK_RSHIFT) < 0;
+    if (left && right) return;
+    KillTimer(h, timer);
+    Window* w = (Window*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!left) push(w, WM_KEYUP, VK_SHIFT, 0x2A << 16);
+    if (!right) push(w, WM_KEYUP, VK_SHIFT, 0x36 << 16);
 }
 
 static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
@@ -54,15 +125,35 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
     Window* w = (Window*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (!w) return DefWindowProcW(h, id, wp, lp);
     switch (id) {
-    case WM_SIZE: case WM_MOVE: case WM_DISPLAYCHANGE: case WM_SETFOCUS: case WM_MOUSEACTIVATE:
-    case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_CHAR:
+    case WM_SETFOCUS: case WM_MOUSEACTIVATE: case WM_CHAR:
         push(w, id, wp, lp);
+        break;
+    // A key that a program sent instead of a keyboard may have no place, only a name. The upper half has room for what
+    // Windows makes of it.
+    case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+        push(w, id, wp, (int64_t)((uint32_t)lp | (lp & 0xFF0000 ? 0 : (uint64_t)MapVirtualKeyW((UINT)wp, MAPVK_VK_TO_VSC_EX) << 32)));
+        // The timer waits until no message is left. And not for each repeat, or it would never come.
+        if ((id == WM_KEYDOWN || id == WM_SYSKEYDOWN) && wp == VK_SHIFT && !(lp & 1 << 30)) SetTimer(h, 1, 10, ask_shifts);
+        break;
+    case WM_SIZE: case WM_MOVE: case WM_STYLECHANGED: case WM_DISPLAYCHANGE:
+        if (id == WM_SIZE) push(w, id, wp, lp);
+        if (id == WM_DISPLAYCHANGE) push_screens(w);
+        if (w->held) hold(w, h);
+        if (w->fills) cover(h);
+        look_full(w, h);
         break;
     // The second button that goes down moves the capture from this window to itself.
     case WM_CAPTURECHANGED:
         if ((HWND)lp != h) push(w, id, wp, lp);
         return 0;
-    case WM_MOUSEMOVE: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_CLOSE:
+    // Something else let the cursor out of the middle, such as the screen that asks for a password.
+    case WM_MOUSEMOVE: {
+        POINT p = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        push(w, id, wp, lp);
+        if (w->held && ClientToScreen(h, &p) && (p.x != w->middle.x || p.y != w->middle.y)) hold(w, h);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: case WM_CLOSE:
         push(w, id, wp, lp);
         return 0;
     // The capture brings the `Up` of a button that is let go outside of the window.
@@ -76,8 +167,8 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         return id == WM_XBUTTONUP;
     // The person gets the cursor back here, also when the program hangs and never takes the message.
     case WM_KILLFOCUS:
+        push(w, id, wp, w->held);
         if (w->held) let_go(w);
-        push(w, id, wp, lp);
         break;
     case WM_SETCURSOR:
         if (!w->held || LOWORD(lp) != HTCLIENT) break;
@@ -102,30 +193,35 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         break;
     case HOLD:
         if (GetFocus() != h) return NO_FOCUS;
-        if (!hold(h)) { DWORD error = GetLastError(); ClipCursor(NULL); return error ? error : ERROR_GEN_FAILURE; }
+        if (!GetCursorPos(&w->from) || !raw_mouse(h, TRUE) || !hold(w, h)) {
+            DWORD error = GetLastError();
+            let_go(w);
+            return error ? error : ERROR_GEN_FAILURE;
+        }
         w->held = (uint32_t)wp;
         SetCursor(NULL);
         return 0;
     case LET_GO:
         if (!w->held || w->held != wp) return FALSE;
         let_go(w);
+        SetCursorPos(w->from.x, w->from.y);
         SetCursor(LoadCursorW(NULL, IDC_ARROW));
         return TRUE;
-    case MEND:
-        if (w->held && w->held == wp) hold(h);
-        return 0;
-    // Asks for the frame here, because it may be back since this was posted.
     case COVER: {
-        MONITORINFO m = { .cbSize = sizeof m };
-        if (!(GetWindowLongPtrW(h, GWL_STYLE) & WS_POPUP)) return 0;
-        return GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)
-            && SetWindowPos(h, NULL, m.rcMonitor.left, m.rcMonitor.top, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) ? 0 : GetLastError();
+        uint32_t error = cover(h);
+        w->fills = !error;
+        return error;
     }
-    // Asking for a pad that isn't there takes long, so it is done here.
-    case PROBE: {
-        XINPUT_STATE s;
-        push(w, id, wp, XInputGetState((DWORD)wp, &s));
+    // What the program did itself is over: from here on it is somebody else.
+    case MARK: mark(w, h, wp); return 0;
+    // Everything, after messages were lost.
+    case LOOK: {
+        RECT r;
+        push(w, WM_DPICHANGED, GetDpiForWindow(h), 0);
+        if (GetClientRect(h, &r)) push(w, WM_SIZE, IsIconic(h) ? SIZE_MINIMIZED : SIZE_RESTORED, MAKELPARAM(r.right, r.bottom));
+        push_screens(w);
+        mark(w, h, wp);
+        if (GetFocus() == h) push(w, WM_SETFOCUS, 0, 0);
         return 0;
     }
     case END: DestroyWindow(h); return 0;
@@ -150,6 +246,39 @@ static DWORD WINAPI run(void* p) {
     return 0;
 }
 
+// Tells each state of a pad that is there, about 400 times a second, and looks for others, one place every quarter of a
+// second. When there is no room it tries again: only what was told counts as told.
+static DWORD WINAPI ask_pads(void* p) {
+    Window* w = p;
+    XINPUT_STATE told[PADS];
+    uint32_t here = 0, turn = 0;
+    HANDLE timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    HANDLE both[2] = { w->stop, timer };
+    uint64_t next = 0;
+    do {
+        uint64_t now = GetTickCount64();
+        BOOL look = now >= next;
+        if (look) next = now + 250;
+        for (uint32_t i = 0; i < PADS; i++) {
+            // All at the start.
+            if (!(here >> i & 1) && (!look || (turn >= PADS && turn % PADS != i))) continue;
+            XINPUT_STATE s;
+            uint32_t error = XInputGetState(i, &s);
+            if (error ? !(here >> i & 1) : (here >> i & 1) && s.dwPacketNumber == told[i].dwPacketNumber) continue;
+            Message m = { i, error, 0, 0 };
+            if (!error) { memcpy(&m.w, &s.Gamepad, 8); memcpy(&m.l, (char*)&s.Gamepad + 8, 4); }
+            if (!put(&w->states, m)) continue;
+            told[i] = s;
+            here = error ? here & ~(1u << i) : here | 1u << i;
+        }
+        if (look) turn = turn < PADS ? PADS : turn + 1;
+        LARGE_INTEGER due = { .QuadPart = -20000 };
+        if (here && timer) SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+    } while (WaitForMultipleObjects(here && timer ? 2 : 1, both, FALSE, here && timer ? INFINITE : here ? 2 : 250) != WAIT_OBJECT_0);
+    if (timer) CloseHandle(timer);
+    return 0;
+}
+
 static uint32_t failed(BOOL ok) { return ok ? 0 : GetLastError(); }
 
 uint32_t bgame_win_register(void) {
@@ -161,36 +290,34 @@ uint32_t bgame_win_register(void) {
 void bgame_win_finish(Window* w) {
     if (w->hwnd) SendMessageW(w->hwnd, END, 0, 0);
     if (w->thread) { WaitForSingleObject(w->thread, INFINITE); CloseHandle(w->thread); }
+    if (w->pads) { SetEvent(w->stop); WaitForSingleObject(w->pads, INFINITE); CloseHandle(w->pads); }
+    if (w->stop) CloseHandle(w->stop);
     if (w->ready) CloseHandle(w->ready);
     _aligned_free(w);
 }
 
-// Comes back when the window is there, hidden, or with NULL and why.
-Window* bgame_win_start(const wchar_t* title, uint32_t style, uint32_t* error) {
+// Comes back when the window is there, hidden, or with NULL and why. `pads`: with the thread that asks for them.
+Window* bgame_win_start(const wchar_t* title, uint32_t style, bool pads, uint32_t* error) {
     Window* w = _aligned_malloc(sizeof *w, _Alignof(Window));
     if (!w) { *error = ERROR_OUTOFMEMORY; return NULL; }
-    *w = (Window){ .title = title, .style = style, .desktop = GetThreadDesktop(GetCurrentThreadId()) };
+    *w = (Window){ .title = title, .style = style, .desktop = GetThreadDesktop(GetCurrentThreadId()),
+                    .messages = { .room = ROOM, .at = w->message }, .states = { .room = PAD_ROOM, .at = w->state } };
     if ((w->ready = CreateEventW(NULL, FALSE, FALSE, NULL)) && (w->thread = CreateThread(NULL, 0, run, w, 0, NULL))) WaitForSingleObject(w->ready, INFINITE);
     else w->error = GetLastError();
-    if (w->hwnd) return w;
+    if (w->hwnd && pads && (!(w->stop = CreateEventW(NULL, TRUE, FALSE, NULL)) || !(w->pads = CreateThread(NULL, 0, ask_pads, w, 0, NULL)))) w->error = GetLastError();
+    if (w->hwnd && !w->error) return w;
     *error = w->error;
     bgame_win_finish(w);
     return NULL;
 }
 
-uint32_t bgame_win_take(Window* w, Message* out, size_t room) {
-    uint32_t tail = w->tail, n = __atomic_load_n(&w->head, __ATOMIC_ACQUIRE) - tail;
-    if (n > room) n = (uint32_t)room;
-    for (uint32_t i = 0; i < n; i++) out[i] = w->ring[(tail + i) % ROOM];
-    __atomic_store_n(&w->tail, tail + n, __ATOMIC_RELEASE);
-    return n;
-}
-uint32_t bgame_win_lost(Window* w) { return __atomic_exchange_n(&w->lost, 0, __ATOMIC_ACQUIRE); }
+uint32_t bgame_win_take(Window* w, Message* out, size_t room) { return take(&w->messages, out, room); }
+uint32_t bgame_win_take_pads(Window* w, Message* out, size_t room) { return take(&w->states, out, room); }
+uint32_t bgame_win_lost(Window* w) { return __atomic_exchange_n(&w->messages.lost, 0, __ATOMIC_ACQUIRE); }
 
 HWND bgame_win_native(Window* w) { return w->hwnd; }
 uint32_t bgame_win_dpi(Window* w) { return GetDpiForWindow(w->hwnd); }
 bool bgame_win_minimized(Window* w) { return IsIconic(w->hwnd); }
-bool bgame_win_focused(Window* w) { return GetForegroundWindow() == w->hwnd; }
 uint32_t bgame_win_inside(Window* w, RECT* r) { return failed(GetClientRect(w->hwnd, r)); }
 uint32_t bgame_win_outside(RECT* r, uint32_t style, uint32_t dpi) { return failed(AdjustWindowRectExForDpi(r, style, FALSE, 0, dpi)); }
 uint32_t bgame_win_screen(Window* w, MONITORINFO* m) { m->cbSize = sizeof *m; return failed(GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST), m)); }
@@ -204,16 +331,9 @@ uint32_t bgame_win_set_title(Window* w, const wchar_t* title) { return failed(Se
 uint32_t bgame_win_send(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return (uint32_t)SendMessageW(w->hwnd, id, wp, lp); }
 uint32_t bgame_win_post(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return failed(PostMessageW(w->hwnd, id, wp, lp)); }
 
-uint32_t bgame_win_raw_mouse(Window* w, bool on) {
-    return failed(RegisterRawInputDevices(&(RAWINPUTDEVICE){ 1, 2, on ? 0 : RIDEV_REMOVE, on ? w->hwnd : NULL }, 1, sizeof(RAWINPUTDEVICE)));
-}
 uint32_t bgame_win_cursor(POINT* p) { return failed(GetCursorPos(p)); }
-uint32_t bgame_win_set_cursor(const POINT* p) { return failed(SetCursorPos(p->x, p->y)); }
 uint32_t bgame_win_clip(RECT* r) { return failed(GetClipCursor(r)); }
 int32_t bgame_win_metric(int32_t which) { return GetSystemMetrics(which); }
-bool bgame_win_is_down(uint32_t key) { return GetAsyncKeyState((int)key) < 0; }
-uint32_t bgame_win_scan_of(uint32_t key) { return MapVirtualKeyW(key, MAPVK_VK_TO_VSC_EX); }
-uint32_t bgame_win_pad(uint32_t slot, XINPUT_STATE* s) { return XInputGetState(slot, s); }
 
 
 // A desktop that nobody sees, where neither the mouse nor the focus ever is. For tests: with one of its own, no thread

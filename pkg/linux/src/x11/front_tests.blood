@@ -4,7 +4,7 @@ namespace bgame_linux
 const XI_CODE: u8 = 131
 
 priv fn front_here() -> Front {
-    let atoms = Atoms { protocols: 101, delete: 102, ping: 103, state: 104, hidden: 105, stamp: 106 }
+    let atoms = Atoms { protocols: 101, delete: 102, ping: 103, state: 104, hidden: 105, stamp: 106, fullscreen: 107 }
     Front { window: 7, screen: Screen { root: 1, width: 1000, height: 500 }, xi: XI_CODE, managed: true, atoms, size: (640, 480), told: (640, 480), scale: 1.0, table: key_table() }
 }
 
@@ -195,16 +195,45 @@ test "a window manager's ping is answered, and hidden is minimized" {
     let out = takes(mut f, e)
     assert out.bytes.len() == 44 && u32_at(out.bytes, 4) == 1 && u32_at(out.bytes, 16) == 1 && u32_at(out.bytes, 28) == 55
     let asks = takes(mut f, plain(PROPERTY_NOTIFY, 0, [7, 104, 1001]))
-    assert asks.requests[0].ask == .Some(.Hidden)
+    assert asks.requests[0].ask == .Some(.State)
     let answer = Vec.zeroed_u8(40)
     answer[0] = 1
     answer[1] = 32
     numbers(mut answer, 16, [2])
     numbers(mut answer, 32, [99, 105])
-    front_answer(mut f, .Hidden, answer)
+    front_answer(mut f, .State, answer)
     assert line_next(mut f.events) == .Some(.Resized { width: 0, height: 0 })
-    front_answer(mut f, .Hidden, plain(1, 0, []))
+    front_answer(mut f, .State, plain(1, 0, []))
     assert line_next(mut f.events) == .Some(.Resized { width: 640, height: 480 })
+}
+
+priv fn state_of(atoms: [u32]) -> Vec<u8> {
+    let b = Vec.zeroed_u8(32 + atoms.len() * 4)
+    b[0] = 1
+    b[1] = 32
+    numbers(mut b, 16, [atoms.len().to_u32()])
+    numbers(mut b, 32, atoms)
+    b
+}
+
+test "the window manager fills the screen by itself: said once, and not what the game asked for" {
+    let f = focused()
+    for state in [state_of([99, 107]), state_of([107]), state_of([]), state_of([99])] { front_answer(mut f, .State, state) }
+    assert line_next(mut f.events) == .Some(.Filled { on: true })
+    assert line_next(mut f.events) == .Some(.Filled { on: false })
+    assert line_next(mut f.events) == .None
+    // The game asks for it, for the other and for it again, and each is answered.
+    f.full = true
+    f.asked = true
+    for state in [state_of([99, 107]), state_of([99]), state_of([99, 107])] { front_answer(mut f, .State, state) }
+    front_answered(mut f)
+    assert line_next(mut f.events) == .None
+    // What it ended with counts, when that is something else.
+    f.asked = true
+    front_answer(mut f, .State, state_of([]))
+    assert line_next(mut f.events) == .None
+    front_answered(mut f)
+    assert line_next(mut f.events) == .Some(.Filled { on: false })
 }
 
 test "of several sizes only the last is told" {
@@ -298,7 +327,7 @@ test "no event or answer brings it down, and what goes down comes up" (seed: u64
     for _ in 0..30 {
         let b = wild(mut t)
         match t.pick(4) {
-            0 => front_answer(mut f, [Ask.Keys, .Pointer, .Hidden, .Settings][t.pick(4)], b)
+            0 => front_answer(mut f, [Ask.Keys, .Pointer, .State, .Settings][t.pick(4)], b)
             1 => {
                 b[0] = [FOCUS_IN, FOCUS_OUT, UNMAP_NOTIFY, MAP_NOTIFY, CONFIGURE_NOTIFY, PROPERTY_NOTIFY, CLIENT_MESSAGE][t.pick(7)]
                 let _ = front_take(mut f, b, mut out)

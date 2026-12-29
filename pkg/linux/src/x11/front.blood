@@ -71,6 +71,15 @@ priv struct Front {
     priv told: (u32, u32)
     priv unmapped: bool = false
     priv hidden: bool = false
+    /// Whether it fills the screen, as the game knows it.
+    priv full: bool = false
+    /// The same as the window manager said last.
+    priv managed_full: bool = false
+    /// The game asked for it a moment ago. Nothing says which answer belongs to which wish, so until `desk.blood` ends this
+    /// none counts, and then the last one does.
+    priv asked: bool = false
+    /// Somebody else changed it, and `desk.blood` doesn't know yet.
+    priv refilled: bool = false
     priv scale: f32
     priv focus: Focus = .None
     /// Where the pointer was before it was captured, on the screen.
@@ -178,6 +187,26 @@ priv fn front_tell_size(mut f: Front) {
     if n > f.events.at && f.events.items[n - 1] is .Resized { .. } { f.events.items[n - 1] = e } else { f.events.items.push(e) }
 }
 
+/// The window manager says whether the window fills the screen.
+priv fn front_filled(mut f: Front, on: bool) {
+    f.managed_full = on
+    if f.asked || !f.managed || on == f.full { return }
+    f.full = on
+    f.refilled = true
+    f.events.items.push(.Filled { on })
+}
+/// Nobody needs to hear any more what was to be told about it.
+priv fn front_forget_filled(mut f: Front) {
+    let rest: Vec<bgame.WindowEvent> = []
+    while line_next(mut f.events) is .Some(e) { if !(e is .Filled { .. }) { rest.push(e) } }
+    f.events.items = move rest
+}
+/// The window manager had its time to do what the game asked for.
+priv fn front_answered(mut f: Front) {
+    f.asked = false
+    front_filled(mut f, f.managed_full)
+}
+
 /// The pointer is held from now on. It was at `from` on the screen.
 priv fn front_hold_pointer(mut f: Front, from: (i32, i32)) {
     f.captured = .Some(from)
@@ -268,7 +297,7 @@ priv fn front_focus(mut f: Front, b: [u8], mut out: Outbox) {
 priv fn front_property(mut f: Front, window: u32, name: u32, time: u32, mut out: Outbox) {
     if window == f.screen.root && name == RESOURCE_MANAGER { put_ask_property(mut out, window, name, STRING, 65_536, .Some(.Settings)) }
     if window != f.window { return }
-    if name == f.atoms.state { put_ask_property(mut out, window, name, ATOM, 64, .Some(.Hidden)) }
+    if name == f.atoms.state { put_ask_property(mut out, window, name, ATOM, 64, .Some(.State)) }
     if name == f.atoms.stamp && f.focus == .New { f.focus = .Since(time) }
 }
 
@@ -279,9 +308,10 @@ priv fn front_answer(mut f: Front, ask: Ask, b: [u8]) {
             for i in 0..256u64 { if f.keys[i] && (b[8 + i / 8] >> (i % 8).to_u8()) & 1 == 0 { front_key_up(mut f, i) } }
         }
         .Pointer => mouse_learn_all(mut f.mouse, b)
-        .Hidden => {
+        .State => {
             f.hidden = property_has(b, f.atoms.hidden)
             front_tell_size(mut f)
+            front_filled(mut f, property_has(b, f.atoms.fullscreen))
         }
         .Settings => {
             let len = property_len(b, 8)
