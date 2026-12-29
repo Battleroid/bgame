@@ -74,8 +74,8 @@ uint32_t bgame_d3d12_can_tear(IDXGIFactory6* factory) {
 ID3D12Device* bgame_d3d12_device(IDXGIAdapter1* adapter, int32_t* hr) {
     MAKE(D3D12CreateDevice((IUnknown*)adapter, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, &made));
 }
-uint32_t bgame_d3d12_shader_model(ID3D12Device* device) {
-    D3D12_FEATURE_DATA_SHADER_MODEL m = {D3D_SHADER_MODEL_6_0};
+uint32_t bgame_d3d12_shader_model(ID3D12Device* device, uint32_t most) {
+    D3D12_FEATURE_DATA_SHADER_MODEL m = {most};
     return SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL, &m, sizeof m)) ? (uint32_t)m.HighestShaderModel : 0;
 }
 int32_t bgame_d3d12_removed(ID3D12Device* device) { return ID3D12Device_GetDeviceRemovedReason(device); }
@@ -288,6 +288,50 @@ ID3D12CommandSignature* bgame_d3d12_indirect(ID3D12Device* device, uint32_t type
 ID3D12QueryHeap* bgame_d3d12_times(ID3D12Device* device, uint32_t count, int32_t* hr) {
     D3D12_QUERY_HEAP_DESC d = {.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP, .Count = count};
     MAKE(ID3D12Device_CreateQueryHeap(device, &d, &IID_ID3D12QueryHeap, &made));
+}
+
+// --- What rays meet ---
+
+typedef struct { uint64_t corners, stride, indices; uint32_t corner_count, index_count, index_format, unused; } RayGeometry;
+_Static_assert(sizeof(RayGeometry) == 40, "RayGeometry");
+_Static_assert(sizeof(D3D12_RAYTRACING_INSTANCE_DESC) == 64 && offsetof(D3D12_RAYTRACING_INSTANCE_DESC, AccelerationStructure) == 56, "place_words");
+#define TRIANGLES(g) &(D3D12_RAYTRACING_GEOMETRY_DESC){.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES, .Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE, .Triangles = { \
+    .IndexFormat = (g).index_format, .VertexFormat = DXGI_FORMAT_R32G32B32_FLOAT, .IndexCount = (g).index_count, .VertexCount = (g).corner_count, .IndexBuffer = (g).indices, .VertexBuffer = {(g).corners, (g).stride}}}
+#define MESH(g, how) (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS){.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL, .Flags = how, .NumDescs = 1, \
+    .DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY, .pGeometryDescs = TRIANGLES(g)}
+#define SCENE(places, count, how) (D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS){.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL, .Flags = how, .NumDescs = count, \
+    .DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY, .InstanceDescs = places}
+
+uint32_t bgame_d3d12_ray_tier(ID3D12Device* device) {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 o = {0};
+    return SUCCEEDED(ID3D12Device_CheckFeatureSupport(device, D3D12_FEATURE_D3D12_OPTIONS5, &o, sizeof o)) ? (uint32_t)o.RaytracingTier : 0;
+}
+ID3D12GraphicsCommandList4* bgame_d3d12_commands4(List* list, int32_t* hr) { MAKE(ID3D12GraphicsCommandList_QueryInterface(list, &IID_ID3D12GraphicsCommandList4, &made)); }
+// D3D12 only looks whether an address is 0 here.
+void bgame_d3d12_ray_mesh_size(ID3D12Device5* device, uint32_t corners, uint32_t indices, uint32_t format, uint32_t flags, uint64_t* result, uint64_t* build, uint64_t* refit) {
+    RayGeometry g = {.corners = 256, .stride = 12, .indices = format ? 256 : 0, .corner_count = format ? corners : indices, .index_count = format ? indices : 0, .index_format = format};
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO i = {0};
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(device, &MESH(g, flags), &i);
+    *result = i.ResultDataMaxSizeInBytes; *build = i.ScratchDataSizeInBytes; *refit = i.UpdateScratchDataSizeInBytes;
+}
+void bgame_d3d12_ray_scene_size(ID3D12Device5* device, uint32_t instances, uint32_t flags, uint64_t* result, uint64_t* build, uint64_t* refit) {
+    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO i = {0};
+    ID3D12Device5_GetRaytracingAccelerationStructurePrebuildInfo(device, &SCENE(256, instances, flags), &i);
+    *result = i.ResultDataMaxSizeInBytes; *build = i.ScratchDataSizeInBytes; *refit = i.UpdateScratchDataSizeInBytes;
+}
+void bgame_d3d12_view_rays(ID3D12Device* device, uint64_t scene, uint64_t at) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {.ViewDimension = D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        .Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, .RaytracingAccelerationStructure = {scene}};
+    ID3D12Device_CreateShaderResourceView(device, NULL, &d, (D3D12_CPU_DESCRIPTOR_HANDLE){at});
+}
+// `from` is what a refit begins with, and otherwise 0.
+void bgame_d3d12_build_ray_mesh(ID3D12GraphicsCommandList4* list, const RayGeometry* geometry, uint32_t flags, uint64_t to, uint64_t from, uint64_t work) {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d = {to, MESH(*geometry, flags), from, work};
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list, &d, 0, NULL);
+}
+void bgame_d3d12_build_ray_scene(ID3D12GraphicsCommandList4* list, uint64_t places, uint32_t count, uint32_t flags, uint64_t to, uint64_t work) {
+    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC d = {to, SCENE(places, count, flags), 0, work};
+    ID3D12GraphicsCommandList4_BuildRaytracingAccelerationStructure(list, &d, 0, NULL);
 }
 
 // --- Commands ---

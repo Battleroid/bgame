@@ -77,6 +77,7 @@ priv linear struct Card {
     priv renders: Vec<PipelineSlot>
     priv computes: Vec<PipelineSlot>
     priv stamps: Vec<StampSlot>
+    priv rays: Rays
     /// Barriers that wait for the next command that needs them.
     priv barriers: Vec<Barrier>
     /// Times that this submission notes: which set and which place.
@@ -144,7 +145,7 @@ priv fn try_device(a: Own<Adapter>) -> Option<Own<Device>> needs { Dx12 } {
     let hr = NOT_FAILED
     let .Some(d) = Dx12.device(a, mut hr) else { return .None }
     // The shaders are made for 6.0. All else that `desc.blood` promises, feature level 11.0 has.
-    if Dx12.shader_model(d) < 0x60 {
+    if Dx12.shader_model(d, 0x60) < 0x60 {
         free(move d)
         return .None
     }
@@ -276,6 +277,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
     let indexed_draws = make_indirect(mut log, device, 1, bgame.DRAW_INDEXED_INDIRECT_SIZE)?
     errdefer free(move indexed_draws)
     let dispatches = make_indirect(mut log, device, 2, bgame.DISPATCH_INDIRECT_SIZE)?
+    let rays = open_rays(device, list)
     let recorders: Vec<Recorder> = Vec.new_linear()
     recorders.push_linear(move first)
     let target_step = Dx12.heap_step(device, TARGETS)
@@ -325,6 +327,7 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         renders: Vec.new_linear()
         computes: Vec.new_linear()
         stamps: Vec.new_linear()
+        rays: move rays
         barriers: []
         stamped: []
         screen: Screen { window, chain: .None, turn: .None, begun: false, pictures: Vec.new_linear(), size: bgame.SurfaceSize { width: 0, height: 0 }, vsync: true, tears, frame: .None }
@@ -347,7 +350,8 @@ priv fn close_card(move m: std.sync.Mutex<Card>) -> u32 needs { Dx12 } {
     let c = std.sync.Mutex.into_inner(move m)
     // A card that is gone does nothing any more.
     let _ = try wait_until_quiet(mut c)
-    let Card { factory, device, notes, queue, timeline, quiet, list, recorders, views, samplers, targets, depths, zeros, draws, indexed_draws, dispatches, chunks, buffers, textures, renders, computes, stamps, screen, .. } = move c
+    let Card { factory, device, notes, queue, timeline, quiet, list, recorders, views, samplers, targets, depths, zeros, draws, indexed_draws, dispatches, chunks, buffers, textures, renders, computes, stamps, rays, screen, .. } = move c
+    close_rays(move rays)
     free(move list)
     recorders.drain_with { move r => free_recorder(move r) }
     buffers.drain_with { move b => free_buffer(move b) }

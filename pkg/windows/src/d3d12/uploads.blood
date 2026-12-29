@@ -22,6 +22,8 @@ priv const STILL_OPEN: u64 = std.u64.MAX
 @derive(Copy)
 priv enum Upload {
     Buffer { chunk: u32, from: u64, to: u32, offset: u64, size: u64 }
+    /// Where the meshes of a scene for rays stand.
+    Places { chunk: u32, from: u64, to: u32, size: u64 }
     Texture { chunk: u32, from: u64, pitch: u32, to: u32, at: bgame.TextureOrigin, width: u32, height: u32 }
 }
 
@@ -110,6 +112,7 @@ priv fn copy_uploads(mut c: Card) needs { Dx12 } {
     for i in 0..c.uploads.len() {
         match c.uploads[i] {
             .Buffer { to, .. } => want_buffer(mut c, to, IS_COPY_DST)
+            .Places { to, .. } => want_places(mut c, to, IS_COPY_DST)
             .Texture { to, at, .. } => want_texture(mut c, to, one_part(at), IS_COPY_DST)
         }
     }
@@ -117,6 +120,7 @@ priv fn copy_uploads(mut c: Card) needs { Dx12 } {
     for i in 0..c.uploads.len() {
         match c.uploads[i] {
             .Buffer { chunk, from, to, offset, size } => Dx12.copy_buffer(c.list, c.buffers[to].memory, offset, c.chunks[chunk].memory, from, size)
+            .Places { chunk, from, to, size } => Dx12.copy_buffer(c.list, c.rays.scenes[to].from, 0, c.chunks[chunk].memory, from, size)
             .Texture { chunk, from, pitch, to, at, width, height } => {
                 Dx12.copy_rows_in(c.list, c.textures[to].memory, part_index(c, to, at.mip, at.layer), at.x, at.y, c.chunks[chunk].memory, from, pitch, format_of(c.textures[to].desc.format), width, height)
             }

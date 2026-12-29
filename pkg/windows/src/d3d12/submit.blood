@@ -75,6 +75,7 @@ priv fn submit(mut c: Card, list: bgame.CommandList, number: u64) needs { Dx12 }
     still_there(mut c)?
     sweep_chunks(mut c)
     sweep_views(mut c.views, c.done)
+    sweep_rays(mut c.rays, c.done)
     let opened = try open_list(mut c)
     let r = match opened {
         .Ok(r) => r

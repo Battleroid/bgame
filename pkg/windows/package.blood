@@ -264,6 +264,13 @@ Package {
             "bgame_d3d12_chain_place",
             "bgame_d3d12_chain_picture",
             "bgame_d3d12_present",
+            "bgame_d3d12_ray_tier",
+            "bgame_d3d12_commands4",
+            "bgame_d3d12_ray_mesh_size",
+            "bgame_d3d12_ray_scene_size",
+            "bgame_d3d12_view_rays",
+            "bgame_d3d12_build_ray_mesh",
+            "bgame_d3d12_build_ray_scene",
 
             // d3d11
             "bgame_d3d11_as_context1",

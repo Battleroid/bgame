@@ -26,7 +26,6 @@ test "life: nothing is left behind" {
 }
 
 priv extern service Harm {
-    fn device5(device: Own<Device>, mut hr: i32) -> Option<Own<Device5>> = "bgame_d3d12_device5"
     /// Everybody in the process who has this device loses it.
     fn remove(device: Own<Device5>) = "bgame_d3d12_remove"
 }
@@ -40,7 +39,7 @@ priv fn take_away(software: bool) needs { Dx12, Harm } fails { bgame.GpuError } 
     let device = make_device(factory, software, mut most)?
     defer free(move device)
     let hr = NOT_FAILED
-    let .Some(later) = Harm.device5(device, mut hr) else { fail .Unsupported }
+    let .Some(later) = Dx12.device5(device, mut hr) else { fail .Unsupported }
     Harm.remove(later)
     free(move later)
 }

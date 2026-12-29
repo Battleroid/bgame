@@ -17,6 +17,8 @@ namespace bgame_windows.d3d12
 @derive(Copy, Eq) pub struct Device {}
 /// The same with a later interface.
 @derive(Copy, Eq) pub struct Device5 {}
+/// A list of commands with a later interface.
+@derive(Copy, Eq) pub struct Commands4 {}
 @derive(Copy, Eq) pub struct Queue {}
 @derive(Copy, Eq) pub struct Timeline {}
 @derive(Copy, Eq) pub struct Allocator {}
@@ -132,6 +134,18 @@ pub struct Drawing {
     priv topology: u32 = 3
 }
 
+/// The triangles that a mesh for rays is built from.
+@repr(C) @derive(Copy)
+pub struct RayGeometry {
+    priv corners: Address
+    priv stride: u64
+    priv indices: Address = Address {}
+    priv corner_count: u32
+    priv index_count: u32 = 0
+    priv index_format: u32 = 0
+    priv unused: u32 = 0
+}
+
 /// `D3D12_SAMPLER_DESC`
 @repr(C) @derive(Copy, Eq)
 pub struct SamplerState {
@@ -176,6 +190,8 @@ priv const IS_READ: u32 = 0xC0
 priv const IS_ARGUMENT: u32 = 0x200
 priv const IS_COPY_DST: u32 = 0x400
 priv const IS_COPY_SRC: u32 = 0x800
+/// What rays meet, from the first moment to the last.
+priv const IS_RAYS: u32 = 0x40_0000
 /// What an upload heap is in for good.
 priv const IS_GENERIC_READ: u32 = 0xAC3
 
@@ -195,7 +211,8 @@ pub shareable extern service Dx12 {
     fn about(adapter: Own<Adapter>, mut flags: u32, mut memory: u64, mut shared: u64) -> i32 = "bgame_d3d12_about"
     fn can_tear(factory: Own<Factory>) -> u32 = "bgame_d3d12_can_tear"
     fn device(adapter: Own<Adapter>, mut hr: i32) -> Option<Own<Device>> = "bgame_d3d12_device"
-    fn shader_model(device: Own<Device>) -> u32 = "bgame_d3d12_shader_model"
+    /// What it has, up to `most`. 0: Windows doesn't know that one.
+    fn shader_model(device: Own<Device>, most: u32) -> u32 = "bgame_d3d12_shader_model"
     fn removed(device: Own<Device>) -> i32 = "bgame_d3d12_removed"
 
     fn notes(device: Own<Device>, mut hr: i32) -> Option<Own<Notes>> = "bgame_d3d12_notes"
@@ -257,6 +274,15 @@ pub shareable extern service Dx12 {
     fn discard(list: Own<Commands>, texture: Ref<Memory>, part: u32) = "bgame_d3d12_discard"
     fn set_viewport(list: Own<Commands>, x: f32, y: f32, width: f32, height: f32) = "bgame_d3d12_set_viewport"
     fn set_scissor(list: Own<Commands>, x: u32, y: u32, width: u32, height: u32) = "bgame_d3d12_set_scissor"
+    fn ray_tier(device: Own<Device>) -> u32 = "bgame_d3d12_ray_tier"
+    fn device5(device: Own<Device>, mut hr: i32) -> Option<Own<Device5>> = "bgame_d3d12_device5"
+    fn commands4(list: Own<Commands>, mut hr: i32) -> Option<Own<Commands4>> = "bgame_d3d12_commands4"
+    fn ray_mesh_size(device: Own<Device5>, corners: u32, indices: u32, format: u32, flags: u32, mut result: u64, mut build: u64, mut refit: u64) = "bgame_d3d12_ray_mesh_size"
+    fn ray_scene_size(device: Own<Device5>, instances: u32, flags: u32, mut result: u64, mut build: u64, mut refit: u64) = "bgame_d3d12_ray_scene_size"
+    fn view_rays(device: Own<Device>, scene: Address, at: CpuPlace) = "bgame_d3d12_view_rays"
+    fn build_ray_mesh(list: Own<Commands4>, geometry: RayGeometry, flags: u32, to: Address, from: u64, work: Address) = "bgame_d3d12_build_ray_mesh"
+    fn build_ray_scene(list: Own<Commands4>, places: Address, count: u32, flags: u32, to: Address, work: Address) = "bgame_d3d12_build_ray_scene"
+
     fn set_pipeline(list: Own<Commands>, pipeline: Ref<Program>) = "bgame_d3d12_set_pipeline"
     fn set_topology(list: Own<Commands>, topology: u32) = "bgame_d3d12_set_topology"
     fn set_vertices(list: Own<Commands>, slot: u32, address: Address, size: u32, stride: u32) = "bgame_d3d12_set_vertices"
