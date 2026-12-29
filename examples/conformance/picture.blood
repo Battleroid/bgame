@@ -79,7 +79,8 @@ priv fn half_from(raw: u16) -> f64 {
     let bits = raw.to_u32()
     let mantissa = (bits & 0x3FF).to_f64()
     let exponent = (bits >> 10) & 0x1F
-    let size = if exponent == 0 { mantissa * std.f64.pow(2.0, -24.0) }
+    let size = if exponent == 31 { if mantissa == 0.0 { std.f64.INFINITY } else { std.f64.NAN } }
+        else if exponent == 0 { mantissa * std.f64.pow(2.0, -24.0) }
         else { (1024.0 + mantissa) * std.f64.pow(2.0, exponent.to_f64() - 25.0) }
     if bits & 0x8000 != 0 { 0.0 - size } else { size }
 }

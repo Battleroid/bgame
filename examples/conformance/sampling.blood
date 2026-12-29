@@ -249,10 +249,10 @@ priv fn load_views(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     defer bgame.Gpu.destroy_texture(move from)
     let one = from.view_with(bgame.ViewDesc { base_layer: 2, base_mip: 1 })?
     show_load(mut t, "layer 2 as a flat one from mip 1, its first", "flat_one", one, Texel {}, EXACT) { x, y => .Some(told_texel(2, 1, x, y)) }?
-    show_load(mut t, "layer 2 as a flat one from mip 1, its second", "flat_one", one, Texel { level: 1 }, EXACT) { x, y => if x < 8 && y < 8 { .Some(told_texel(2, 2, x, y)) } else { .None } }?
+    show_load(mut t, "layer 2 as a flat one from mip 1, its second", "flat_one", one, Texel { level: 1 }, EXACT) { x, y => .Some(if x < 8 && y < 8 { told_texel(2, 2, x, y) } else { NOTHING }) }?
     let some = from.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 1, layers: 2, base_mip: 1 })?
     show_load(mut t, "layers 1 and 2, the second", "layered", some, Texel { layer: 1 }, EXACT) { x, y => .Some(told_texel(2, 1, x, y)) }?
-    show_load(mut t, "layers 1 and 2, the first and smaller", "layered", some, Texel { level: 1 }, EXACT) { x, y => if x < 8 && y < 8 { .Some(told_texel(1, 2, x, y)) } else { .None } }?
+    show_load(mut t, "layers 1 and 2, the first and smaller", "layered", some, Texel { level: 1 }, EXACT) { x, y => .Some(if x < 8 && y < 8 { told_texel(1, 2, x, y) } else { NOTHING }) }?
     let single = from.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 3, layers: 1 })?
     show_load(mut t, "a list of one layer", "layered", single, Texel { x: 5, y: 9 }, EXACT) { x, y => .Some(told_texel(3, 0, x + 5, y + 9)) }?
     show_load(mut t, "how large a view is", "size_of", some, Texel { level: 1 }, EXACT) { _, _ => .Some([8.0, 8.0, 2.0, 2.0]) }?
@@ -268,6 +268,7 @@ priv fn load_outside(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } 
     show_load(mut t, "a mip too many", "flat_one", one, Texel { level: 3 }, EXACT) { _, _ => .Some(NOTHING) }?
     show_load(mut t, "behind the end of a smaller mip", "flat_one", one, Texel { level: 2 }, EXACT) { x, y => .Some(if x < 8 && y < 8 { told_texel(2, 2, x, y) } else { NOTHING }) }?
     let all = from.view()
+    show_load(mut t, "left of a list, and below it", "layered", all, Texel { x: -8, y: 28, layer: 1 }, EXACT) { x, y => .Some(if x >= 8 && y < 4 { told_texel(1, 0, x - 8, y + 28) } else { NOTHING }) }?
     show_load(mut t, "a layer too many", "layered", all, Texel { layer: 4 }, EXACT) { _, _ => .Some(NOTHING) }?
     let some = from.view_with(bgame.ViewDesc { dimension: .D2Array, base_layer: 0, layers: 2 })?
     show_load(mut t, "a layer that only the texture has", "layered", some, Texel { layer: 2 }, EXACT) { _, _ => .Some(NOTHING) }?

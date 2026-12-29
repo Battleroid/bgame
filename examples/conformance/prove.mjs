@@ -1,6 +1,8 @@
 // Shows that the cases can fail: spoils one shader at a time, runs all cases with it, and looks whether exactly those that
 // should notice do. Needs a backend that draws.
 //
+// With `software` several run at once, and on a card one after the other.
+//
 //   node examples/conformance/prove.mjs <built program> <backend> [software] [--formats spv,dxil,dxbc,glsl]
 //
 // The unspoiled shaders have to be in build/shaders/conformance. Ends with 1 when a mistake stays unseen.
@@ -34,6 +36,9 @@ const MISTAKES = [
   ['load', 'f32(textureNumLayers(layers))', 'f32(textureNumLayers(layers)) + 1.0', 'load.views'],
   ['look', 'look.level + floor(at.x)', 'look.level + 0.1 + floor(at.x)', 'sampler.filter sampler.mips'],
   ['look', 'textureSample(picture, how, at.xy', 'textureSample(picture, how, at.xy * 1.9', 'sampler.by_itself sampler.slanted'],
+  ['looks', 'vec2u(id.x, 1u), 0)', 'vec2u(id.x, 1u), 0) * 2.0', 'store.then_look'],
+  ['looks', 'place, 2, 0.0', 'place, 1, 0.0', 'store.then_look'],
+  ['looks', '3.0, 4.0', '3.0, 5.0', 'store.then_look'],
   ['most_compute', 'vec4u(r_d[id.x] * 5u)', 'vec4u(r_c[id.x] * 5u)', 'bind.most_compute'],
   ['most_fragment', 'return u_l;', 'return u_k;', 'bind.most_fragment'],
   ['most_fragment', '(t_p, s_p,', '(t_o, s_p,', 'bind.most_fragment'],
@@ -89,7 +94,7 @@ try {
   const before = await failures(good);
   if (before.length) throw new Error(`these fail without a mistake: ${before.join(' ')}`);
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(6, availableParallelism()) }, async () => {
+  await Promise.all(Array.from({ length: backend.includes('software') ? Math.min(6, availableParallelism()) : 1 }, async () => {
     while (next < MISTAKES.length) {
       const n = next++;
       const [file, from, to, expected] = MISTAKES[n];

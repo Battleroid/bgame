@@ -30,6 +30,7 @@ test "half floats are what the standard says" {
     }
     // The smallest one there is.
     assert half_from(1) == 0.000000059604644775390625
+    assert half_from(0x7C00) > 1e300 && half_from(0xFC00) < -1e300 && half_from(0x7E00) != half_from(0x7E00)
     // A third is rounded to the nearest.
     assert half_of(1.0 / 3.0) == 0x3555
 }

@@ -17,11 +17,11 @@ build/conformance.exe sim
 - `conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]`. `software` asks for WARP or Mesa. `draw` runs all of `draw.*`, `draw.up` only that one. `conformance list` names them all.
 - It ends with 0 when all is well, 1 when a case failed or the backend didn't open, 64 when it didn't understand.
 - A failure says the case, the comparison, the first wrong pixel with what came and what was wanted, how much it may be off and why, and how many pixels are wrong. `--save` writes both pictures as PNG, enlarged so that one pixel is easy to see, always opaque, gray where nothing is expected.
-- **`sim`** draws nothing. There a case has to keep every rule, and what copies, uploads and clears leave is compared.
+- **`sim`** draws nothing and looks at no `software`. There a case has to keep every rule, and what copies, uploads and clears leave is compared.
 
 ## Add a backend
 
-A name in `BACKENDS` and a line in the `match` of `main`, both in `main.blood`, and its package in `package.blood` with `allow_ffi: true`. The line stands in `main` itself, since Blood lets nobody else provide what calls C.
+A name in `Backend` and `BACKENDS`, which then has one more, and a line in the `match` of `main`, all in `main.blood`, and its package in `package.blood` with `allow_ffi: true`. The line stands in `main` itself, since Blood lets nobody else provide what calls C.
 
 A backend of one system stands behind `if std.os.target() is .Windows { .. } else { fail bgame.GpuError.NoDevice }`. Without that the program doesn't link on the others, whose build has none of its C.
 
@@ -37,15 +37,22 @@ One function in the file of its group, and one line in that file's `*_cases`. It
 
 ## Show that the cases can fail
 
+With any backend that draws:
+
 ```powershell
 node examples/conformance/prove.mjs build/conformance.exe d3d11 software
 ```
 
-It spoils one shader at a time in a copy, runs all cases, and ends with 1 unless exactly the cases fail that should. With `--formats dxbc` it builds only what the backend takes. Half a minute on WARP.
+It spoils one shader at a time in a copy, runs all cases, and ends with 1 unless exactly the cases fail that should. With `--formats dxbc` it builds only what the backend takes. Half a minute on WARP; without `software` one run comes after the other, since the card is shared.
+
+A shader doesn't reach uploads, copies, clears, masks, viewports or time. For those a backend was spoiled: D3D11 in 74 places, such as an offset left out or a state left as it was. A case noticed 71 of them, and the other three change nothing that can be seen on WARP. Do the same for a new backend.
 
 ## What it doesn't look at
 
 - A window: `surface.frame` runs on `Gpu.Sim`, and offscreen it only sees that `NoSurface` comes. A runner has no screen.
+- `Busy`, `ShaderRefused` and `PipelineRefused`, and the limits: as many dynamic offsets, attributes or bytes of a uniform as the contract allows.
+- Layers in every combination: storage lists only as `Rgba8Unorm`, no whole numbers in a list, no depth with mips.
+- What the contract doesn't say, but the cases ask: that comparing samplers mix with linear filters (`depth.smooth`), that anisotropy picks the mip of the shorter way (`sampler.slanted`), and that a line stays on its pixels (`draw.lines`). Vulkan and OpenGL leave all three to the card.
 - Validation messages: a backend makes those failures itself.
 - Behind the end of a buffer only that nothing of another buffer is read or written, since Vulkan promises no more.
 - `arrayLength` of a buffer that the shader never reads. NVIDIA's OpenGL driver drops such a buffer and says 0, though the GLSL is right.

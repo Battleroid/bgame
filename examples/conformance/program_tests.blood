@@ -16,6 +16,8 @@ test "what nobody understands is said, not left out" {
     assert (try asked([])) is .Err(_)
     assert (try asked(["glide"])) is .Err(_)
     assert (try asked(["sim", "--save"])) is .Err(_)
+    assert (try asked(["sim", "--save", "--shaders"])) is .Err(_)
+    assert (try asked(["list", "draw"])) is .Err(_)
     assert (try asked(["sim", "--sve", "here"])) is .Err(_)
 }
 
