@@ -212,5 +212,4 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 ## Not yet tried on a card
 
 The contract was checked against the four APIs on paper. `examples/conformance` should look at these first:
-- D3D11: raw views on a buffer that is also a vertex or index buffer, a part of a constant buffer copied over, and one layer of an array read as `Texture2D`, all with the debug layer on.
-- Depth bias on all four with the same picture.
+- D3D11: raw views on a buffer that is also a vertex or index buffer, with the debug layer on.
