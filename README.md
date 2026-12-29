@@ -49,6 +49,10 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     mono→stereo `mix`); the games layer `pkg/audio` DSP and synth voices on top.
   - `ui.blood` — 2D layout (`UiRect` `inset`/`column`/`row`/`place`), the strip/grid/anchor math
     behind menus and HUDs.
+  - `path.blood` — A* over a nav grid (`NavGrid` + `astar`, Manhattan heuristic, unreachable →
+    `.None`).
+  - `particles.blood` — fixed particle pool (`Pool.spawn`/`step`/`alive`, ring recycles the oldest
+    slot, no allocation in a step).
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
