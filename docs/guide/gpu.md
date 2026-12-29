@@ -64,6 +64,7 @@ provide { Gpu.Sim } { game_test()? }                          // memory
 | uniform buffers are written in steps of 16 bytes, the last may be shorter | D3D11 drops other parts of a constant buffer |
 | a set of timestamps waits until the card is done with it | Vulkan has to reset it first |
 | 8 written bindings in a stage, buffers and textures together | D3D11.0 has 8 `u` registers |
+| 8 dynamic uniform buffers in a pipeline | Vulkan promises no more, and SwiftShader has no more |
 | the first pass on a window's picture clears it | flip swap chains keep nothing |
 | bindings begin at multiples of 256 | D3D12 constant buffers, D3D11.1 offsets |
 | one dispatch doesn't bind a buffer to read and to write, not even two parts of it | D3D11 binds views of whole resources |
@@ -132,13 +133,14 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `completed` | `vkGetSemaphoreCounterValue` | `GetCompletedValue` | `GetData` of the oldest queries | `glClientWaitSync` with 0 |
 | `wait` | `vkWaitSemaphores` | `SetEventOnCompletion` | `GetData` until it is there | `glClientWaitSync` |
 | `configure_surface` | `vkCreateSwapchainKHR` | flip swap chain, `ResizeBuffers` when the card is done | the same | a texture of that size |
-| `acquire` | `vkAcquireNextImageKHR`; out of date is `None` | `GetCurrentBackBufferIndex` | buffer 0 | that texture |
-| `present` | `vkQueuePresentKHR` | `Present1` | `Present1` | blit upside down, `SwapBuffers` |
+| `acquire` | the picture that `present` fetched; out of date is `None` | `GetCurrentBackBufferIndex` | buffer 0 | that texture |
+| `present` | `vkQueuePresentKHR`, then `vkAcquireNextImageKHR` for the next one | `Present1` | `Present1` | blit upside down, `SwapBuffers` |
 | `DeviceLost` | `VK_ERROR_DEVICE_LOST` | `DXGI_ERROR_DEVICE_REMOVED`, `_RESET`, `_HUNG` | the same | `glGetGraphicsResetStatus` |
 
 ## For who writes a backend
 
 **All**
+- `acquire` that gives `None` hasn't waited: the game waits by itself then, and would do so twice. D3D12 waits in `acquire` for its turn, up to a second, and then has a picture whatever came of it. D3D11 and OpenGL wait in `present` alone. Vulkan only knows after the wait whether there is a picture, so there `present` waits for the next one, up to 100 ms, and `acquire` takes what is there. It waits for the card once when it has to make the swapchain anew.
 - Clip space is WebGPU's: +X right, +Y up, depth 0 to 1, with textures and the screen from the top left. A backend whose API differs corrects it itself; a game never knows. D3D11 and D3D12 have it so already. Vulkan: a viewport of negative height, and front faces stay what they were. OpenGL: `glClipControl(GL_UPPER_LEFT, GL_ZERO_TO_ONE)`, row 0 of a texture on top, and the last blit turns the picture over.
 - New buffers and textures hold zeros. After `Discard` anything goes.
 - Each dispatch sees what those before it wrote, and each pass what the passes before it did. The rules say that nothing within one dispatch or render pass conflicts.
@@ -153,7 +155,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 - The swapchain's image must be `PRESENT_SRC` at `present`, and nothing in the list says so.
 
 **D3D12**
-- Root signature at worst: 4 groups with 2 tables each, 16 root CBVs, 2 constants. That is 42 of 64 words.
+- Root signature at worst: 4 groups with 2 tables each, 8 root CBVs, 2 constants. That is 26 of 64 words.
 - A dynamic uniform binding's size isn't in a root CBV. The shader's own struct bounds it.
 - Timestamps go to the set's readback buffer at the end of the list.
 

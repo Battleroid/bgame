@@ -30,10 +30,10 @@ It takes `.wgsl` files as they are, or a list:
 ```
 
 - A line `// include: name.wgsl` is replaced with that file, looked for beside the file it is in, then in `include`. `instead` takes another file in its place; one that nothing includes is an error.
-- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`.
+- `entries`: only these entry points; all without it. `constants`: values of `override`s, each set a file of its own. Numbers, `true` or `false`. `keepLoopCounters`: see "Loops".
 - Results are `<name>.<id>.<format>`, where `id` is the entry point and its constants (`main.VERTICAL1`), and one `<name>.json`.
 - `--help` has the rest: `--formats`, `--only`, `--jobs`, `--keep` (the HLSL), `--report` (times), `--no-cache`.
-- `naga` must be **31.0.1**, exactly: the tool changes naga's HLSL and GLSL afterwards and knows how this version writes them. For another version, change `NAGA` in `build.mjs` and run every check below.
+- `naga` must be **31.0.1**, exactly: the tool changes naga's code afterwards and knows how this version writes them. For another version, change `NAGA` in `build.mjs` and run every check below.
 - `dxc` and `fxc` come from the newest Windows SDK in its usual place, or `--dxc` and `--fxc`. The same tools and the same WGSL give the same bytes.
 - `spirv-opt` comes from the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) (`VULKAN_SDK`, on Windows also `C:/VulkanSDK`), from `PATH`, or `--spirv-opt`. It was tried with 2026.5; a version that lacks one of the passes refuses it. The JSON says which one it was. Without one the tool stops, unless `--no-spirv-opt` asks for naga's SPIR-V as it is.
 - What `dxc`, `fxc` and `spirv-opt` gave is kept in the system's temporary folder, by what they got and by the compiler with its libraries, so only what has changed is compiled.
@@ -93,31 +93,56 @@ let shader = module.create()?          // again after `DeviceLost`, without read
 - **D3D vertex inputs** have the semantic `LOC`, with the location as its index.
 - **Ends of buffers:** SPIR-V and GLSL don't check them. Turn on `robustBufferAccess`, and make a robust context. Loads outside a texture give 0 everywhere.
 
+## Loops
+
+**Every loop must end.** One that doesn't is undefined for the driver: the compiler may drop what comes after it, or the card is lost.
+
+naga ends every loop in SPIR-V and HLSL after 2^64 turns with a counter, and drivers can't unroll such a loop. A browser needs that for strangers' shaders. The tool takes the counters out, before `spirv-opt`, `dxc` and `fxc` (`tools/shaders/loops.mjs`). To keep them: `--keep-loop-counters`, or `"keepLoopCounters": true` for one shader of a list. The checks of indices and of loads outside a texture stay in any case.
+
+naga gives GLSL no counters. There it puts what a loop does between two turns at its beginning, behind a flag, and that stops NVIDIA's driver from unrolling, too. The tool puts it at the end. A loop with a `continue` keeps its flag if it also has a `switch` and a `break if`.
+
+`examples/shaders`, us, with naga's loops and with the tool's:
+
+| | Vulkan | D3D12 | D3D11 | OpenGL |
+|---|---|---|---|---|
+| `paint`, fragment | 303, 278 | 435, 406 | 472, 423 | 546, 522 |
+| `fill`, compute | 281, 263 | 408, 375 | 459, 398 | 473, 476 |
+| `paint_lamp`, fragment | 735, 670 | 752, 685 | 819, 719 | 960, 949 |
+| `fill_lamp`, compute | 716, 653 | 740, 680 | 784, 683 | 840, 838 |
+| `paint_sum`, fragment | 340, 99 | 337, 149 | 168, 167 | 301, 110 |
+| `fill_sum`, compute | 340, 102 | 350, 143 | 113, 113 | 294, 152 |
+
+The `sum` ones are short loops with a fixed number of turns, which `fxc` unrolls by itself. HLSL has the same flag as GLSL, but without it nothing got faster, and `fxc` took half a minute for `paint_lamp`, so it stays.
+
+All numbers here: RTX 4090, driver 610.88, SPIRV-Tools 2026.5, 1920 by 1080, the middle of 100 rounds in which the two took turns. The same code against itself is within 0.2 %. Compare only the two of a pair, since the card was in other use, too. Other cards weren't measured.
+
 ## Faster SPIR-V
 
-`spirv-opt` runs over fragment and compute shaders with the passes in `optimize.mjs`. Another program's passes got up to 2.8 times faster with them and `combine-access-chains`. bgame's own shaders show no such gain:
+`spirv-opt` runs over fragment and compute shaders with the passes in `optimize.mjs`. Another program's passes got up to 2.8 times faster with them. bgame's own shaders gain little. The time, where naga's code without counters takes 100:
 
-| `examples/shaders`, us | naga alone | as built | with `combine-access-chains` | `spirv-opt -O` |
-|---|---|---|---|---|
-| `paint`, fragment | 290 | 295 | 418 | 421 |
-| `fill`, compute | 267 | 271 | 385 | 395 |
-| `paint_lamp`, fragment | 739 | 724 | 724 | 546 |
-| `fill_lamp`, compute | 715 | 696 | 696 | 528 |
-
-RTX 4090, driver 610.88, SPIRV-Tools 2026.5, 1920 by 1080, the middle of 100 rounds in which the two took turns. The same code against itself is within 0.2 %. Other cards weren't measured.
+| `examples/shaders` | as built | with `combine-access-chains` | `spirv-opt -O` |
+|---|---|---|---|
+| `paint`, fragment | 98 | 143 | 143 |
+| `fill`, compute | 101 | 140 | 143 |
+| `paint_lamp`, fragment | 97 | 97 | 71 |
+| `fill_lamp`, compute | 97 | 97 | 71 |
+| `paint_sum`, `fill_sum` | 100 | 100 | 100 |
 
 - **`combine-access-chains` is left out.** It looks up a buffer's list anew at each use, where naga does it once at the top of the function. That alone made `paint` 1.4 times slower.
-- **`inline-entry-points-exhaustive` is left out, and so is plain `-O`.** It helped `paint_lamp` by a quarter, and made shaders elsewhere up to 3 times slower.
-- **`merge-return` is for fragment shaders alone.** It made no difference here in either stage.
-- **Vertex shaders stay as naga writes them.** No gain was seen, and two that compute the same place, one of them for the depth alone, keep doing it in the same way.
-- **Before a shader that matters is shipped, measure it both ways.** The program takes any two builds of `speed.wgsl`, and is the pattern for others:
+- **`inline-entry-points-exhaustive` is left out, and so is plain `-O`.** It helped the `lamp` ones by more than a quarter, and made shaders elsewhere up to 3 times slower.
+- **`merge-return` is for fragment shaders alone.** Here it changes less than 3 %, one way or the other.
+- **Vertex shaders stay as naga writes them, but for the counters.** No gain was seen, and two that compute the same place, one of them for the depth alone, keep doing it in the same way.
+
+## Measure it
+
+**Before a shader that matters is shipped, measure it both ways.** The program takes any two builds of `speed.wgsl` and one of the four backends, and is the pattern for others:
 
 ```powershell
-node tools/shaders/build.mjs --formats spv --out build/speed/after examples/shaders/speed.wgsl
+node tools/shaders/build.mjs --out build/speed/after examples/shaders/speed.wgsl
 ```
 
 ```powershell
-node tools/shaders/build.mjs --formats spv --no-spirv-opt --out build/speed/before examples/shaders/speed.wgsl
+node tools/shaders/build.mjs --keep-loop-counters --out build/speed/before examples/shaders/speed.wgsl
 ```
 
 ```powershell
@@ -125,10 +150,10 @@ blood build shader_speed.main -o build/shader_speed.exe
 ```
 
 ```powershell
-build/shader_speed.exe build/speed/before build/speed/after
+build/shader_speed.exe vulkan build/speed/before build/speed/after
 ```
 
-After a change to the passes, run it and the tests. They hold that the map stays the same.
+`--keep-loop-counters` changes nothing in GLSL: for OpenGL, compare with what `naga` itself writes. After a change to the passes or to `loops.mjs`, run it and the tests.
 
 ## Traps
 
@@ -141,7 +166,7 @@ After a change to the passes, run it and the tests. They hold that the map stays
 - **`vertex_index` and `instance_index`** must be parameters, not members of a struct. `num_workgroups` doesn't exist in D3D: pass it in a uniform.
 - **`unpack4xU8` and `unpack4xI8`** need `shaderInt8` in Vulkan. Shifts and masks don't.
 - **A fragment shader that writes** a buffer or a texture is refused for D3D11, where such slots are counted together with the targets.
-- naga ends every loop after 2^64 turns in SPIR-V and HLSL, which costs a little. Its command line can't turn that off.
+- **A loop that never ends** may do anything at all: see "Loops".
 
 - **Entry points that differ only by an underscore or a number at the end** can't be told apart once naga has renamed them, and are refused where that matters.
 

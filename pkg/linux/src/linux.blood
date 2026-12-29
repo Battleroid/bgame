@@ -26,7 +26,7 @@ priv fn room_fails(mut r: Room, move t: Trouble) -> bgame.WindowError {
     error
 }
 
-priv fn room_fill(mut r: Room, on: bool) needs { X11 } fails { bgame.WindowError } {
+priv fn room_fill(mut r: Room, on: bool) needs { X11, Kernel } fails { bgame.WindowError } {
     r.words = ""
     if r.desks.is_empty() { return }
     match try desk_fill(mut r.desks[0], on) { .Ok(_) => {}, .Err(t) => fail room_fails(mut r, move t) }

@@ -1,8 +1,8 @@
 /// The window's pictures.
 namespace bgame_vulkan
 
-/// The picture that was acquired last, until it is shown. One that the program gave back unseen stays here for the next
-/// `acquire`: Vulkan can't take it back.
+/// The next picture, until it is shown. It is fetched ahead of `acquire`, and one that the program gave back unseen stays
+/// here, too: Vulkan can't take it back.
 @derive(Copy)
 priv struct Frame {
     /// The contract's id, while the program has it.
@@ -55,9 +55,11 @@ priv linear struct Screen {
 
 priv fn screen_new(window: Option<bgame.WindowId>, format: Option<bgame.TextureFormat>) -> Screen { Screen { window, format } }
 
-/// How long `acquire` waits for a picture, in nanoseconds: a few pictures of the slowest screen, and no more, since
-/// some systems give none back while nobody can see the window.
-priv const ACQUIRE_TIMEOUT: u64 = 100_000_000
+/// How long `present` and `configure_surface` wait for the next picture, in nanoseconds: a few pictures of the slowest
+/// screen, and no more, since some systems give none back while nobody can see the window. `acquire` doesn't wait for
+/// one: it would only know afterwards that it has to give `None`. Only when it has to make the swapchain anew does it wait
+/// for the card.
+priv const PICTURE_TIMEOUT: u64 = 100_000_000
 
 /// What the window is drawn in: bytes that go to the screen as they are.
 priv fn pick_format(up: Instance, c: Adapter) -> Option<bgame.TextureFormat> needs { Vk } fails { bgame.GpuError } {
@@ -113,6 +115,7 @@ priv fn configure(mut s: State, desc: bgame.SurfaceDesc) needs { bgame.VkPlatfor
         new_surface(mut s)?
         build(mut s, desc)?
     }
+    fetch_ahead(mut s)?
 }
 
 /// Makes a new swapchain in place of the last. With a window that has no size there is none until it has one again.
@@ -161,16 +164,24 @@ priv fn take_images(mut s: State, swapchain: SwapchainHandle) needs { Vk } fails
         s.screen.drawn.push(Signal { semaphore: made(.CreateSemaphore, Vk.create_semaphore(s.d.table, s.d.handle, VK_SEMAPHORE_TYPE_BINARY, mut r), r)? })
     }
     check(.GetSwapchainImagesKHR, r)?
+    // One for each picture on its way and one to ask with, so that no frame has to make one.
+    while s.screen.ready.len_linear() <= s.screen.images.len() {
+        s.screen.ready.push(Ready { semaphore: made(.CreateSemaphore, Vk.create_semaphore(s.d.table, s.d.handle, VK_SEMAPHORE_TYPE_BINARY, mut r), r)? })
+    }
 }
 
 /// Lets go of the pictures, once the card and the screen are done with them. The swapchain itself stays.
 priv fn rest_pictures(mut s: State) needs { Vk } fails { Refused } {
+    let waited: Option<u32> = .None
     if s.screen.frame is .Some(f) && f.ready is .Some(at) {
         // Nobody waited for it, and a semaphore that will still be signaled can't be used or freed.
         check(.QueueSubmit, Vk.queue_submit(s.d.table, s.queue, .None, .Some(s.screen.ready[at].semaphore), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, .None, 0))?
+        // Nor waited for twice, should the rest fail and somebody come here again.
+        s.screen.frame = .Some(Frame { ready: .None, ..f })
+        waited = .Some(at)
     }
     if !rest(s.d) { fail refused(.DeviceWaitIdle, VK_ERROR_DEVICE_LOST) }
-    if s.screen.frame is .Some(f) && f.ready is .Some(at) { s.screen.ready[at].until = 0 }
+    if waited is .Some(at) { s.screen.ready[at].until = 0 }
     s.screen.frame = .None
     while s.screen.images.try_pop() is .Some(t) { free_state(s.d, move t) }
     while s.screen.drawn.try_pop() is .Some(x) { free_signal(s.d, move x) }
@@ -201,44 +212,57 @@ priv fn close_screen(mut s: State) needs { Vk } {
 
 // --- Frames -----------------------------------------------------------------------------------
 
-/// Whether there is a swapchain to take a picture from. One that got out of date without a change of size is made anew:
-/// nobody would ask for that.
+/// Whether there is a swapchain to take a picture from, of the size that the window has now: the picture may have been
+/// fetched before that changed. One that got out of date without a change of size is made anew: nobody would ask for that.
 priv fn usable(mut s: State) -> bool needs { bgame.VkPlatform, Vk } fails { Refused } {
     let .Some(desc) = s.screen.desc else { return false }
     if s.screen.gone { new_surface(mut s)? }
-    if s.screen.swapchain is .Some(_) && !s.screen.stale { return true }
     let caps = try { caps_of(s)? } catch { r => {
         if r.result != VK_ERROR_SURFACE_LOST_KHR { fail r }
         s.screen.gone = true
         return false
     } }
     let size = pick_size(caps, desc)
+    if s.screen.swapchain is .Some(_) && !s.screen.stale { return size == s.screen.size }
     if size.width != desc.width || size.height != desc.height { return false }
     build(mut s, desc)?
     s.screen.swapchain is .Some(_)
 }
 
+/// Asks for the next picture, unless one is there already. Whether it came, or why not, is in the state.
+priv fn fetch(mut s: State, nanoseconds: u64) needs { Vk } fails { Refused } {
+    if s.screen.frame is .Some(_) || s.screen.stale || s.screen.gone { return }
+    let .Some(swapchain) = swapchain_of(s) else { return }
+    let at = next_ready(mut s)?
+    let image: u32 = 0
+    let r = Vk.acquire(s.d.table, s.d.handle, swapchain, nanoseconds, s.screen.ready[at].semaphore, mut image)
+    if r == VK_TIMEOUT || r == VK_NOT_READY { return }
+    if r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR {
+        s.screen.stale = true
+        s.screen.gone = r == VK_ERROR_SURFACE_LOST_KHR
+        return
+    }
+    check(.AcquireNextImageKHR, r)?
+    s.screen.ready[at].until = std.u64.MAX
+    // What was in it is gone. Its first use waits behind the semaphore, which `take_ready` puts at that stage.
+    s.screen.images[image].track.whole = Track { wrote: USE_COLOR, layout: VK_IMAGE_LAYOUT_UNDEFINED }
+    s.screen.frame = .Some(Frame { id: .None, image, ready: .Some(at) })
+}
+
+/// For the next `acquire`. That one asks again and says what is wrong, so here only a lost card counts: whatever else fails
+/// has nothing to do with the picture that was just shown.
+priv fn fetch_ahead(mut s: State) needs { Vk } fails { Refused } {
+    try { fetch(mut s, PICTURE_TIMEOUT)? } catch { r => if gpu_error(r.result) is .DeviceLost { fail r } }
+}
+
 priv fn next_frame(mut s: State, id: u32) -> Option<bgame.SurfaceSize> needs { bgame.VkPlatform, Vk } fails { Refused } {
     for attempt in 0u32..2 {
-        if s.screen.frame is .None {
-            if !usable(mut s)? { return .None }
-            let .Some(swapchain) = swapchain_of(s) else { return .None }
-            let at = next_ready(mut s)?
-            let image: u32 = 0
-            let r = Vk.acquire(s.d.table, s.d.handle, swapchain, ACQUIRE_TIMEOUT, s.screen.ready[at].semaphore, mut image)
-            if r == VK_TIMEOUT || r == VK_NOT_READY { return .None }
-            if r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR {
-                s.screen.stale = true
-                s.screen.gone = r == VK_ERROR_SURFACE_LOST_KHR
-                continue
-            }
-            check(.AcquireNextImageKHR, r)?
-            s.screen.ready[at].until = std.u64.MAX
-            // What was in it is gone. Its first use waits behind the semaphore, which `take_ready` puts at that stage.
-            s.screen.images[image].track.whole = Track { wrote: USE_COLOR, layout: VK_IMAGE_LAYOUT_UNDEFINED }
-            s.screen.frame = .Some(Frame { id: .None, image, ready: .Some(at) })
+        if !usable(mut s)? { return .None }
+        fetch(mut s, 0)?
+        let .Some(f) = s.screen.frame else {
+            if s.screen.stale { continue }
+            return .None
         }
-        let .Some(f) = s.screen.frame else { return .None }
         if s.texture_states.len() <= id { put_texture_state(mut s, id, no_state()) }
         swap_picture(mut s, id, f.image)
         s.screen.frame = .Some(Frame { id: .Some(id), ..f })
@@ -303,4 +327,5 @@ priv fn present_frame(mut s: State, id: u32) needs { Vk } fails { Refused } {
     }
     check(.QueuePresentKHR, r)?
     s.screen.stale = false
+    fetch_ahead(mut s)?
 }

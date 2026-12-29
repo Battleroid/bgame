@@ -7,6 +7,7 @@ priv fn binding_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs }
     if wants(mut r, "bind.vertex") { took(mut r, try bind_vertex(mut r.trial))? }
     if wants(mut r, "bind.most_fragment") { took(mut r, try bind_most_fragment(mut r.trial))? }
     if wants(mut r, "bind.most_compute") { took(mut r, try bind_most_compute(mut r.trial))? }
+    if wants(mut r, "bind.most_dynamic") { took(mut r, try bind_most_dynamic(mut r.trial))? }
 }
 
 /// Color `n` of a buffer with one in every 256 bytes. All are different, and `f32` holds them exactly.
@@ -197,6 +198,37 @@ priv fn bind_most_fragment(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuEr
     picture(mut t, "uniforms, then textures", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, y =>
         .Some(if y == 0 && x < 12 { shade(x) } else if y == 1 { [x.to_f64(), if x % 2 == 0 { 1.0 } else { 0.0 }, 0.0, 1.0] } else { NOTHING })
     }?
+}
+
+/// 8 dynamic uniform buffers in one pipeline, each at an offset of its own, and a ninth that no backend is asked for.
+priv fn bind_most_dynamic(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, .MostDynamic)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = bgame.Gpu.create_bind_group_layout([entry(i, bgame.STAGE_FRAGMENT, .Uniform(true)) for i in 0..bgame.MAX_PIPELINE_DYNAMIC / 2])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    // Seen by another stage than the others: they count together.
+    let one = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_VERTEX, .Uniform(true))])?
+    defer bgame.Gpu.destroy_bind_group_layout(move one)
+    let ninth = try covering(s, "show", [l.id(), l.id(), one.id()], .Rgba32Float)
+    let refused = ninth is .Err(.Misuse { rule: .TooMany, .. })
+    if move ninth is .Ok(made) { bgame.Gpu.destroy_render_pipeline(move made) }
+    expect(mut t, "a pipeline with nine", refused, "didn't break the rule TooMany")
+    let p = covering(s, "show", [l.id(), l.id()], .Rgba32Float)?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    let colors = filled_f32(shades(16), bgame.BUF_UNIFORM)?
+    defer bgame.Gpu.destroy_buffer(move colors)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(i, colors.slice(256 * i.to_u64(), 16)?.bound()) for i in 0..bgame.MAX_PIPELINE_DYNAMIC / 2])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let to = target(.Rgba32Float)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_pipeline(p.id())
+    pass.set_bind_group(0, g.id(), [256 * 7, 256 * 3, 256 * 11, 0])
+    pass.set_bind_group(1, g.id(), [256 * 2, 256 * 13, 256 * 4, 256 * 5])
+    pass.draw(3, 1, 0, 0)
+    run(pass.end())?
+    let want: [u32; 8] = [7, 4, 13, 3, 2, 14, 6, 8]
+    picture(mut t, "a column for each", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ => .Some(if x < 8 { shade(want[x]) } else { NOTHING }) }?
 }
 
 /// 8 storage buffers and 4 storage textures in one compute shader, 8 of the 12 written.

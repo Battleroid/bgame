@@ -8,6 +8,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { agree } from './agree.mjs';
+import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { globalsOf } from './module.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
 import { reflect } from './spirv.mjs';
@@ -337,6 +338,82 @@ test('another spirv-opt is another compiler', () => {
   assert.equal(go(), 2);
   utimesSync(program, 1, 1);
   assert.equal(go(), 4);
+});
+
+/** All kinds of loops, and at the end one of the program's own that looks like naga's counter. */
+const LOOPS = `@group(0) @binding(0) var<storage, read_write> o: array<u32>;
+fn plain(n: u32) -> u32 { var s = 0u; for (var i = 0u; i < n; i++) { if (i % 7u == 3u) { continue; } if (i == 40u) { return s; } s = (s + i) % 9973u; } return s; }
+fn nested(n: u32) -> u32 {
+  var s = n + 1u;
+  for (var i = 0u; i < n; i += 2u) {
+    for (var k = i; k < 30u; k++) { if (k % 5u == 1u) { continue; } if (s % 11u == 4u) { s += 3u; break; } s = (s * 3u + k) % 9973u; }
+    if (s % 3u == 0u) { continue; }
+    s += 1u;
+  }
+  return s;
+}
+fn picked(n: u32) -> u32 { var s = n; loop { switch s % 4u { case 1u: { s += 2u; continue; } case 2u: { s += 5u; } default: {} } s += 1u; if (s > 90u) { break; } continuing { s += 1u; } } return s; }
+fn last(n: u32) -> u32 { var s = n; loop { switch s % 4u { case 1u: { s += 2u; continue; } default: {} } s += 3u; continuing { s += 1u; break if s > 70u; } } return s; }
+fn until(n: u32) -> u32 { var s = n; loop { if (s % 5u == 2u) { s += 4u; continue; } s += 3u; continuing { for (var k = 0u; k < 3u; k++) { s += k; } break if s > 80u; } } while (s > 9u) { s -= 7u; } return s; }
+@compute @workgroup_size(1) fn go(@builtin(global_invocation_id) id: vec3u) {
+  o[0] = plain(id.x) + nested(id.x) + picked(id.x) + last(id.x) + until(id.x);
+  var loop_bound = vec2u(4294967295u, 4294967295u);
+  loop { if (all(loop_bound == vec2u(0u, 0u))) { break; } loop_bound -= vec2u(u32(loop_bound.y == 0u), 1u); o[1] ^= loop_bound.y; }
+}
+`;
+const many = (text, what) => text.match(what)?.length ?? 0;
+/** How often each instruction is in SPIR-V. */
+const counted = (bytes) => { const all = {}; for (let i = 20; i < bytes.length; i += 4 * bytes.readUInt16LE(i + 2)) all[bytes.readUInt16LE(i)] = (all[bytes.readUInt16LE(i)] ?? 0) + 1; return all; };
+
+test('no loop has a counter of naga, and those of the program stay', () => {
+  const out = works(one(LOOPS, '--no-spirv-opt')), kept = works(one(LOOPS, '--no-spirv-opt', '--keep-loop-counters')), optimized = works(one(LOOPS)), spv = (r) => counted(readFileSync(join(r.out, 's.go.spv')));
+  const [a, b] = [spv(out), spv(kept)], MERGE = 246, ALL = 155, VARIABLE = 59, loops = b[MERGE];
+  assert.equal(loops, 9);
+  assert.deepEqual([a[MERGE], a[ALL], b[ALL], b[VARIABLE] - a[VARIABLE]], [loops, 1, loops + 1, loops]);
+  // Optimized, the one of the program is still there, too.
+  assert.deepEqual([spv(optimized)[ALL]], [1]);
+  for (const format of windows ? ['dxil', 'dxbc'] : []) {
+    const [now, before] = [out, kept].map((r) => r.text(`s.go.${format}.hlsl`));
+    assert.deepEqual([many(before, /while\(true\)/g), many(before, /loop_bound_\d+ -=/g)], [loops, loops]);
+    assert.deepEqual([many(now, /while\(true\)/g), many(now, /loop_bound_\d+/g)], [loops, 0]);
+    assert.match(now, /loop_bound = \(_e\d+ - uint2\(/);
+  }
+});
+
+test('one shader of a list can keep its counters', () => {
+  const all = (r) => counted(readFileSync(join(r.out, 's.go.spv')))[155];
+  assert.equal(all(works(listed(LOOPS, { keepLoopCounters: true }))), 10);
+  assert.equal(all(works(listed(LOOPS, { keepLoopCounters: false }))), 1);
+  fails(listed(LOOPS, { keepLoopCounters: 'yes' }), /"keepLoopCounters" of s\.wgsl must be true or false/);
+});
+
+test('a loop that naga writes in another way is refused', () => {
+  const own = mkdtempSync(join(folder, 'odd-')), at = (name) => join(own, name);
+  writeFileSync(at('s.wgsl'), LOOPS);
+  for (const [to, ...more] of [['s.spv', '--spirv-version', '1.3'], ['s.hlsl', '--shader-model', '60'], ['s.comp', '--profile', 'core460']]) execFileSync('naga', [at('s.wgsl'), at(to), '--keep-coordinate-space', '--entry-point', 'go', ...more]);
+  const hlsl = readFileSync(at('s.hlsl'), 'utf8'), glsl = readFileSync(at('s.comp'), 'utf8'), spv = readFileSync(at('s.spv'));
+  for (const [from, to] of [['== uint2(0u, 0u))) { break; }', '== uint2(1u, 0u))) { break; }'], ['.y == 0u, 1u);', '.y == 0u, 2u);'], ['= uint2(4294967295u, 4294967295u);', '= uint2(4294967295u, 7u);']]) { assert.ok(hlsl.includes(from)); assert.throws(() => uncountedHlsl(hlsl.replace(from, to)), OddLoop, from); }
+  assert.throws(() => plainGlsl(glsl.replace('loop_init = false;', 'loop_init = true;')), OddLoop);
+  assert.throws(() => plainGlsl(`${glsl}x -= uvec2(1u);`), OddLoop);
+  // A subtraction that is none, and what comes out put in again: there the counters are missing.
+  const bent = Buffer.from(spv);
+  for (let i = 20; i < bent.length; i += 4 * bent.readUInt16LE(i + 2)) if (bent.readUInt16LE(i) === 130) { bent.writeUInt16LE(128, i); break; }
+  assert.throws(() => uncountedSpirv(bent), OddLoop);
+  assert.throws(() => uncountedSpirv(uncountedSpirv(spv)), OddLoop);
+});
+
+test('loops in GLSL count as before', () => {
+  const own = mkdtempSync(join(folder, 'loops-')), file = join(own, 's.comp');
+  writeFileSync(join(own, 's.wgsl'), LOOPS);
+  execFileSync('naga', [join(own, 's.wgsl'), file, '--keep-coordinate-space', '--entry-point', 'go', '--profile', 'core460']);
+  const glsl = readFileSync(file, 'utf8'), plain = plainGlsl(glsl);
+  // That with a `break` behind the `continue` of a `switch` keeps its flag, and `until`, whose own is moved, has none.
+  assert.deepEqual([many(glsl, /bool loop_init/g), many(plain, /bool loop_init/g)], [7, 1]);
+  // With numbers this small, and division that cuts off, these functions mean the same in JavaScript.
+  const load = (text) => Object.fromEntries([...text.matchAll(/^uint (\w+)\(uint (\w+)\) \{\n([\s\S]*?)^\}/gm)].map(([, name, n, body]) => [name, new Function(n, body.replace(/\b(uint|bool) (?=\w+ =)/g, 'let ').replace(/\buint (\w+);/g, 'let $1;').replace(/\b(\d+)u\b/g, '$1').replace(/\((\w+ \/ \d+)\)/g, 'Math.floor($1)'))]));
+  const [was, is] = [load(glsl), load(plain)];
+  assert.deepEqual(Object.keys(is), ['plain', 'nested', 'picked', 'last', 'until']);
+  for (const name of Object.keys(is)) { const all = (f) => Array.from({ length: 70 }, (_, n) => f[name](n)); assert.deepEqual(all(is), all(was), name); assert.ok(new Set(all(is)).size > 1, name); }
 });
 
 test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says', async () => {

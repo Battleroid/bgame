@@ -15,8 +15,12 @@ priv linear struct Desk {
     priv can_fill: bool
     /// Its place and size from before it filled the screen, where there is no window manager.
     priv before: Option<(i32, i32, u32, u32)>
+    /// Until when what the window manager says about fullscreen is about the game's own wish.
+    priv asked_until: u64
 }
 
+/// How long a window manager may take for that. One that takes longer brings `Filled` twice.
+const FILL_NS: u64 = 1_000_000_000
 const NO_FULLSCREEN: str = "the window manager has no fullscreen"
 
 priv fn refused(words: str) -> Trouble { Trouble { error: .Refused, words: words.clone() } }
@@ -61,7 +65,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
     link_send(mut link, mut out)
     link_flush(link)
 
-    let front = Front { window, screen: link.screen, xi, managed, atoms, size, told: size, scale, table: key_table(), mouse: move mouse }
+    let front = Front { window, screen: link.screen, xi, managed, atoms, size, told: size, scale, full: desc.fullscreen, managed_full: desc.fullscreen, asked: desc.fullscreen && managed, table: key_table(), mouse: move mouse }
     front.events.items.push(.Scaled { scale })
     front.events.items.push(.Resized { width: size.0, height: size.1 })
     let text = text_open(at, link)
@@ -76,7 +80,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
         id, front: move front, out: move out, text: move text, pads: pads_open(at.pads), no_cursor
         fixed: if desc.resizable { .None } else { .Some(wanted) }, can_fill
         before: if fills { .Some((0, 0, wanted.0, wanted.1)) } else { .None }
-        link: move link
+        link: move link, asked_until: Kernel.now() + FILL_NS
     }
 }
 
@@ -181,6 +185,14 @@ priv fn desk_pump(mut d: Desk) needs { X11, Kernel } {
             .None => {}
         }
     }
+    if d.front.asked && Kernel.now() >= d.asked_until { front_answered(mut d.front) }
+    if d.front.refilled {
+        d.front.refilled = false
+        if d.fixed is .Some(size) {
+            put_limits(mut d.out, d.front.window, size, !d.front.full)
+            link_send(mut d.link, mut d.out)
+        }
+    }
     if link_broken(d.link) { front_end(mut d.front, mut d.out) }
     pads_pump(mut d.pads, mut d.front)
     link_flush(d.link)
@@ -201,7 +213,7 @@ priv fn desk_name(mut d: Desk, title: str) needs { X11 } {
     desk_send(mut d)
 }
 
-priv fn desk_fill(mut d: Desk, on: bool) needs { X11 } fails { Trouble } {
+priv fn desk_fill(mut d: Desk, on: bool) needs { X11, Kernel } fails { Trouble } {
     if !d.can_fill { fail unsupported(NO_FULLSCREEN) }
     let f = d.front.window
     if d.front.managed {
@@ -209,6 +221,11 @@ priv fn desk_fill(mut d: Desk, on: bool) needs { X11 } fails { Trouble } {
         if d.fixed is .Some(size) { put_limits(mut d.out, f, size, !on) }
         let data: [u32; 5] = [if on { 1 } else { 0 }, d.front.atoms.fullscreen, 0, 1, 0]
         put_message(mut d.out, d.front.screen.root, SUBSTRUCTURE_BOTH, f, d.front.atoms.state, data)
+        d.front.asked = true
+        d.asked_until = Kernel.now() + FILL_NS
+        d.front.full = on
+        // It is as the game wants it, whatever was still to be told about before.
+        front_forget_filled(mut d.front)
         desk_send(mut d)
         return
     }

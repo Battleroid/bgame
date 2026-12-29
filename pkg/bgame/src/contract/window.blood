@@ -45,6 +45,9 @@ pub enum WindowEvent {
     FocusGained
     /// It ends the capture of the cursor, too, and `InputEvents` says `AllReleased`.
     FocusLost
+    /// Something other than the program made it cover the whole screen, or ended that: the system, a window manager, a
+    /// tool. `WindowState.fullscreen` says the same from here on. `set_fullscreen` brings none.
+    Filled { on: bool }
 }
 
 /// It has to be closed: `Window.close`.
@@ -90,7 +93,8 @@ pub service WindowDriver {
     fn close(id: WindowId)
     /// Never waits. Windows keeps the thread of a window for itself while it is dragged, so there the window
     /// needs a thread of its own. Takes in what the system has, when it has nothing left to give. The first events of a new window
-    /// are `Scaled` and `Resized`, and `FocusGained` when it has that.
+    /// are `Scaled` and `Resized`, and `FocusGained` when it has that. `Filled` only comes for what `open` and
+    /// `set_fullscreen` didn't do, and only when it is another than before.
     fn poll(id: WindowId) -> Option<WindowEvent>
     fn set_title(id: WindowId, title: str)
     fn set_fullscreen(id: WindowId, on: bool) fails { WindowError }
@@ -152,6 +156,7 @@ pub layer Window.Hosted: Window needs { WindowDriver } {
                         h.state.height = height
                     }
                     .Scaled(scale) => h.state.scale = scale
+                    .Filled(on) => h.state.fullscreen = on
                     .FocusGained => h.state.focused = true
                     .FocusLost => {
                         h.state.focused = false

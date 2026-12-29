@@ -7,10 +7,11 @@ import { availableParallelism, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { globalsOf } from './module.mjs';
+import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
 import { reflect } from './spirv.mjs';
 
-/** What is done to naga's HLSL and GLSL below goes by how exactly this version writes them. */
+/** What is done to naga's code goes by how exactly this version writes them. */
 const NAGA = '31.0.1';
 const FORMATS = ['spv', 'dxil', 'dxbc', 'glsl'];
 const PROFILES = { vertex: 'vs', fragment: 'ps', compute: 'cs' };
@@ -36,6 +37,7 @@ const HELP = `node tools/shaders/build.mjs --out <folder> [options] <shaders.jso
   --dxc, --fxc, --naga <file>   another compiler than the one that is found
   --spirv-opt <file>   another spirv-opt than that of the Vulkan SDK or in PATH
   --no-spirv-opt       leave naga's SPIR-V as it is, which can be slower on the card
+  --keep-loop-counters leave naga's counters in, which end every loop after 2^64 turns and make it slower
   --cache <folder>     what dxc, fxc and spirv-opt gave for the same before; in the system's temporary folder by default
   --no-cache           compile all anew
   --keep               write the HLSL beside its results, too
@@ -266,7 +268,7 @@ const run = (file, args, cwd, seconds) => new Promise((done) => {
 const kit = (tool) => (existsSync(KITS) ? readdirSync(KITS).filter((v) => /^10\./.test(v)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).reverse().map((v) => join(KITS, v, 'x64', tool)).find(existsSync) : undefined);
 
 async function main() {
-  const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' }, include: { type: 'string', multiple: true, default: [] }, formats: { type: 'string', default: FORMATS.join() }, only: { type: 'string' }, jobs: { type: 'string' }, timeout: { type: 'string', default: '900' }, dxc: { type: 'string' }, fxc: { type: 'string' }, naga: { type: 'string', default: 'naga' }, 'spirv-opt': { type: 'string' }, 'no-spirv-opt': { type: 'boolean' }, keep: { type: 'boolean' }, cache: { type: 'string', default: join(tmpdir(), 'bgame-shader-cache') }, 'no-cache': { type: 'boolean' }, report: { type: 'string' }, help: { type: 'boolean' } } });
+  const { values: o, positionals } = parseArgs({ allowPositionals: true, options: { out: { type: 'string' }, include: { type: 'string', multiple: true, default: [] }, formats: { type: 'string', default: FORMATS.join() }, only: { type: 'string' }, jobs: { type: 'string' }, timeout: { type: 'string', default: '900' }, dxc: { type: 'string' }, fxc: { type: 'string' }, naga: { type: 'string', default: 'naga' }, 'spirv-opt': { type: 'string' }, 'no-spirv-opt': { type: 'boolean' }, 'keep-loop-counters': { type: 'boolean' }, keep: { type: 'boolean' }, cache: { type: 'string', default: join(tmpdir(), 'bgame-shader-cache') }, 'no-cache': { type: 'boolean' }, report: { type: 'string' }, help: { type: 'boolean' } } });
   if (o.help || !o.out || !positionals.length) { console.log(HELP); return o.help ? 0 : 2; }
   const formats = [...new Set(o.formats.split(','))], wrong = formats.find((f) => !FORMATS.includes(f)), out = resolve(o.out), jobs = Number(o.jobs ?? availableParallelism()), limit = Number(o.timeout);
   if (wrong !== undefined) throw new Trouble(`--formats: there is no "${wrong}", only ${FORMATS.join(', ')}`);
@@ -311,8 +313,9 @@ async function main() {
     try { list = JSON.parse(readFileSync(p, 'utf8')); } catch (e) { throw new Trouble(`${p}: ${e.message}`); }
     if (!Array.isArray(list.shaders)) throw new Trouble(`${p}: has no list "shaders"`);
     for (const s of list.shaders) {
-      const odd = Object.keys(s).find((k) => !['file', 'name', 'instead', 'entries', 'constants'].includes(k));
+      const odd = Object.keys(s).find((k) => !['file', 'name', 'instead', 'entries', 'constants', 'keepLoopCounters'].includes(k));
       if (!s.file || odd) throw new Trouble(`${p}: ${s.file ? `${s.file} has "${odd}", which means nothing` : 'a shader without "file"'}`);
+      if (![undefined, true, false].includes(s.keepLoopCounters)) throw new Trouble(`${p}: "keepLoopCounters" of ${s.file} must be true or false`);
       wanted.push({ ...s, folders: [folder, ...(list.include ?? []).map((i) => resolve(folder, i)), ...o.include] });
     }
   }
@@ -326,7 +329,7 @@ async function main() {
   const tell = (row, r) => { report.push({ ...row, ok: r.ok, seconds: Number((r.seconds ?? 0).toFixed(2)), ...(!r.ok && { error: r.text }) }); };
 
   async function build(shader) {
-    const { name, folders, instead = {}, constants = [{}] } = shader, own = join(scratch, name);
+    const { name, folders, instead = {}, constants = [{}] } = shader, counted = o['keep-loop-counters'] || shader.keepLoopCounters, own = join(scratch, name);
     mkdirSync(own);
     const took = new Set(), pieces = assemble(shader.file, folders, instead, took), code = pieces.map((p) => p.text).join(''), lines = linesOf(pieces), wgsl = `${name}.wgsl`;
     const idle = Object.keys(instead).find((k) => !took.has(k));
@@ -386,7 +389,7 @@ async function main() {
         if (over) throw new Trouble(`Direct3D 11 has ${over[1]} ${over[0]} registers, and this shader needs ${map.counts[over[0]] + 1}. List fewer entry points together`);
         if (e.stage === 'fragment' && e.seen.bindings.some((b) => letterOf(b) === 'u')) throw new Trouble('Direct3D 11 counts what a fragment shader writes together with its targets. Write in a compute shader');
       }
-      const { code: text, main } = hlsl(readFileSync(join(own, to), 'utf8'), map, e.stage, eleven);
+      const written = readFileSync(join(own, to), 'utf8'), { code: text, main } = hlsl(counted ? written : uncountedHlsl(written), map, e.stage, eleven);
       writeFileSync(join(own, to), text);
       const file = `${e.id}.${format}`, profile = `${PROFILES[e.stage]}_${eleven ? '5_0' : '6_0'}`;
       const c = await (eleven ? compiled(tools.fxc, ['-nologo', '-T', profile, '-E', main, '-Qstrip_debug'], to, '-Fo', file, own) : compiled(tools.dxc, ['-HV', '2018', '-no-warnings', '-T', profile, '-E', main, '-Qstrip_debug'], to, '-Fo', file, own));
@@ -398,7 +401,8 @@ async function main() {
       async spv(e) {
         const passes = optimizer && passesFor(e.stage), from = `${e.id}.naga.spv`, to = passes ? `${e.id}.spv` : from;
         let r = await naga(wgsl, from, ...e.args, ...safe, '--spirv-version', '1.3');
-        if (r.ok && passes) { r = await compiled(tools.opt, passes, from, '-o', to, own); if (!r.ok) r.text = `spirv-opt: ${r.text}\n(naga's SPIR-V: ${join(own, from)})`; }
+        if (r.ok && !counted) writeFileSync(join(own, from), uncountedSpirv(readFileSync(join(own, from))));
+        if (r.ok && passes) { r = await compiled(tools.opt, passes, from, '-o', to, own); if (!r.ok) r.text = `spirv-opt: ${r.text}\n(the SPIR-V it got: ${join(own, from)})`; }
         if (r.ok) put(e, 'spv', readFileSync(join(own, to)));
         return r;
       },
@@ -407,13 +411,13 @@ async function main() {
         const bent = e.seen.bindings.find((b) => b.glsl);
         if (bent) throw new Trouble(`${bent.name} would lie differently in memory: ${bent.glsl}. Leave out @align and @size and pad with members, and in uniforms write matrices with two rows as vectors`);
         const file = `${e.id}.${EXTENSIONS[e.stage]}`, r = await naga(deep ? 'glsl.wgsl' : wgsl, file, ...e.args.map((a, i) => (i === 1 && deep ? e.plain : a)), '--profile', 'core460', '--index-bounds-check-policy', 'Unchecked', '--image-load-bounds-check-policy', 'ReadZeroSkipWrite');
-        if (r.ok) put(e, 'glsl', glsl(readFileSync(join(own, file), 'utf8'), map, e.seen));
+        if (r.ok) put(e, 'glsl', glsl(plainGlsl(readFileSync(join(own, file), 'utf8')), map, e.seen));
         return r;
       },
     };
     await Promise.all(entries.flatMap((e) => formats.map(async (format) => {
       let r;
-      try { r = await steps[format](e); } catch (x) { if (!(x instanceof Trouble)) throw x; r = { ok: false, text: x.message }; }
+      try { r = await steps[format](e); } catch (x) { if (!(x instanceof Trouble || x instanceof OddLoop)) throw x; r = { ok: false, text: x.message }; }
       if (r.ok) tell({ shader: name, entry: e.id, stage: e.stage, step: format }, r); else fails(e, format, r);
     })));
     if (failed) return;

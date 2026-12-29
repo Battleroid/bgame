@@ -267,13 +267,29 @@ test "a window with one size has that one again after fullscreen" {
         // The smallest and the largest size, as a window manager reads them.
         let limits = hand_property(mut h, window, WM_NORMAL_HINTS)
         assert u32_at(limits, 0) == 0x30 && u32_at(limits, 20) == 640 && u32_at(limits, 32) == 480
+        // The window manager does it by itself, and the limits go and come with it.
+        let (state, full) = (hand_atom(mut h, "_NET_WM_STATE"), hand_atom(mut h, "_NET_WM_STATE_FULLSCREEN"))
+        put_property(mut h.out, window, state, ATOM, [full])
+        hand_do(mut h)
+        assert heard(w, .Filled { on: true })
+        assert bgame.Window.state(w).fullscreen
+        assert hand_sees(mut h, window, WM_NORMAL_HINTS, Vec.zeroed_u8(72))
+        put_property(mut h.out, window, state, ATOM, [])
+        hand_do(mut h)
+        assert heard(w, .Filled { on: false })
+        assert hand_sees(mut h, window, WM_NORMAL_HINTS, limits)
         bgame.Window.set_fullscreen(w, true)?
+        put_property(mut h.out, window, state, ATOM, [full])
         assert hand_sees(mut h, window, WM_NORMAL_HINTS, Vec.zeroed_u8(72))
         put_place(mut h.out, window, 0, 0, h.link.screen.width, h.link.screen.height)
         hand_do(mut h)
         assert heard(w, .Resized { width: h.link.screen.width, height: h.link.screen.height })
         bgame.Window.set_fullscreen(w, false)?
         assert hand_sees(mut h, window, WM_NORMAL_HINTS, limits)
+        // This window manager doesn't end it, and after a second the game hears that.
+        let until = Kernel.now() + 3_000_000_000
+        while !bgame.Window.state(w).fullscreen && Kernel.now() < until { let _ = settle(w) }
+        assert bgame.Window.state(w).fullscreen
     }
 }
 
