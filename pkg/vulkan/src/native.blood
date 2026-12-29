@@ -291,7 +291,7 @@ pub extern service Vk {
 
     fn log_new() -> Option<LogHandle> = "bgame_vk_log_new"
     fn log_free(log: LogHandle) = "bgame_vk_log_free"
-    fn log_count(log: LogHandle) -> u32 = "bgame_vk_log_count"
+    fn log_errors(log: LogHandle) -> u32 = "bgame_vk_log_errors"
     fn log_read(log: LogHandle, mut out: [u8]) = "bgame_vk_log_read"
     fn create_messenger(t: Table, instance: bgame.VkInstance, log: LogHandle, mut result: i32) -> Option<MessengerHandle> = "bgame_vk_create_messenger"
     fn destroy_messenger(t: Table, instance: bgame.VkInstance, m: MessengerHandle) = "bgame_vk_destroy_messenger"

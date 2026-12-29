@@ -28,6 +28,8 @@ priv fn take_slot(mut s: State, done: u64) -> (u64, CommandsHandle) needs { Vk }
 /// knows: that is a lost device, and it is left to finish what it has.
 priv fn submit_list(mut s: State, list: bgame.CommandList, number: u64) needs { Vk } fails { bgame.GpuError } {
     s.sent = number
+    // Everything is said to be done on a lost card, and freed at once. So it gets nothing more to do.
+    if s.lost { fail .DeviceLost }
     try { send(mut s, list, number)? } catch { x => {
         let _ = told(mut s, x)
         if !s.lost { lose(mut s) }

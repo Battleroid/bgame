@@ -10,11 +10,13 @@ test "the arguments say which backend, which cases, and where things are" {
     let .Some(folder) = o.save else { assert false; return }
     assert folder == "here"
     assert asked(["list"])?.listing
+    assert asked(["vulkan", "debug"])?.debug && !o.debug
 }
 
 test "what nobody understands is said, not left out" {
     assert (try asked([])) is .Err(_)
     assert (try asked(["glide"])) is .Err(_)
+    assert (try asked(["sim", "debug"])) is .Err(_)
     assert (try asked(["sim", "--save"])) is .Err(_)
     assert (try asked(["sim", "--save", "--shaders"])) is .Err(_)
     assert (try asked(["list", "draw"])) is .Err(_)

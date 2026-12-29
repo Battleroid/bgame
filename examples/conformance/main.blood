@@ -1,6 +1,6 @@
 /// Every backend against the same cases: docs/guide/conformance.md.
 ///
-///     conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]
+///     conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]
 ///     conformance list
 namespace conformance
 
@@ -17,13 +17,15 @@ priv const BACKENDS: [(str, Backend, bgame.GpuApi); 5] = [
     ("vulkan", .Vulkan, .Vulkan)
 ]
 
-priv const USAGE: str = "conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
+priv const USAGE: str = "conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
 
 priv struct Order {
     priv backend: Backend = .Sim
     priv api: bgame.GpuApi = .Simulated
     /// For the backend's layer: the adapter that needs no card: WARP, or Mesa.
     priv software: bool = false
+    /// Vulkan's validation layer looks at every call, and the program traps at the end if it found an error.
+    priv debug: bool = false
     priv listing: bool = false
     priv picked: Vec<str> = []
     priv shaders: str = "build/shaders/conformance"
@@ -58,9 +60,10 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
             continue(i + 2)
         }
         if a.starts_with("-") { fail Unclear { words: "What is $a?" } }
-        if a == "software" { o.software = true } else { o.picked.push(a) }
+        if a == "software" { o.software = true } else if a == "debug" { o.debug = true } else { o.picked.push(a) }
         continue(i + 1)
     }
+    if o.debug && o.backend != .Vulkan { fail Unclear { words: "`debug` is for vulkan alone." } }
     o
 }
 
@@ -81,9 +84,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
             // Elsewhere nothing behind these questions is left to link.
             .Vulkan => if std.os.target() is .Windows {
-                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
             } else if std.os.target() is .Linux {
-                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d11 => if std.os.target() is .Windows {
                 provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }

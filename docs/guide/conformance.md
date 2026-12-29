@@ -14,7 +14,7 @@ blood build conformance.main -o build/conformance.exe
 build/conformance.exe sim
 ```
 
-- `conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]`. `software` asks for WARP or Mesa. `draw` runs all of `draw.*`, `draw.up` only that one. `conformance list` names them all.
+- `conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]`. `software` asks for WARP or Mesa. `debug` is for Vulkan alone and has Khronos' layer look on (`docs/guide/vulkan.md`). `draw` runs all of `draw.*`, `draw.up` only that one. `conformance list` names them all.
 - It ends with 0 when all is well, 1 when a case failed or the backend didn't open, 64 when it didn't understand.
 - A failure says the case, the comparison, the first wrong pixel with what came and what was wanted, how much it may be off and why, and how many pixels are wrong. `--save` writes both pictures as PNG, enlarged so that one pixel is easy to see, always opaque, gray where nothing is expected.
 - **`sim`** draws nothing and looks at no `software`. There a case has to keep every rule, and what copies, uploads and clears leave is compared.

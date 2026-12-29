@@ -132,13 +132,13 @@ priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
     Vk.destroy_semaphore(d.table, d.handle, timeline)
     Vk.destroy_cache(d.table, d.handle, cache)
     Vk.destroy_device(d.table, d.handle)
-    let found = if up.log is .Some(l) { Vk.log_count(l) } else { 0 }
+    let found = if up.log is .Some(l) { Vk.log_errors(l) } else { 0 }
     close_instance(move up)
     nothing_found(found)
 }
 
-/// Traps with `Options.debug` when the validation layer found something. It is all on the standard error output.
-priv fn nothing_found(messages: u32) requires messages == 0 {}
+/// Traps with `Options.debug` when the validation layer found an error. It is all on the standard error output.
+priv fn nothing_found(errors: u32) requires errors == 0 {}
 
 /// The driver's failure in the words of the contract. Keeps what it was for `Gpu.message()`.
 priv fn told(mut s: State, r: Refused) -> bgame.GpuError needs { Vk } {
@@ -158,7 +158,6 @@ priv fn lose(mut s: State) needs { Vk } {
 /// What went wrong last, and all that the validation layer said.
 priv fn message_of(s: State) -> str needs { Vk } {
     let .Some(log) = s.up.log else { return s.words.clone() }
-    if Vk.log_count(log) == 0 { return s.words.clone() }
     let text: Vec<u8> = Vec.filled(65536, 0u8)
     Vk.log_read(log, mut text)
     let n: u64 = 0
