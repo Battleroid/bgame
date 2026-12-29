@@ -1,0 +1,10 @@
+/// The parts of bgame that use threads, for its core has none: many graphics pipelines made at once, while the game goes on
+/// drawing.
+Package {
+    name: "bgame_tasks"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Scheduler]
+    deps: [Dep { name: "bgame", caps: [] }]
+    test_caps: [.Scheduler]
+}

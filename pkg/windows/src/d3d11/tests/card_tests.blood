@@ -75,6 +75,14 @@ priv fn refusals() needs { bgame.Gpu } {
         .Ok(p) => { bgame.Gpu.destroy_render_pipeline(move p); never<()>("junk is a shader") }
         .Err(e) => assert e == .ShaderRefused(2)
     }
+    let numbers = numbers_shader()
+    let (none, targets) = (Vec<bgame.BindGroupLayoutId>.new(), [bgame.ColorTarget { format: .R32Uint }])
+    let good = bgame.RenderPipelineDesc { shader: numbers.id(), vertex: "whole", fragment: .Some("tell"), groups: none, targets }
+    let bad = bgame.ComputePipelineDesc { shader: shader.id(), entry: "junk", groups: none }
+    assert many_refused([good, good], [bad, bad]) == .Some(.Compute { at: 0, error: .ShaderRefused(0) })
+    assert bgame.Gpu.message() == "CreateComputeShader: 0x80070057"
+    assert many_refused([good, good], []) is .None
+    bgame.Gpu.destroy_shader(move numbers)
     bgame.Gpu.destroy_shader(move shader)
     buffers()
 }
@@ -330,4 +338,20 @@ test "debug: the debug layer hears a wrong slot, a wrong range, and what is read
 @target(os: "windows")
 test "layout: a target's blending is laid out as D3D has it" {
     provide { D3d11 } { assert D3d11.blend_size() == std.mem.size_of<TargetBlend>() }
+}
+
+/// Many at once, as a program without threads does it. Gives why there are none.
+priv fn many_refused(renders: [bgame.RenderPipelineDesc], computes: [bgame.ComputePipelineDesc]) -> Option<bgame.PipelinesError> needs { bgame.Gpu } {
+    let made = try {
+        let batch = bgame.Gpu.begin_pipelines(renders, computes)?
+        while bgame.Gpu.look_pipelines(mut batch, true) {}
+        bgame.Gpu.end_pipelines(move batch)?
+    }
+    match move made {
+        .Ok(p) => {
+            p.free()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
 }

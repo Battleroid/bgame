@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "bgame", caps: [] }
         Dep { name: "bgame_linux", caps: [.Scheduler], allow_ffi: true }
+        Dep { name: "bgame_tasks", caps: [.Scheduler] }
         Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }
         Dep { name: "bgame_windows", caps: [], allow_ffi: true }
         Dep { name: "gpu", source: .Blood, caps: [] }

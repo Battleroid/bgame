@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util';
 import { globalsOf } from './module.mjs';
 import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
+import { OddShadow, shadowGlsl } from './shadow.mjs';
 import { reflect } from './spirv.mjs';
 
 /** What is done to naga's code goes by how exactly this version writes them. */
@@ -411,13 +412,13 @@ async function main() {
         const bent = e.seen.bindings.find((b) => b.glsl);
         if (bent) throw new Trouble(`${bent.name} would lie differently in memory: ${bent.glsl}. Leave out @align and @size and pad with members, and in uniforms write matrices with two rows as vectors`);
         const file = `${e.id}.${EXTENSIONS[e.stage]}`, r = await naga(deep ? 'glsl.wgsl' : wgsl, file, ...e.args.map((a, i) => (i === 1 && deep ? e.plain : a)), '--profile', 'core460', '--index-bounds-check-policy', 'Unchecked', '--image-load-bounds-check-policy', 'ReadZeroSkipWrite');
-        if (r.ok) put(e, 'glsl', glsl(plainGlsl(readFileSync(join(own, file), 'utf8')), map, e.seen));
+        if (r.ok) put(e, 'glsl', glsl(shadowGlsl(plainGlsl(readFileSync(join(own, file), 'utf8'))), map, e.seen));
         return r;
       },
     };
     await Promise.all(entries.flatMap((e) => formats.map(async (format) => {
       let r;
-      try { r = await steps[format](e); } catch (x) { if (!(x instanceof Trouble || x instanceof OddLoop)) throw x; r = { ok: false, text: x.message }; }
+      try { r = await steps[format](e); } catch (x) { if (!(x instanceof Trouble || x instanceof OddLoop || x instanceof OddShadow)) throw x; r = { ok: false, text: x.message }; }
       if (r.ok) tell({ shader: name, entry: e.id, stage: e.stage, step: format }, r); else fails(e, format, r);
     })));
     if (failed) return;

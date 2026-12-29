@@ -4,11 +4,12 @@
 
 ```blood
 provide { bgame_windows.gl.Gl } {
-    provide { bgame_windows.gl.Driver(.Some(w), bgame_windows.gl.Options {}), bgame.Gpu.Hosted } { game(w)? }
+    provide { bgame.PipelineMaker.Idle, bgame_windows.gl.Driver(.Some(w), bgame_windows.gl.Options {}), bgame.Gpu.Hosted } { game(w)? }
 }
 ```
 
 - **`Driver(window, options)`** takes `.None` to draw offscreen. `Gl` is the calls to the system, which only the program may give.
+- **`PipelineMaker.Idle`** is for `bgame_tasks.create_pipelines` alone.
 - **`why_not(options)`** says in words why it doesn't open, for a layer can only fail `NoDevice`. It opens and closes everything once, so ask after a failure.
 - **`Options.debug`** makes a debug context. `DebugLog.next_message()` gives what it says, except notices. In the tests a message is a failure, except where 131218 and 131154 below say otherwise.
 - **`Options.library`** is the whole path of another `opengl32.dll`, such as Mesa's; for that one also set `GALLIUM_DRIVER=llvmpipe`. `conformance opengl software` takes the path from `BGAME_OPENGL`, and the tests take theirs from `LIBRARY` in `tests/kit_tests.blood`. Mesa 26.3.3's llvmpipe passes both. A driver without `WGL_ARB_create_context_robustness` is refused.
@@ -29,6 +30,8 @@ provide { bgame_windows.gl.Gl } {
 - **Depth bias is measured when the layer opens** (`measure.blood`). OpenGL leaves the step to the driver, and NVIDIA's is twice that of the other APIs.
 - **Framebuffers are kept,** 64 of them, and go with their textures.
 - **Programs link while the game goes on.** `submit` waits for those in its list and makes all framebuffers before it does anything, so what fails there can be told. An error after that is `DeviceLost`.
+- **Many pipelines at once** go to the driver's own threads (`GL_KHR_parallel_shader_compile`). NVIDIA's has none until `glMaxShaderCompilerThreadsKHR` is called, with it says at once that all are done, and then does about half of the work when it is asked for `GL_LINK_STATUS`, one program after another. So `create_pipelines` asks for one, and the game has its turn in between: a picture waits as long as the longest program takes. With one thread instead of all, that was twice as long, and the whole a fifth longer.
+- **More contexts are no better,** tried in C with 1 to 8 threads and a shared context each: 1600 ms at best where the driver's own threads took 1460, and clearing a picture waited up to 890 ms, for the compiler lets one in at a time and drawing waits for it.
 - **No program is set while something is cleared.** NVIDIA's driver looks at it all the same, and warns when a texture of its units is gone (131222).
 - **NVIDIA's message 131218,** "being recompiled based on GL state": now and then it compiles a shader again at a draw, most often one with `flat` values, for the first corner counts here and the last one in OpenGL by default. That can be a hitch, so draw with each pipeline once while loading. The tests let it pass.
 - **NVIDIA's `length()` is 0** for a storage buffer that the shader asks nothing else of. A read that really can happen, even behind a condition, is enough to get the right number. Seen with driver 610.88; `compute.lengths` of the conformance program fails for that.

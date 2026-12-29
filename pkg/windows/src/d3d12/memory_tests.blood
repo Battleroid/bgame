@@ -281,6 +281,17 @@ priv fn verify_refusals() needs { bgame.Gpu } {
     assert refused(s.id(), "torn") == bgame.GpuError.PipelineRefused
     assert bgame.Gpu.message().starts_with("CreateComputePipelineState failed with 0x")
     assert bgame.Gpu.surface_format() is .None
+    // Among many: the first is told, in the driver's words, whether it comes to light before the driver has it or after.
+    let count = shader_count()
+    defer bgame.Gpu.destroy_shader(move count)
+    let (none, targets) = (Vec<bgame.BindGroupLayoutId>.new(), [bgame.ColorTarget { format: .R32Uint }])
+    let good = bgame.RenderPipelineDesc { shader: count.id(), vertex: "number", fragment: .Some("tell"), groups: none, targets }
+    let (torn, rubbish) = (bgame.ComputePipelineDesc { shader: s.id(), entry: "torn", groups: none }, bgame.ComputePipelineDesc { shader: s.id(), entry: "rubbish", groups: none })
+    assert many_refused([good, good], [torn, torn]) == .Some(.Compute { at: 0, error: .PipelineRefused })
+    assert bgame.Gpu.message().starts_with("CreateComputePipelineState failed with 0x")
+    assert many_refused([good, good], [torn, rubbish]) == .Some(.Compute { at: 0, error: .PipelineRefused })
+    assert many_refused([good], [rubbish, torn]) == .Some(.Compute { at: 0, error: .ShaderRefused(1) })
+    assert many_refused([good, good], []) is .None
     // And it goes on.
     let after = buffer_of(bgame.BUF_COPY_SRC, [8])
     defer bgame.Gpu.destroy_buffer(move after)
@@ -293,5 +304,21 @@ priv fn refused(shader: bgame.ShaderId, name: str) -> bgame.GpuError needs { bga
             never<bgame.GpuError>("the driver took $name")
         }
         .Err(e) => e
+    }
+}
+
+/// Many at once, as a program without threads does it. Gives why there are none.
+priv fn many_refused(renders: [bgame.RenderPipelineDesc], computes: [bgame.ComputePipelineDesc]) -> Option<bgame.PipelinesError> needs { bgame.Gpu } {
+    let made = try {
+        let batch = bgame.Gpu.begin_pipelines(renders, computes)?
+        while bgame.Gpu.look_pipelines(mut batch, true) {}
+        bgame.Gpu.end_pipelines(move batch)?
+    }
+    match move made {
+        .Ok(p) => {
+            p.free()
+            .None
+        }
+        .Err(e) => .Some(e)
     }
 }

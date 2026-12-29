@@ -1,0 +1,91 @@
+namespace bgame_tasks
+
+priv fn never<T: ?Discard>(why: str) -> T requires why.is_empty() { never<T>(why) }
+priv fn must<T: ?Discard>(move r: Result<T, bgame.GpuError>) -> T { match move r { .Ok(v) => v, .Err(e) => never<T>("the simulated card said $e") } }
+
+/// What the threads were asked for, in the order that they came, and which of those to turn down.
+priv service Notes {
+    fn asked() -> Vec<bgame.PipelineName>
+    fn refuse(after: u64)
+}
+/// Some take longer than others, so that the threads don't go in step.
+priv layer Noted: bgame.PipelineMaker, Notes {
+    let names: std.sync.Mutex<Vec<bgame.PipelineName>> = std.sync.Mutex.new([])
+    let bad: std.sync.Atomic<u64> = std.sync.Atomic.new(std.u64.MAX)
+    fn make(name: bgame.PipelineName) -> bool {
+        let n = names.with { mut all =>
+            all.push(name)
+            all.len()
+        }
+        let until = std.perf.now_ns() + n * 7919 % 13 * 10_000
+        while std.perf.now_ns() < until {}
+        n <= bad.load(.Acquire)
+    }
+    fn asked() -> Vec<bgame.PipelineName> { names.with { mut all => std.mem.replace(mut all, []) } }
+    fn refuse(after: u64) { bad.store(after, .Release) }
+}
+
+priv const CODE: [u8; 4] = [1, 2, 3, 4]
+priv fn work_shader() -> bgame.Shader needs { bgame.Gpu } {
+    must(try bgame.Gpu.create_shader(bgame.ShaderDesc { entries: [bgame.ShaderEntry { name: "work", stage: .Compute, spirv: CODE }] }))
+}
+
+test "threads take each pipeline once, and between can use the card" {
+    provide { std.tasks.PoolTasks, bgame.GpuDriver.Sim, Noted, bgame.Gpu.Hosted } {
+        let s = work_shader()
+        defer bgame.Gpu.destroy_shader(move s)
+        let none: Vec<bgame.BindGroupLayoutId> = []
+        let list = [bgame.ComputePipelineDesc { shader: s.id(), entry: "work", groups: none } for _ in 0..60u32]
+        for _ in 0..20u32 {
+            let last: u64 = 0
+            let times: u64 = 0
+            let made = create_pipelines([], list, { done =>
+                assert done > last && done < 60
+                last = done
+                times += 1
+                // It comes and goes, as a game's own things do.
+                bgame.Gpu.destroy_shader(work_shader())
+                match try bgame.Gpu.submit(bgame.Gpu.begin_encoder()) { .Ok(_) => .Ok(true), .Err(e) => .Err(e) }
+            })?
+            // The simulated card makes one at each look.
+            assert times == 59
+            let ids = [made.next_compute() for _ in 0..60u32]
+            made.free()
+            let asked = Notes.asked()
+            assert asked.len() <= 60
+            for i in 0..asked.len() { for k in 0..i { assert asked[i] != asked[k] } }
+            (move ids).drain_with { move p => bgame.Gpu.destroy_compute_pipeline(move p) }
+        }
+    }
+}
+
+test "threads begin no more once one is turned down or the game has enough" {
+    provide { std.tasks.PoolTasks, bgame.GpuDriver.Sim, Noted, bgame.Gpu.Hosted } {
+        let s = work_shader()
+        defer bgame.Gpu.destroy_shader(move s)
+        let none: Vec<bgame.BindGroupLayoutId> = []
+        let list = [bgame.ComputePipelineDesc { shader: s.id(), entry: "work", groups: none } for _ in 0..2000u32]
+        let before = bgame.GpuTape.live()
+        bgame.GpuTape.fail(.CreateComputePipeline, 3, .PipelineRefused)
+        Notes.refuse(5)
+        match move try create_pipelines([], list, { _ => .Ok(true) }) {
+            .Ok(p) => {
+                p.free()
+                assert false
+            }
+            .Err(e) => assert e == .Compute { at: 3, error: .PipelineRefused }
+        }
+        // Each thread may have had one more in hand.
+        assert Notes.asked().len() <= 5 + std.tasks.Tasks.width()
+        assert bgame.GpuTape.live() == before
+        Notes.refuse(std.u64.MAX)
+        match move try create_pipelines([], list, { _ => .Ok(false) }) {
+            .Ok(p) => {
+                p.free()
+                assert false
+            }
+            .Err(e) => assert e is .Stopped
+        }
+        assert Notes.asked().len() < 2000 && bgame.GpuTape.live() == before
+    }
+}

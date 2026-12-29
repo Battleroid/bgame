@@ -61,16 +61,16 @@ priv fn everywhere(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatfo
         if word == "hidden" { unseen(mut r, w, o.options)? } else { all_faults(mut r, w, word, o.options) }
         return
     }
-    provide { bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { without_window(mut r)? }
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { without_window(mut r)? }
     // A second time: the first one left nothing behind.
-    provide { bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { r.same("no surface without a window", bgame.Gpu.surface_format(), .None) }
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { r.same("no surface without a window", bgame.Gpu.surface_format(), .None) }
     if Sys.has_headless() == 0 {
         std.sys.Stdio.eprintln("no driver here has a headless surface, so no picture was shown: screen.main does that")
         return
     }
     let w = open_window()?
     defer bgame.Window.close(move w)
-    provide { bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } { headless(mut r)? }
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } { headless(mut r)? }
 }
 
 priv fn at_a_window(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, Sys, std.sys.Stdio } fails { bgame.GpuError } {
@@ -81,7 +81,7 @@ priv fn at_a_window(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatf
         provide { WindowPlatform } { if word == "hidden" { unseen(mut r, w, o.options)? } else { all_faults(mut r, w, word, o.options) } }
         return
     }
-    provide { bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } {
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } {
         without_window(mut r)?
         with_window(mut r, w, native)?
     }

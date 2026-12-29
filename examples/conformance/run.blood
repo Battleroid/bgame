@@ -84,7 +84,7 @@ priv fn save_one(path: str, p: Picture, count: u64, most: f64) needs { std.sys.S
 }
 
 /// Every case, a line each. `blood run conformance.main -- list` prints their names.
-priv fn all_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bgame.GpuError } {
+priv fn all_cases(mut r: Run) needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, bgame.GpuError } {
     // `main` has provided another backend than the one it was asked for.
     if bgame.Gpu.limits().api != r.api { fail .NoDevice }
     memory_cases(mut r)?

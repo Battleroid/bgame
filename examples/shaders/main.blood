@@ -38,12 +38,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         let (a, b) = (load(args[1], api)?, load(args[2], api)?)
         match api {
             .Vulkan => if std.os.target() is .Windows {
-                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } } }
+                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } } }
             } else if std.os.target() is .Linux {
-                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } } }
+                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d12 => if std.os.target() is .Windows {
-                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } }
+                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d11 => if std.os.target() is .Windows {
                 provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if software { .Software } else { .Card } }), bgame.Gpu.Hosted } { both(a, b)? } }
@@ -130,6 +130,25 @@ priv fn Build.free(move b: Build) needs { bgame.Gpu } {
     bgame.Gpu.destroy_compute_pipeline(move fill)
 }
 
+/// Shadow maps for `paint_shadow`: so many, of so many pixels a side, with so many squares in each.
+priv const MAPS: u32 = 4
+priv const MAP: u32 = 1024
+priv const BLOCKS: u32 = 300
+
+priv fn draw_maps(m: bgame.ShaderModule, maps: bgame.Texture) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = m.create()?
+    defer bgame.Gpu.destroy_shader(move s)
+    let p = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "block", depth: .Some(bgame.DepthState {}) })?
+    defer bgame.Gpu.destroy_render_pipeline(move p)
+    for layer in 0..MAPS {
+        let view = maps.view_with(bgame.ViewDesc { dimension: .D2, base_layer: layer, layers: 1 })?
+        let pass = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { depth: .Some(bgame.DepthAttachment { view }) })
+        pass.set_pipeline(p.id())
+        pass.draw(6, BLOCKS, 0, layer * BLOCKS)
+        bgame.Gpu.wait_fence(bgame.Gpu.submit(pass.end())?)?
+    }
+}
+
 /// What both builds draw with.
 priv struct Things {
     priv view: bgame.TextureView
@@ -162,12 +181,13 @@ priv fn both(a: bgame.ShaderModule, b: bgame.ShaderModule) -> u8 needs { bgame.G
     let first = race(a, b, "paint", "fill")?
     let second = race(a, b, "paint_lamp", "fill_lamp")?
     let third = race(a, b, "paint_sum", "fill_sum")?
-    if first + second + third == 0 { 0 } else { 1 }
+    let fourth = race(a, b, "paint_shadow", "fill_shadow")?
+    if first + second + third + fourth == 0 { 0 } else { 1 }
 }
 
 priv fn race(a: bgame.ShaderModule, b: bgame.ShaderModule, paint_name: str, fill_name: str) -> u8 needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
     let seen = bgame.STAGE_FRAGMENT | bgame.STAGE_COMPUTE
-    let scene_layout = bgame.Gpu.create_bind_group_layout([entry(0, seen, .Uniform(false)), entry(1, seen, .ReadStorage), entry(2, seen, .ReadStorage)])?
+    let scene_layout = bgame.Gpu.create_bind_group_layout([entry(0, seen, .Uniform(false)), entry(1, seen, .ReadStorage), entry(2, seen, .ReadStorage), entry(3, seen, .Texture { sample: .Depth, dimension: .D2Array }), entry(4, seen, .Sampler(.Comparison))])?
     defer bgame.Gpu.destroy_bind_group_layout(move scene_layout)
     let lit_layout = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage)])?
     defer bgame.Gpu.destroy_bind_group_layout(move lit_layout)
@@ -188,7 +208,12 @@ priv fn race(a: bgame.ShaderModule, b: bgame.ShaderModule, paint_name: str, fill
     defer bgame.Gpu.destroy_buffer(move lit)
     let to = bgame.Gpu.create_texture(bgame.TextureDesc { width: WIDTH, height: HEIGHT, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC) })?
     defer bgame.Gpu.destroy_texture(move to)
-    let scene = bgame.Gpu.create_bind_group(scene_layout, [bgame.bind(0, view.whole().bound()), bgame.bind(1, heights.whole().bound()), bgame.bind(2, blobs.whole().bound())])?
+    let maps = bgame.Gpu.create_texture(bgame.TextureDesc { width: MAP, height: MAP, layers: MAPS, format: .Depth32Float, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_SAMPLED) })?
+    defer bgame.Gpu.destroy_texture(move maps)
+    draw_maps(a, maps)?
+    let nearer = bgame.Gpu.create_sampler(bgame.SamplerDesc { mag: .Linear, min: .Linear, compare: .Some(.Less) })?
+    defer bgame.Gpu.destroy_sampler(move nearer)
+    let scene = bgame.Gpu.create_bind_group(scene_layout, [bgame.bind(0, view.whole().bound()), bgame.bind(1, heights.whole().bound()), bgame.bind(2, blobs.whole().bound()), bgame.bind(3, maps.view().bound()), bgame.bind(4, nearer.bound())])?
     defer bgame.Gpu.destroy_bind_group(move scene)
     let group = bgame.Gpu.create_bind_group(lit_layout, [bgame.bind(0, lit.whole().bound())])?
     defer bgame.Gpu.destroy_bind_group(move group)

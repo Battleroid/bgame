@@ -11,6 +11,7 @@ import { agree } from './agree.mjs';
 import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { globalsOf } from './module.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
+import { OddShadow, shadowGlsl } from './shadow.mjs';
 import { reflect } from './spirv.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url)), tool = process.env.BGAME_SHADER_TOOL ?? join(here, 'build.mjs'), windows = process.platform === 'win32', folder = mkdtempSync(join(tmpdir(), 'bgame-shader-test-')), formats = windows ? 'spv,dxil,dxbc,glsl' : 'spv,glsl';
@@ -427,13 +428,57 @@ test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says
   });
 });
 
+test('a look at mip 0 of a list or a cube of depths takes the extension or does without', () => {
+  const NAMES = `@group(0) @binding(0) var flat_: texture_depth_2d;
+@group(0) @binding(1) var list: texture_depth_2d_array;
+@group(0) @binding(2) var cube: texture_depth_cube;
+@group(0) @binding(3) var cubes: texture_depth_cube_array;
+@group(0) @binding(4) var less: sampler_comparison;
+@group(0) @binding(5) var color: texture_2d_array<f32>;
+@group(0) @binding(6) var usual: sampler;
+`;
+  const go = (what) => { const r = works(one(`${NAMES}fn at(maps: texture_depth_2d_array, x: vec2f) -> f32 { return textureSampleCompareLevel(maps, less, x, 1, 0.25); }
+fn hue(maps: texture_2d_array<f32>, x: vec2f) -> f32 { return textureSampleGrad(maps, usual, x, 1, vec2f(0), vec2f(0)).x; }
+@fragment fn draw(@location(0) x: vec4f) -> @location(0) vec4f { return vec4f(${what}); }
+@compute @workgroup_size(1) fn work(@builtin(global_invocation_id) id: vec3u) { let x = vec4f(vec4u(id, 1)); _ = ${what}; }
+`, '--formats', 'glsl')); return [r.text('s.draw.glsl'), r.text('s.work.glsl')]; };
+  const KINDS = [
+    ['textureSampleCompareLevel(list, less, x.xy, 1, x.z)', 'list', '(t, p) textureLod(t, p, 0.0)', '(t, p) textureGrad(t, p, vec2(0.0), vec2(0.0))'],
+    ['at(list, x.xy)', 'list', '(t, p) textureLod(t, p, 0.0)', '(t, p) textureGrad(t, p, vec2(0.0), vec2(0.0))'],
+    ['textureSampleCompareLevel(list, less, x.xy, 1, x.z, vec2i(1, 2))', 'list_offset', '(t, p, o) textureLodOffset(t, p, 0.0, o)', '(t, p, o) textureGradOffset(t, p, vec2(0.0), vec2(0.0), o)'],
+    ['textureSampleCompareLevel(cube, less, x.xyz, x.w)', 'cube', '(t, p) textureLod(t, p, 0.0)', '(t, p) textureGrad(t, p, vec3(0.0), vec3(0.0))'],
+    ['textureSampleCompareLevel(cubes, less, x.xyz, 1, x.w)', 'cubes', '(t, p, depth) textureLod(t, p, depth, 0.0)', '(t, p, depth) texture(t, p, depth)'],
+  ];
+  const checked = (text, kinds) => {
+    assert.ok(!text.includes(': require'));
+    const [, has, not] = /#extension GL_EXT_texture_shadow_lod : enable\n#ifdef GL_EXT_texture_shadow_lod\n([\s\S]*?)#else\n([\s\S]*?)#endif\n/.exec(text), code = text.slice(text.indexOf('#endif'));
+    const lines = (at) => [...new Set(kinds.map((k) => `#define bgame_shadow_${k[1]}${k[at]}`))].sort();
+    assert.deepEqual([has.trim().split('\n').sort(), not.trim().split('\n').sort()], [lines(2), lines(3)]);
+    for (const k of kinds) assert.match(code, new RegExp(`bgame_shadow_${k[1]}\\(`));
+    return code;
+  };
+  for (const k of KINDS) for (const text of go(k[0])) assert.doesNotMatch(checked(text, [k]), /texture(Lod|Grad)/);
+  // With lists of cubes naga writes all of them in another way.
+  for (const text of go(KINDS.map((k) => k[0]).join(' + '))) checked(text, KINDS);
+  // Neither one map nor colors need it, though their calls look alike.
+  for (const text of go('textureSampleCompareLevel(flat_, less, x.xy, x.z) + textureSampleCompareLevel(flat_, less, x.xy, x.z, vec2i(1, 2)) + hue(color, x.xy)')) { assert.doesNotMatch(text, /shadow_lod|bgame_shadow/); assert.match(text, /textureGrad\(maps\w*, vec3\([^)]*\), vec2\(0\.0\), vec2\(0\.0\)\)/); }
+  const odd = (call) => () => shadowGlsl(`#version 460 core\nuniform sampler2DArrayShadow m;\nvoid main() {\n    float x = ${call};\n}\n`);
+  assert.throws(odd('textureGrad(m, vec4(1.0), vec2(1.0), vec2(0.0))'), OddShadow);
+  assert.throws(odd('textureLod(m, vec4(1.0), 2.0)'), OddShadow);
+  assert.match(odd('textureGrad(m, vec4(textureGrad(m, vec4(1.0), vec2(0.0), vec2(0.0))), vec2(0.0), vec2(0.0))')(), /= bgame_shadow_list\(m, vec4\(bgame_shadow_list\(m, vec4\(1\.0\)\)\)\);/);
+});
+
 test('OpenGL takes all GLSL of these tests', (t) => {
   // Mesa's software driver, in WSL on Windows.
   const inside = (path) => (windows ? path.replaceAll('\\', '/').replace(/^([A-Z]):/i, (_, d) => `/mnt/${d.toLowerCase()}`) : path), command = [...(windows ? ['wsl'] : []), 'python3'];
   const all = join(folder, 'all-glsl');
   mkdirSync(all);
   let many = 0;
-  built.forEach((out, i) => { for (const f of readdirSync(out).filter((f) => f.endsWith('.glsl'))) { copyFileSync(join(out, f), join(all, `${i}.${f}`)); many++; } });
+  built.forEach((out, i) => { for (const f of readdirSync(out).filter((f) => f.endsWith('.glsl'))) { copyFileSync(join(out, f), join(all, `${i}.${f}`)); many++;
+    // As a driver without the extension sees it.
+    const text = readFileSync(join(out, f), 'utf8'), without = text.replaceAll('GL_EXT_texture_shadow_lod', 'GL_EXT_that_nobody_has');
+    if (without !== text) { writeFileSync(join(all, `${i}.without.${f}`), without); many++; }
+  } });
   assert.ok(many > 10);
   const has = spawnSync(command[0], [...command.slice(1), '-c', 'import ctypes; ctypes.CDLL("libEGL.so.1")'], { encoding: 'utf8' });
   if (has.status !== 0) { t.skip(`no python3 with Mesa's libEGL${windows ? ' in WSL' : ''}`); return; }

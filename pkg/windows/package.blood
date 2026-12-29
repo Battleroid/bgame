@@ -7,6 +7,8 @@ Package {
     caps: []
     test_caps: [.Scheduler]
     deps: [Dep { name: "bgame", caps: [] }, Dep { name: "gpu", source: .Blood }]
+    // For `d3d12/threads_tests.blood`. A downloaded package comes without it.
+    test_deps: [Dep { name: "bgame_tasks", caps: [.Scheduler] }]
     ffi: Ffi {
         // One symbol on a line, under its folder in `src/`, so that branches merge.
         symbols: [

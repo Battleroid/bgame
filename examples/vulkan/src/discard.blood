@@ -27,8 +27,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
         let m = load(args[1], api)?
         match api {
-            .Vulkan => provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options {}), bgame.Gpu.Hosted } { all(m)? } } }
-            .D3d12 => provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { all(m)? } }
+            .Vulkan => provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, bgame_vulkan.Options {}), bgame.Gpu.Hosted } { all(m)? } } }
+            .D3d12 => provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { all(m)? } }
             _ => provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options {}), bgame.Gpu.Hosted } { all(m)? } }
         }
     } catch {

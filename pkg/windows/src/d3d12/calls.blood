@@ -181,7 +181,8 @@ priv const IS_GENERIC_READ: u32 = 0xAC3
 
 priv const WHOLE: u32 = std.u32.MAX
 
-pub extern service Dx12 {
+/// Any thread may call it: the lock around `Card` keeps apart what D3D12 wants kept apart, and pipelines are made outside it.
+pub shareable extern service Dx12 {
     fn release(it: Com) -> u32 = "bgame_d3d12_release"
     fn put(to: Mapped, at: u64, from: [u8]) = "bgame_d3d12_put"
     fn take(from: Mapped, at: u64, mut out: [u8]) = "bgame_d3d12_take"
@@ -238,9 +239,9 @@ pub extern service Dx12 {
     fn view_sampler(device: Own<Device>, desc: SamplerState, at: CpuPlace) = "bgame_d3d12_view_sampler"
 
     fn layout_bytes(list: [Parameter], ranges: [Range], flags: u32, mut hr: i32) -> Option<Own<LayoutBytes>> = "bgame_d3d12_layout_bytes"
-    fn layout(device: Own<Device>, bytes: Own<LayoutBytes>, mut hr: i32) -> Option<Own<RootLayout>> = "bgame_d3d12_layout"
-    fn drawing(device: Own<Device>, layout: Own<RootLayout>, vertex: [u8], fragment: [u8], elements: [Element], state: Drawing, mut hr: i32) -> Option<Own<Program>> = "bgame_d3d12_drawing"
-    fn computing(device: Own<Device>, layout: Own<RootLayout>, code: [u8], mut hr: i32) -> Option<Own<Program>> = "bgame_d3d12_computing"
+    fn layout(device: Ref<Device>, bytes: Own<LayoutBytes>, mut hr: i32) -> Option<Own<RootLayout>> = "bgame_d3d12_layout"
+    fn drawing(device: Ref<Device>, layout: Own<RootLayout>, vertex: [u8], fragment: [u8], elements: [Element], state: Drawing, mut hr: i32) -> Option<Own<Program>> = "bgame_d3d12_drawing"
+    fn computing(device: Ref<Device>, layout: Own<RootLayout>, code: [u8], mut hr: i32) -> Option<Own<Program>> = "bgame_d3d12_computing"
     fn indirect(device: Own<Device>, kind: u32, size: u32, mut hr: i32) -> Option<Own<Indirect>> = "bgame_d3d12_indirect"
     fn times(device: Own<Device>, count: u32, mut hr: i32) -> Option<Own<Times>> = "bgame_d3d12_times"
 

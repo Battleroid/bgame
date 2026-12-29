@@ -1,0 +1,221 @@
+namespace bgame
+
+/// As `PipelineBatch` says for a program without threads.
+priv fn in_turn(renders: [RenderPipelineDesc], computes: [ComputePipelineDesc], between: |u64| -> Result<bool, GpuError>) -> Pipelines needs { Gpu } fails { PipelinesError } {
+    let batch = Gpu.begin_pipelines(renders, computes)?
+    while Gpu.look_pipelines(mut batch, true) {
+        match between(batch.made()) {
+            .Ok(true) => {}
+            .Ok(false) => batch.stop(.Stopped)
+            .Err(error) => batch.stop(.Card { error })
+        }
+    }
+    Gpu.end_pipelines(move batch)?
+}
+
+/// What is asked for in these tests: as many of each as wanted, the one at `wrong` with an entry point that isn't there.
+priv fn make_many(k: Kit, renders: u64, computes: u64, wrong: u64, between: |u64| -> Result<bool, GpuError>) -> Pipelines needs { Gpu } fails { PipelinesError } {
+    let (moves, stores) = ([k.moves.id()], [k.stores.id()])
+    // A list of descriptions borrows its parts, so they need names.
+    let stand = [VertexAttribute { location: 0, format: .Float32x3, offset: 0 }]
+    let buffers = [VertexLayout { stride: 12, attributes: stand }]
+    let targets = [ColorTarget { format: .Rgba8Unorm }]
+    let a = [RenderPipelineDesc {
+        shader: k.shader.id()
+        vertex: if i == wrong { "nobody" } else { "stand" }
+        fragment: .Some("paint")
+        groups: moves
+        buffers
+        targets
+        depth: .Some(DepthState {})
+    } for i in 0..renders]
+    let b = [ComputePipelineDesc { shader: k.shader.id(), entry: if renders + i == wrong { "nobody" } else { "work" }, groups: stores } for i in 0..computes]
+    in_turn(a, b, between)?
+}
+priv const NONE_WRONG: u64 = std.u64.MAX
+
+priv fn why_not(k: Kit, renders: u64, computes: u64, wrong: u64, between: |u64| -> Result<bool, GpuError>) -> Option<PipelinesError> needs { Gpu } {
+    match move try make_many(k, renders, computes, wrong, between) {
+        .Ok(made) => {
+            made.free()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "many pipelines come in the order they were asked for in, and can be used" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        GpuTape.clear()
+        let told: Vec<u64> = []
+        let made = make_many(k, 3, 2, NONE_WRONG, { done =>
+            told.push(done)
+            .Ok(true)
+        })?
+        assert told == [1, 2, 3, 4]
+        let calls = GpuTape.calls()
+        assert calls.len() == 5
+        let (a, b, c) = (made.next_render(), made.next_render(), made.next_render())
+        let (d, e) = (made.next_compute(), made.next_compute())
+        made.free()
+        assert calls == [GpuCall.CreateRenderPipeline(a.id()), .CreateRenderPipeline(b.id()), .CreateRenderPipeline(c.id()), .CreateComputePipeline(d.id()), .CreateComputePipeline(e.id())]
+        for id in [a.id(), b.id(), c.id()] {
+            let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+            kit_ready(k, mut p)
+            p.set_pipeline(id)
+            p.draw(3, 1, 0, 0)
+            let _ = must(try Gpu.submit(p.end()))
+        }
+        Gpu.destroy_compute_pipeline(move e)
+        Gpu.destroy_compute_pipeline(move d)
+        Gpu.destroy_render_pipeline(move c)
+        Gpu.destroy_render_pipeline(move b)
+        Gpu.destroy_render_pipeline(move a)
+    }
+}
+
+test "what nobody took is destroyed with the rest, and none at all is fine" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let before = GpuTape.live()
+        let made = make_many(k, 3, 2, NONE_WRONG, { _ => .Ok(true) })?
+        Gpu.destroy_render_pipeline(made.next_render())
+        made.free()
+        assert GpuTape.live() == before
+        make_many(k, 0, 0, NONE_WRONG, { _ => .Ok(false) })?.free()
+    }
+}
+
+test "one that the driver turns down leaves none, and the error says which" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let before = GpuTape.live()
+        for at in 0u32..4 {
+            GpuTape.fail(.CreateRenderPipeline, at, .PipelineRefused)
+            assert why_not(k, 4, 2, NONE_WRONG, { _ => .Ok(true) }) == .Some(.Render { at, error: .PipelineRefused })
+            assert GpuTape.live() == before
+        }
+        for at in 0u32..2 {
+            GpuTape.fail(.CreateComputePipeline, at, .ShaderRefused(3))
+            assert why_not(k, 4, 2, NONE_WRONG, { _ => .Ok(true) }) == .Some(.Compute { at, error: .ShaderRefused(3) })
+            assert GpuTape.live() == before
+        }
+        // Their places are free again.
+        let a = make_many(k, 4, 2, NONE_WRONG, { _ => .Ok(true) })?
+        a.free()
+    }
+}
+
+test "a broken rule is found before the driver is asked for anything" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        GpuTape.clear()
+        let error = misuse(.NoSuchEntry)
+        assert why_not(k, 3, 2, 2, { _ => .Ok(true) }) == .Some(.Render { at: 2, error })
+        assert why_not(k, 3, 2, 4, { _ => .Ok(true) }) == .Some(.Compute { at: 1, error })
+        assert GpuTape.calls() == []
+    }
+}
+
+test "between can end it, with or without a reason" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let before = GpuTape.live()
+        GpuTape.clear()
+        assert why_not(k, 3, 2, NONE_WRONG, { done => .Ok(done < 2) }) == .Some(.Stopped)
+        assert GpuTape.live() == before && GpuTape.calls().len() == 4
+        assert PipelinesError.Stopped.cause() is .None
+        let why = why_not(k, 3, 2, NONE_WRONG, { _ => .Err(.NoSurface) })
+        assert why == .Some(.Card { error: .NoSurface }) && PipelinesError.Card { error: .NoSurface }.cause() == .Some(.NoSurface)
+        assert GpuTape.live() == before
+    }
+}
+
+test "between draws, and what it destroys of the shaders stays until all are made" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let shaders = GpuTape.live().shaders
+        let buffers = GpuTape.live().buffers
+        let n: u32 = 0
+        let stores = [k.stores.id()]
+        let work = ComputePipelineDesc { shader: k.shader.id(), entry: "work", groups: stores }
+        let made = in_turn([], [work, work, work, work], { _ =>
+            n += 1
+            Gpu.destroy_shader(shader())
+            assert GpuTape.live().shaders == shaders + n
+            // What was given up after a shader goes all the same.
+            Gpu.destroy_buffer(must(try Gpu.create_buffer(BufferDesc { size: 64, usage: BufferUsage.from_bits(BUF_COPY_DST) })))
+            assert GpuTape.live().buffers == buffers
+            let p = kit_pass(k, Gpu.begin_encoder(), ClearColor {})
+            kit_ready(k, mut p)
+            p.draw(3, 1, 0, 0)
+            match try Gpu.submit(p.end()) { .Ok(_) => .Ok(true), .Err(e) => .Err(e) }
+        })?
+        made.free()
+        assert n == 3 && GpuTape.live().shaders == shaders
+    }
+}
+
+test "an end before all are made gives none" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let before = GpuTape.live()
+        let stores = [k.stores.id()]
+        let work = ComputePipelineDesc { shader: k.shader.id(), entry: "work", groups: stores }
+        for looks in 0..3u32 {
+            let b = Gpu.begin_pipelines([], [work, work, work])?
+            for _ in 0..looks { assert Gpu.look_pipelines(mut b, true) }
+            match move try Gpu.end_pipelines(move b) {
+                .Ok(p) => {
+                    p.free()
+                    assert false
+                }
+                .Err(e) => assert e is .Stopped
+            }
+            assert GpuTape.live() == before
+        }
+    }
+}
+
+test "a card that is lost on the way ends it, and all after it" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        GpuTape.fail(.CreateComputePipeline, 0, .DeviceLost)
+        assert why_not(k, 1, 2, NONE_WRONG, { _ => .Ok(true) }) == .Some(.Compute { at: 0, error: .DeviceLost })
+        assert why_not(k, 1, 0, NONE_WRONG, { _ => .Ok(true) }) == .Some(.Card { error: .DeviceLost })
+    }
+}
+
+test "a bag takes them all, in their order" {
+    provide { Gpu.Sim } {
+        let k = kit()
+        defer kit_free(move k)
+        let bag = GpuBag.new()
+        defer bag.free()
+        let stores = [k.stores.id()]
+        let calls = GpuTape.calls().len()
+        let work = ComputePipelineDesc { shader: k.shader.id(), entry: "work", groups: stores }
+        let (renders, computes) = bag.keep_pipelines(in_turn([], [work, work], { _ => .Ok(true) })?)
+        assert renders == [] && GpuTape.calls().view_of()[calls..] == [GpuCall.CreateComputePipeline(computes[0]), .CreateComputePipeline(computes[1])]
+        let before = GpuTape.live()
+        GpuTape.fail(.CreateComputePipeline, 1, .OutOfMemory)
+        match move try in_turn([], [work, work], { _ => .Ok(true) }) {
+            .Ok(made) => {
+                made.free()
+                assert false
+            }
+            .Err(e) => assert e == .Compute { at: 1, error: .OutOfMemory }
+        }
+        assert GpuTape.live() == before
+    }
+}
+
