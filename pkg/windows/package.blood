@@ -5,7 +5,7 @@ Package {
     version: "0.1.0"
     src: "src"
     caps: []
-    deps: [Dep { name: "bgame", caps: [] }]
+    deps: [Dep { name: "bgame", caps: [] }, Dep { name: "gpu", source: .Blood }]
     ffi: Ffi {
         // One symbol on a line, under its folder in `src/`, so that branches merge.
         symbols: [
