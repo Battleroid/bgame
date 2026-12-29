@@ -15,5 +15,7 @@
   { "file": "looks.wgsl" },
   { "file": "most_fragment.wgsl" },
   { "file": "most_compute.wgsl" },
-  { "file": "most_dynamic.wgsl" }
+  { "file": "most_dynamic.wgsl" },
+  { "file": "hash.wgsl", "noContraction": true },
+  { "file": "hash.wgsl", "name": "hash_loose" }
 ] }

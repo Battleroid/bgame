@@ -8,6 +8,7 @@ priv fn compute_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs }
     if wants(mut r, "compute.indirect") { took(mut r, try compute_indirect(mut r.trial))? }
     if wants(mut r, "compute.lengths") { took(mut r, try compute_lengths(mut r.trial))? }
     if wants(mut r, "compute.past_end") { took(mut r, try compute_past_end(mut r.trial))? }
+    if wants(mut r, "compute.rounding") { took(mut r, try compute_rounding(mut r.trial))? }
     if wants(mut r, "store.formats") { took(mut r, try store_formats(mut r.trial))? }
     if wants(mut r, "store.views") { took(mut r, try store_views(mut r.trial))? }
     if wants(mut r, "store.then_draw") { took(mut r, try store_then_draw(mut r.trial))? }
@@ -496,4 +497,60 @@ priv fn looked_at(i: u64, painted: bool) -> u32 {
     let (row, x) = (i / 32, (i / 4 % 8).to_f32())
     let seen: [f32; 4] = if row == 2 { [x, 2.0, 2.0, 0.5] } else if painted { [x, row.to_f32() + 1.0, 3.0, 4.0] } else { [9.0, 8.0, 7.0, 6.0] }
     std.f32.to_bits(seen[i % 4])
+}
+
+/// How many numbers go through `hash.wgsl`.
+priv const HASHES: u64 = 1024
+
+/// A sum behind a product: rounded after both, or once at the end. In 64 bits both steps are exact here.
+priv fn place_of(n: f32) -> f32 { n * 12.9898f32 + 4.1414f32 }
+priv fn place_fused(n: f32) -> f32 { (n.to_f64() * 12.9898f32.to_f64() + 4.1414f32.to_f64()).to_f32() }
+
+/// With `noContraction` every step is rounded by itself, so all but the sine can be told to the last bit, and the rest follows from
+/// the sine that the card gave. Without it a card may round a product and a sum once, and nothing else is looked at.
+priv fn compute_rounding(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bytes = hashes(t, .Hash)?
+    compare_words(mut t, "each step rounded", bytes, .Drawing) { i =>
+        let n = (i / 4).to_f32()
+        match i % 4 {
+            0 => .Some(std.f32.to_bits(place_of(n)))
+            // No API says how exact a sine is.
+            1 => .None
+            2 => {
+                let far = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4 - 4)) * 43758.5453f32
+                .Some(std.f32.to_bits(far - far.floor()))
+            }
+            _ => .Some(std.f32.to_bits(n * 0.1f32 * 0.3f32 * 0.7f32))
+        }
+    }
+    let loose = hashes(t, .HashLoose)?
+    compare_words(mut t, "as the card likes", loose, .Drawing) { i =>
+        if i % 4 != 0 { return .None }
+        let n = (i / 4).to_f32()
+        let (once, twice) = (std.f32.to_bits(place_fused(n)), std.f32.to_bits(place_of(n)))
+        .Some(if std.bytes.load_u32_le(loose, i * 4) == once { once } else { twice })
+    }
+}
+
+/// What `hash.wgsl` makes of 0 to 1023, 16 bytes each.
+priv fn hashes(t: Trial, w: Wgsl) -> Vec<u8> needs { bgame.Gpu } fails { bgame.GpuError } {
+    let s = shader(t, w)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = compute(s, "hash", [l.id()])?
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let seen = buffer(HASHES * 16, STORED)?
+    defer bgame.Gpu.destroy_buffer(move seen)
+    let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, seen.whole().bound())])?
+    defer bgame.Gpu.destroy_bind_group(move g)
+    let back = buffer(seen.size(), bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_pipeline(p.id())
+    c.set_bind_group(0, g.id(), [])
+    c.dispatch(16, 1, 1)
+    let e = c.end()
+    e.copy_buffer(seen.whole(), back.whole())
+    finish(move e, back)?
 }

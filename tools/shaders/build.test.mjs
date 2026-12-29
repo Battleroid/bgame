@@ -8,6 +8,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { agree } from './agree.mjs';
+import { OddStep, exactGlsl, exactSpirv } from './exact.mjs';
 import { OddLoop, plainGlsl, uncountedHlsl, uncountedSpirv } from './loops.mjs';
 import { globalsOf } from './module.mjs';
 import { passesFor, spirvTool } from './optimize.mjs';
@@ -415,6 +416,116 @@ test('loops in GLSL count as before', () => {
   const [was, is] = [load(glsl), load(plain)];
   assert.deepEqual(Object.keys(is), ['plain', 'nested', 'picked', 'last', 'until']);
   for (const name of Object.keys(is)) { const all = (f) => Array.from({ length: 70 }, (_, n) => f[name](n)); assert.deepEqual(all(is), all(was), name); assert.ok(new Set(all(is)).size > 1, name); }
+});
+
+/** Steps with floats in every place where one can stand. */
+const STEPS = `struct V { a: f32, m: mat3x3f }
+struct B { k: f32, l: array<vec4f> }
+@group(0) @binding(0) var<storage, read_write> b: B;
+@group(0) @binding(1) var picture: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(2) var<uniform> u: V;
+@group(0) @binding(3) var t: texture_2d<f32>;
+@group(0) @binding(4) var s: sampler;
+@group(0) @binding(5) var<storage, read> from_: array<f32>;
+@group(0) @binding(6) var<storage, read_write> turns: atomic<u32>;
+@group(0) @binding(7) var<storage, read_write> whole: array<i32>;
+var<private> p: vec3f = vec3f(1, 2, 3);
+var<private> z: V;
+var<workgroup> sum: f32;
+const TABLE = array<f32, 3>(1, 2, 3);
+fn hash(x: f32) -> f32 { return fract(sin(x * 12.9898 + 4.1414) * 43758.5453); }
+fn three(x: f32) -> array<f32, 3> { let y = x * 1.7 + 0.5; return array<f32, 3>(y * y + x, y * 3.0 + x, 1.0); }
+fn keep(x: f32) { p.y = x; }
+fn both(x: f32, o: ptr<function, f32>) -> V { *o = x * 3.0 + 1.0; return V(x * x + 1.0, u.m); }
+fn look(at: texture_2d<f32>, how: sampler, x: vec2f) -> vec4f { return textureSampleLevel(at, how, x * 2.0 + 1.0, 0); }
+@compute @workgroup_size(8) fn go(@builtin(global_invocation_id) id: vec3u) {
+  let x = f32(id.x) + from_[id.x];
+  var o: f32;
+  let v = both(x, &o);
+  var all = array<vec2f, 3>();
+  all[id.x % 3u] = vec2f(x * 0.3 + 1.0);
+  all[id.x % 3u].y = x * 0.2 + 1.0;
+  if (x * 1.3 + 2.0 < hash(x)) { p.x += 1.0; } else if (x * 1.1 + 2.0 > 3.0) { p = p * x + 1.0; }
+  switch i32(x * 1.7 + 0.5) { case 1: { p.y = 1.0; } default: {} }
+  switch u32(x * 1.7 + 0.5) { case 1: { p.z = 1.0; } default: {} }
+  z.a = x * 1.5 + 1.0;
+  for (var i = 0; i < 4; i++) { z.a = z.a * x + f32(i); }
+  if (id.x == 0u) { sum = x * 1.5 + 1.0; }
+  workgroupBarrier();
+  textureStore(picture, id.xy, vec4f(p * x + 1.0, 1.0));
+  textureStore(picture, vec2i(vec2f(id.xy) * x + 0.5), vec4f(x));
+  whole[u32(x * 1.9 + 0.5)] = whole[u32(x * 2.1 + 0.125)];
+  whole[id.x + select(0u, 1u, id.x == 3u)] = 2;
+  whole[bitcast<u32>(x * 2.7 + 1.0) % 4u] = i32(select(x, o, x * 1.7 + 0.5 < o));
+  atomicStore(&turns, u32(x * 1.5 + 0.9));
+  let was = atomicCompareExchangeWeak(&turns, 1u, u32(x * 2.0 + 1.0));
+  keep(three(x * 0.7 + 0.1)[1] * 1.7 + f32(was.old_value));
+  textureStore(picture, id.yx, look(t, s, vec2f(id.xy)));
+  b.l[id.x] = vec4f(p, hash(x)) * 2.0 + vec4f(all[id.x % 3u], TABLE[id.x % 3u], z.a + sum + mix(x, o, 0.3) + v.a + modf(x * 1.3 + 1.0).fract + frexp(x).fract);
+}
+struct I { @builtin(position) at: vec4f, @location(0) c: vec3f, @location(1) @interpolate(flat) n: u32 }
+@vertex fn place(@location(0) a: vec4f, @builtin(vertex_index) i: u32) -> I { return I(u.m[0].xyzz * a + 1.0, a.xyz * 2.0 + 1.0, i); }
+struct F { @location(0) a: vec4f, @location(1) n: vec2u, @builtin(frag_depth) d: f32 }
+@fragment fn paint(i: I) -> F { if (hash(i.c.x) < 0.1) { discard; } return F(vec4f(i.c * 2.0 + 1.0, 1.0), vec2u(i.c.xy * 3.0 + 1.0), i.c.x * 0.5 + 0.1); }
+`;
+
+/** The steps with floats in SPIR-V, and what has `NoContraction`. */
+function stepsOf(bytes) {
+  const marked = [], steps = [];
+  for (let i = 20; i < bytes.length; i += 4 * bytes.readUInt16LE(i + 2)) {
+    const op = bytes.readUInt16LE(i);
+    if (op === 71 && bytes.readUInt32LE(i + 8) === 42) marked.push(bytes.readUInt32LE(i + 4));
+    if ([127, 129, 131, 133, 136, 140, 141, 142, 143, 144, 145, 146, 147, 148].includes(op)) steps.push(bytes.readUInt32LE(i + 8));
+  }
+  return { marked, steps };
+}
+
+test('noContraction reaches every step in every format, and nothing else changes', () => {
+  const on = works(listed(STEPS, { noContraction: true })), off = works(listed(STEPS, { noContraction: false })), plain = works(one(STEPS));
+  for (const f of readdirSync(plain.out)) assert.ok(readFileSync(join(plain.out, f)).equals(readFileSync(join(off.out, f))), f);
+  const { noContraction, ...map } = on.map('s');
+  assert.equal(noContraction, true);
+  assert.deepEqual(map, off.map('s'));
+  for (const id of ['go', 'place', 'paint']) {
+    const bytes = readFileSync(join(on.out, `s.${id}.spv`)), count = counted(bytes), { steps, marked } = stepsOf(bytes);
+    assert.ok(steps.length >= 4 && steps.every((x) => marked.includes(x)), id);
+    assert.equal(new Set(marked).size, marked.length);
+    assert.ok(exactSpirv(bytes).equals(bytes), 'a second time changes nothing');
+    assert.ok(count[71] > counted(readFileSync(join(off.out, `s.${id}.spv`)))[71]);
+    if (windows) for (const format of ['dxil', 'dxbc']) {
+      assert.ok(!readFileSync(join(on.out, `s.${id}.${format}`)).equals(readFileSync(join(off.out, `s.${id}.${format}`))), format);
+      assert.equal(on.text(`s.${id}.${format}.hlsl`), off.text(`s.${id}.${format}.hlsl`));
+    }
+    // As Khronos' own compiler understands the GLSL, no step is left that a driver may put together with another.
+    const from = join(on.out, `s.${id}.glsl`), to = join(on.out, `s.${id}.glsl.tmp`), stage = { go: 'comp', place: 'vert', paint: 'frag' }[id];
+    execFileSync(spirvTool('glslangValidator'), ['-G', '--auto-map-locations', '-S', stage, '-o', to, from], { stdio: 'pipe' });
+    const seen = stepsOf(readFileSync(to));
+    rmSync(to);
+    assert.ok(seen.steps.length >= 4, id);
+    assert.deepEqual(seen.steps.filter((x) => !seen.marked.includes(x)), [], id);
+    // Without the word and the variables between, it is the GLSL it was.
+    const glsl = on.text(`s.${id}.glsl`), values = new Map();
+    const lines = glsl.replaceAll('precise ', '').split('\n').filter((l) => { const m = /^\s*\S+ (bgame_exact_\d+) = (.*);$/.exec(l); if (m) values.set(m[1], m[2]); return !m; });
+    let back = lines.join('\n');
+    while (/bgame_exact_\d+/.test(back)) back = back.replace(/bgame_exact_\d+/g, (x) => values.get(x));
+    assert.equal(back, off.text(`s.${id}.glsl`).replace(/^(\s*)(\w+ \w+;) (\w+\.old_value = )/gm, '$1$2\n$1$3'));
+  }
+  const glsl = on.text('s.go.glsl');
+  assert.match(glsl, /float hash\(float \w+\)/);
+  assert.match(glsl, /V both\(float \w+, precise inout float \w+\)/);
+  assert.match(glsl, /precise float k;\n\s*precise vec4 l\[\];/);
+  assert.match(glsl, /precise shared float/);
+  assert.match(glsl, /precise int bgame_exact_\d+ = int\(/);
+  assert.match(glsl, /precise uint bgame_exact_\d+ = uint\(/);
+  assert.match(glsl, /float\[3\] three\(float/);
+  assert.match(glsl, /\n +int \w+ = 0;/, 'what counts turns is left alone');
+  assert.doesNotMatch(glsl, /precise readonly|readonly precise|readonly buffer \w+ \{ precise/);
+});
+
+test('what noContraction can not do is refused', () => {
+  fails(listed(STEPS, { noContraction: 'yes' }), /"noContraction" of s\.wgsl must be true or false/);
+  for (const line of ['unheard.of = a * b + c;', 'a * b + c;', 'while(a * b + c < 1.0) {']) assert.throws(() => exactGlsl(`#version 460 core\nvoid main() {\n    ${line}\n}\n`), OddStep, line);
+  assert.throws(() => exactGlsl('#version 460 core\nunheard {\n'), OddStep);
 });
 
 test('spirv-val takes all SPIR-V of these tests, and it is bound as the map says', async () => {
