@@ -1,20 +1,11 @@
-/// Steps of a simulation, counted.
+/// How far two steps lie apart, and what a state came to at one. `Step` itself is in `app/app.blood`.
 namespace bgame
-
-/// Which step. A run starts at 0 and has room for a year at 60 a second.
-@derive(Copy, Eq, Ord, Show, Default)
-pub struct Step { priv n: u32 = 0 }
 
 /// How many steps lie between a row and an older one it is told against.
 pub type Age = u32 where self >= 1 && self <= 1024
 
 const MOST_AGE: u32 = 1024
-const LAST_STEP: u32 = 0x7fffffff
 
-/// `.None` past the last step there is, so a number from outside never makes a `Step` that can't go on.
-pub fn Step.of(n: u32) -> Option<Step> { if n <= LAST_STEP { .Some(Step { n }) } else { .None } }
-pub fn Step.number(t: Step) -> u32 { t.n }
-pub fn Step.next(t: Step) -> Step { Step { n: t.n + 1 } }
 /// How much older `old` is, if it is older and not too old to tell a row against.
 pub fn Step.since(t: Step, old: Step) -> Option<Age> { if t.n > old.n { Age.check(t.n - old.n) } else { .None } }
 

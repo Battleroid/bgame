@@ -28,9 +28,8 @@ pub fn Camera.forward(c: Camera) -> Vec3 { c.rot().forward() }
 /// From the world to the camera's space. Straight up and straight down, its right side follows from yaw.
 pub fn Camera.view(c: Camera) -> Mat4 {
     let rot = c.rot()
-    // Through a point ahead and back: a recorded picture depends on that rounding.
-    let f = c.at.add(rot.forward()).sub(c.at).unit()
-    look_along(c.at, f, vec3(0.0, 1.0, 0.0), rot.right())
+    // Not `look_at` a point ahead: far from the origin, that point is rounded and the direction with it.
+    look_along(c.at, rot.forward(), vec3(0.0, 1.0, 0.0), rot.right())
 }
 
 /// From the camera's space to clip space.

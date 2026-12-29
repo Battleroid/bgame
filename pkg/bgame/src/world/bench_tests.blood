@@ -31,14 +31,14 @@ pub fn bench_path_64x64(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_scheduler_1000_waiting(mut b: std.perf.Bencher) -> u64 {
     let s = Scheduler.new<u32>()
     let fired: Vec<u32> = []
-    for i in 0u32..1000 { s.schedule(Tick { n: std.u64.MAX }, i) }
-    let tick: u64 = 0
+    for i in 0u32..1000 { s.schedule(NEVER, i) }
+    let tick: u32 = 0
     let k: u64 = 0
     while b.step() {
-        s.schedule(Tick { n: tick }, 7)
-        s.due(Tick { n: tick }, mut fired)
+        s.schedule(Step { n: tick }, 7)
+        s.due(Step { n: tick }, mut fired)
         k = k.wrapping_add(fired.len())
-        tick += 1
+        tick = (tick + 1) & 0xffff
     }
     k
 }
@@ -65,13 +65,13 @@ pub fn bench_columns_4096(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_scheduler_quiet(mut b: std.perf.Bencher) -> u64 {
     let s = Scheduler.new<u32>()
     let fired: Vec<u32> = []
-    for i in 0u32..1000 { s.schedule(Tick { n: std.u64.MAX }, i) }
-    let tick: u64 = 0
+    for i in 0u32..1000 { s.schedule(NEVER, i) }
+    let tick: u32 = 0
     let k: u64 = 0
     while b.step() {
-        s.due(Tick { n: tick }, mut fired)
+        s.due(Step { n: tick }, mut fired)
         k = k.wrapping_add(fired.len())
-        tick += 1
+        tick = (tick + 1) & 0xffff
     }
     k
 }
