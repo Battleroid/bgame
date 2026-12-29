@@ -207,6 +207,21 @@ test('formats have the names WebGPU gives them', () => {
   assert.deepEqual(r.map('s').bindings.map((b) => b.format), ['rg11b10ufloat', 'bgra8unorm', 'rgb10a2unorm']);
 });
 
+test('only what a Vulkan device must be asked for is a capability', () => {
+  const fragment = (more, what) => `@group(0) @binding(0) var t: texture_1d<f32>;\n@group(0) @binding(1) var s: sampler;\n@fragment fn go(@location(0) x: vec4f${more}) -> @location(0) vec4f { return ${what}; }\n`;
+  // SPIR-V alone, in which `agree` has nothing to compare.
+  const told = (code) => { const r = one(code, '--formats', 'spv'); assert.equal(r.status, 0, r.stderr); return r.map('s').entries[0].capabilities; };
+  const fine = fragment('', 'dpdxFine(x) + dpdyCoarse(x) + fwidthCoarse(x)');
+  assert.equal(told(fine), undefined);
+  works(one(fine));
+  assert.equal(told(fragment('', 'textureSample(t, s, x.x) * f32(textureDimensions(t))')), undefined);
+  assert.equal(told('@group(0) @binding(0) var t: texture_storage_1d<rgba8unorm, write>;\n@compute @workgroup_size(1) fn go() { textureStore(t, 0, vec4f(1)); }\n'), undefined);
+  assert.deepEqual(told(fragment(', @builtin(sample_index) i: u32', 'x * f32(i)')), ['SampleRateShading']);
+  const bytes = (what) => `@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n@compute @workgroup_size(1) fn go() { o[0] = ${what}; }\n`;
+  assert.deepEqual(told(bytes('pack4xU8(unpack4xU8(o[1]))')), ['Int8']);
+  assert.deepEqual(told(bytes('dot4U8Packed(o[1], o[2])')), ['DotProduct', 'DotProductInput4x8BitPacked']);
+});
+
 test('two sources for blending are one target', () => {
   const r = works(one('enable dual_source_blending;\nstruct O { @location(0) @blend_src(0) a: vec4f, @location(0) @blend_src(1) b: vec4f }\n@fragment fn go() -> O { return O(vec4f(1), vec4f(0.5)); }\n'));
   assert.deepEqual(r.map('s').entries[0].outputs, [{ location: 0, type: 'vec4<f32>', blendSource: 0 }, { location: 0, type: 'vec4<f32>', blendSource: 1 }]);

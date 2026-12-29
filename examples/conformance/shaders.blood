@@ -1,5 +1,4 @@
-/// Shaders as `tools/shaders` builds them: a JSON for each and the code beside it, made into what `Gpu.create_shader` takes.
-/// docs/guide/shaders.md describes the JSON.
+/// Reads the shaders that `tools/shaders` built from `shaders/`.
 namespace conformance
 
 /// The WGSL files in `shaders/`.
@@ -29,254 +28,36 @@ priv fn file_of(w: Wgsl) -> str {
     }
 }
 
-/// What a backend loads. `Gpu.Sim` runs none of it and takes any.
-@derive(Copy, Eq, Show)
-priv enum Code { Spirv, Dxil, Dxbc, Glsl }
-
-priv fn code_for(api: bgame.GpuApi) -> Code {
-    match api {
-        .Vulkan | .Simulated => .Spirv
-        .D3d12 => .Dxil
-        .D3d11 => .Dxbc
-        .OpenGl => .Glsl
-    }
-}
-
+/// It isn't there, or can't be read.
 @derive(Eq, Show)
-priv enum ShaderError {
-    /// It isn't there, or can't be read.
-    Unreadable { path: str }
-    /// It isn't the JSON of `tools/shaders`, or names something that the contract doesn't have.
-    Unknown { what: str }
-}
+priv struct Unreadable { path: str }
 
-// --- The JSON --------------------------------------------------------------------------------
-
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct MapDoc { version: u32, entries: Vec<EntryDoc>, bindings: Vec<BindingDoc>, gl_units: Vec<UnitDoc> }
-
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct EntryDoc {
-    name: str
-    id: str
-    stage: str
-    workgroup: Vec<u32> = [1, 1, 1]
-    files: FilesDoc
-    bindings: Vec<u32>
-    gl_units: Vec<u32>
-    inputs: Vec<LocationDoc> = []
-    outputs: Vec<LocationDoc> = []
-    first_vertex: bool = false
-    first_instance: bool = false
-}
-
-@derive(std.Json)
-priv struct FilesDoc { spv: str = "", dxil: str = "", dxbc: str = "", glsl: str = "" }
-
-@derive(std.Json) @std.Json(rename_all: "camelCase")
-priv struct LocationDoc { location: u32, @std.Json(rename: "type") kind: str, blend_source: Option<u32> = .None }
-
-@derive(std.Json)
-priv struct BindingDoc {
-    group: u32
-    binding: u32
-    kind: str
-    access: str = ""
-    size: u64 = 0
-    dimension: str = "2d"
-    sample: str = "float"
-    comparison: bool = false
-    format: str = ""
-    d3d12: RegisterDoc
-    d3d11: SlotDoc
-    gl: PointDoc
-}
-
-@derive(std.Json, Copy)
-priv struct RegisterDoc { index: u32, space: u32 }
-@derive(std.Json, Copy)
-priv struct SlotDoc { slot: u32 }
-@derive(std.Json, Copy)
-priv struct PointDoc { uniform: Option<u32> = .None, storage: Option<u32> = .None, image: Option<u32> = .None }
-@derive(std.Json)
-priv struct UnitDoc { unit: u32, texture: Vec<u32>, sampler: Option<Vec<u32>> = .None }
-
-// --- What becomes of it ----------------------------------------------------------------------
-
-/// A `ShaderDesc` that owns what is in it.
-priv struct Module { priv entries: Vec<ModuleEntry>, priv slots: Vec<bgame.BindingSlot>, priv pairs: Vec<bgame.SamplerPair> }
-
-priv struct ModuleEntry {
-    priv name: str
-    priv spirv_name: str
-    priv stage: bgame.ShaderStage
-    priv workgroup: [u32; 3]
-    priv reads_first: bool
-    priv inputs: Vec<bgame.ShaderLocation>
-    priv outputs: Vec<bgame.ShaderLocation>
-    priv uses: Vec<u32>
-    priv pairs: Vec<u32>
-    /// Beside the JSON.
-    priv file: str
-    priv code: Vec<u8>
-}
-
-/// Everything but the code.
-priv fn module_of(json: str, code: Code) -> Module fails { ShaderError } {
-    let doc = try { std.json.decode<MapDoc>(json)? } catch { e => fail .Unknown { what: "the JSON: $e" } }
-    if doc.version != 1 { fail .Unknown { what: "version ${doc.version}" } }
-    let slots: Vec<bgame.BindingSlot> = []
-    for b in doc.bindings { slots.push(slot_of(b)?) }
-    let pairs: Vec<bgame.SamplerPair> = []
-    for u in doc.gl_units { pairs.push(pair_of(u)?) }
-    let entries: Vec<ModuleEntry> = []
-    for e in doc.entries { entries.push(entry_of(e, doc.gl_units, code)?) }
-    Module { entries, slots, pairs }
-}
-
-priv fn slot_of(b: BindingDoc) -> bgame.BindingSlot fails { ShaderError } {
-    let point = b.gl.uniform ?? b.gl.storage ?? b.gl.image ?? 0
-    bgame.BindingSlot {
-        group: b.group
-        binding: b.binding
-        kind: kind_of(b)?
-        min_size: b.size
-        d3d12_register: b.d3d12.index
-        d3d12_space: b.d3d12.space
-        d3d11_register: b.d3d11.slot
-        gl_unit: point
-    }
-}
-
-priv fn kind_of(b: BindingDoc) -> bgame.BindingKind fails { ShaderError } {
-    if b.kind == "uniform" { return .Uniform(false) }
-    if b.kind == "storage" { return if b.access == "read" { .ReadStorage } else { .Storage } }
-    if b.kind == "sampler" { return .Sampler(if b.comparison { .Comparison } else { .Filtering }) }
-    let dimension = dimension_of(b.dimension)?
-    if b.kind == "texture" { return .Texture { sample: sample_of(b.sample)?, dimension } }
-    if b.kind == "storageTexture" { return .StorageTexture { format: storage_of(b.format)?, dimension } }
-    fail .Unknown { what: "a binding of kind ${b.kind}" }
-}
-
-priv fn dimension_of(name: str) -> bgame.ViewDimension fails { ShaderError } {
-    if name == "2d" { return .D2 }
-    if name == "2d-array" { return .D2Array }
-    fail .Unknown { what: "a texture of dimension $name" }
-}
-
-priv fn sample_of(name: str) -> bgame.SampleKind fails { ShaderError } {
-    if name == "float" { return .Float }
-    if name == "depth" { return .Depth }
-    if name == "uint" { return .Uint }
-    fail .Unknown { what: "a texture of $name" }
-}
-
-priv fn storage_of(name: str) -> bgame.TextureFormat fails { ShaderError } {
-    if name == "rgba8unorm" { return .Rgba8Unorm }
-    if name == "rgba16float" { return .Rgba16Float }
-    if name == "r32float" { return .R32Float }
-    if name == "rgba32float" { return .Rgba32Float }
-    if name == "r32uint" { return .R32Uint }
-    if name == "rgba32uint" { return .Rgba32Uint }
-    fail .Unknown { what: "a storage texture of $name" }
-}
-
-priv fn pair_of(u: UnitDoc) -> bgame.SamplerPair fails { ShaderError } {
-    if u.texture.len() != 2 { fail .Unknown { what: "a texture's place in glUnits" } }
-    let sampler: Option<(u32, u32)> = .None
-    if u.sampler is .Some(s) {
-        if s.len() != 2 { fail .Unknown { what: "a sampler's place in glUnits" } }
-        sampler = .Some((s[0], s[1]))
-    }
-    bgame.SamplerPair { texture_group: u.texture[0], texture_binding: u.texture[1], sampler, gl_unit: u.unit }
-}
-
-priv fn stage_of(name: str) -> bgame.ShaderStage fails { ShaderError } {
-    if name == "vertex" { return .Vertex }
-    if name == "fragment" { return .Fragment }
-    if name == "compute" { return .Compute }
-    fail .Unknown { what: "a stage called $name" }
-}
-
-priv fn entry_of(e: EntryDoc, units: Vec<UnitDoc>, code: Code) -> ModuleEntry fails { ShaderError } {
-    if e.workgroup.len() != 3 { fail .Unknown { what: "the workgroup of ${e.id}" } }
-    let pairs: Vec<u32> = []
-    // The JSON names units, the contract places in its list of pairs.
-    for unit in e.gl_units {
-        let .Some(at) = units.find_index({ u => u.unit == unit }) else { fail .Unknown { what: "unit $unit of ${e.id}" } }
-        pairs.push(at.to_u32())
-    }
-    let file = match code {
-        .Spirv => e.files.spv.clone()
-        .Dxil => e.files.dxil.clone()
-        .Dxbc => e.files.dxbc.clone()
-        .Glsl => e.files.glsl.clone()
-    }
-    if file.is_empty() { fail .Unknown { what: "${e.id} without $code: build it in all formats" } }
-    ModuleEntry {
-        name: e.id.clone()
-        spirv_name: e.name.clone()
-        stage: stage_of(e.stage)?
-        workgroup: [e.workgroup[0], e.workgroup[1], e.workgroup[2]]
-        reads_first: e.first_vertex || e.first_instance
-        inputs: locations_of(e.inputs)?
-        outputs: locations_of(e.outputs)?
-        uses: e.bindings.clone()
-        pairs
-        file
-        code: []
-    }
-}
-
-priv fn locations_of(all: Vec<LocationDoc>) -> Vec<bgame.ShaderLocation> fails { ShaderError } {
-    let out: Vec<bgame.ShaderLocation> = []
-    for l in all {
-        if l.blend_source is .Some(_) { fail .Unknown { what: "a second source to blend with" } }
-        out.push(bgame.ShaderLocation { location: l.location, uint: l.kind.contains("u32") })
-    }
-    out
-}
-
-priv fn load_module(folder: str, w: Wgsl, code: Code) -> Module needs { std.sys.Fs } fails { ShaderError } {
+priv fn load_module(folder: str, w: Wgsl, api: bgame.GpuApi) -> bgame.ShaderModule needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
     let path = std.path.join(folder, "${file_of(w)}.json")
-    let json = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail .Unreadable { path } }
-    let m = module_of(json, code)?
-    for e in mut m.entries {
-        let path = std.path.join(folder, e.file)
-        e.code = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail .Unreadable { path } }
-    }
-    m
+    let json = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unreadable { path } }
+    let map = bgame.ShaderMap.from_json(path, json, api, bgame.ShaderLimits {})?
+    let codes = [read_code(std.path.join(folder, file))? for file in map.files()]
+    map.with_code(move codes)?
+}
+
+priv fn read_code(move path: str) -> Vec<u8> needs { std.sys.Fs } fails { Unreadable } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unreadable { path } }
 }
 
 /// All of them, in the order of `ALL_WGSL`.
-priv fn load_all(folder: str, code: Code) -> Vec<Module> needs { std.sys.Fs } fails { ShaderError } {
-    let all: Vec<Module> = []
-    for w in ALL_WGSL { all.push(load_module(folder, w, code)?) }
+priv fn load_all(folder: str, api: bgame.GpuApi) -> Vec<bgame.ShaderModule> needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
+    let all: Vec<bgame.ShaderModule> = []
+    for w in ALL_WGSL { all.push(load_module(folder, w, api)?) }
     all
 }
 
-/// `without` has no code in the format of `code`, only a few bytes in another one, as if it had been left out.
-priv fn make_shader(m: Module, code: Code, without: str) -> bgame.Shader needs { bgame.Gpu } fails { bgame.GpuError } {
+/// `without` has no code that this backend takes, only a few bytes in another format, as if it had been left out.
+priv fn make_without(m: bgame.ShaderModule, without: str) -> bgame.Shader needs { bgame.Gpu } fails { bgame.GpuError } {
     let entries: Vec<bgame.ShaderEntry> = []
-    for e in m.entries {
-        let left_out = e.name == without
-        let other: Code = if left_out { if code is .Spirv { .Glsl } else { .Spirv } } else { code }
-        let bytes: [u8] = if left_out { e.code.view_of()[0..4] } else { e.code.view_of() }
-        entries.push(bgame.ShaderEntry {
-            name: e.name
-            spirv_name: e.spirv_name
-            stage: e.stage
-            workgroup: e.workgroup
-            reads_first: e.reads_first
-            inputs: e.inputs
-            outputs: e.outputs
-            uses: e.uses
-            pairs: e.pairs
-            spirv: if other is .Spirv { bytes } else { [] }
-            dxil: if other is .Dxil { bytes } else { [] }
-            dxbc: if other is .Dxbc { bytes } else { [] }
-            glsl: if other is .Glsl { bytes } else { [] }
-        })
+    for i in 0..m.count() {
+        let e = m.entry(i)
+        let few: [u8] = b"none"
+        entries.push(if e.name != without { e } else if e.spirv.is_empty() { bgame.ShaderEntry { spirv: few, dxil: [], dxbc: [], glsl: [], ..e } } else { bgame.ShaderEntry { spirv: [], glsl: few, ..e } })
     }
-    bgame.Gpu.create_shader(bgame.ShaderDesc { entries, slots: m.slots, pairs: m.pairs })?
+    bgame.Gpu.create_shader(bgame.ShaderDesc { entries, slots: m.slots(), pairs: m.pairs() })?
 }

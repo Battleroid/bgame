@@ -26,36 +26,3 @@ test "a case is picked by its name or its group, not by a part of one" {
     assert is_picked(["draw"], "draw.up") && is_picked(["draw.up"], "draw.up")
     assert !is_picked(["dra"], "draw.up") && !is_picked(["draw.u"], "draw.up") && !is_picked(["draw.up"], "draw.upper")
 }
-
-// A compute shader with a sampled texture, whose unit is 5 in OpenGL.
-priv const MAP: str = r#"{"version":1,"entries":[{"name":"go","id":"go_1","stage":"compute","workgroup":[4,2,1],"files":{"spv":"a.spv","dxil":"a.dxil","dxbc":"a.dxbc","glsl":"a.glsl"},"bindings":[0,1],"glUnits":[5]}],"bindings":[{"group":0,"binding":0,"kind":"storage","access":"read_write","size":16,"d3d12":{"index":3,"space":0},"d3d11":{"slot":2},"gl":{"storage":1}},{"group":1,"binding":4,"kind":"texture","sample":"depth","dimension":"2d-array","d3d12":{"index":7,"space":1},"d3d11":{"slot":6},"gl":{}}],"glUnits":[{"unit":2,"texture":[1,4],"sampler":[1,5]},{"unit":5,"texture":[1,4]}]}"#
-
-test "a shader's JSON becomes what the contract takes" {
-    for (code, file) in [(Code.Spirv, "a.spv"), (.Dxil, "a.dxil"), (.Dxbc, "a.dxbc"), (.Glsl, "a.glsl")] {
-        assert module_of(MAP, code)?.entries[0].file == file
-    }
-    let m = module_of(MAP, .Glsl)?
-    let e = m.entries[0]
-    assert e.name == "go_1" && e.spirv_name == "go" && e.stage is .Compute && !e.reads_first
-    assert e.workgroup[0] == 4 && e.workgroup[1] == 2 && e.workgroup[2] == 1
-    // Unit 5 is the second of the pairs.
-    assert e.pairs.len() == 1 && e.pairs[0] == 1
-    assert m.pairs[0].sampler is .Some(_) && m.pairs[1].sampler is .None && m.pairs[1].gl_unit == 5
-    let (s, x) = (m.slots[0], m.slots[1])
-    assert s.kind is .Storage && s.min_size == 16 && s.d3d12_register == 3 && s.d3d11_register == 2 && s.gl_unit == 1
-    assert x.kind is .Texture { sample: .Depth, dimension: .D2Array } && x.group == 1 && x.binding == 4 && x.d3d12_space == 1
-}
-
-test "a JSON that says something else fails with what it was" {
-    for (from, to) in [("\"version\":1", "\"version\":2"), ("\"compute\"", "\"mesh\""), ("\"storage\",", "\"push\","), ("2d-array", "cube"), ("\"depth\"", "\"sint\""), ("[4,2,1]", "[4,2]"), ("[1,4],\"sampler\"", "[1],\"sampler\""), ("[1,5]", "[5]"), ("\"glUnits\":[5]", "\"glUnits\":[6]"), ("a.spv", "")] {
-        assert MAP.contains(from)
-        assert (try module_of(MAP.replace(from, to), .Spirv)) is .Err(ShaderError.Unknown { .. })
-    }
-}
-
-test "a JSON that is broken anywhere fails, and never traps" (seed: u64, mut t: std.Tape) {
-    let bytes = std.bytes.of_str(MAP)
-    for _ in 0..t.pick(4) + 1 { bytes[t.pick(bytes.len())] = (32 + t.pick(95)).to_u8() }
-    let text = str.from_utf8(bytes)?
-    if (try module_of(text, .Dxil)) is .Ok(m) { for e in m.entries { for p in e.pairs { assert p.to_u64() < m.pairs.len() } } }
-}

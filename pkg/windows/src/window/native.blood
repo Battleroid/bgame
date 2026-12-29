@@ -19,6 +19,10 @@ priv struct VulkanFile { priv raw: u64 }
 @repr(transparent)
 @derive(Copy)
 priv struct DpiContext { priv raw: u64 }
+/// `HDESK`
+@repr(transparent)
+@derive(Copy)
+priv struct DesktopHandle { priv raw: u64 }
 /// `HANDLE` of a waitable timer.
 @repr(transparent)
 @derive(Copy)
@@ -112,6 +116,11 @@ pub extern service Win {
     priv fn dpi_leave(before: DpiContext) = "bgame_win_dpi_leave"
     /// Since Windows started.
     priv fn milliseconds() -> u64 = "bgame_win_milliseconds"
+    /// The one this thread is on. The next three are for tests.
+    priv fn desktop() -> Option<DesktopHandle> = "bgame_win_desktop"
+    priv fn desktop_new() -> Option<DesktopHandle> = "bgame_win_desktop_new"
+    priv fn desktop_use(d: DesktopHandle) -> u32 = "bgame_win_desktop_use"
+    priv fn desktop_close(d: DesktopHandle) -> u32 = "bgame_win_desktop_close"
     /// When somebody last touched the keyboard or the mouse, in the lower half of `milliseconds`. Only a test asks.
     priv fn last_touch() -> u32 = "bgame_win_last_touch"
     /// How many it wrote.

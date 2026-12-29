@@ -1,0 +1,495 @@
+/// Shaders as `tools/shaders/build.mjs` writes them: a JSON for each, and the code of its entry points in files beside
+/// it. The game reads the files, since the core has none:
+///
+///     let map = ShaderMap.from_json("look.json", json, Gpu.limits().api, ShaderLimits {})?
+///     let codes = [std.sys.Fs.read("shaders/$file")? for file in map.files()]
+///     let module = map.with_code(move codes)?
+///     let look = module.create()?
+///
+/// `docs/guide/shaders.md` describes the JSON. What `ShaderDesc` has no place for is refused, never left out.
+namespace bgame
+
+// ---------------------------------------------------------------------------
+// What can be wrong
+// ---------------------------------------------------------------------------
+
+/// What a backend loads.
+@derive(Copy, Eq, Show)
+pub enum ShaderCode { Spirv, Dxil, Dxbc, Glsl }
+
+@derive(Eq, Show)
+pub struct ShaderFileError {
+    /// The JSON, under the name the game gave it, or the file with the code
+    pub file: str
+    /// The `id` of the entry point: for a binding the first that uses it. Empty when it is about the whole file.
+    pub entry: str = ""
+    /// `@group` and `@binding`, when it is about one
+    pub binding: Option<(u32, u32)> = .None
+    pub fault: ShaderFault
+}
+
+@derive(Eq, Show)
+pub enum ShaderFault {
+    /// Bad JSON, or a field that is missing or of the wrong type. `at` counts bytes from the start.
+    Json { at: u64, field: Option<str>, expected: str }
+    /// 1 is the one this can read
+    Version { found: u32 }
+    /// More than the caller's limits allow
+    TooMuch { limit: u64 }
+    /// The tool never writes this
+    Invalid { expected: str }
+    /// WGSL has it, bgame's contract doesn't
+    Unsupported { feature: str }
+    /// The backend's format was left out with `--formats`
+    NotBuilt { code: ShaderCode }
+    /// The file holds something else
+    NotCode { expected: ShaderCode }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShaderLimits {
+    pub json_bytes: u64 = 1_048_576
+    /// Of entry points, of bindings and of texture units, each
+    pub parts: u32 = 1024
+}
+
+// ---------------------------------------------------------------------------
+// The JSON. Everything in it is a claim until it is checked.
+// ---------------------------------------------------------------------------
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ShaderDoc { version: u32, entries: Vec<ShaderEntryDoc>, bindings: Vec<ShaderBindingDoc>, gl_units: Vec<ShaderUnitDoc> }
+
+/// Another version may look different everywhere, so this is read first.
+@derive(std.Json, Copy)
+priv struct ShaderVersionDoc { version: u32 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ShaderEntryDoc {
+    name: str
+    id: str
+    stage: str
+    workgroup: Option<Vec<u32>> = .None
+    capabilities: Vec<str> = []
+    files: ShaderFilesDoc
+    bindings: Vec<u32>
+    gl_units: Vec<u32>
+    inputs: Vec<ShaderLocationDoc> = []
+    outputs: Vec<ShaderLocationDoc> = []
+    first_vertex: bool = false
+    first_instance: bool = false
+}
+
+@derive(std.Json)
+priv struct ShaderFilesDoc { spv: Option<str> = .None, dxil: Option<str> = .None, dxbc: Option<str> = .None, glsl: Option<str> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+priv struct ShaderLocationDoc { location: u32, @std.Json(rename: "type") kind: str, blend_source: Option<u32> = .None }
+
+@derive(std.Json)
+priv struct ShaderBindingDoc {
+    group: u32
+    binding: u32
+    kind: str
+    access: str = ""
+    size: Option<u64> = .None
+    dimension: str = ""
+    sample: str = ""
+    multisampled: bool = false
+    comparison: bool = false
+    format: str = ""
+    d3d12: ShaderRegisterDoc
+    d3d11: ShaderSlotDoc
+    gl: ShaderPointDoc
+}
+
+@derive(std.Json)
+priv struct ShaderRegisterDoc { register: str, index: u32, space: u32 }
+@derive(std.Json)
+priv struct ShaderSlotDoc { register: str, slot: u32 }
+@derive(std.Json, Copy)
+priv struct ShaderPointDoc { uniform: Option<u32> = .None, storage: Option<u32> = .None, image: Option<u32> = .None }
+@derive(std.Json)
+priv struct ShaderUnitDoc { unit: u32, texture: Vec<u32>, sampler: Option<Vec<u32>> = .None }
+
+// ---------------------------------------------------------------------------
+// What becomes of it
+// ---------------------------------------------------------------------------
+
+/// A shader whose code is still in its files.
+pub struct ShaderMap {
+    priv code: ShaderCode
+    priv entries: Vec<ShaderPart>
+    priv slots: Vec<BindingSlot>
+    priv pairs: Vec<SamplerPair>
+    priv files: Vec<str>
+}
+
+/// All that `Gpu.create_shader` takes. The card may have it more than once, for example again after `DeviceLost`.
+pub struct ShaderModule {
+    priv code: ShaderCode
+    priv entries: Vec<ShaderPart>
+    priv slots: Vec<BindingSlot>
+    priv pairs: Vec<SamplerPair>
+    priv codes: Vec<Vec<u8>>
+}
+
+/// A `ShaderEntry` that owns what is in it, all but the code.
+priv struct ShaderPart {
+    name: str
+    spirv_name: str
+    stage: ShaderStage
+    workgroup: [u32; 3]
+    reads_first: bool
+    inputs: Vec<ShaderLocation>
+    outputs: Vec<ShaderLocation>
+    uses: Vec<u32>
+    pairs: Vec<u32>
+}
+
+/// `file` is what a failure calls the JSON. `api` is `Gpu.limits().api`; for `Simulated`, which looks at no code, it is
+/// SPIR-V that is read.
+pub fn ShaderMap.from_json(file: str, json: str, api: GpuApi, limits: ShaderLimits) -> ShaderMap fails { ShaderFileError } {
+    let doc = try { read_shader_doc(json, limits)? } catch { fault => fail ShaderFileError { file: file.clone(), fault } }
+    let slots: Vec<BindingSlot> = []
+    for i in 0..doc.bindings.len() {
+        let b = doc.bindings[i]
+        slots.push(try { shader_slot(b, slots)? } catch { fault => fail ShaderFileError { file: file.clone(), entry: first_user(doc, i), binding: .Some((b.group, b.binding)), fault } })
+    }
+    let pairs: Vec<SamplerPair> = []
+    for u in doc.gl_units {
+        pairs.push(try { shader_pair(u, slots, pairs)? } catch { fault => fail ShaderFileError { file: file.clone(), fault } })
+    }
+    let code = shader_code(api)
+    let entries: Vec<ShaderPart> = []
+    let files: Vec<str> = []
+    for e in doc.entries {
+        try {
+            entries.push(shader_part(e, slots, pairs)?)
+            files.push(code_file(e.files, code)?)
+            if entries[..entries.len() - 1].any({ x => x.name == e.id }) { fail ShaderFault.Invalid { expected: "another id for each entry point" } }
+        } catch { fault => fail ShaderFileError { file: file.clone(), entry: e.id.clone(), fault } }
+    }
+    ShaderMap { code, entries, slots, pairs, files }
+}
+
+/// What to read, one for each entry point: names of files beside the JSON, never a path to elsewhere.
+pub fn ShaderMap.files(m: ShaderMap) -> [str] { m.files }
+
+/// `codes` are the bytes of `files()`, in that order.
+pub fn ShaderMap.with_code(move m: ShaderMap, move codes: Vec<Vec<u8>>) -> ShaderModule fails { ShaderFileError } requires codes.len() == m.files.len() {
+    for i in 0..codes.len() {
+        if !is_code(codes[i], m.code) { fail ShaderFileError { file: m.files[i].clone(), entry: m.entries[i].name.clone(), fault: .NotCode { expected: m.code } } }
+    }
+    let ShaderMap { code, entries, slots, pairs, .. } = move m
+    ShaderModule { code, entries, slots, pairs, codes }
+}
+
+/// How many entry points it has.
+pub fn ShaderModule.count(m: ShaderModule) -> u32 { m.entries.len().to_u32() }
+
+/// One of `ShaderDesc.entries`. `create` is enough, unless something in it is to be changed.
+pub fn ShaderModule.entry(m: ShaderModule, at: u32) -> ShaderEntry from { m } requires at.to_u64() < m.entries.len() {
+    let e = m.entries[at]
+    let bytes: [u8] = m.codes[at]
+    let code = m.code
+    ShaderEntry {
+        name: e.name
+        spirv_name: e.spirv_name
+        stage: e.stage
+        workgroup: e.workgroup
+        reads_first: e.reads_first
+        inputs: e.inputs
+        outputs: e.outputs
+        uses: e.uses
+        pairs: e.pairs
+        spirv: if code is .Spirv { bytes } else { [] }
+        dxil: if code is .Dxil { bytes } else { [] }
+        dxbc: if code is .Dxbc { bytes } else { [] }
+        glsl: if code is .Glsl { bytes } else { [] }
+    }
+}
+
+/// `ShaderDesc.slots`
+pub fn ShaderModule.slots(m: ShaderModule) -> [BindingSlot] { m.slots }
+/// `ShaderDesc.pairs`
+pub fn ShaderModule.pairs(m: ShaderModule) -> [SamplerPair] { m.pairs }
+
+pub fn ShaderModule.create(m: ShaderModule) -> Shader needs { Gpu } fails { GpuError } {
+    let entries = [m.entry(i) for i in 0..m.count()]
+    Gpu.create_shader(ShaderDesc { entries, slots: m.slots, pairs: m.pairs })?
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+priv fn shader_code(api: GpuApi) -> ShaderCode {
+    match api {
+        .Vulkan | .Simulated => .Spirv
+        .D3d12 => .Dxil
+        .D3d11 => .Dxbc
+        .OpenGl => .Glsl
+    }
+}
+
+priv fn read_shader_doc(json: str, limits: ShaderLimits) -> ShaderDoc fails { ShaderFault } {
+    if json.len() > limits.json_bytes { fail .TooMuch { limit: limits.json_bytes } }
+    let v = std.json.decode<ShaderVersionDoc>(json) catch { b => fail bad_json(b) }
+    if v.version != 1 { fail .Version { found: v.version } }
+    let doc = std.json.decode<ShaderDoc>(json) catch { b => fail bad_json(b) }
+    let most = std.num.max(doc.entries.len(), std.num.max(doc.bindings.len(), doc.gl_units.len()))
+    if most > limits.parts.to_u64() { fail .TooMuch { limit: limits.parts.to_u64() } }
+    if doc.entries.is_empty() { fail .Invalid { expected: "an entry point" } }
+    doc
+}
+
+priv fn bad_json(b: std.json.Bad) -> ShaderFault { .Json { at: b.at, field: b.field.clone(), expected: b.expected.clone() } }
+
+priv fn first_user(doc: ShaderDoc, slot: u64) -> str {
+    for e in doc.entries { if e.bindings.any({ b => b.to_u64() == slot }) { return e.id.clone() } }
+    ""
+}
+
+/// `before` are those that came before it in the JSON.
+priv fn shader_slot(b: ShaderBindingDoc, before: [BindingSlot]) -> BindingSlot fails { ShaderFault } {
+    if b.group >= MAX_BIND_GROUPS { fail .Unsupported { feature: "more than $MAX_BIND_GROUPS groups" } }
+    let (kind, register, point) = shader_binding(b)?
+    if b.d3d12.register != register || b.d3d11.register != register { fail .Invalid { expected: "registers of the letter $register" } }
+    let buffer = kind is .Uniform(_) | .ReadStorage | .Storage
+    let size = b.size ?? 0
+    if buffer && size == 0 { fail .Invalid { expected: "the size of the buffer" } }
+    if kind is .Uniform(_) && size > MAX_UNIFORM_SIZE { fail .Unsupported { feature: "a uniform of more than $MAX_UNIFORM_SIZE bytes" } }
+    if register == "b" && b.d3d12.index == 0 && b.d3d12.space == FIRST_SPACE_D3D12 { fail .Invalid { expected: "b0 of space $FIRST_SPACE_D3D12 left to the first vertex" } }
+    let slot = BindingSlot { group: b.group, binding: b.binding, kind, min_size: size, d3d12_register: b.d3d12.index, d3d12_space: b.d3d12.space, d3d11_register: b.d3d11.slot, gl_unit: point }
+    for o in before {
+        // Two entry points may have different things at one group and binding. What is bound there goes to either.
+        if o.group == slot.group && o.binding == slot.binding { continue }
+        if register_file(o.kind) == register_file(kind) {
+            if o.d3d12_register == slot.d3d12_register && o.d3d12_space == slot.d3d12_space { fail .Invalid { expected: "a D3D12 register of its own, not that of @group(${o.group}) @binding(${o.binding})" } }
+            if o.d3d11_register == slot.d3d11_register { fail .Invalid { expected: "a D3D11 register of its own, not that of @group(${o.group}) @binding(${o.binding})" } }
+        }
+        if gl_points(kind) is .Some(p) && gl_points(o.kind) == .Some(p) && o.gl_unit == slot.gl_unit { fail .Invalid { expected: "an OpenGL point of its own, not that of @group(${o.group}) @binding(${o.binding})" } }
+    }
+    slot
+}
+
+/// D3D counts these four apart: b, t, u, s.
+@derive(Copy, Eq)
+priv enum RegisterFile { Constant, Read, Write, Sampler }
+
+priv fn register_file(kind: BindingKind) -> RegisterFile {
+    match kind {
+        .Uniform(_) => .Constant
+        .ReadStorage | .Texture { .. } => .Read
+        .Storage | .StorageTexture { .. } => .Write
+        .Sampler(_) => .Sampler
+    }
+}
+
+/// And OpenGL these three. Textures with their samplers are in `glUnits`.
+@derive(Copy, Eq)
+priv enum GlPoints { Uniform, Storage, Image }
+
+priv fn gl_points(kind: BindingKind) -> Option<GlPoints> {
+    match kind {
+        .Uniform(_) => .Some(.Uniform)
+        .ReadStorage | .Storage => .Some(.Storage)
+        .StorageTexture { .. } => .Some(.Image)
+        .Texture { .. } | .Sampler(_) => .None
+    }
+}
+
+/// What it is, the letter of its registers, and its place in OpenGL. Textures and samplers have theirs in `glUnits`.
+priv fn shader_binding(b: ShaderBindingDoc) -> (BindingKind, str, u32) fails { ShaderFault } {
+    match b.kind {
+        "uniform" => (.Uniform(false), "b", b.gl.uniform ?? fail .Invalid { expected: "gl.uniform" })
+        "storage" => {
+            let point = b.gl.storage ?? fail .Invalid { expected: "gl.storage" }
+            match b.access {
+                "read" => (.ReadStorage, "t", point)
+                "read_write" => (.Storage, "u", point)
+                _ => fail .Invalid { expected: "access read or read_write" }
+            }
+        }
+        "sampler" => (.Sampler(if b.comparison { .Comparison } else { .Filtering }), "s", 0)
+        "texture" => {
+            if b.multisampled { fail .Unsupported { feature: "a multisampled texture" } }
+            (.Texture { sample: shader_sample(b.sample)?, dimension: shader_dimension(b.dimension)? }, "t", 0)
+        }
+        "storageTexture" => {
+            if b.access != "write" { fail .Unsupported { feature: "a storage texture with access ${b.access}" } }
+            (.StorageTexture { format: shader_format(b.format)?, dimension: shader_dimension(b.dimension)? }, "u", b.gl.image ?? fail .Invalid { expected: "gl.image" })
+        }
+        kind => fail .Unsupported { feature: "a binding of kind $kind" }
+    }
+}
+
+priv fn shader_dimension(name: str) -> ViewDimension fails { ShaderFault } {
+    match name {
+        "2d" => .D2
+        "2d-array" => .D2Array
+        _ => fail .Unsupported { feature: "a texture of dimension $name" }
+    }
+}
+
+priv fn shader_sample(name: str) -> SampleKind fails { ShaderFault } {
+    match name {
+        "float" => .Float
+        "depth" => .Depth
+        "uint" => .Uint
+        _ => fail .Unsupported { feature: "a texture of $name" }
+    }
+}
+
+/// Those of `TextureFormat.is_storage`.
+priv fn shader_format(name: str) -> TextureFormat fails { ShaderFault } {
+    match name {
+        "rgba8unorm" => .Rgba8Unorm
+        "rgba16float" => .Rgba16Float
+        "r32float" => .R32Float
+        "rgba32float" => .Rgba32Float
+        "r32uint" => .R32Uint
+        "rgba32uint" => .Rgba32Uint
+        _ => fail .Unsupported { feature: "a storage texture of $name" }
+    }
+}
+
+priv fn shader_pair(u: ShaderUnitDoc, slots: [BindingSlot], before: [SamplerPair]) -> SamplerPair fails { ShaderFault } {
+    if before.any({ p => p.gl_unit == u.unit }) { fail .Invalid { expected: "unit ${u.unit} once in glUnits" } }
+    if u.texture.len() != 2 || !has_slot(slots, u.texture[0], u.texture[1], false) { fail .Invalid { expected: "a texture of the shader for unit ${u.unit}" } }
+    let sampler: Option<(u32, u32)> = .None
+    if u.sampler is .Some(s) {
+        if s.len() != 2 || !has_slot(slots, s[0], s[1], true) { fail .Invalid { expected: "a sampler of the shader for unit ${u.unit}" } }
+        sampler = .Some((s[0], s[1]))
+    }
+    SamplerPair { texture_group: u.texture[0], texture_binding: u.texture[1], sampler, gl_unit: u.unit }
+}
+
+priv fn shader_part(e: ShaderEntryDoc, slots: [BindingSlot], pairs: [SamplerPair]) -> ShaderPart fails { ShaderFault } {
+    if !is_shader_name(e.id) || !is_shader_name(e.name) { fail .Invalid { expected: "a name and an id for each entry point" } }
+    for c in e.capabilities {
+        // `bgame_vulkan` turns this one on where the card has it. It turns on no other.
+        if c != "Int8" { fail .Unsupported { feature: "the SPIR-V capability $c" } }
+    }
+    let stage: ShaderStage = match e.stage {
+        "vertex" => .Vertex
+        "fragment" => .Fragment
+        "compute" => .Compute
+        _ => fail .Unsupported { feature: "a stage called ${e.stage}" }
+    }
+    let workgroup: [u32; 3] = [1, 1, 1]
+    match (stage, e.workgroup) {
+        (.Compute, .Some(w)) => {
+            if w.len() != 3 || w.any({ n => n == 0 }) { fail .Invalid { expected: "three sizes of the workgroup, none of them 0" } }
+            workgroup = [w[0], w[1], w[2]]
+        }
+        (.Compute, .None) => fail .Invalid { expected: "the workgroup of a compute shader" }
+        (_, .Some(_)) => fail .Invalid { expected: "a workgroup only for a compute shader" }
+        (_, .None) => {}
+    }
+    if !(stage is .Vertex) && (!e.inputs.is_empty() || e.first_vertex || e.first_instance) { fail .Invalid { expected: "inputs only for a vertex shader" } }
+    if !(stage is .Fragment) && !e.outputs.is_empty() { fail .Invalid { expected: "outputs only for a fragment shader" } }
+    let uses = shader_uses(e.bindings, slots, stage)?
+    let units = shader_units(e.gl_units, slots, uses, pairs)?
+    ShaderPart {
+        name: e.id.clone()
+        spirv_name: e.name.clone()
+        stage
+        workgroup
+        reads_first: e.first_vertex || e.first_instance
+        inputs: shader_locations(e.inputs, MAX_VERTEX_ATTRIBUTES)?
+        outputs: shader_locations(e.outputs, MAX_COLOR_TARGETS)?
+        uses
+        pairs: units
+    }
+}
+
+/// Nothing that C would take for the end of it, or that spoils a log.
+priv fn is_shader_name(name: str) -> bool {
+    let bytes: [u8] = name
+    !bytes.is_empty() && bytes.all({ b => b >= 32 && b != 127 })
+}
+
+priv fn shader_uses(places: [u32], slots: [BindingSlot], stage: ShaderStage) -> Vec<u32> fails { ShaderFault } {
+    let out: Vec<u32> = []
+    for at in places {
+        if at.to_u64() >= slots.len() { fail .Invalid { expected: "a binding that the shader has, and not number $at" } }
+        let s = slots[at]
+        if uses_place(out, slots, s.group, s.binding) { fail .Invalid { expected: "@group(${s.group}) @binding(${s.binding}) once" } }
+        if !(stage is .Compute) && s.kind is .Storage | .StorageTexture { .. } { fail .Unsupported { feature: "@group(${s.group}) @binding(${s.binding}) written by a shader that draws" } }
+        out.push(at)
+    }
+    out
+}
+
+priv fn uses_place(uses: [u32], slots: [BindingSlot], group: u32, binding: u32) -> bool { uses.any({ u => slots[u].group == group && slots[u].binding == binding }) }
+
+/// The JSON names units, the contract places in its list of pairs.
+priv fn shader_units(units: [u32], slots: [BindingSlot], uses: [u32], pairs: [SamplerPair]) -> Vec<u32> fails { ShaderFault } {
+    if units.len() > MAX_STAGE_TEXTURES.to_u64() { fail .Unsupported { feature: "more than $MAX_STAGE_TEXTURES textures with their samplers" } }
+    let out: Vec<u32> = []
+    for unit in units {
+        let at = pairs.find_index({ p => p.gl_unit == unit }) ?? fail .Invalid { expected: "a unit that the shader has, and not $unit" }
+        let p = pairs[at]
+        if !uses_place(uses, slots, p.texture_group, p.texture_binding) || (p.sampler is .Some(s) && !uses_place(uses, slots, s.0, s.1)) { fail .Invalid { expected: "unit $unit only where its texture and sampler are used" } }
+        if out.any({ o => o.to_u64() == at }) { fail .Invalid { expected: "unit $unit once" } }
+        out.push(at.to_u32())
+    }
+    out
+}
+
+priv fn shader_locations(all: [ShaderLocationDoc], end: u32) -> Vec<ShaderLocation> fails { ShaderFault } {
+    let out: Vec<ShaderLocation> = []
+    for l in all {
+        if l.blend_source.is_some() { fail .Unsupported { feature: "a second source to blend with" } }
+        if l.location >= end { fail .Unsupported { feature: "@location(${l.location}), where $end is the end" } }
+        if out.any({ o => o.location == l.location }) { fail .Invalid { expected: "@location(${l.location}) once" } }
+        let uint = match l.kind {
+            "f32" | "vec2<f32>" | "vec3<f32>" | "vec4<f32>" => false
+            "u32" | "vec2<u32>" | "vec3<u32>" | "vec4<u32>" => true
+            kind => fail .Unsupported { feature: "@location(${l.location}) of type $kind" }
+        }
+        out.push(ShaderLocation { location: l.location, uint })
+    }
+    out
+}
+
+priv fn code_file(files: ShaderFilesDoc, code: ShaderCode) -> str fails { ShaderFault } {
+    let (file, ending) = match code {
+        .Spirv => (files.spv.clone(), ".spv")
+        .Dxil => (files.dxil.clone(), ".dxil")
+        .Dxbc => (files.dxbc.clone(), ".dxbc")
+        .Glsl => (files.glsl.clone(), ".glsl")
+    }
+    let .Some(name) = file else { fail .NotBuilt { code } }
+    // The game opens it, so it may lead nowhere else.
+    if !is_shader_name(name) || !name.ends_with(ending) || name.contains("/") || name.contains("\\") || name.contains(":") { fail .Invalid { expected: "the name of a $ending file beside the JSON" } }
+    name
+}
+
+/// By how it begins and, for D3D, by its parts. The driver looks at the rest.
+priv fn is_code(bytes: [u8], code: ShaderCode) -> bool {
+    match code {
+        .Spirv => bytes.len() >= 20 && bytes.len() % 4 == 0 && std.bytes.load_u32_le(bytes, 0) == 0x0723_0203
+        // The container is the same, and both begin with "DXBC".
+        .Dxil => has_part(bytes, b"DXIL", b"DXIL")
+        .Dxbc => has_part(bytes, b"SHEX", b"SHDR")
+        .Glsl => bytes.starts_with(b"#version")
+    }
+}
+
+/// Whether D3D's container has a part with one of these names. After "DXBC" come 16 bytes of a hash, a version, the size of
+/// it all, how many parts there are, and where each begins: with its name and its size.
+priv fn has_part(bytes: [u8], name: [u8], or: [u8]) -> bool {
+    if bytes.len() < 32 || !bytes.starts_with(b"DXBC") || std.bytes.load_u32_le(bytes, 24).to_u64() != bytes.len() { return false }
+    let count = std.bytes.load_u32_le(bytes, 28).to_u64()
+    if count > (bytes.len() - 32) / 4 { return false }
+    for i in 0..count {
+        let at = std.bytes.load_u32_le(bytes, 32 + i * 4).to_u64()
+        if at + 8 > bytes.len() || std.bytes.load_u32_le(bytes, at + 4).to_u64() > bytes.len() - at - 8 { return false }
+        let is = bytes[at..at + 4]
+        if is.eq(name) || is.eq(or) { return true }
+    }
+    false
+}
