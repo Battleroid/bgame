@@ -29,7 +29,7 @@ What the packages agree on. The coordinator owns this file; everyone else asks. 
 | `pkg/windows/src/d3d11/` | D3D11 |
 | `pkg/windows/src/gl/` | OpenGL |
 | `pkg/windows/src/window/`, `examples/window/` | Windows: window, input, clock |
-| `pkg/windows/src/audio/`, `pkg/windows/src/thread/`, `examples/tone/`, `examples/pace/` | Windows: sound, places for threads |
+| `pkg/windows/src/audio/`, `pkg/windows/src/thread/`, `examples/tone/`, `examples/mic/`, `examples/pace/` | Windows: sound, the microphone, places for threads |
 | `pkg/linux/` | Linux |
 | `examples/conformance/` | conformance |
 | `examples/triangle/` | nobody: the first backends, taken apart by the tracks that replace them |

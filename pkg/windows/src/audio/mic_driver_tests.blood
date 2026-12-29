@@ -1,0 +1,51 @@
+/// The microphone's driver with Windows itself. None of these opens a microphone: `examples/mic` does, when a person asks.
+namespace bgame_windows.audio
+
+@target(os: "windows")
+test "microphones are listed with their names, and at most one is the default" {
+    provide { Wasapi, Capture } {
+        provide { Driver, Microphone, bgame.Mic.Hosted } {
+            let all = bgame.Mic.list()?
+            let usual: u64 = 0
+            for m in all {
+                assert m.id.text().len() > 0 && m.name.len() > 0
+                if m.is_default { usual += 1 }
+            }
+            assert usual <= 1
+        }
+    }
+}
+
+@target(os: "windows")
+test "a stream opens and closes without a microphone, and one that isn't there is a typed failure each time" {
+    provide { Wasapi, Capture } {
+        provide { Driver, Microphone, bgame.Mic.Hosted } {
+            for _ in 0..3 {
+                let gone = bgame.MicId.from_text("{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}")
+                let (mic, tap) = bgame.Mic.open(bgame.MicDesc { mic: .Some(gone) })?
+                defer bgame.Mic.close(move mic)
+                defer tap.close()
+                for _ in 0..2 {
+                    assert (try bgame.Mic.start(mic)) == .Err(.NoDevice)
+                    assert bgame.Mic.state(mic) is .Stopped && bgame.Mic.message().starts_with("FindDevice failed: 0x80070490")
+                }
+                assert WasapiMic.report() is .Some(r) && r.opened == 0 && r.blocks == 0
+            }
+            assert WasapiMic.report() is .None
+        }
+    }
+}
+
+test "the device that plays is read whole or not at all" {
+    let s = speaker_cells()
+    let seen = std.u64.MAX
+    assert speaker_since(s, mut seen) is .Some(a) && a.is_empty()
+    assert speaker_since(s, mut seen) is .None
+    speaker_set(s, [65, 66, 0])
+    assert speaker_since(s, mut seen) is .Some(b) && b == [65, 66, 0]
+    speaker_set(s, [])
+    assert speaker_since(s, mut seen) is .Some(c) && c.is_empty()
+    // In the middle of being written.
+    let _ = s.turn.fetch_add(1, .Relaxed)
+    assert speaker_since(s, mut seen) is .None
+}

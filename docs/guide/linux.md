@@ -1,10 +1,10 @@
 # Linux
 
-`pkg/linux/`: layers for the window, input, gamepads, sound, the clock and Vulkan's surface. X11, also on Wayland through Xwayland, and ALSA. The libraries are opened while the program runs, so building needs no development packages.
+`pkg/linux/`: layers for the window, input, gamepads, sound, the microphone, the clock and Vulkan's surface. X11, also on Wayland through Xwayland, and ALSA. The libraries are opened while the program runs, so building needs no development packages.
 
 ```blood
 provide { bgame_linux.System, std.sys.Threads.Live } {
-    provide { bgame_linux.Desktop, bgame.Window.Hosted, bgame_linux.Sound, bgame.Audio.Hosted, bgame_linux.ThreadPlaces, bgame.ThreadPlaces.Hosted, bgame_linux.Time } { game() }
+    provide { bgame_linux.Desktop, bgame.Window.Hosted, bgame_linux.Sound, bgame.Audio.Hosted, bgame_linux.Microphone, bgame.Mic.Hosted, bgame_linux.ThreadPlaces, bgame.ThreadPlaces.Hosted, bgame_linux.Time } { game() }
 }
 ```
 
@@ -15,7 +15,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 | `src/x11/board.blood` | the clipboard. Pure, too |
 | `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
 | `src/pads/` | `pad.blood` turns the kernel's events into the contract's, `pads.blood` reads them |
-| `src/sound/` | `voice.blood` is the thread, `sound.blood` the layer |
+| `src/sound/` | `voice.blood` is the thread, `sound.blood` the layer, `mic.blood` both for the microphone |
 | `examples/look/` | a program to see and hear it: `look window 10`, `tour`, `tone 2`, `surface` |
 
 ## Window and input
@@ -45,6 +45,15 @@ Nothing yet. Orca and others listen on a D-Bus of their own (AT-SPI), not to X11
 - After an underrun it goes on and counts it. When the device goes, the state is `Lost`, the ring is kept, and it looks for a device twice a second.
 - ALSA's `null` takes everything at once, so there the thread goes by the clock, or it would eat the ring and a whole processor. A real device makes the thread wait, and that counts alone.
 
+## The microphone
+
+- **Nothing takes out an echo or noise,** and `Mic.effects` says `Missing` for all three. A sound server may do it before ALSA sees the sound, if the person set that up. A game should offer to talk only while a key is held.
+- `list` is what ALSA's settings show a person that can listen, with `default` as the default one. Which device that is, ALSA doesn't tell. A sound server moves the open stream by itself when it changes, and nobody hears of it.
+- `start` opens the microphone, so it may wait for it, and `stop` lets go of it. 40 ms fit into the device's buffer, and it is emptied every 10.
+- `Blocked` is `EPERM` or `EACCES`: the person may not use the device. There are no other privacy settings here.
+- **After the device ran over it goes on,** and says how much was missed by the clock, so not to the sample.
+- **`snd_pcm_avail_delay` and `snd_pcm_wait` can both answer well for a device that is gone or ran over,** again and again: the state is what counts.
+
 ## The clock
 
 `wait_until` sleeps until 0.5 ms before the time, with the thread's timer slack at 1 ns, and then asks for the time until it has come. 200 waits of 2.5 ms, in WSL 2 on a busy desktop, how late in microseconds:
@@ -64,7 +73,7 @@ At 60 frames a second that is 3% of a core. A computer with more to do than it h
 
 - Tests for a screen have `@tag("desktop")`, for sound `@tag("sound")`, both with `@target(os: "linux")`. A plain `blood test` on Linux needs `--skip-tag` for each of them and for `measure`.
 - Desktop tests share the server's keyboard, so `hand_open` lets one run at a time.
-- `speaker.c` is a sound card that writes down what it is given. ALSA loads it as a plugin.
+- `speaker.c` is a sound card that writes down what it is given, and a microphone that hears numbers. ALSA loads it as a plugin.
 - `headers.sh` compares what is declared here with the real headers, and says which it didn't find. `--all` makes that a failure.
 
 ## Traps

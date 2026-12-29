@@ -1,6 +1,8 @@
 // A sound card for the tests, where there is none: a plugin that ALSA itself loads. It plays in real time and appends what
 // was heard to $BGAME_SPEAKER/heard. While $BGAME_SPEAKER/gone exists the card is unplugged. "bgame" takes what bgame
-// writes as it is, "bgame_cd" only 16 bits at 44.1 kHz, so that ALSA has to convert.
+// writes as it is, "bgame_cd" only 16 bits at 44.1 kHz, so that ALSA has to convert. Its microphone hears no room: each
+// sample is its own number since the card was opened, of 16384, in units of 2^-15, as ALSA mixes channels in 16 bits. While $BGAME_SPEAKER/forbidden exists nobody may
+// open that.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -56,7 +58,8 @@ int snd_pcm_ioplug_set_param_minmax(Plug*, int type, unsigned min, unsigned max)
 typedef struct {
   Plug plug;
   int heard;
-  uint64_t since, written;
+  uint64_t since, written;  // and for the microphone, what was read
+  uint64_t born;
 } Card;
 
 static const char* in_folder(const char* name) {
@@ -64,6 +67,7 @@ static const char* in_folder(const char* name) {
   snprintf(path, sizeof path, "%s/%s", getenv("BGAME_SPEAKER"), name);
   return path;
 }
+static int forbidden(void) { return access(in_folder("forbidden"), F_OK) == 0; }
 static int gone(void) { return access(in_folder("gone"), F_OK) == 0; }
 static uint64_t now(void) {
   struct timespec t;
@@ -83,6 +87,18 @@ static long transfer(Plug* p, const Area* a, Frames offset, Frames size) {
   unsigned frame = a->step / 8;
   c->written += size;
   return write(c->heard, (char*)a->addr + a->first / 8 + offset * frame, size * frame) < 0 ? -errno : (long)size;
+}
+static long mic_pointer(Plug* p) {
+  Card* c = p->private_data;
+  return gone() ? -ENODEV : played(c) - c->written > p->buffer_size ? -EPIPE : (long)(played(c) % p->buffer_size);
+}
+static long mic_transfer(Plug* p, const Area* a, Frames offset, Frames size) {
+  Card* c = p->private_data;
+  uint64_t first = (c->since - c->born) * p->rate / 1000000000u + c->written;
+  for (Frames i = 0; i < size; i++)
+    for (unsigned k = 0; k < p->channels; k++) *(float*)((char*)a[k].addr + (a[k].first + (offset + i) * a[k].step) / 8) = (float)((first + i) % 16384) / 32768;
+  c->written += size;
+  return (long)size;
 }
 static int prepare(Plug* p) {
   Card* c = p->private_data;
@@ -104,15 +120,25 @@ static int revents(Plug* p, struct pollfd* fds, unsigned n, unsigned short* out)
   *out = gone() || done >= c->written || c->written - done + p->period_size <= p->buffer_size ? POLLOUT : 0;
   return 0;
 }
+static int mic_revents(Plug* p, struct pollfd* fds, unsigned n, unsigned short* out) {
+  Card* c = p->private_data;
+  uint64_t ticks;
+  if (n && fds[0].revents) (void)!read(p->poll_fd, &ticks, sizeof ticks);
+  *out = gone() || played(c) - c->written >= p->period_size ? POLLIN : 0;
+  return 0;
+}
+static const Calls MIC_CALLS = {.start = start, .stop = stop, .pointer = mic_pointer, .transfer = mic_transfer, .close = leave, .prepare = prepare, .poll_revents = mic_revents};
 static const Calls CALLS = {.start = start, .stop = stop, .pointer = pointer, .transfer = transfer, .close = leave, .prepare = prepare, .poll_revents = revents};
 
 static int create(void** pcm, const char* name, int stream, int mode, unsigned format, unsigned rate) {
   if (gone()) return -ENODEV;
+  if (stream && forbidden()) return -EACCES;
   Card* c = calloc(1, sizeof *c);
+  c->born = now();
   c->heard = open(in_folder("heard"), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
   int timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
   timerfd_settime(timer, 0, &(struct itimerspec){{0, 2000000}, {0, 2000000}}, NULL);
-  c->plug = (Plug){.version = 0x010002, .name = "bgame's card for tests", .poll_fd = timer, .poll_events = POLLIN, .callback = &CALLS, .private_data = c};
+  c->plug = (Plug){.version = 0x010002, .name = "bgame's card for tests", .poll_fd = timer, .poll_events = POLLIN, .callback = stream ? &MIC_CALLS : &CALLS, .private_data = c};
   int error = snd_pcm_ioplug_create(&c->plug, name, stream, mode);
   if (error < 0) return error;
   snd_pcm_ioplug_set_param_list(&c->plug, 0, 2, (unsigned[]){0, 3});  // access: interleaved, mapped as ALSA's converters want it or not

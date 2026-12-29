@@ -1,0 +1,231 @@
+/// The microphone of the card in `proof/speaker.c`, which hears no room. No other is ever opened.
+namespace bgame_linux
+
+/// The card counts its samples up to here and begins again.
+priv const ROUND: u64 = 16_384
+
+/// Reads pieces for up to so long until there are `want`. Each sample of them has to count on from the one before.
+priv struct Caught { priv pieces: Vec<(u64, bgame.Heard)>, priv good: bool }
+priv fn catch_pieces(mut tap: bgame.MicTap, want: u64) -> Caught needs { Kernel } {
+    let c = Caught { pieces: [], good: true }
+    let piece: Vec<f32> = Vec.filled(480, 0.0f32)
+    for _ in 0..1000 {
+        while c.pieces.len() < want && tap.read(mut piece) is .Some(h) {
+            let first = (piece[0] * 32_768.0).to_u64()
+            for i in 0..480u64 { if piece[i] != ((first + i) % ROUND).to_f32() / 32_768.0 { c.good = false } }
+            c.pieces.push((first, h))
+        }
+        if c.pieces.len() >= want { break }
+        nap(5)
+    }
+    c
+}
+priv fn mic_comes_to(m: bgame.MicStream, want: bgame.MicState) -> bool needs { bgame.Mic, Kernel } {
+    for _ in 0..500 {
+        if bgame.Mic.state(m) == want { return true }
+        nap(10)
+    }
+    false
+}
+priv fn from_now(ns: u64) -> u64 needs { Kernel } { Kernel.now().saturating_sub(ns) }
+
+@target(os: "linux") @tag("sound")
+test "what the card hears comes in pieces, in order and with its time" {
+    provide { System, std.sys.Threads.Live, Microphone, bgame.Mic.Hosted } {
+        let (mic, tap) = bgame.Mic.open(bgame.MicDesc {})?
+        defer bgame.Mic.close(move mic)
+        defer tap.close()
+        assert bgame.Mic.state(mic) is .Stopped
+        for _ in 0..3 {
+            bgame.Mic.start(mic)?
+            assert bgame.Mic.state(mic) is .Hearing
+            assert bgame.Mic.poll(mic) == .Some(.Hearing(bgame.MicId.from_text("default")))
+            assert bgame.Mic.effects(mic) == bgame.MicEffects { echo: .Missing, noise: .Missing, gain: .Missing }
+            let c = catch_pieces(mut tap, 30)
+            assert c.good && c.pieces.len() == 30
+            for i in 1..30u64 {
+                let ((a, before), (b, h)) = (c.pieces[i - 1], c.pieces[i])
+                assert b == (a + 480 + h.missed) % ROUND && h.at.ns > before.at.ns
+            }
+            // Never from the future, and no older than a busy computer makes it.
+            let (_, last) = c.pieces[29]
+            assert last.at.ns < Kernel.now() && from_now(last.at.ns) < 2_000_000_000
+            bgame.Mic.stop(mic)
+            assert bgame.Mic.state(mic) is .Stopped
+            tap.skip()
+            nap(40)
+            // Nobody listens any more.
+            assert tap.waiting() == 0
+        }
+        assert bgame.Mic.message() == ""
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "a microphone that is unplugged or forbidden is lost with its reason, and found again" {
+    provide { System, std.sys.Threads.Live, Microphone, bgame.Mic.Hosted, std.sys.SystemEnv, std.sys.SystemFs } {
+        let (mic, tap) = bgame.Mic.open(bgame.MicDesc {})?
+        defer bgame.Mic.close(move mic)
+        defer tap.close()
+        std.sys.Fs.write(card("forbidden")?, [])?
+        assert (try bgame.Mic.start(mic)) == .Err(.Blocked) && bgame.Mic.state(mic) is .Stopped
+        assert bgame.Mic.message() == "Permission denied"
+        std.sys.Fs.remove(card("forbidden")?)?
+        bgame.Mic.start(mic)?
+        assert catch_pieces(mut tap, 5).pieces.len() == 5
+        std.sys.Fs.write(card("gone")?, [])?
+        assert mic_comes_to(mic, .Lost(.Unplugged))
+        std.sys.Fs.write(card("forbidden")?, [])?
+        std.sys.Fs.remove(card("gone")?)?
+        assert mic_comes_to(mic, .Lost(.Blocked))
+        std.sys.Fs.remove(card("forbidden")?)?
+        assert mic_comes_to(mic, .Hearing)
+        tap.skip()
+        assert catch_pieces(mut tap, 5).good
+        let events: Vec<bgame.MicEvent> = []
+        while bgame.Mic.poll(mic) is .Some(e) { events.push(e) }
+        let here = bgame.MicEvent.Hearing(bgame.MicId.from_text("default"))
+        assert events == [here.clone(), .Lost(.Unplugged), .Lost(.Blocked), here.clone()]
+        // Stopped while it is lost.
+        std.sys.Fs.write(card("gone")?, [])?
+        assert mic_comes_to(mic, .Lost(.Unplugged))
+        bgame.Mic.stop(mic)
+        assert (try bgame.Mic.start(mic)) == .Err(.NoDevice)
+        std.sys.Fs.remove(card("gone")?)?
+        bgame.Mic.start(mic)?
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "microphones are listed, and one that nobody has isn't there" {
+    provide { System, std.sys.Threads.Live, Microphone, bgame.Mic.Hosted } {
+        let usual: u64 = 0
+        for m in bgame.Mic.list()? {
+            if m.is_default {
+                assert m.id.text() == "default" && m.name == "The card of the tests"
+                usual += 1
+            }
+        }
+        assert usual == 1
+        let (mic, tap) = bgame.Mic.open(bgame.MicDesc { mic: .Some(bgame.MicId.from_text("nobody_has_it")) })?
+        defer bgame.Mic.close(move mic)
+        defer tap.close()
+        assert (try bgame.Mic.start(mic)) == .Err(.NoDevice)
+    }
+}
+
+/// Keeps the feed for the test to be the thread.
+priv layer CatchMic(to: std.sync.Channel<bgame.MicFeed>): bgame.MicDriver {
+    fn list() -> Vec<bgame.MicInfo> fails { bgame.MicError } { [] }
+    fn message() -> str { "" }
+    fn open(desc: bgame.MicDesc, move feed: bgame.MicFeed) fails { bgame.MicError } {
+        match move to.send(move feed) { .Ok(_) => {}, .Err(.Closed(f) | .Full(f)) => f.close() }
+    }
+    fn close() {}
+    fn start() fails { bgame.MicError } {}
+    fn stop() {}
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hear_steps(mut e: Ear, count: u64) needs { Alsa, Kernel } { for _ in 0..count { ear_step(mut e) } }
+
+@target(os: "linux") @tag("sound")
+test "a block allocates nothing, and what is lost when nobody comes is counted" {
+    let feeds = std.sync.Channel.new<bgame.MicFeed>(1)
+    defer std.sync.Channel.close_drain(move feeds) { move f => f.close() }
+    provide { System, CatchMic(feeds), bgame.Mic.Hosted } {
+        let (mic, tap) = bgame.Mic.open(bgame.MicDesc { room: 65_536 })?
+        defer bgame.Mic.close(move mic)
+        defer tap.close()
+        let .Some(lib) = Alsa.load(speakers().alsa) else { return }
+        let name = std.bytes.of_str("default")
+        name.push(0)
+        let feed = feeds.recv()?
+        let device = match move try mic_device(lib, name) {
+            .Ok(d) => move d
+            .Err(e) => {
+                feed.close()
+                fail move e
+            }
+        }
+        let e = ear_new(move device, name, move feed, mic_desired(), Kernel.bell())
+        hear_steps(mut e, 12)
+        nap(300)
+        hear_steps(mut e, 60)
+        let ran_over = e.shared.with { s => s.over.load(.Relaxed) }
+        ear_close(move e).close()
+        assert ran_over > 0
+        let c = catch_pieces(mut tap, 12)
+        assert c.good
+        let lost: u64 = 0
+        for i in 1..c.pieces.len() {
+            let ((a, _), (b, h)) = (c.pieces[i - 1], c.pieces[i])
+            // By the clock, so not to the sample.
+            let off = (b + ROUND + 480 - (a + 480 + h.missed) % ROUND) % ROUND
+            assert off > 0 && off < 960
+            lost += h.missed
+        }
+        assert lost > 4800
+    }
+}
+
+/// An ear on `device`, whose thread this test is, with the tap.
+priv linear struct Alone { ear: Ear, tap: bgame.MicTap, mic: bgame.MicStream }
+priv fn alone_end(move a: Alone) needs { Alsa, bgame.Mic } {
+    let Alone { ear, tap, mic } = move a
+    ear_close(move ear).close()
+    tap.close()
+    bgame.Mic.close(move mic)
+}
+priv fn alone(feeds: std.sync.Channel<bgame.MicFeed>, device: str) -> Alone needs { Alsa, Kernel, bgame.Mic } fails { bgame.MicError } {
+    let (mic, tap) = bgame.Mic.open(bgame.MicDesc { room: 65_536 })?
+    let name = std.bytes.of_str(device)
+    name.push(0)
+    match move (try feeds.recv()) {
+        .Ok(feed) => {
+            if Alsa.load(speakers().alsa) is .Some(lib) {
+                match move try mic_device(lib, name) {
+                    .Ok(d) => return Alone { ear: ear_new(move d, name, move feed, mic_desired(), Kernel.bell()), tap: move tap, mic: move mic }
+                    .Err(_) => {}
+                }
+            }
+            feed.close()
+        }
+        .Err(_) => {}
+    }
+    tap.close()
+    bgame.Mic.close(move mic)
+    fail .Refused
+}
+
+@target(os: "linux") @tag("sound")
+test "a device that ran over before the thread came has missed nothing that anybody asked for" {
+    let feeds = std.sync.Channel.new<bgame.MicFeed>(1)
+    defer std.sync.Channel.close_drain(move feeds) { move f => f.close() }
+    provide { System, CatchMic(feeds), bgame.Mic.Hosted } {
+        let a = alone(feeds, "default")?
+        defer alone_end(move a)
+        nap(200)
+        hear_steps(mut a.ear, 30)
+        assert a.ear.shared.with { s => s.over.load(.Relaxed) } > 0
+        let c = catch_pieces(mut a.tap, 1)
+        assert c.good && c.pieces.len() == 1
+        let (_, h) = c.pieces[0]
+        assert h.missed == 0
+    }
+}
+
+@target(os: "linux") @tag("sound")
+test "a device without a clock gives no more than there is time for" {
+    let feeds = std.sync.Channel.new<bgame.MicFeed>(1)
+    defer std.sync.Channel.close_drain(move feeds) { move f => f.close() }
+    provide { System, CatchMic(feeds), bgame.Mic.Hosted } {
+        let a = alone(feeds, "nothing")?
+        defer alone_end(move a)
+        let from = Kernel.now()
+        hear_steps(mut a.ear, 60)
+        let passed = (Kernel.now() - from) * 48 / 1_000_000
+        let got = a.tap.waiting()
+        assert got > 0 && got <= passed + a.ear.device[0].buffer + 4800 + a.ear.device[0].period
+    }
+}

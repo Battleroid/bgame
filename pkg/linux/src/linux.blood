@@ -1,4 +1,4 @@
-/// Layers for `bgame.WindowDriver`, `InputEvents`, `VkPlatform`, `AudioDriver` and `Clock` on Linux. A game's `main`
+/// Layers for `bgame.WindowDriver`, `InputEvents`, `VkPlatform`, `AudioDriver`, `MicDriver` and `Clock` on Linux. A game's `main`
 /// provides them:
 ///
 ///     provide { bgame_linux.System, bgame_linux.Desktop, bgame.Window.Hosted } { game() }

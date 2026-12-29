@@ -10,7 +10,7 @@ provide { bgame_windows.window.Win, bgame_windows.window.Ticks } {
 
 `Window.Hosted` gives `bgame.Clipboard` and `bgame.ScreenReader`, too. `Driver` is `WindowDriver`, `InputEvents`, `Win32Platform` and `VkPlatform`; `Time` is `Clock`. `Win` and `Ticks` are the calls to Windows, which only the program may give.
 
-A game that downloads the package also allows its two callbacks, the starts of the threads for sound and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
+A game that downloads the package also allows its three callbacks, the starts of the threads for sound, for the microphone and for pads: `Dep { …, allow_ffi: true, allow_callbacks: ["bgame_wasapi_mic_thread", "bgame_wasapi_thread", "bgame_win_pads_thread"] }`. `blood pkg add` prints the line. A program in this workspace, such as those in `examples/`, needs none, and Blood refuses the line there.
 
 | File | What |
 |---|---|

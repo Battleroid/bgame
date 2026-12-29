@@ -16,9 +16,9 @@ priv linear struct Studio { priv playing: Vec<Playing>, priv lib: Option<AlsaLib
 priv struct Silence { priv error: bgame.AudioError, priv words: str }
 
 /// ENOENT, ENXIO, ENODEV, and a sound server that isn't there: ECONNREFUSED, EHOSTDOWN.
+priv fn is_no_device(code: i32) -> bool { code == -2 || code == -6 || code == ENODEV || code == -111 || code == -112 }
 priv fn silence_of(lib: AlsaLib, code: i32) -> Silence needs { Alsa } {
-    let none = code == -2 || code == -6 || code == ENODEV || code == -111 || code == -112
-    Silence { error: if none { .NoDevice } else { .Refused }, words: words_of(Alsa.words(lib, code)) }
+    Silence { error: if is_no_device(code) { .NoDevice } else { .Refused }, words: words_of(Alsa.words(lib, code)) }
 }
 
 /// The library, and the device made ready.

@@ -1,0 +1,158 @@
+/// `Mic.Sim`: microphones that hear what the test says into them, and come and go when it says so.
+namespace bgame
+
+pub bundle Mic.Sim = { MicDriver.Sim, Mic.Hosted }
+
+pub service MicTape {
+    /// Said in front of the microphone, the first sample at `at`. Only a stream that hears gets it.
+    fn say(samples: [f32], at: std.time.Instant)
+    /// The system loses so many samples before the next ones.
+    fn miss(samples: u64)
+    /// These are there from now on, in place of those before. At the start it is one, called "sim".
+    fn plug(mics: Vec<MicInfo>)
+    /// The person's privacy settings keep programs from listening, or no longer do.
+    fn block(on: bool)
+    /// The next `start` fails.
+    fn fail_start(error: MicError)
+    /// What the system does to the sound from the next `start` or change of microphone on. Without this it does as the game
+    /// wishes.
+    fn grant(effects: MicEffects)
+    /// Whether anybody listens right now.
+    fn is_hearing() -> bool
+}
+
+/// One to `plug`. Its name is its ID, too.
+pub fn sim_mic(name: str, is_default: bool) -> MicInfo { MicInfo { id: MicId.from_text(name), name: name.clone(), is_default } }
+
+priv linear struct SimMics {
+    priv feed: Option<MicFeed> = .None
+    priv desc: MicDesc = MicDesc {}
+    priv there: Vec<MicInfo>
+    priv blocked: bool = false
+    priv fault: Option<MicError> = .None
+    priv granted: Option<MicEffects> = .None
+    priv missed: u64 = 0
+    priv wanted: bool = false
+    /// The one that is listened to.
+    priv on: Option<MicId> = .None
+}
+priv fn mics_new() -> std.sync.Mutex<SimMics> { std.sync.Mutex.new(SimMics { there: [sim_mic("sim", true)] }) }
+priv fn mics_end(move st: std.sync.Mutex<SimMics>) {
+    let SimMics { feed, .. } = std.sync.Mutex.into_inner(move st)
+    assert feed is .None
+    mic_feed_drop(move feed)
+}
+priv fn mic_feed_drop(move feed: Option<MicFeed>) { match move feed { .Some(f) => f.close(), .None => {} } }
+
+/// Does something with the feed, if a stream is open.
+priv fn mics_tell(mut m: SimMics, move event: MicEvent, effects: Option<MicEffects>) {
+    let feed = std.mem.replace(mut m.feed, .None)
+    match move feed {
+        .Some(f) => {
+            f.tell(move event)
+            if effects is .Some(e) { f.tell_effects(e) }
+            mic_feed_drop(std.mem.replace(mut m.feed, .Some(move f)))
+        }
+        .None => {}
+    }
+}
+
+/// The one that the stream should have.
+priv fn mics_find(m: SimMics) -> Option<MicId> {
+    for x in m.there { if (if m.desc.mic is .Some(id) { x.id == id } else { x.is_default }) { return .Some(x.id.clone()) } }
+    .None
+}
+priv fn as_wished(on: bool) -> Effect { if on { .On } else { .Off } }
+priv fn mics_effects(m: SimMics) -> MicEffects {
+    m.granted ?? MicEffects { echo: as_wished(m.desc.echo), noise: as_wished(m.desc.noise), gain: as_wished(m.desc.gain) }
+}
+
+/// Looks again after something changed, as a platform does.
+priv fn mics_settle(mut m: SimMics) {
+    if !m.wanted { return }
+    let to: Option<MicId> = if m.blocked { .None } else { mics_find(m) }
+    if to.is_some() && to == m.on { return }
+    m.on = to.clone()
+    match to {
+        .Some(id) => {
+            let e = mics_effects(m)
+            mics_tell(mut m, .Hearing(id.clone()), .Some(e))
+        }
+        .None => {
+            let why: MicLoss = if m.blocked { .Blocked } else { .Unplugged }
+            mics_tell(mut m, .Lost(why), .None)
+        }
+    }
+}
+
+pub layer MicDriver.Sim: MicDriver, MicTape {
+    let st: std.sync.Mutex<SimMics> = mics_new()
+    defer mics_end(move st)
+
+    fn list() -> Vec<MicInfo> fails { MicError } { st.with { mut m => m.there.clone() } }
+    fn message() -> str { "simulated" }
+    fn open(desc: MicDesc, move feed: MicFeed) fails { MicError } {
+        let old = st.with { mut m =>
+            m.desc = desc.clone()
+            std.mem.replace(mut m.feed, .Some(move feed))
+        }
+        assert old is .None
+        mic_feed_drop(move old)
+    }
+    fn close() {
+        let feed = st.with { mut m =>
+            m.wanted = false
+            m.on = .None
+            std.mem.replace(mut m.feed, .None)
+        }
+        assert feed is .Some(_)
+        mic_feed_drop(move feed)
+    }
+    fn start() fails { MicError } {
+        st.with { mut m =>
+            assert !m.wanted
+            if std.mem.replace(mut m.fault, .None) is .Some(e) { fail e }
+            if m.blocked { fail .Blocked }
+            if mics_find(m) is .None { fail .NoDevice }
+            m.wanted = true
+            mics_settle(mut m)
+        }
+    }
+    fn stop() {
+        st.with { mut m =>
+            assert m.wanted
+            m.wanted = false
+            m.on = .None
+        }
+    }
+
+    fn say(samples: [f32], at: std.time.Instant) {
+        st.with { mut m =>
+            if m.on is .None { return }
+            let missed = std.mem.replace(mut m.missed, 0)
+            match move std.mem.replace(mut m.feed, .None) {
+                .Some(f) => {
+                    f.hear(samples, at, missed)
+                    mic_feed_drop(std.mem.replace(mut m.feed, .Some(move f)))
+                }
+                .None => {}
+            }
+        }
+    }
+    fn miss(samples: u64) { st.with { mut m => m.missed += samples } }
+    fn plug(mics: Vec<MicInfo>) {
+        st.with { mut m =>
+            m.there = mics.clone()
+            mics_settle(mut m)
+        }
+    }
+    fn block(on: bool) {
+        st.with { mut m =>
+            m.blocked = on
+            mics_settle(mut m)
+        }
+    }
+    fn fail_start(error: MicError) { st.with { mut m => m.fault = .Some(error) } }
+    fn grant(effects: MicEffects) { st.with { mut m => m.granted = .Some(effects) } }
+    fn is_hearing() -> bool { st.with { mut m => m.on is .Some(_) } }
+}
