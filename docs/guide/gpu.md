@@ -11,7 +11,10 @@
 ```blood
 let w = Window.open(WindowDesc { title: "Works" })?
 defer Window.close(move w)
-provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game(w)? }   // the card
+provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } {    // the card
+    defer Window.hide(w)    // its driver may take seconds to end
+    game(w)?
+}
 provide { Gpu.Sim } { game_test()? }                          // memory
 ```
 

@@ -22,6 +22,7 @@ pub layer Driver: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, bg
     fn set_title(id: bgame.WindowId, title: str) { st.with { mut d => desk_title(mut d, id, title) } }
     fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_fullscreen(mut d, id, on)? } }
     fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_capture(mut d, id, on)? } }
+    fn set_hidden(id: bgame.WindowId, on: bool) { st.with { mut d => desk_hide(mut d, id, on) } }
 
     // --- InputEvents ---
     fn next() -> Option<bgame.InputEvent> { st.with { mut d => d.r.inputs.pop_front() } }

@@ -12,14 +12,16 @@
 #include <stdlib.h>
 
 // The messages of our own: `desk.blood` has them too.
-enum { ROOM = 8192, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, END, NO_FOCUS = -1 };
+enum { ROOM = 8192, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, TURN, END, NO_FOCUS = -1 };
+
+enum { GONE, FRONT, QUIET, LARGE };
 
 typedef struct { uint32_t id, time; uint64_t w; int64_t l; } Message;
 
 typedef struct {
     // Written by the window's thread before `ready`, and never again.
     HWND hwnd;
-    HANDLE thread, ready;
+    HANDLE thread, ready, turn, turns;
     HDESK desktop;
     DWORD error, style;
     const wchar_t* title;
@@ -32,6 +34,9 @@ typedef struct {
     BOOL fills;
     // Whether it was last seen to cover its screen, or -1: a minimized window doesn't say.
     int full;
+    // How the program wants it: `GONE`, `FRONT`, `LARGE` for maximized, or `QUIET`, which takes the focus from nobody.
+    // And the last capture that is over by that. `TURN` makes it so.
+    uint32_t shown, ended;
     // The ring: `head` is written by the window's thread, `tail` by the one that takes.
     _Alignas(64) uint32_t head;
     _Alignas(64) uint32_t tail;
@@ -52,6 +57,12 @@ static BOOL raw_mouse(HWND h, BOOL on) {
     return RegisterRawInputDevices(&(RAWINPUTDEVICE){ 1, 2, on ? 0 : RIDEV_REMOVE, on ? h : NULL }, 1, sizeof(RAWINPUTDEVICE));
 }
 static void let_go(Window* w) { w->held = 0; ClipCursor(NULL); raw_mouse(w->hwnd, FALSE); }
+
+static void give_back(Window* w) {
+    let_go(w);
+    SetCursorPos(w->from.x, w->from.y);
+    SetCursor(LoadCursorW(NULL, IDC_ARROW));
+}
 
 // One pixel in the middle: from there no edge, corner or other window is in reach. The clip alone moves the cursor
 // only when the mouse moves next.
@@ -179,7 +190,7 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         break;
     case HOLD:
         if (GetFocus() != h) return NO_FOCUS;
-        if (!GetCursorPos(&w->from) || !raw_mouse(h, TRUE) || !hold(w, h)) {
+        if ((!w->held && !GetCursorPos(&w->from)) || !raw_mouse(h, TRUE) || !hold(w, h)) {
             DWORD error = GetLastError();
             let_go(w);
             return error ? error : ERROR_GEN_FAILURE;
@@ -189,9 +200,7 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         return 0;
     case LET_GO:
         if (!w->held || w->held != wp) return FALSE;
-        let_go(w);
-        SetCursorPos(w->from.x, w->from.y);
-        SetCursor(LoadCursorW(NULL, IDC_ARROW));
+        give_back(w);
         return TRUE;
     case COVER: {
         uint32_t error = cover(h);
@@ -210,9 +219,21 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         if (GetFocus() == h) push_focus(w);
         return 0;
     }
+    // Whatever was asked for last counts, and only if it isn't so already. So it doesn't matter how often these come, or
+    // in which order.
+    case TURN: {
+        uint32_t shown = __atomic_load_n(&w->shown, __ATOMIC_ACQUIRE);
+        if (w->held && w->held == __atomic_load_n(&w->ended, __ATOMIC_ACQUIRE)) give_back(w);
+        if ((shown != GONE) == (IsWindowVisible(h) != 0)) return 0;
+        if (shown == GONE) ShowWindow(h, SW_HIDE);
+        else if (shown == LARGE) ShowWindow(h, SW_MAXIMIZE);
+        else if (IsIconic(h)) ShowWindow(h, shown == QUIET ? SW_SHOWNOACTIVATE : SW_RESTORE);
+        else SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (shown == QUIET ? SWP_NOACTIVATE | SWP_NOZORDER : 0));
+        return 0;
+    }
     case END: DestroyWindow(h); return 0;
     case WM_DESTROY:
-        if (w->held) let_go(w);
+        if (w->held) give_back(w);
         PostQuitMessage(0);
         return 0;
     }
@@ -232,6 +253,9 @@ static DWORD WINAPI run(void* p) {
     return 0;
 }
 
+// Even to post a message can take milliseconds. So a thread of Windows' own that waits for `turn` does it.
+static void CALLBACK post_turn(void* h, BOOLEAN late) { (void)late; while (!PostMessageW(h, TURN, 0, 0) && GetLastError() == ERROR_NOT_ENOUGH_QUOTA) Sleep(1); }
+
 static uint32_t failed(BOOL ok) { return ok ? 0 : GetLastError(); }
 
 uint32_t bgame_win_register(void) {
@@ -241,6 +265,8 @@ uint32_t bgame_win_register(void) {
 }
 
 void bgame_win_finish(Window* w) {
+    if (w->turns) UnregisterWaitEx(w->turns, INVALID_HANDLE_VALUE);
+    if (w->turn) CloseHandle(w->turn);
     if (w->hwnd) SendMessageW(w->hwnd, END, 0, 0);
     if (w->thread) { WaitForSingleObject(w->thread, INFINITE); CloseHandle(w->thread); }
     if (w->ready) CloseHandle(w->ready);
@@ -254,7 +280,8 @@ Window* bgame_win_start(const wchar_t* title, uint32_t style, uint32_t* error) {
     *w = (Window){ .title = title, .style = style, .desktop = GetThreadDesktop(GetCurrentThreadId()) };
     if ((w->ready = CreateEventW(NULL, FALSE, FALSE, NULL)) && (w->thread = CreateThread(NULL, 0, run, w, 0, NULL))) WaitForSingleObject(w->ready, INFINITE);
     else w->error = GetLastError();
-    if (w->hwnd) return w;
+    if (w->hwnd && (w->turn = CreateEventW(NULL, FALSE, FALSE, NULL)) && RegisterWaitForSingleObject(&w->turns, w->turn, post_turn, w->hwnd, INFINITE, WT_EXECUTEINWAITTHREAD)) return w;
+    if (w->hwnd) w->error = GetLastError();
     *error = w->error;
     bgame_win_finish(w);
     return NULL;
@@ -284,6 +311,12 @@ void bgame_win_restore(Window* w) { ShowWindow(w->hwnd, SW_RESTORE); }
 uint32_t bgame_win_set_title(Window* w, const wchar_t* title) { return failed(SetWindowTextW(w->hwnd, title)); }
 uint32_t bgame_win_send(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return (uint32_t)SendMessageW(w->hwnd, id, wp, lp); }
 uint32_t bgame_win_post(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return failed(PostMessageW(w->hwnd, id, wp, lp)); }
+
+bool bgame_win_turn(Window* w, uint32_t shown, uint32_t ended) {
+    __atomic_store_n(&w->ended, ended, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->shown, shown, __ATOMIC_RELEASE);
+    return SetEvent(w->turn);
+}
 
 uint32_t bgame_win_cursor(POINT* p) { return failed(GetCursorPos(p)); }
 uint32_t bgame_win_clip(RECT* r) { return failed(GetClipCursor(r)); }

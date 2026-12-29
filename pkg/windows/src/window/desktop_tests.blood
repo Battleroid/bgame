@@ -45,6 +45,27 @@ test "the cursor is held in the middle, and given back where it was" {
             // Whoever sits here may be moving it.
             let back = cursor_at()
             assert std.num.max<i32>(std.num.max<i32>(back.x - before.x, before.x - back.x), std.num.max<i32>(back.y - before.y, before.y - back.y)) < 100
+            // A window that is hidden gives it back, and the focus.
+            bgame.Window.capture_cursor(w, true)?
+            bgame.Window.hide(w)
+            assert !bgame.Window.state(w).captured
+            let since = Win.milliseconds()
+            while (clipped() != free || bgame.Window.state(w).focused) && Win.milliseconds() - since < 5000 { while bgame.Window.poll(w) is .Some(_) {} }
+            assert clipped() == free && !bgame.Window.state(w).focused
+            bgame.Window.show(w)
+            since = Win.milliseconds()
+            while !bgame.Window.state(w).focused && Win.milliseconds() - since < 5000 { while bgame.Window.poll(w) is .Some(_) {} }
+            // Windows need not give it back to a program that lost it.
+            if !bgame.Window.state(w).focused { return }
+            // Hidden and shown at once: the capture is over all the same.
+            bgame.Window.capture_cursor(w, true)?
+            bgame.Window.hide(w)
+            bgame.Window.show(w)
+            since = Win.milliseconds()
+            while clipped() != free && Win.milliseconds() - since < 5000 {}
+            assert clipped() == free
+            while bgame.Window.poll(w) is .Some(_) {}
+            if !bgame.Window.state(w).focused { return }
             // And when the program ends in the middle of it.
             bgame.Window.capture_cursor(w, true)?
         }

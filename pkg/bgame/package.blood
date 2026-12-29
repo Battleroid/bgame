@@ -1,5 +1,5 @@
 /// The core of bgame, a native game framework that talks straight to the graphics drivers: the contracts its backends
-/// fulfill, entities, a frame graph, and math, chance, input and netcode that give the same result everywhere. Pure Blood.
+/// fulfill, entities, and math, chance, input and netcode that give the same result everywhere. Pure Blood.
 Package {
     name: "bgame"
     version: "0.1.0"
