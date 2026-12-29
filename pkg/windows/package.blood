@@ -59,9 +59,14 @@ Package {
             "bgame_win_timer_wait",
             "bgame_win_pause",
 
+            // thread
+            "bgame_thread_class_enter",
+            "bgame_thread_class_leave",
+            "bgame_thread_last_error",
+            "bgame_thread_priority",
+            "bgame_thread_set_priority",
+
             // audio
-            "bgame_wasapi_class_enter",
-            "bgame_wasapi_class_leave",
             "bgame_wasapi_client_event",
             "bgame_wasapi_client_init",
             "bgame_wasapi_client_new",
@@ -320,6 +325,9 @@ Package {
                 "src/window/window.c",
                 "src/window/vulkan.c",
                 "src/window/clock.c",
+
+                // thread
+                "src/thread/thread.c",
 
                 // audio
                 "src/audio/wasapi.c",
