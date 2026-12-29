@@ -24,6 +24,9 @@ priv const REFIT: u32 = 0x20
 /// Where structures and the work on them begin.
 priv const RAY_STEP: u64 = 256
 
+/// The most places of a scene that go up at once, in bytes.
+priv const PIECE: u64 = CHUNK / 4
+
 /// The least there is to work in, and the most that is kept only so that builds can run beside each other.
 priv const LEAST_WORK: u64 = 1_048_576
 priv const MOST_WORK: u64 = 16_777_216
@@ -77,7 +80,7 @@ priv linear struct Rays {
     /// building either crashes WARP. It is made with the first scene and built before the first of them.
     priv nobody: RayMeshSlot
     priv scenes: Vec<RaySceneSlot>
-    /// Used again for each list of places.
+    /// Used again for each list of places. It has room for the largest one, or for one piece of it.
     priv bytes: Vec<u8>
 }
 
@@ -250,6 +253,11 @@ priv fn create_ray_scene(mut c: Card, index: u32, d: bgame.RaySceneDesc) needs {
     if c.rays.device is .Some(later) { Dx12.ray_scene_size(later, count, flags, mut size.result, mut size.build, mut size.refit) } else { fail .Unsupported }
     make_nobody(mut c)?
     grow_work(mut c, most_work(size))?
+    let room = std.num.min<u64>(count.to_u64() * bgame.RAY_INSTANCE_SIZE, PIECE)
+    if c.rays.bytes.len() < room {
+        c.rays.bytes.reserve(room - c.rays.bytes.len())
+        while c.rays.bytes.len() < room { c.rays.bytes.push(0) }
+    }
     let made = make_ray_scene(mut c, count, size, flags)?
     c.rays.wanted += most_work(size)
     let before = put_at(mut c.rays.scenes, index, move made)
@@ -276,23 +284,48 @@ priv fn destroy_ray_scene(mut c: Card, index: u32) needs { Dx12 } {
 /// Counts from the next submission on, and stays for all builds after that.
 priv fn write_ray_scene(mut c: Card, index: u32, all: [bgame.RayInstance]) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
-    let count = std.num.max<u64>(all.len(), 1)
-    let size = count * bgame.RAY_INSTANCE_SIZE
-    let (chunk, from) = take_room(mut c, size)?
-    let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
-    if c.rays.bytes.len() < size {
-        c.rays.bytes.reserve(size - c.rays.bytes.len())
-        while c.rays.bytes.len() < size { c.rays.bytes.push(0) }
+    let before = c.uploads.len()
+    if (try put_places(mut c, index, all)) is .Err(e) {
+        // What an earlier call wrote stays as a whole.
+        while c.uploads.len() > before { let _ = c.uploads.try_pop() }
+        fail e
     }
+    // Nothing orders two copies to one place within a list, so what waited for this scene until now goes.
+    let kept: u64 = 0
+    for i in 0..c.uploads.len() {
+        if i < before && c.uploads[i] is .Places { to, .. } && to == index { continue }
+        c.uploads[kept] = c.uploads[i]
+        kept += 1
+    }
+    while c.uploads.len() > kept { let _ = c.uploads.try_pop() }
+    c.rays.scenes[index].count = std.num.max<u64>(all.len(), 1).to_u32()
+}
+
+/// In pieces that chunks of the usual size hold, for larger ones are made anew each time.
+priv fn put_places(mut c: Card, index: u32, all: [bgame.RayInstance]) needs { Dx12 } fails { bgame.GpuError } {
     // Mask 0: no ray sees that point, wherever it stands.
     if all.is_empty() {
         bgame.put_f32s(mut c.rays.bytes, 0, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
         bgame.put_u32s(mut c.rays.bytes, 48, [0, 0, (c.rays.nobody.address.raw & 0xFFFF_FFFF).to_u32(), (c.rays.nobody.address.raw >> 32).to_u32()])
+        put_piece(mut c, index, 0, bgame.RAY_INSTANCE_SIZE)?
+        return
     }
-    for i in 0..all.len() { all[i].put(mut c.rays.bytes, i * bgame.RAY_INSTANCE_SIZE, c.rays.meshes[all[i].mesh.index()].address.raw) }
+    let first: u64 = 0
+    while first < all.len() {
+        let count = std.num.min<u64>(all.len() - first, PIECE / bgame.RAY_INSTANCE_SIZE)
+        for i in 0..count {
+            let one = all[first + i]
+            one.put(mut c.rays.bytes, i * bgame.RAY_INSTANCE_SIZE, c.rays.meshes[one.mesh.index()].address.raw)
+        }
+        put_piece(mut c, index, first * bgame.RAY_INSTANCE_SIZE, count * bgame.RAY_INSTANCE_SIZE)?
+        first += count
+    }
+}
+priv fn put_piece(mut c: Card, index: u32, offset: u64, size: u64) needs { Dx12 } fails { bgame.GpuError } {
+    let (chunk, from) = take_room(mut c, size)?
+    let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
     Dx12.put(m, from, c.rays.bytes[0..size])
-    c.uploads.push(.Places { chunk, from, to: index, size })
-    c.rays.scenes[index].count = count.to_u32()
+    c.uploads.push(.Places { chunk, from, to: index, offset, size })
 }
 
 // --- Commands --------------------------------------------------------------------------------

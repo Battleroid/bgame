@@ -129,12 +129,94 @@ priv fn verify_rays() needs { bgame.Gpu } {
     check_rays(first, .None, .None)
 }
 
+/// Many meshes that all move.
+priv linear struct Crowd {
+    priv meshes: Vec<bgame.RayMesh>
+    priv low: bgame.Buffer
+    priv high: bgame.Buffer
+    priv scene: bgame.RayScene
+    priv met: bgame.Buffer
+    priv group: bgame.BindGroup
+}
+priv fn mesh_id(c: Crowd, i: u32) -> bgame.RayMeshId { c.meshes[i].id() }
+/// A square around the middle of a ray's square, with no edge under a ray.
+priv fn tile(z: f32) -> Vec<u32> { floats([-0.2, -0.2, z, 1.3, -0.2, z, -0.2, 1.3, z, -0.2, 1.3, z, 1.3, -0.2, z, 1.3, 1.3, z]) }
+
+/// As many meshes as there are rays, each with room for far more than it holds. Together they need more memory to be built
+/// in than is there, and half of them come when the first half was just handed over.
+priv fn verify_crowd() needs { bgame.Gpu } {
+    let shader = shader_rays()
+    defer bgame.Gpu.destroy_shader(move shader)
+    let l = layout([entry(0, bgame.STAGE_COMPUTE, .RayScene), entry(1, bgame.STAGE_COMPUTE, .Storage)])
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = must(try bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: shader.id(), entry: "look", groups: [l.id()] }))
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let scene = must(try bgame.Gpu.create_ray_scene(bgame.RaySceneDesc { instances: 20_000 }))
+    let met = buffer(1024, bgame.BUF_STORAGE | bgame.BUF_COPY_SRC)
+    let g = group(l, [bgame.bind(0, scene.bound()), bgame.bind(1, met.whole().bound())])
+    let c = Crowd { meshes: Vec.new_linear(), low: buffer_of(bgame.BUF_RAYS, tile(0.0)), high: buffer_of(bgame.BUF_RAYS, tile(3.0)), scene, met, group: g }
+    defer end_crowd(move c)
+    for half in 0..2u32 {
+        for _ in 0..32u32 { c.meshes.push_linear(must(try bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: 30_000, triangles: 10_000, indices: .None, moves: true, made: .FastToBuild }))) }
+        let e = bgame.Gpu.begin_encoder()
+        for i in half * 32..half * 32 + 32 { e.build_ray_mesh(mesh_id(c, i), bgame.RayTriangles { corners: c.low.whole(), corner_count: 6, triangles: 2 }) }
+        let _ = must(try bgame.Gpu.submit(move e))
+    }
+    // Many that no ray sees, and the crowd at the end: the list goes up in pieces.
+    let all: Vec<bgame.RayInstance> = []
+    for _ in 0..19_936u32 { all.push(bgame.RayInstance { mesh: mesh_id(c, 0), place: moved(0.0, 0.0, 5.0), mask: 2 }) }
+    for i in 0..64u32 { all.push(bgame.RayInstance { mesh: mesh_id(c, i), place: moved((i % 8).to_f32(), (i / 8).to_f32(), (i % 5).to_f32()), number: 100 + i }) }
+    let frames = bgame.Frames.new(2)
+    // Every other frame up, and down again. After some of them nothing is allocated.
+    for n in 0..8u32 { crowd_frame(c, p.id(), all, mut frames, n % 2 == 1) }
+    crowd_warm(c, p.id(), all, mut frames)
+    for up in [true, false] {
+        crowd_frame(c, p.id(), all, mut frames, up)
+        let seen = read_words(c.met)
+        for i in 0..64u32 {
+            let want = 10.0 - (i % 5).to_f32() - (if up { 3.0f32 } else { 0.0 })
+            let .Some((far, number, place)) = told(seen, (i % 8).to_u64(), (i / 8).to_u64()) else { return assert false }
+            // The corners are no round numbers, and WARP is off by a millionth.
+            assert number == 100 + i && place == 19_936 + i && std.f32.abs(far - want) < 0.001
+        }
+    }
+}
+priv fn end_crowd(move c: Crowd) needs { bgame.Gpu } {
+    let Crowd { meshes, low, high, scene, met, group } = move c
+    bgame.Gpu.destroy_bind_group(move group)
+    bgame.Gpu.destroy_buffer(move met)
+    // Before its meshes, and while the card may still use all of them.
+    bgame.Gpu.destroy_ray_scene(move scene)
+    meshes.drain_with { move m => bgame.Gpu.destroy_ray_mesh(move m) }
+    bgame.Gpu.destroy_buffer(move low)
+    bgame.Gpu.destroy_buffer(move high)
+}
+priv fn crowd_frame(c: Crowd, p: bgame.ComputePipelineId, all: [bgame.RayInstance], mut frames: bgame.Frames, up: bool) needs { bgame.Gpu } {
+    let _ = must(try frames.begin())
+    done(try bgame.Gpu.write_ray_scene(c.scene, all[0..64]))
+    done(try bgame.Gpu.write_ray_scene(c.scene, all))
+    let e = bgame.Gpu.begin_encoder()
+    let corners = if up { c.high.whole() } else { c.low.whole() }
+    for i in 0..64u32 { e.refit_ray_mesh(mesh_id(c, i), bgame.RayTriangles { corners, corner_count: 6, triangles: 2 }) }
+    e.build_ray_scene(c.scene.id())
+    let pass = e.begin_compute(bgame.ComputePassDesc {})
+    pass.set_pipeline(p)
+    pass.set_bind_group(0, c.group.id(), [])
+    pass.dispatch(1, 1, 1)
+    frames.end(must(try bgame.Gpu.submit(pass.end())))
+}
+@budget(max_heap_allocs: 0)
+priv fn crowd_warm(c: Crowd, p: bgame.ComputePipelineId, all: [bgame.RayInstance], mut frames: bgame.Frames) needs { bgame.Gpu } {
+    for n in 0..8u32 { crowd_frame(c, p, all, mut frames, n % 2 == 1) }
+}
+
 /// WARP always has rays, and a card may not: then it says so.
 priv fn verify_rays_on(o: Options) needs { Dx12 } fails { bgame.GpuError } {
     let before = close_card(open_card(.None, o)?)
     provide { NoWindow, Compiler, Driver(.None, o), bgame.Gpu.Hosted } {
         if bgame.Gpu.limits().rays {
             verify_rays()
+            verify_crowd()
             let found = Complaints.taken()
             assert found == []
         } else {
@@ -187,7 +269,11 @@ test "life: builds and rays wait for each other" (seed: u64, mut t: std.Tape) {
             continue
         }
         let size = 1 + t.pick(4096)
+        // Only for a reason: builds that don't need each other and fit run beside each other.
+        let taken: u64 = if busy.is_empty() { 0 } else { round_up(busy[busy.len() - 1].1, RAY_STEP) }
+        let reason = traced || taken + size > room || built.any({ b => b == what || (b >= 6) != (what >= 6) })
         let (waits, at) = place_build(mut o, what >= 6, last[what], size, room)
+        assert waits == reason
         if waits {
             built.clear()
             busy.clear()
