@@ -21,11 +21,12 @@
 - **Culling:** `camera.frustum()`, then `sees(bounds.moved(matrix))`.
 - **Many at once:** `Mat4.mul_each` for a skeleton, `Noise.fbm_each` for ground. Same bits as one by one.
 - **Smooth turns:** `slerp` is even, `toward` is cheaper and good enough for small angles.
+- **Always drawn:** `Aabb.ENDLESS` as bounds.
 - `Camera.with_size` ignores a minimized window; `Mat4.perspective` refuses one.
 
 ### Fast versions
 
-A file with a `// Kernel:` header is tuned, and its plain version is in the test it names. Measured with `blood bench` on a Ryzen 9 7950X3D, before and after:
+A file with a `// Kernel:` header is tuned, and names the plain version and the test that compares both. Measured with `blood bench` on a Ryzen 9 7950X3D, before and after:
 
 | What | Plain | Fast |
 |---|---|---|

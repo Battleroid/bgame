@@ -57,6 +57,16 @@ test "a box grows from nothing around points" {
     assert !b.overlaps(Aabb.EMPTY)
 }
 
+test "what is always drawn stays so when it is moved" {
+    let m = Mat4.look_at(vec3(1.0, 2.0, 3.0), Vec3 {}, vec3(0.0, 1.0, 0.0))
+    let most = vec3(std.f32.MAX, std.f32.MAX, std.f32.MAX)
+    let ground = Aabb { min: vec3(std.f32.NEG_INFINITY, -1.0, std.f32.NEG_INFINITY), max: vec3(std.f32.INFINITY, 0.0, std.f32.INFINITY) }
+    for b in [Aabb.ENDLESS, Aabb { min: most.scale(-1.0), max: most }, ground] {
+        assert b.moved(m) == Aabb.ENDLESS && b.moved(Mat4.identity()) == Aabb.ENDLESS
+        assert Camera {}.frustum().sees(b.moved(m))
+    }
+}
+
 test "a moved box holds every moved point" (seed: u64) {
     let r = Rng.new(seed)
     for _ in 0u32..200 {
@@ -135,6 +145,20 @@ test "a ray along a box's faces" {
     assert Ray { from: vec3(0.0, 0.0, 5.0), dir: along }.meets_box(Aabb.EMPTY, 9.0).is_none()
 }
 
+test "no ray meets nothing, and a ray that is none meets no box" (seed: u64) {
+    let r = Rng.new(seed)
+    let b = Aabb.around(Vec3 {}, vec3(1.0, 1.0, 1.0))
+    for _ in 0u32..50 {
+        let ray = Ray { from: golden_point(mut r, 3.0), dir: golden_point(mut r, 1.0).unit() }
+        assert ray.meets_box(Aabb.EMPTY, 99.0).is_none()
+        assert ray.meets_box(Aabb { min: b.max, max: b.min }, 99.0).is_none()
+        assert ray.meets_box(Aabb.ENDLESS, 99.0) == .Some(0.0)
+    }
+    let none = std.f32.NAN
+    assert Ray { from: vec3(0.0, 0.0, 5.0), dir: vec3(none, none, none) }.meets_box(b, 9.0).is_none()
+    assert Ray { from: vec3(none, 0.0, 5.0), dir: vec3(0.1, 0.0, -1.0) }.meets_box(b, 9.0).is_none()
+}
+
 test "a ray meets a triangle at the point it was aimed at, from both sides" (seed: u64) {
     let r = Rng.new(seed)
     for _ in 0u32..300 {
@@ -156,6 +180,18 @@ test "a ray meets a triangle at the point it was aimed at, from both sides" (see
         // Past the edge from b to c.
         let past = a.add(b.sub(a).scale(1.1)).add(c.sub(a).scale(0.1))
         assert Ray { from, dir: past.sub(from) }.meets_triangle(a, b, c, 2.0).is_none()
+    }
+}
+
+test "corners on one line are never met, also where rounding leaves them a sliver" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..1000 {
+        let a = golden_point(mut r, 5.0)
+        let way = golden_point(mut r, 5.0)
+        let b = a.add(way.scale(r.range(0.1, 1.0)))
+        let from = golden_point(mut r, 20.0)
+        let aim = a.add(way.scale(r.range(-0.5, 1.5)))
+        assert Ray { from, dir: aim.sub(from) }.meets_triangle(a, b, a.add(way), 9.0).is_none()
     }
 }
 

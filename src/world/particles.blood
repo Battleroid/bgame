@@ -16,15 +16,15 @@ pub fn Particle.alive(p: Particle) -> bool { p.age < p.life }
 /// A particle taken apart, so that the pool has an array for each number and eight particles move at once. Public only
 /// because `std.SoA` hides the views of a private one from us too.
 @derive(Copy, std.SoA)
-pub struct Mote { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, age: f32, life: f32 }
+pub struct Pool.Mote { x: f32, y: f32, z: f32, vx: f32, vy: f32, vz: f32, age: f32, life: f32 }
 
 /// A ring of particles.
-pub struct Pool { priv motes: Mote.SoA, priv next: u64 }
+pub struct Pool { priv motes: Pool.Mote.SoA, priv next: u64 }
 
 /// Room for `size` particles. One without any takes every `spawn` and shows nothing.
 pub fn Pool.new(size: u64) -> Pool {
-    let motes = Mote.SoA.with_capacity(size)
-    for _ in 0..size { motes.push(Mote { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, age: 0.0, life: 0.0 }) }
+    let motes = Pool.Mote.SoA.with_capacity(size)
+    for _ in 0..size { motes.push(Pool.Mote { x: 0.0, y: 0.0, z: 0.0, vx: 0.0, vy: 0.0, vz: 0.0, age: 0.0, life: 0.0 }) }
     Pool { motes, next: 0 }
 }
 
@@ -34,7 +34,7 @@ pub fn Pool.size(p: Pool) -> u64 { p.motes.len() }
 /// Takes the place of the one that was spawned longest ago, also if that is still alive.
 pub fn Pool.spawn(mut p: Pool, at: Vec3, vel: Vec3, life: f32) {
     if p.size() == 0 { return }
-    let mote = Mote { x: at.x, y: at.y, z: at.z, vx: vel.x, vy: vel.y, vz: vel.z, age: 0.0, life }
+    let mote = Pool.Mote { x: at.x, y: at.y, z: at.z, vx: vel.x, vy: vel.y, vz: vel.z, age: 0.0, life }
     p.motes.set(p.next, mote) catch { NotFound { .. } => assert false }
     p.next = if p.next + 1 == p.size() { 0 } else { p.next + 1 }
 }

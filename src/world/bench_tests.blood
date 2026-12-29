@@ -23,7 +23,7 @@ pub fn bench_path_64x64(mut b: std.perf.Bencher) -> u64 {
     let finder = PathFinder.new()
     let k: u64 = 0
     while b.step() {
-        if finder.find(g, Cell { id: 0 }, Cell { id: 4095 }) is .Some(p) { k = k.wrapping_add(p.len()) }
+        if finder.find(g, nth(g, 0), nth(g, 4095)) is .Some(p) { k = k.wrapping_add(p.len()) }
     }
     k
 }

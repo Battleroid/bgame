@@ -60,7 +60,7 @@ test "the search finds the same path as the plain one, cell by cell" (seed: u64)
             let start = r.below(w * d)
             let goal = r.below(w * d)
             let got: Option<Vec<u32>> = .None
-            if finder.find(g, Cell { id: start }, Cell { id: goal }) is .Some(path) { got = .Some([c.id for c in path]) }
+            if finder.find(g, nth(g, start), nth(g, goal)) is .Some(path) { got = .Some([number(g, c) for c in path]) }
             assert got == plain_path(g, start, goal)
         }
     }
@@ -74,35 +74,37 @@ test "a path goes around a wall, one free step at a time" {
     let finder = PathFinder.new()
     let .Some(path) = finder.find(g, start, goal) else { assert false; return }
     assert path.len() == 9 && path[0] == start && path[8] == goal
-    for i in 1..path.len() { assert steps_between(g, path[i - 1].id, path[i].id) == 1 && !g.is_blocked(path[i]) }
+    for i in 1..path.len() { assert steps_between(g, number(g, path[i - 1]), number(g, path[i])) == 1 && !g.is_blocked(path[i]) }
 }
 
 test "no path where there is none" {
     let g = NavGrid.new(2, 2, [false, true, true, false])
     let finder = PathFinder.new()
-    assert finder.find(g, Cell { id: 0 }, Cell { id: 3 }).is_none()
-    assert finder.find(g, Cell { id: 0 }, Cell { id: 1 }).is_none() && finder.find(g, Cell { id: 1 }, Cell { id: 0 }).is_none()
-    g.set_blocked(Cell { id: 1 }, false)
-    let .Some(path) = finder.find(g, Cell { id: 0 }, Cell { id: 3 }) else { assert false; return }
+    assert finder.find(g, nth(g, 0), nth(g, 3)).is_none()
+    assert finder.find(g, nth(g, 0), nth(g, 1)).is_none() && finder.find(g, nth(g, 1), nth(g, 0)).is_none()
+    g.set_blocked(nth(g, 1), false)
+    let .Some(path) = finder.find(g, nth(g, 0), nth(g, 3)) else { assert false; return }
     assert path.len() == 3
 }
 
 test "the way to where one stands is that cell" {
     let g = NavGrid.new(1, 1, [false])
     let finder = PathFinder.new()
-    let .Some(path) = finder.find(g, Cell { id: 0 }, Cell { id: 0 }) else { assert false; return }
+    let .Some(path) = finder.find(g, nth(g, 0), nth(g, 0)) else { assert false; return }
     assert path.len() == 1
 }
 
-test "outside a grid there are no cells, and another grid's cells lead nowhere" {
+test "outside a grid there are no cells, and it leads to none" {
     let g = NavGrid.new(5, 2, [false; 10])
     assert g.cell(5, 0).is_none() && g.cell(0, 2).is_none()
     let .Some(c) = g.cell(3, 1) else { assert false; return }
-    assert g.xy(c) == (3, 1)
+    assert c.xy() == (3, 1)
     let finder = PathFinder.new()
-    assert finder.find(NavGrid.new(2, 2, [false; 4]), Cell { id: 0 }, c).is_none()
+    let .Some(right) = g.cell(3, 0) else { assert false; return }
+    assert finder.find(NavGrid.new(2, 2, [false; 4]), Cell { x: 0, y: 0 }, right).is_none()
+    assert finder.find(NavGrid.new(2, 2, [false; 4]), Cell { x: 0, y: 0 }, c).is_none()
     let empty = NavGrid.new(0, 7, [])
-    assert empty.cell(0, 0).is_none() && finder.find(empty, Cell { id: 0 }, Cell { id: 0 }).is_none()
+    assert empty.cell(0, 0).is_none() && finder.find(empty, Cell { x: 0, y: 0 }, Cell { x: 0, y: 0 }).is_none()
 }
 
 test "searches don't mix, also when their count starts over" {
@@ -110,7 +112,7 @@ test "searches don't mix, also when their count starts over" {
     let finder = PathFinder.new()
     finder.search = std.u32.MAX - 3
     for _ in 0u32..8 {
-        let .Some(path) = finder.find(g, Cell { id: 0 }, Cell { id: 63 }) else { assert false; return }
+        let .Some(path) = finder.find(g, nth(g, 0), nth(g, 63)) else { assert false; return }
         assert path.len() == 15
     }
     assert finder.search == 5
@@ -122,7 +124,7 @@ priv fn check_find_allocates_nothing(mut f: PathFinder, g: NavGrid, a: Cell, b: 
 test "a search allocates nothing once the finder has seen the like" {
     let r = Rng.new(6)
     let g = NavGrid.new(32, 32, [r.chance(0.2) for _ in 0u32..1024])
-    let pairs = [(Cell { id: r.below(1024) }, Cell { id: r.below(1024) }) for _ in 0u32..40]
+    let pairs = [(nth(g, r.below(1024)), nth(g, r.below(1024))) for _ in 0u32..40]
     let finder = PathFinder.new()
     let found: u32 = 0
     for p in pairs { let _ = finder.find(g, p.0, p.1) }

@@ -79,6 +79,32 @@ test "what flattens space has no inverse" {
     assert mat4([0.0; 16]).inverse().is_none()
 }
 
+test "what flattens onto a slanted plane has no inverse either, and what only thins has one" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0u32..200 {
+        let rot = Quat.about(golden_point(mut r, 1.0).unit(), r.range(-3.0, 3.0))
+        let there = Place { rot }.to_mat4()
+        let back = Place { rot: rot.inverse() }.to_mat4()
+        let thin = Mat4.identity()
+        thin.m[5] = 0.0
+        let flat = there.mul(thin).mul(back)
+        assert flat.inverse().is_none() && flat.normal_matrix().is_none()
+        thin.m[5] = 0.001
+        let leaf = there.mul(thin).mul(back)
+        assert leaf.inverse().is_some() && leaf.normal_matrix().is_some()
+    }
+}
+
+test "with near and far swapped, depth is reversed" {
+    let p = Mat4.perspective(1.0, 1.0, 100.0, 0.5)
+    assert std.f32.abs(p.transform_point(vec3(0.0, 0.0, -0.5)).z - 1.0) < 0.0001
+    assert std.f32.abs(p.transform_point(vec3(0.0, 0.0, -100.0)).z) < 0.0001
+    let f = Frustum.from_view_proj(p)
+    let small = vec3(0.1, 0.1, 0.1)
+    assert f.sees(Aabb.around(vec3(0.0, 0.0, -50.0), small)) && !f.sees(Aabb.around(vec3(0.0, 0.0, -120.0), small))
+    assert !f.sees(Aabb.around(vec3(0.0, 0.0, 5.0), small))
+}
+
 test "normals stay at a right angle to a surface that is stretched" (seed: u64) {
     let r = Rng.new(seed)
     for _ in 0u32..100 {

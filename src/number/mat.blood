@@ -17,8 +17,10 @@ pub fn Mat4.identity() -> Mat4 {
 }
 
 /// Right-handed perspective, `fov_y` radians high. Clip space is +Y down, with depth 0 at `near` and 1 at `far`.
+/// With `near` the larger one, depth is reversed.
 pub fn Mat4.perspective(fov_y: f32, aspect: f32, near: f32, far: f32) -> Mat4
-    requires fov_y > 0.0 && fov_y < PI && aspect > 0.0 && near > 0.0 && far > near && far < std.f32.INFINITY
+    requires fov_y > 0.0 && fov_y < PI && aspect > 0.0 && near > 0.0 && far > 0.0 && near != far
+        && near < std.f32.INFINITY && far < std.f32.INFINITY
 {
     let f = 1.0 / std.f32.tan(fov_y * 0.5)
     mat4([
@@ -62,41 +64,48 @@ pub fn Mat4.transpose(a: Mat4) -> Mat4 {
     ])
 }
 
+/// The 2x2 determinants of the two columns from `at` on, for each pair of rows; sums instead if `sign` is 1.
+priv fn minors(m: [f64], at: u64, sign: f64) -> [f64; 6] {
+    let a = m[at..at + 4]
+    let b = m[at + 4..at + 8]
+    [
+        a[0] * b[1] + sign * b[0] * a[1], a[0] * b[2] + sign * b[0] * a[2], a[0] * b[3] + sign * b[0] * a[3],
+        a[1] * b[2] + sign * b[1] * a[2], a[1] * b[3] + sign * b[1] * a[3], a[2] * b[3] + sign * b[2] * a[3],
+    ]
+}
+
 /// What undoes `a`, or `.None` if nothing does because `a` flattens space. Worked out in `f64`, so that a camera's
 /// matrix can be undone to find what is under the mouse.
 pub fn Mat4.inverse(a: Mat4) -> Option<Mat4> {
     let m = [x.to_f64() for x in a.m]
-    // The 2x2 determinants of the first two columns, then of the last two.
-    let s0 = m[0] * m[5] - m[4] * m[1]
-    let s1 = m[0] * m[6] - m[4] * m[2]
-    let s2 = m[0] * m[7] - m[4] * m[3]
-    let s3 = m[1] * m[6] - m[5] * m[2]
-    let s4 = m[1] * m[7] - m[5] * m[3]
-    let s5 = m[2] * m[7] - m[6] * m[3]
-    let c0 = m[8] * m[13] - m[12] * m[9]
-    let c1 = m[8] * m[14] - m[12] * m[10]
-    let c2 = m[8] * m[15] - m[12] * m[11]
-    let c3 = m[9] * m[14] - m[13] * m[10]
-    let c4 = m[9] * m[15] - m[13] * m[11]
-    let c5 = m[10] * m[15] - m[14] * m[11]
-    let k = 1.0 / (s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0)
+    let s = minors(m, 0, -1.0)
+    let c = minors(m, 8, -1.0)
+    let det = s[0] * c[5] - s[1] * c[4] + s[2] * c[3] + s[3] * c[2] - s[4] * c[1] + s[5] * c[0]
+    // The same sum with nothing taken away. What is left of it for a flat matrix is the rounding of its `f32`s, up to
+    // 1.4e-7 of it; a camera 10 km out that sees from a centimeter to 5 km still has 2.7e-7.
+    let n = [x.abs() for x in m]
+    let u = minors(n, 0, 1.0)
+    let v = minors(n, 8, 1.0)
+    let most = u[0] * v[5] + u[1] * v[4] + u[2] * v[3] + u[3] * v[2] + u[4] * v[1] + u[5] * v[0]
+    if !(det.abs() > 2.0e-7 * most) { return .None }
+    let k = 1.0 / det
     let out = mat4([
-        ((m[5] * c5 - m[6] * c4 + m[7] * c3) * k).to_f32(),
-        ((-m[1] * c5 + m[2] * c4 - m[3] * c3) * k).to_f32(),
-        ((m[13] * s5 - m[14] * s4 + m[15] * s3) * k).to_f32(),
-        ((-m[9] * s5 + m[10] * s4 - m[11] * s3) * k).to_f32(),
-        ((-m[4] * c5 + m[6] * c2 - m[7] * c1) * k).to_f32(),
-        ((m[0] * c5 - m[2] * c2 + m[3] * c1) * k).to_f32(),
-        ((-m[12] * s5 + m[14] * s2 - m[15] * s1) * k).to_f32(),
-        ((m[8] * s5 - m[10] * s2 + m[11] * s1) * k).to_f32(),
-        ((m[4] * c4 - m[5] * c2 + m[7] * c0) * k).to_f32(),
-        ((-m[0] * c4 + m[1] * c2 - m[3] * c0) * k).to_f32(),
-        ((m[12] * s4 - m[13] * s2 + m[15] * s0) * k).to_f32(),
-        ((-m[8] * s4 + m[9] * s2 - m[11] * s0) * k).to_f32(),
-        ((-m[4] * c3 + m[5] * c1 - m[6] * c0) * k).to_f32(),
-        ((m[0] * c3 - m[1] * c1 + m[2] * c0) * k).to_f32(),
-        ((-m[12] * s3 + m[13] * s1 - m[14] * s0) * k).to_f32(),
-        ((m[8] * s3 - m[9] * s1 + m[10] * s0) * k).to_f32(),
+        ((m[5] * c[5] - m[6] * c[4] + m[7] * c[3]) * k).to_f32(),
+        ((-m[1] * c[5] + m[2] * c[4] - m[3] * c[3]) * k).to_f32(),
+        ((m[13] * s[5] - m[14] * s[4] + m[15] * s[3]) * k).to_f32(),
+        ((-m[9] * s[5] + m[10] * s[4] - m[11] * s[3]) * k).to_f32(),
+        ((-m[4] * c[5] + m[6] * c[2] - m[7] * c[1]) * k).to_f32(),
+        ((m[0] * c[5] - m[2] * c[2] + m[3] * c[1]) * k).to_f32(),
+        ((-m[12] * s[5] + m[14] * s[2] - m[15] * s[1]) * k).to_f32(),
+        ((m[8] * s[5] - m[10] * s[2] + m[11] * s[1]) * k).to_f32(),
+        ((m[4] * c[4] - m[5] * c[2] + m[7] * c[0]) * k).to_f32(),
+        ((-m[0] * c[4] + m[1] * c[2] - m[3] * c[0]) * k).to_f32(),
+        ((m[12] * s[4] - m[13] * s[2] + m[15] * s[0]) * k).to_f32(),
+        ((-m[8] * s[4] + m[9] * s[2] - m[11] * s[0]) * k).to_f32(),
+        ((-m[4] * c[3] + m[5] * c[1] - m[6] * c[0]) * k).to_f32(),
+        ((m[0] * c[3] - m[1] * c[1] + m[2] * c[0]) * k).to_f32(),
+        ((-m[12] * s[3] + m[13] * s[1] - m[14] * s[0]) * k).to_f32(),
+        ((m[8] * s[3] - m[9] * s[1] + m[10] * s[0]) * k).to_f32(),
     ])
     for x in out.m { if !x.is_finite() { return .None } }
     .Some(out)
@@ -108,7 +117,9 @@ pub fn Mat4.normal_matrix(a: Mat4) -> Option<Mat4> {
     let x = a.axis(0)
     let y = a.axis(1)
     let z = a.axis(2)
-    let k = 1.0 / x.dot(y.cross(z))
+    let volume = x.dot(y.cross(z))
+    if !(volume.abs() > 1.0e-6 * x.length() * y.length() * z.length()) { return .None }
+    let k = 1.0 / volume
     let nx = y.cross(z).scale(k)
     let ny = z.cross(x).scale(k)
     let nz = x.cross(y).scale(k)

@@ -7,7 +7,9 @@ pub const DT: f32 = 0.016666668
 pub const PI: f32 = 3.1415927
 pub const TAU: f32 = 6.2831855
 
-pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 requires lo <= hi { if x < lo { lo } else if x > hi { hi } else { x } }
+/// `x`, but at least `lo` and at most `hi`. Never stops a game: if the two are crossed, as the margins of a tiny window
+/// can be, the answer is one of them.
+pub fn clamp(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else if x > hi { hi } else { x } }
 pub fn saturate(x: f32) -> f32 { clamp(x, 0.0, 1.0) }
 pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 

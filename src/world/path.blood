@@ -2,9 +2,13 @@
 /// where several are equally short, so two games in lockstep walk the same way.
 namespace bgame
 
-/// One cell of a grid. Only a grid makes one, so it is never outside it.
+/// One cell of a grid, by column and row. Only a grid makes one, so it is never outside that grid. In a smaller one it
+/// may be: `NavGrid.holds` tells.
 @derive(Copy, Eq)
-pub struct Cell { priv id: u32 }
+pub struct Cell { priv x: u32, priv y: u32 }
+
+/// The column and the row.
+pub fn Cell.xy(c: Cell) -> (u32, u32) { (c.x, c.y) }
 
 /// `width` by `depth` cells, each free or blocked.
 pub struct NavGrid { priv width: u32, priv depth: u32, priv blocked: Vec<bool> }
@@ -18,20 +22,21 @@ pub fn NavGrid.new(width: u32, depth: u32, blocked: [bool]) -> NavGrid
 
 /// `.None` outside the grid.
 pub fn NavGrid.cell(g: NavGrid, x: u32, y: u32) -> Option<Cell> {
-    if x < g.width && y < g.depth { .Some(Cell { id: y * g.width + x }) } else { .None }
+    if x < g.width && y < g.depth { .Some(Cell { x, y }) } else { .None }
 }
 
-/// The column and the row of `c`.
-pub fn NavGrid.xy(g: NavGrid, c: Cell) -> (u32, u32) requires g.holds(c) { (c.id % g.width, c.id / g.width) }
+/// Its place in `blocked`, and back.
+priv fn number(g: NavGrid, c: Cell) -> u32 { c.y * g.width + c.x }
+priv fn nth(g: NavGrid, id: u32) -> Cell { Cell { x: id % g.width, y: id / g.width } }
 
-/// Whether `c` is a cell of a grid of this size.
-pub fn NavGrid.holds(g: NavGrid, c: Cell) -> bool { c.id.to_u64() < g.blocked.len() }
+/// Whether the grid reaches as far as `c`.
+pub fn NavGrid.holds(g: NavGrid, c: Cell) -> bool { c.x < g.width && c.y < g.depth }
 
-pub fn NavGrid.is_blocked(g: NavGrid, c: Cell) -> bool requires g.holds(c) { g.blocked[c.id.to_u64()] }
+pub fn NavGrid.is_blocked(g: NavGrid, c: Cell) -> bool requires g.holds(c) { g.blocked[number(g, c).to_u64()] }
 
 /// A door that closes, a wall that falls.
 pub fn NavGrid.set_blocked(mut g: NavGrid, c: Cell, blocked: bool) requires g.holds(c) {
-    g.blocked[c.id.to_u64()] = blocked
+    g.blocked[number(g, c).to_u64()] = blocked
 }
 
 /// Steps from `a` to `b` if nothing were in the way: never more than there really are.
@@ -85,22 +90,23 @@ pub struct PathFinder {
 pub fn PathFinder.new() -> PathFinder { PathFinder { search: 0, visits: [], open: [], heap: [], path: [] } }
 
 /// The cells of a shortest path, `start` and `goal` included, good until the next search. `.None` if there is none, or
-/// if either is blocked or no cell of this grid.
+/// if either is blocked or outside this grid.
 pub fn PathFinder.find(mut f: PathFinder, g: NavGrid, start: Cell, goal: Cell) -> Option<[Cell]> from { f } {
     if !g.holds(start) || !g.holds(goal) || g.is_blocked(start) || g.is_blocked(goal) { return .None }
     f.begin(g.blocked.len())
-    f.reach(g, start.id, NONE, 0, goal.id)
+    let end = number(g, goal)
+    f.reach(g, number(g, start), NONE, 0, end)
     while !f.heap.is_empty() {
         let cell = f.take_best()
-        if cell == goal.id { return .Some(f.walk_back(goal.id)) }
+        if cell == end { return .Some(f.walk_back(g, end)) }
         if f.visits[cell.to_u64()].closed { continue }
         f.visits[cell.to_u64()].closed = true
         let steps = f.visits[cell.to_u64()].steps + 1
         let x = cell % g.width
-        if cell >= g.width { f.reach(g, cell - g.width, cell, steps, goal.id) }
-        if cell / g.width + 1 < g.depth { f.reach(g, cell + g.width, cell, steps, goal.id) }
-        if x > 0 { f.reach(g, cell - 1, cell, steps, goal.id) }
-        if x + 1 < g.width { f.reach(g, cell + 1, cell, steps, goal.id) }
+        if cell >= g.width { f.reach(g, cell - g.width, cell, steps, end) }
+        if cell / g.width + 1 < g.depth { f.reach(g, cell + g.width, cell, steps, end) }
+        if x > 0 { f.reach(g, cell - 1, cell, steps, end) }
+        if x + 1 < g.width { f.reach(g, cell + 1, cell, steps, end) }
     }
     .None
 }
@@ -218,10 +224,10 @@ priv fn PathFinder.sink(mut f: PathFinder) {
     f.put(at, place)
 }
 
-priv fn PathFinder.walk_back(mut f: PathFinder, goal: u32) -> [Cell] {
+priv fn PathFinder.walk_back(mut f: PathFinder, g: NavGrid, goal: u32) -> [Cell] {
     let at = goal
     while at != NONE {
-        f.path.push(Cell { id: at })
+        f.path.push(nth(g, at))
         at = f.visits[at.to_u64()].from
     }
     f.path.reverse()

@@ -42,7 +42,9 @@ pub fn World.despawn(mut w: World, e: Entity) -> bool {
     true
 }
 
-pub fn World.is_alive(w: World, e: Entity) -> bool { e.idx.to_u64() < w.gen.len() && w.gen[e.idx.to_u64()] == e.gen }
+pub fn World.is_alive(w: World, e: Entity) -> bool {
+    e.idx.to_u64() < w.gen.len() && w.gen[e.idx.to_u64()] == e.gen
+}
 
 /// How many are alive. Counts the slots that ran out of generations as well: one after two billion entities in it.
 pub fn World.len(w: World) -> u64 { w.gen.len() - w.free.len() }
@@ -72,7 +74,8 @@ priv fn Column.find<T: Copy + Storable>(c: Column<T>, e: Entity) -> Option<u64> 
 }
 
 /// Gives `e` this component. False, and nothing changes, if it has one already (`set` changes it) or if `e` is older
-/// than the entity that has one in the same slot, and so must be dead.
+/// than the entity that has one in the same slot, and so must be dead. A column doesn't know who is alive: a dead entity
+/// whose slot is empty here gets the component, until `sweep`.
 pub fn Column.insert<T: Copy + Storable>(mut c: Column<T>, e: Entity, value: T) -> bool {
     while c.slots.len() <= e.idx.to_u64() { c.slots.push(0) }
     let slot = c.slots[e.idx.to_u64()].to_u64()

@@ -31,7 +31,14 @@ pub fn Aabb.overlaps(a: Aabb, b: Aabb) -> bool {
     a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z && b.min.z <= a.max.z
 }
 
-/// The box around this one after `m` has moved, turned and scaled it: from a model's bounds to those in the world.
+/// Holds everything: for what is always drawn, such as a sky.
+pub const Aabb.ENDLESS: Aabb = Aabb {
+    min: Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY }
+    max: Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+}
+
+/// The box around this one after `m` has moved, turned and scaled it: from a model's bounds to those in the world. One
+/// that is endless in any direction, or too large to work with, answers `ENDLESS`.
 pub fn Aabb.moved(b: Aabb, m: Mat4) -> Aabb {
     if b.is_empty() { return b }
     let h = b.half()
@@ -41,7 +48,8 @@ pub fn Aabb.moved(b: Aabb, m: Mat4) -> Aabb {
         (a[1] * h.x).abs() + (a[5] * h.y).abs() + (a[9] * h.z).abs(),
         (a[2] * h.x).abs() + (a[6] * h.y).abs() + (a[10] * h.z).abs(),
     )
-    Aabb.around(m.transform_point(b.center()), half)
+    let center = m.transform_point(b.center())
+    if center.is_finite() && half.is_finite() { Aabb.around(center, half) } else { Aabb.ENDLESS }
 }
 
 /// All points `p` with `normal · p + offset == 0`. `normal` has length 1 and points to the inner side.
@@ -75,7 +83,8 @@ pub fn Frustum.from_view_proj(a: Mat4) -> Frustum {
     ] }
 }
 
-/// False only if nothing of `b` can be seen. A box just past a corner may still answer true.
+/// False only if nothing of `b` can be seen, as exactly as the camera's matrix itself is. A box just past a corner may
+/// still answer true.
 pub fn Frustum.sees(f: Frustum, b: Aabb) -> bool {
     if b.is_empty() { return false }
     let c = b.center()
@@ -93,8 +102,10 @@ pub struct Ray { pub from: Vec3, pub dir: Vec3 }
 
 pub fn Ray.at(r: Ray, t: f32) -> Vec3 { r.from.add(r.dir.scale(t)) }
 
-/// How far along the ray it enters `b`, if it does within `reach`. 0 from inside.
+/// How far along the ray it enters `b`, if it does within `reach`. 0 from inside. An empty box is never met, and
+/// neither is anything by a ray that isn't finite.
 pub fn Ray.meets_box(r: Ray, b: Aabb, reach: f32) -> Option<f32> {
+    if b.is_empty() || !r.from.is_finite() || !r.dir.is_finite() { return .None }
     let enter: f32 = 0.0
     let leave = reach
     for (from, dir, lo, hi) in [
@@ -116,13 +127,14 @@ pub fn Ray.meets_box(r: Ray, b: Aabb, reach: f32) -> Option<f32> {
 }
 
 /// How far along the ray it meets the triangle `a`, `b`, `c`, from either side, if it does within `reach`. A triangle
-/// without an area is never met.
+/// without an area is never met, nor one seen exactly from its edge.
 pub fn Ray.meets_triangle(r: Ray, a: Vec3, b: Vec3, c: Vec3, reach: f32) -> Option<f32> {
     let ab = b.sub(a)
     let ac = c.sub(a)
     let p = r.dir.cross(ac)
     let det = ab.dot(p)
-    if det == 0.0 { return .None }
+    // Of corners on one line, or a ray in the triangle's plane, only rounding is left.
+    if !(det.abs() > 1.0e-6 * p.length() * ab.length()) { return .None }
     let s = r.from.sub(a)
     let u = s.dot(p) / det
     let q = s.cross(ab)

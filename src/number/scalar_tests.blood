@@ -6,6 +6,11 @@ test "a smooth step of no width is a step, not a NaN" {
     assert smooth(2.0, 2.0, 2.1) == 1.0
 }
 
+test "crossed limits answer one of them" {
+    assert clamp(5.0, 0.0, 1.0) == 1.0 && clamp(-5.0, 0.0, 1.0) == 0.0 && clamp(0.5, 0.0, 1.0) == 0.5
+    assert clamp(5.0, 10.0, 4.0) == 10.0 && clamp(50.0, 10.0, 4.0) == 4.0
+}
+
 test "smooth runs either way" {
     assert smooth(0.0, 4.0, 2.0) == 0.5
     assert smooth(4.0, 0.0, 1.0) > 0.5

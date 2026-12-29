@@ -36,8 +36,8 @@ test "golden: paths, down to which of several shortest ones" {
         for _ in 0u32..4 {
             let from = r.below(w * d)
             let to = r.below(w * d)
-            if finder.find(g, Cell { id: from }, Cell { id: to }) is .Some(p) {
-                for c in p { check_in(mut h, c.id.to_f32()) }
+            if finder.find(g, nth(g, from), nth(g, to)) is .Some(p) {
+                for c in p { check_in(mut h, number(g, c).to_f32()) }
             }
             check_in(mut h, -1.0)
         }

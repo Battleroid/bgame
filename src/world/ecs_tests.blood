@@ -111,9 +111,12 @@ test "a world and its column do what a plain list does" (seed: u64, mut t: std.T
         if action == 2 {
             assert w.despawn(e) == lives
             all[i].lives = false
-        } else if action == 3 && lives {
-            assert col.insert(e, step) == has.is_none()
-            if has.is_none() {
+        } else if action == 3 {
+            // Also for the dead, unless the slot has one of the same or a younger entity.
+            let taken = false
+            for k in all { if k.e.idx == e.idx && k.e.gen >= e.gen && k.has.is_some() { taken = true } }
+            assert col.insert(e, step) != taken
+            if !taken {
                 // Whoever was there before is replaced.
                 for k in mut all { if k.e.idx == e.idx { k.has = .None } }
                 all[i].has = .Some(step)
