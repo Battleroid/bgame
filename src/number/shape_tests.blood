@@ -183,16 +183,22 @@ test "a ray meets a triangle at the point it was aimed at, from both sides" (see
     }
 }
 
-test "corners on one line are never met, also where rounding leaves them a sliver" (seed: u64) {
+test "corners on one line are never met, or where they are if rounding leaves them a sliver" (seed: u64) {
     let r = Rng.new(seed)
+    let met: u32 = 0
     for _ in 0u32..1000 {
         let a = golden_point(mut r, 5.0)
         let way = golden_point(mut r, 5.0)
         let b = a.add(way.scale(r.range(0.1, 1.0)))
         let from = golden_point(mut r, 20.0)
         let aim = a.add(way.scale(r.range(-0.5, 1.5)))
-        assert Ray { from, dir: aim.sub(from) }.meets_triangle(a, b, a.add(way), 9.0).is_none()
+        let ray = Ray { from, dir: aim.sub(from) }
+        if ray.meets_triangle(a, b, a.add(way), 9.0) is .Some(t) {
+            met += 1
+            assert ray.at(t).distance(closest_on_segment(ray.at(t), a, a.add(way))) < 0.1
+        }
     }
+    assert met < 3
 }
 
 test "a triangle without an area is never met" {

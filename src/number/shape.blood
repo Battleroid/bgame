@@ -134,7 +134,7 @@ pub fn Ray.meets_triangle(r: Ray, a: Vec3, b: Vec3, c: Vec3, reach: f32) -> Opti
     let p = r.dir.cross(ac)
     let det = ab.dot(p)
     // Of corners on one line, or a ray in the triangle's plane, only rounding is left.
-    if !(det.abs() > 1.0e-6 * p.length() * ab.length()) { return .None }
+    if !(det.abs() > 1.0e-5 * p.length() * ab.length()) { return .None }
     let s = r.from.sub(a)
     let u = s.dot(p) / det
     let q = s.cross(ab)
