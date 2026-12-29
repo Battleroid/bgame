@@ -11,7 +11,7 @@ priv fn pixel(bytes: Vec<u8>, width: u64, x: u64, y: u64) -> [u8; 4] {
 }
 
 /// Three targets of two formats, a uniform with a dynamic offset, viewport and scissor.
-priv fn prove_paint() needs { bgame.Gpu } {
+priv fn verify_paint() needs { bgame.Gpu } {
     let shader = shader_paint()
     defer bgame.Gpu.destroy_shader(move shader)
     let nothing = layout([])
@@ -78,7 +78,7 @@ priv fn prove_paint() needs { bgame.Gpu } {
 priv const SQUARE: [f32; 12] = [0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.5, 0.0]
 
 /// Vertex, index and instance buffers with a base, depth, and the same draws from arguments on the card.
-priv fn prove_mesh() needs { bgame.Gpu } {
+priv fn verify_mesh() needs { bgame.Gpu } {
     let shader = shader_mesh()
     defer bgame.Gpu.destroy_shader(move shader)
     // One square that is never drawn, then one near and one far away.
@@ -159,7 +159,7 @@ priv fn prove_mesh() needs { bgame.Gpu } {
 }
 
 /// First vertex, base vertex and first instance reach the shader, and after them a draw that has none.
-priv fn prove_count() needs { bgame.Gpu } {
+priv fn verify_count() needs { bgame.Gpu } {
     let shader = shader_count()
     defer bgame.Gpu.destroy_shader(move shader)
     let color = texture(flat(4, 4, .R32Uint, TARGET))
@@ -190,7 +190,7 @@ priv fn prove_count() needs { bgame.Gpu } {
 }
 
 /// A flat texture and a list through samplers, and a depth that one pass tests against, compares with and reads.
-priv fn prove_look() needs { bgame.Gpu } {
+priv fn verify_look() needs { bgame.Gpu } {
     look_with(0, 153)
     // At 0.6 a step is 2 to the power of -24, so this many are 0.2: 0.8 is 204.
     look_with(3_355_443, 204)
@@ -278,7 +278,7 @@ priv fn look_with(bias: i32, deep: u8) needs { bgame.Gpu } {
 priv const WORDS: u32 = 100
 
 /// Dispatches that count on what those before them wrote, with uniform, read and written buffers.
-priv fn prove_work() needs { bgame.Gpu } {
+priv fn verify_work() needs { bgame.Gpu } {
     let shader = shader_work()
     defer bgame.Gpu.destroy_shader(move shader)
     let l = layout([entry(0, bgame.STAGE_COMPUTE, .Uniform(true)), entry(1, bgame.STAGE_COMPUTE, .ReadStorage), entry(2, bgame.STAGE_COMPUTE, .Storage)])
@@ -327,7 +327,7 @@ priv fn prove_work() needs { bgame.Gpu } {
 }
 
 /// The largest buffer that can be bound, up to its last word.
-priv fn prove_largest() needs { bgame.Gpu } {
+priv fn verify_largest() needs { bgame.Gpu } {
     let shader = shader_work()
     defer bgame.Gpu.destroy_shader(move shader)
     let l = layout([entry(2, bgame.STAGE_COMPUTE, .Storage)])
@@ -350,7 +350,7 @@ priv fn prove_largest() needs { bgame.Gpu } {
 }
 
 /// Storage textures, flat and in a list, and each mip made from the one before.
-priv fn prove_store() needs { bgame.Gpu } {
+priv fn verify_store() needs { bgame.Gpu } {
     let shader = shader_work()
     defer bgame.Gpu.destroy_shader(move shader)
     let nothing = layout([])
@@ -407,7 +407,7 @@ priv fn prove_store() needs { bgame.Gpu } {
 }
 
 /// Blending, and a strip.
-priv fn prove_blend() needs { bgame.Gpu } {
+priv fn verify_blend() needs { bgame.Gpu } {
     let shader = shader_paint()
     defer bgame.Gpu.destroy_shader(move shader)
     let nothing = layout([])

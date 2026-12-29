@@ -11,12 +11,12 @@ test "life: nothing is left behind" {
     provide { Dx12 } {
         let before = holders()?
         provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } {
-            prove_paint()
-            prove_look()
-            prove_buffers()
-            prove_times()
-            prove_many_groups()
-            prove_refusals()
+            verify_paint()
+            verify_look()
+            verify_buffers()
+            verify_times()
+            verify_many_groups()
+            verify_refusals()
             // Written, and never submitted.
             let b = buffer_of(bgame.BUF_COPY_SRC, [1, 2, 3])
             bgame.Gpu.destroy_buffer(move b)
@@ -47,7 +47,7 @@ priv fn take_away(software: bool) needs { Dx12, Harm } fails { bgame.GpuError } 
 
 /// `busy`: while it still works. WARP then goes on writing to memory that is freed, for its threads don't stop as a card
 /// does, so only a card is asked that.
-priv fn prove_loss(software: bool, busy: bool) needs { bgame.Gpu, Dx12, Harm } {
+priv fn verify_loss(software: bool, busy: bool) needs { bgame.Gpu, Dx12, Harm } {
     let size: u64 = 100_000_000
     let b = buffer(size, bgame.BUF_COPY_DST | bgame.BUF_COPY_SRC)
     defer bgame.Gpu.destroy_buffer(move b)
@@ -78,17 +78,17 @@ priv fn prove_loss(software: bool, busy: bool) needs { bgame.Gpu, Dx12, Harm } {
 @target(os: "windows")
 test "life: a card that goes away" {
     provide { Dx12, Harm } {
-        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_loss(true, false) }
+        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { verify_loss(true, false) }
         assert holders()? == 0
-        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { prove_count() }
+        provide { Offscreen(ON_WARP), bgame.Gpu.Hosted } { verify_count() }
     }
 }
 @target(os: "windows")
 @tag("gpu")
 test "life: a card that goes away while it works" {
     provide { Dx12, Harm } {
-        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_loss(false, true) }
-        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { prove_count() }
+        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { verify_loss(false, true) }
+        provide { Offscreen(ON_CARD), bgame.Gpu.Hosted } { verify_count() }
     }
 }
 
@@ -120,14 +120,14 @@ test "life: debug layer" {
         free_if(move there)
         let ran = try {
             provide { Offscreen(Options { debug: true, ..ON_WARP }), bgame.Gpu.Hosted } {
-                prove_paint()
-                prove_mesh()
-                prove_look()
-                prove_work()
-                prove_store()
-                prove_buffers()
-                prove_times()
-                prove_warm()
+                verify_paint()
+                verify_mesh()
+                verify_look()
+                verify_work()
+                verify_store()
+                verify_buffers()
+                verify_times()
+                verify_warm()
                 let found = Complaints.taken()
                 assert found == []
             }

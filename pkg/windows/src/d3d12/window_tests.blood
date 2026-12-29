@@ -14,7 +14,7 @@ priv fn next_frame() -> bgame.SurfaceFrame needs { bgame.Gpu } {
 }
 
 /// Opened, shown, drawn to twice, given back, resized and shown at once.
-priv fn prove_frames() needs { bgame.Gpu } {
+priv fn verify_frames() needs { bgame.Gpu } {
     assert bgame.Gpu.surface_format() == .Some(.Bgra8Unorm)
     let sizes: [(u32, u32); 4] = [(64, 48), (200, 100), (1, 1), (64, 48)]
     for i in 0..4u64 {
@@ -38,7 +38,7 @@ priv fn on_window(o: Options, times: u32) needs { bgame_windows.window.Win, Dx12
     provide { bgame_windows.window.Driver, bgame.Window.Hosted } {
         let w = bgame.Window.open(bgame.WindowDesc { title: "bgame", width: 64, height: 48 })?
         defer bgame.Window.close(move w)
-        for _ in 0..times { provide { Driver(w, o), bgame.Gpu.Hosted } { prove_frames() } }
+        for _ in 0..times { provide { Driver(w, o), bgame.Gpu.Hosted } { verify_frames() } }
         if o.renderer is .Software { assert holders()? == 0 }
     }
 }
@@ -53,7 +53,7 @@ test "warp: window" { provide { bgame_windows.window.Win, Dx12 } { on_window(ON_
 
 /// The card goes while a frame is open, so nobody gives that back and the layer has to end with it. The next one can
 /// have the window.
-priv fn prove_lost_frame() needs { bgame.Gpu, Dx12, Harm } {
+priv fn verify_lost_frame() needs { bgame.Gpu, Dx12, Harm } {
     done(try bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: 64, height: 48 }))
     let f = next_frame()
     clear_frame(f, 1.0)
@@ -68,8 +68,8 @@ test "warp: lost with a frame open" {
         provide { bgame_windows.window.Driver, bgame.Window.Hosted } {
             let w = bgame.Window.open(bgame.WindowDesc { title: "bgame", width: 64, height: 48 })?
             defer bgame.Window.close(move w)
-            provide { Driver(w, ON_WARP), bgame.Gpu.Hosted } { prove_lost_frame() }
-            provide { Driver(w, ON_WARP), bgame.Gpu.Hosted } { prove_frames() }
+            provide { Driver(w, ON_WARP), bgame.Gpu.Hosted } { verify_lost_frame() }
+            provide { Driver(w, ON_WARP), bgame.Gpu.Hosted } { verify_frames() }
             assert holders()? == 0
         }
     }

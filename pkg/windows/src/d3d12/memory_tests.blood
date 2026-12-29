@@ -26,7 +26,7 @@ priv fn cleared(f: bgame.TextureFormat) -> Vec<u8> {
 priv const FORMATS: [bgame.TextureFormat; 13] = [.R8Unorm, .Rg8Unorm, .Rgba8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .Bgra8UnormSrgb, .R16Float, .Rg16Float, .Rgba16Float, .R32Float, .Rgba32Float, .R32Uint, .Rgba32Uint]
 
 /// Every format is new with zeros, is cleared in one part and nowhere else, and is copied and written byte for byte.
-priv fn prove_formats() needs { bgame.Gpu } {
+priv fn verify_formats() needs { bgame.Gpu } {
     for f in FORMATS {
         let d = bgame.TextureDesc { layers: 2, mips: 2, ..flat(6, 6, f, bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC | bgame.TEX_COPY_DST) }
         let t = texture(d)
@@ -62,7 +62,7 @@ priv fn sown(i: u64) -> u8 { (i * 7 % 251 + 1).to_u8() }
 priv fn bytes_for(r: gpu.RowLayout) -> Vec<u8> { [sown(i) for i in 0..r.total_bytes()] }
 
 /// Uploads and copies: their order, large ones, and that each submission sees what was written before it.
-priv fn prove_buffers() needs { bgame.Gpu } {
+priv fn verify_buffers() needs { bgame.Gpu } {
     let bits = bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST | bgame.BUF_STORAGE
     let a = buffer(64, bits)
     defer bgame.Gpu.destroy_buffer(move a)
@@ -106,7 +106,7 @@ priv fn prove_buffers() needs { bgame.Gpu } {
     assert read_words(large)[1_048_575] == 1_048_575
 }
 
-priv fn prove_times() needs { bgame.Gpu } {
+priv fn verify_times() needs { bgame.Gpu } {
     assert bgame.Gpu.limits().timestamps
     let set = must(try bgame.Gpu.create_timestamps(6))
     defer bgame.Gpu.destroy_timestamps(move set)
@@ -127,7 +127,7 @@ priv fn prove_times() needs { bgame.Gpu } {
 }
 
 /// More groups than the first heap has room for, then new ones in the places of old ones. What was made before stays right.
-priv fn prove_many_groups() needs { bgame.Gpu } {
+priv fn verify_many_groups() needs { bgame.Gpu } {
     let shader = shader_work()
     defer bgame.Gpu.destroy_shader(move shader)
     let l = layout([entry(0, bgame.STAGE_COMPUTE, .Uniform(false)), entry(1, bgame.STAGE_COMPUTE, .ReadStorage), entry(2, bgame.STAGE_COMPUTE, .Storage)])
@@ -253,7 +253,7 @@ priv fn draw_warm(s: Scene, rows: gpu.RowLayout, mut frames: bgame.Frames) needs
     }
 }
 
-priv fn prove_warm() needs { bgame.Gpu } {
+priv fn verify_warm() needs { bgame.Gpu } {
     let s = scene()
     defer end_scene(move s)
     let rows = must(try bgame.TextureFormat.Rgba8Unorm.tight_rows(16, 16))
@@ -266,7 +266,7 @@ priv fn prove_warm() needs { bgame.Gpu } {
 }
 
 /// What the driver turns down comes back as an error, and everything goes on.
-priv fn prove_refusals() needs { bgame.Gpu } {
+priv fn verify_refusals() needs { bgame.Gpu } {
     let bad: [u8; 40] = [68; 40]
     let head: Vec<u8> = b"DXBC"
     for i in 4..40u64 { head.push(i.to_u8()) }
