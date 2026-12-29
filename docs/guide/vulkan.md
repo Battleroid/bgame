@@ -8,7 +8,7 @@ provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driv
 
 `.None` draws offscreen. `Options { renderer: .Software }` takes a driver that needs no card, `debug: true` switches the validation layer on. `cards()` lists what is there and the first thing that each lacks.
 
-**A card needs** Vulkan 1.2 with timeline semaphores and dynamic rendering (part of 1.3, before that `VK_KHR_dynamic_rendering`). The rest is in `lacks` in `device.blood`.
+**A card needs** Vulkan 1.2 with timeline semaphores and dynamic rendering and `robustImageAccess`. Every card of 1.3 has these two, by its specification; before that they are `VK_KHR_dynamic_rendering` and `VK_EXT_image_robustness`. A card without them is refused with `NoDevice`, and `cards()` says why: shaders leave it to the card to see that a load lies outside a texture (`shaders.md`). The rest is in `lacks` in `device.blood`.
 
 ## Where to change what
 
@@ -47,7 +47,7 @@ blood build bgame_vulkan_tests.screen.main -o build/screen.exe
 ```
 
 - `examples/conformance` proves what is drawn. `examples/vulkan` tries what that can't see: a swapchain, resizing, minimizing, work in flight, frames without an allocation. `vulkan` draws to a headless surface. NVIDIA's driver and Mesa on Windows have none: there it draws offscreen alone and says so. `screen` needs Windows: it opens a window on top of all others and reads its pixels from the screen.
-- **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. `hidden` lets the screen give no picture back, and adds up who waits for one. Run it after a change to how anything is made or freed. `screen` takes the same words, for a driver without a headless surface.
+- **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. That the device is asked for `robustImageAccess`, and that a card without is refused, every run looks at: on NVIDIA's driver, Mesa and SwiftShader the pictures are the same without it, so `conformance` can't tell. `hidden` lets the screen give no picture back, and adds up who waits for one. Run it after a change to how anything is made or freed. `screen` takes the same words, for a driver without a headless surface.
 - **`software` without a software driver installed:** Chrome and Edge bring SwiftShader. Set `VK_DRIVER_FILES` to the `vk_swiftshader_icd.json` beside their program.
 - **`debug`** needs the validation layer (`vulkan-validationlayers` on Ubuntu) and fails `Unsupported` without it. When that found an error, the program traps as the driver closes; a warning or a note is only printed. `vulkan`, `screen` and `conformance vulkan` take the word `debug`.
 - **Barriers** are looked at only with `VK_LAYER_VALIDATE_SYNC=1` in the environment, and what shaders do to storage only with `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` as well: without that a missing barrier before a dispatch goes unnoticed. Layers before 1.3.296, Ubuntu 24.04's among them, don't follow a timeline semaphore in this check and call a hazard what the program waited for. They take `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`.

@@ -104,6 +104,30 @@ priv fn two_at_once(s: bgame.Shader, l: bgame.BindGroupLayout) needs { bgame.Gpu
     }
 }
 
+/// Shaders leave it to the card to see that a load from a texture lies outside. Without that no driver here gave anything else,
+/// so no picture can tell. This looks at what the device was asked for, and at how a card without it is refused.
+priv fn image_checks(mut r: Report, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    // No call has this number, so none fails.
+    Sys.fail_at(std.u32.MAX, -2)
+    defer Sys.fail_at(0, 0)
+    open_and_close(options)?
+    r.same("the device was asked for robustImageAccess", Sys.image_checks(), 1)
+    Sys.no_image_checks(1)
+    defer Sys.no_image_checks(0)
+    let how = try open_and_close(options)
+    r.same("a card without robustImageAccess", how, .Err(.NoDevice))
+    r.same("things left after that", Sys.live(), 0)
+    let said = false
+    for c in bgame_vulkan.cards()? { if c.lacks is .Some(why) && why.starts_with("robustImageAccess") { said = true } }
+    r.same("`cards` says why", said, true)
+}
+priv fn open_and_close(options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk } fails { bgame.GpuError } {
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } {
+        let b = buffer(16, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+        bgame.Gpu.destroy_buffer(move b)
+    }
+}
+
 /// While nobody can see the window `present` waits once for the next picture, and `acquire` says `None` without waiting.
 priv fn unseen(mut r: Report, w: bgame.OpenWindow, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
     // No call has this number, so none fails.

@@ -207,6 +207,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 
 **Vulkan**
 - Turn on `robustBufferAccess`: the shaders don't check the ends of buffers. `maxStorageBufferRange` is `max_storage_size`.
+- Turn on `robustImageAccess`: nor do they check the places of `textureLoad`, but for the mip (`shaders.md`).
 - The swapchain's image must be `PRESENT_SRC` at `present`, and nothing in the list says so.
 
 **D3D12**
