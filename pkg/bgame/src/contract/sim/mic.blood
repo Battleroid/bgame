@@ -14,6 +14,8 @@ pub service MicTape {
     fn block(on: bool)
     /// The next `start` fails.
     fn fail_start(error: MicError)
+    /// Microphones don't answer from now on, so a `start` stays `Starting`, or they do again.
+    fn hold_starts(on: bool)
     /// What the system does to the sound from the next `start` or change of microphone on. Without this it does as the game
     /// wishes.
     fn grant(effects: MicEffects)
@@ -32,7 +34,12 @@ priv linear struct SimMics {
     priv fault: Option<MicError> = .None
     priv granted: Option<MicEffects> = .None
     priv missed: u64 = 0
+    priv held: bool = false
+    priv changes: u64 = 0
+    /// `start` was answered with a microphone.
     priv wanted: bool = false
+    /// `start` was not answered yet.
+    priv asked: bool = false
     /// The one that is listened to.
     priv on: Option<MicId> = .None
 }
@@ -49,8 +56,8 @@ priv fn mics_tell(mut m: SimMics, move event: MicEvent, effects: Option<MicEffec
     let feed = std.mem.replace(mut m.feed, .None)
     match move feed {
         .Some(f) => {
-            f.tell(move event)
             if effects is .Some(e) { f.tell_effects(e) }
+            f.tell(move event)
             mic_feed_drop(std.mem.replace(mut m.feed, .Some(move f)))
         }
         .None => {}
@@ -62,9 +69,37 @@ priv fn mics_find(m: SimMics) -> Option<MicId> {
     for x in m.there { if (if m.desc.mic is .Some(id) { x.id == id } else { x.is_default }) { return .Some(x.id.clone()) } }
     .None
 }
+priv fn mics_has(all: [MicInfo], id: MicId) -> bool {
+    for x in all { if x.id == id { return true } }
+    false
+}
 priv fn as_wished(on: bool) -> Effect { if on { .On } else { .Off } }
 priv fn mics_effects(m: SimMics) -> MicEffects {
     m.granted ?? MicEffects { echo: as_wished(m.desc.echo), noise: as_wished(m.desc.noise), gain: as_wished(m.desc.gain) }
+}
+
+/// What the game wants now.
+priv fn mics_begin(mut m: SimMics) -> bool {
+    match move std.mem.replace(mut m.feed, .None) {
+        .Some(f) => {
+            let on = f.begin()
+            mic_feed_drop(std.mem.replace(mut m.feed, .Some(move f)))
+            on
+        }
+        .None => false
+    }
+}
+/// Answers a `start`, unless nobody does.
+priv fn mics_answer(mut m: SimMics) {
+    if !m.asked || m.held { return }
+    m.asked = false
+    let why: Option<MicError> = if std.mem.replace(mut m.fault, .None) is .Some(e) { .Some(e) } else if m.blocked { .Some(.Blocked) } else if mics_find(m) is .None { .Some(.NoDevice) } else { .None }
+    if why is .Some(e) {
+        mics_tell(mut m, .Failed(e), .None)
+        return
+    }
+    m.wanted = true
+    mics_settle(mut m)
 }
 
 /// Looks again after something changed, as a platform does.
@@ -90,6 +125,7 @@ pub layer MicDriver.Sim: MicDriver, MicTape {
     defer mics_end(move st)
 
     fn list() -> Vec<MicInfo> fails { MicError } { st.with { mut m => m.there.clone() } }
+    fn changes() -> u64 { st.with { mut m => m.changes } }
     fn message() -> str { "simulated" }
     fn open(desc: MicDesc, move feed: MicFeed) fails { MicError } {
         let old = st.with { mut m =>
@@ -102,27 +138,19 @@ pub layer MicDriver.Sim: MicDriver, MicTape {
     fn close() {
         let feed = st.with { mut m =>
             m.wanted = false
+            m.asked = false
             m.on = .None
             std.mem.replace(mut m.feed, .None)
         }
         assert feed is .Some(_)
         mic_feed_drop(move feed)
     }
-    fn start() fails { MicError } {
+    fn wake() {
         st.with { mut m =>
-            assert !m.wanted
-            if std.mem.replace(mut m.fault, .None) is .Some(e) { fail e }
-            if m.blocked { fail .Blocked }
-            if mics_find(m) is .None { fail .NoDevice }
-            m.wanted = true
-            mics_settle(mut m)
-        }
-    }
-    fn stop() {
-        st.with { mut m =>
-            assert m.wanted
             m.wanted = false
             m.on = .None
+            m.asked = mics_begin(mut m)
+            mics_answer(mut m)
         }
     }
 
@@ -142,6 +170,8 @@ pub layer MicDriver.Sim: MicDriver, MicTape {
     fn miss(samples: u64) { st.with { mut m => m.missed += samples } }
     fn plug(mics: Vec<MicInfo>) {
         st.with { mut m =>
+            for x in mics { if !mics_has(m.there, x.id) { m.changes += 1 } }
+            for x in m.there { if !mics_has(mics, x.id) { m.changes += 1 } }
             m.there = mics.clone()
             mics_settle(mut m)
         }
@@ -153,6 +183,12 @@ pub layer MicDriver.Sim: MicDriver, MicTape {
         }
     }
     fn fail_start(error: MicError) { st.with { mut m => m.fault = .Some(error) } }
+    fn hold_starts(on: bool) {
+        st.with { mut m =>
+            m.held = on
+            mics_answer(mut m)
+        }
+    }
     fn grant(effects: MicEffects) { st.with { mut m => m.granted = .Some(effects) } }
     fn is_hearing() -> bool { st.with { mut m => m.on is .Some(_) } }
 }

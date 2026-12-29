@@ -47,6 +47,7 @@ From `AudioFeed.write` until the sound is on its way to the device, measured wit
 | 1024 | 61 ms |
 | 2048, the default | 81 ms |
 
+- **`AudioFeed.delay` tells a game,** from what waits in the ring and what Windows says is before it. In the same measurement it said 49, 59 and 81 ms.
 - About 40 ms of it are behind the ring (Windows says 43): 22 in the device's buffer, which is always kept full, and the rest in Windows. The device's own electronics come on top, and only a microphone could tell how much.
 - **The ring is what a game can save.** It has to last from one picture to the next and a block of 10 ms: 1024 are 21 ms.
 - **`IAudioClient3` wouldn't help here:** every device of the PC this was tried on gives 480 frames as its shortest block, the same as without it.
@@ -111,7 +112,9 @@ provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Capture } {
 }
 ```
 
-- **A thread of its own,** built like the one for sound, only while the game listens. `start` waits until the microphone hears or can't, `stop` until nobody listens any more: Windows then stops showing the microphone as in use.
+- **A thread of its own,** built like the one for sound. It opens the microphone at `start` and lets go of it at `stop`: Windows then stops showing it as in use.
+- **The game never waits for it.** What it wants is a number in the ring, the turn: each `start` and `stop` makes another one, and what the thread hears or says for an earlier turn goes nowhere. A thread that is closed while its microphone doesn't answer is set aside. The end of the layer waits for those, and `open` refuses while there are four.
+- **`Mic.changes`** has a thread too, the lookout, from the first call to the end of the layer. When Windows reports any device, and every 10 seconds, it compares the list of microphones with the one before. It isn't in the multimedia class, for nothing hurries it. Both threads begin in `mic_thread`, so a game allows one callback for them.
 - **The default one is Windows' default for calls,** which may be another than its default for recording.
 - **Echo, noise and gain are Windows' work,** or the microphone's driver's. If the game wishes for any of them the stream is opened as one for calls (`AudioCategory_Communications`), and what may be switched is switched. `Mic.effects` tells what Windows says is on right now: `Missing` if this microphone doesn't have it, `Unknown` if Windows can't say, which it can from Windows 11 on.
 - **The echo is that of the device the game plays through,** also after a change of it: `Speaker` in `thread.blood` hands its ID over, and `MicReport.own_echo` says whether Windows took it. Where it doesn't let one choose, it takes the default device.
@@ -130,8 +133,18 @@ provide { bgame_windows.audio.Wasapi, bgame_windows.audio.Capture } {
 
 About 10 of these are Windows' block. That microphone hands over up to three at once and loses 1 to 25% of what it hears, also for a program that does nothing else, so a real one should do better.
 
+How long a game is held up by each call, twenty times with that microphone (`mic calls ID`), in milliseconds:
+
+| | Half | Longest |
+|---|---|---|
+| `Mic.open` | 0.11 | 0.17 |
+| `Mic.start`, `stop`, `close` | under 0.01 | 0.01 |
+| from `start` until it hears, which nobody waits for | 8 | 23 |
+| `Audio.open`, which waits for the device | 20 | 28 |
+| `Audio.close`, which waits for the thread | 3 | 7 |
+
 ## Trying it
 
 `blood build tone.main -o build/tone.exe`, then `tone` for two seconds of a quiet tone and `tone x` for the other commands. Recordings hear every program that plays on that device, so measure on one that nobody uses. `tone devices` shows the IDs.
 
-`blood build mic.main -o build/mic.exe`, then `mic` says what there is. `devices` opens no microphone, everything else names the one it opens. `mic round MIC SPEAKER` sends clicks through a cable, or a virtual pair. Nothing that is heard is written anywhere.
+`blood build mic.main -o build/mic.exe`, then `mic` says what there is. `devices` and `changes` open no microphone, everything else names the one it opens. `mic round MIC SPEAKER` sends clicks through a cable, or a virtual pair. Nothing that is heard is written anywhere.

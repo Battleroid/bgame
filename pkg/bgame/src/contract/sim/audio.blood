@@ -10,6 +10,8 @@ pub service AudioTape {
     fn fail_open(error: AudioError)
     /// The headphones are pulled out with nothing else to play on, or are back.
     fn set_lost(on: bool)
+    /// How long a sample takes from the ring until it is heard, or `None` when the system can't say.
+    fn tell_ahead(ahead: Option<std.time.Duration>)
     fn is_open() -> bool
 }
 
@@ -79,5 +81,16 @@ pub layer AudioDriver.Sim: AudioDriver, AudioTape {
     }
     fn fail_open(error: AudioError) { st.with { mut s => s.fault = .Some(error) } }
     fn set_lost(on: bool) { st.with { mut s => s.lost = on } }
+    fn tell_ahead(ahead: Option<std.time.Duration>) {
+        st.with { mut s =>
+            match move speaker_take(mut s) {
+                .Some(t) => {
+                    t.tell_ahead(ahead)
+                    tap_drop(std.mem.replace(mut s.tap, .Some(move t)))
+                }
+                .None => {}
+            }
+        }
+    }
     fn is_open() -> bool { st.with { mut s => s.tap is .Some(_) } }
 }

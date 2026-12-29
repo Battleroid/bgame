@@ -269,3 +269,33 @@ test "nothing stays open after streams that came and went" {
         assert open_files() == before
     }
 }
+
+@target(os: "linux") @tag("sound")
+test "how late the sound is counts the ring and the device, and is unknown while nothing plays" {
+    provide { System, std.sys.Threads.Live, Sound, bgame.Audio.Hosted } {
+        let (s, feed) = bgame.Audio.open(bgame.AudioDesc {})?
+        defer bgame.Audio.close(move s)
+        defer feed.close()
+        assert feed.delay() is .None
+        let some: Vec<f32> = Vec.filled(4096, 0.0f32)
+        bgame.Audio.start(s)?
+        // Full, empty, and full again: 43 ms of ring make the difference, and 40 may lie in the device.
+        let (full, empty) = (0i64, 1_000_000_000i64)
+        for i in 0..100 {
+            if i < 50 { let _ = feed.write(some) }
+            nap(5)
+            if feed.delay() is .Some(d) {
+                if i > 10 && i < 50 { full = std.num.max(full, d.ns) }
+                if i > 80 { empty = std.num.min(empty, d.ns) }
+            }
+        }
+        assert full > 45_000_000 && full < 100_000_000 && empty < 45_000_000
+        bgame.Audio.pause(s)?
+        let quiet = false
+        for _ in 0..100 {
+            nap(5)
+            quiet = quiet || feed.delay() is .None
+        }
+        assert quiet
+    }
+}

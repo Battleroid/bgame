@@ -4,7 +4,7 @@ namespace tone
 priv const RATE: u64 = 48_000
 
 /// What was recorded of a stream, and how it went.
-priv struct Take { tape: Tape, report: bgame_windows.audio.SoundReport, starved: u64, message: str, late_us: u64 }
+priv struct Take { tape: Tape, report: bgame_windows.audio.SoundReport, starved: u64, message: str, late_us: u64, told: Vec<f64> }
 
 /// Opens a stream, lets `next` say every frame that is played for `ms`, and records it. `step` is how many of them the
 /// game sleeps between two looks at the ring. `next` gets the number of the
@@ -20,6 +20,8 @@ priv fn take(device: Option<str>, desc: bgame.AudioDesc, ms: u64, step: u64, nex
     let tape = Tape { samples: [], marks: [] }
     let frame: Vec<f32> = Vec.filled(desc.channels.to_u64(), 0.0f32)
     let sent: u64 = 0
+    // What the feed said about each frame.
+    let told: Vec<f64> = []
     let until = std.perf.now_ns() + ms * 1_000_000
     let last = std.perf.now_ns()
     let late: u64 = 0
@@ -27,6 +29,7 @@ priv fn take(device: Option<str>, desc: bgame.AudioDesc, ms: u64, step: u64, nex
         for _ in 0..feed.room() {
             next(sent, mut frame)
             let _ = feed.write(frame)
+            if feed.delay() is .Some(d) { told.push(d.ns.to_f64()) }
             sent += 1
         }
         if bgame.Audio.state(stream) is .Paused { try { bgame.Audio.start(stream)? } catch { e => fail .Sound(e) } }
@@ -38,7 +41,7 @@ priv fn take(device: Option<str>, desc: bgame.AudioDesc, ms: u64, step: u64, nex
         nap(step)
     }
     let .Some(report) = bgame_windows.audio.WasapiSound.report() else { fail .NotHeard }
-    Take { tape, report, starved: feed.starved(), message: bgame.Audio.message(), late_us: late / 1000 }
+    Take { tape, report, starved: feed.starved(), message: bgame.Audio.message(), late_us: late / 1000, told }
 }
 
 priv fn db(x: f64) -> str {
@@ -139,7 +142,10 @@ priv fn delays(device: Option<str>) needs { bgame.Audio, bgame_windows.audio.Was
             high = std.num.max(high, d)
             sum += d
         }
-        say("delay: ring $room, written to recorded ${ms_text(sum / n.to_f64())} ms (${ms_text(low)} to ${ms_text(high)}) in $n clicks of ${written.len()}; Windows says ${ms_text(t.report.ahead_us.to_f64() * 1000.0)} ms behind the ring; starved ${t.starved}, device ran dry ${t.report.gaps}")
+        let said: f64 = 0.0
+        for d in t.told { said += d }
+        said /= std.num.max(t.told.len(), 1).to_f64()
+        say("delay: ring $room, written to recorded ${ms_text(sum / n.to_f64())} ms (${ms_text(low)} to ${ms_text(high)}) in $n clicks of ${written.len()}; `delay` said ${ms_text(said)}; Windows says ${ms_text(t.report.ahead_us.to_f64() * 1000.0)} ms behind the ring; starved ${t.starved}, device ran dry ${t.report.gaps}")
     }
 }
 

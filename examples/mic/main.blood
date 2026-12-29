@@ -4,10 +4,12 @@ namespace mic
 
 priv const USAGE: str = """
 mic devices                 which microphones there are, with their IDs. Opens none
+mic changes                 counts those that come and go for a minute. Opens none
 mic level MIC               how loud it is for ten seconds, played back after a second
 mic quiet MIC               the same without playing it back
 mic late MIC [busy]         how long a sound takes from the microphone to the game's task, for half a minute;
                             busy: beside a thread for every core that does nothing but work
+mic calls MIC               how long a game is held up by each call, twenty times over
 mic round MIC SPEAKER       plays clicks on that device and listens for them: the whole way there and back. For a cable, or a
                             pair of virtual devices such as Steam's
 MIC is an ID, or `default`. Only the commands that take one open a microphone.
@@ -45,6 +47,7 @@ priv fn run(args: Vec<str>)
 {
     let what: str = if args.len() > 0 { args[0].clone() } else { "" }
     if what == "devices" && args.len() == 1 { return list()? }
+    if what == "changes" && args.len() == 1 { return changes()? }
     if args.len() < 2 { fail .Usage }
     let desc = bgame.MicDesc { mic: if args[1] == "default" { .None } else { .Some(bgame.MicId.from_text(args[1])) } }
     match what {
@@ -52,6 +55,7 @@ priv fn run(args: Vec<str>)
         "quiet" if args.len() == 2 => listen(desc, Vec.new_linear<bgame.AudioFeed>())?
         "late" if args.len() == 2 => late(desc, 0)?
         "late" if args.len() == 3 && args[2] == "busy" => late(desc, std.tasks.Tasks.width())?
+        "calls" if args.len() == 2 => calls(desc)?
         "round" if args.len() == 3 => round(desc, args[2])?
         _ => fail .Usage
     }
@@ -60,12 +64,32 @@ priv fn run(args: Vec<str>)
 priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
 priv fn nap(ms: u64) needs { bgame.Clock } { bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + ms * 1_000_000 }) }
 
+/// Starts, and waits for the answer, for which a game would only look between its pictures.
+priv fn begin(mic: bgame.MicStream) needs { bgame.Mic, std.sys.Clock } fails { MicTrouble } {
+    bgame.Mic.start(mic)
+    while bgame.Mic.state(mic) is .Starting { rest(1) }
+    if bgame.Mic.state(mic) is .Failed(e) { fail .Mic(e) }
+}
+
 /// For a task that looks now and then. `Clock.wait_until` is more exact, and keeps a core busy for it.
 priv fn rest(ms: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() }) }
 
 priv fn list() needs { bgame.Mic, std.sys.Stdio } fails { MicTrouble } {
     let all = try { bgame.Mic.list()? } catch { e => fail .Mic(e) }
     for m in all { say("${m.id.text()}  ${m.name}${if m.is_default { ", the default for calls" } else { "" }}") }
+}
+
+priv fn changes() needs { bgame.Mic, std.sys.Stdio, std.sys.Clock } fails { MicTrouble } {
+    let seen: u64 = 0
+    for _ in 0..600 {
+        let now = bgame.Mic.changes()
+        if now != seen {
+            say("$now")
+            list()?
+        }
+        seen = now
+        rest(100)
+    }
 }
 
 priv const PIECE: u64 = 480
@@ -106,7 +130,7 @@ priv fn listen(desc: bgame.MicDesc, move feeds: Vec<bgame.AudioFeed>) needs { bg
     let ends = std.sync.Channel.new<Ends>(1)
     defer std.sync.Channel.close_drain(move ends) { move e => ends_close(move e) }
     match ends.send(Ends { tap: move tap, feeds: move feeds }) { .Ok(_) => {}, .Err(.Closed(e) | .Full(e)) => ends_close(move e) }
-    try { bgame.Mic.start(mic)? } catch { e => fail .Mic(e) }
+    begin(mic)?
     say("listening; done to the sound: ${bgame.Mic.effects(mic)}")
     let s = shared()
     scope {
@@ -180,7 +204,7 @@ priv fn late(desc: bgame.MicDesc, hogs: u64) needs { bgame.Mic, bgame.Clock, bga
         defer std.sync.Channel.close_drain(move ends) { move t => t.close() }
         match ends.send(move tap) { .Ok(_) => {}, .Err(.Closed(t) | .Full(t)) => t.close() }
         let from = bgame.Clock.now().ns
-        try { bgame.Mic.start(mic)? } catch { e => fail .Mic(e) }
+        begin(mic)?
         let took = bgame.Clock.now().ns - from
         let over = std.sync.Atomic.new(false)
         let (fared, ages) = scope {
@@ -196,6 +220,40 @@ priv fn late(desc: bgame.MicDesc, hogs: u64) needs { bgame.Mic, bgame.Clock, bga
         if bgame_windows.audio.WasapiMic.report() is .Some(r) { say("    $r") }
         if fared.pieces == 0 { fail .NothingHeard }
     }
+}
+/// Every other time it stops before the microphone has answered.
+priv fn calls(desc: bgame.MicDesc) needs { bgame.Mic, bgame.Audio, bgame.Clock, std.sys.Stdio, std.sys.Clock } fails { MicTrouble } {
+    let names = ["Mic.open", "Mic.start", "Mic.stop", "Mic.close", "until it hears", "Audio.open", "Audio.close"]
+    let took: Vec<Vec<u64>> = [[] for _ in 0..names.len()]
+    for i in 0..20u64 {
+        let at = bgame.Clock.now().ns
+        let (mic, tap) = try { bgame.Mic.open(desc)? } catch { e => fail .Mic(e) }
+        took[0].push(bgame.Clock.now().ns - at)
+        tap.close()
+        at = bgame.Clock.now().ns
+        bgame.Mic.start(mic)
+        took[1].push(bgame.Clock.now().ns - at)
+        if i % 2 == 0 {
+            while bgame.Mic.state(mic) is .Starting { rest(1) }
+            took[4].push(bgame.Clock.now().ns - at)
+        }
+        at = bgame.Clock.now().ns
+        bgame.Mic.stop(mic)
+        took[2].push(bgame.Clock.now().ns - at)
+        at = bgame.Clock.now().ns
+        bgame.Mic.close(move mic)
+        took[3].push(bgame.Clock.now().ns - at)
+        at = bgame.Clock.now().ns
+        let (stream, feed) = try { bgame.Audio.open(bgame.AudioDesc {})? } catch { e => fail .Sound(e) }
+        took[5].push(bgame.Clock.now().ns - at)
+        feed.close()
+        at = bgame.Clock.now().ns
+        bgame.Audio.close(move stream)
+        took[6].push(bgame.Clock.now().ns - at)
+        rest(100)
+    }
+    say("in ms: half, 99 of 100, the longest")
+    for i in 0..names.len() { say("${names[i]}: ${spread(mut took[i])}") }
 }
 priv fn spin(over: std.sync.Atomic<bool>) {
     let n: u64 = 1
@@ -245,7 +303,7 @@ priv fn round(desc: bgame.MicDesc, speaker: str) needs { bgame.Mic, bgame.Audio,
     defer bgame.Mic.close(move mic)
     defer tap.close()
     try { bgame.Audio.start(stream)? } catch { e => fail .Sound(e) }
-    try { bgame.Mic.start(mic)? } catch { e => fail .Mic(e) }
+    begin(mic)?
     say("done to the sound: ${bgame.Mic.effects(mic)}")
     let place = bgame.ThreadPlaces.take(.Sound)
     let (there, back): (Vec<u64>, Vec<u64>) = ([], [])

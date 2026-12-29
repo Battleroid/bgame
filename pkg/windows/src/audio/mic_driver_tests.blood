@@ -16,6 +16,47 @@ test "microphones are listed with their names, and at most one is the default" {
     }
 }
 
+priv fn mic_answers(mic: bgame.MicStream) -> bgame.MicState needs { bgame.Mic } {
+    let from = std.perf.now_ns()
+    while bgame.Mic.state(mic) is .Starting && std.perf.now_ns() < from + 5_000_000_000 {}
+    bgame.Mic.state(mic)
+}
+
+@target(os: "windows")
+test "closed before it answers, and what still ends does so before the layer" {
+    provide { Wasapi, Capture } {
+        provide { Driver, Microphone, bgame.Mic.Hosted } {
+            let opened: u64 = 0
+            for _ in 0..50 {
+                match move (try bgame.Mic.open(bgame.MicDesc { mic: .Some(bgame.MicId.from_text("gone")) })) {
+                    .Ok((mic, tap)) => {
+                        opened += 1
+                        bgame.Mic.start(mic)
+                        bgame.Mic.close(move mic)
+                        assert tap.is_over()
+                        tap.close()
+                    }
+                    // Faster than threads end: more than `ENDING` of them are never there.
+                    .Err(e) => assert e is .Refused
+                }
+            }
+            assert opened >= ENDING
+        }
+    }
+}
+
+@target(os: "windows")
+test "the lookout begins with the first question, and ends with the layer" {
+    provide { Wasapi, Capture } {
+        provide { Driver, Microphone, bgame.Mic.Hosted } {
+            let from = std.perf.now_ns()
+            while bgame.Mic.changes() == 0 && std.perf.now_ns() < from + 5_000_000_000 {}
+            assert bgame.Mic.changes() >= 1
+        }
+        provide { Driver, Microphone, bgame.Mic.Hosted } { let _ = bgame.Mic.changes() }
+    }
+}
+
 @target(os: "windows")
 test "a stream opens and closes without a microphone, and one that isn't there is a typed failure each time" {
     provide { Wasapi, Capture } {
@@ -26,8 +67,10 @@ test "a stream opens and closes without a microphone, and one that isn't there i
                 defer bgame.Mic.close(move mic)
                 defer tap.close()
                 for _ in 0..2 {
-                    assert (try bgame.Mic.start(mic)) == .Err(.NoDevice)
-                    assert bgame.Mic.state(mic) is .Stopped && bgame.Mic.message().starts_with("FindDevice failed: 0x80070490")
+                    bgame.Mic.start(mic)
+                    assert mic_answers(mic) == .Failed(.NoDevice) && bgame.Mic.message().starts_with("FindDevice failed: 0x80070490")
+                    bgame.Mic.stop(mic)
+                    assert bgame.Mic.state(mic) is .Stopped
                 }
                 assert WasapiMic.report() is .Some(r) && r.opened == 0 && r.blocks == 0
             }
@@ -48,4 +91,44 @@ test "the device that plays is read whole or not at all" {
     // In the middle of being written.
     let _ = s.turn.fetch_add(1, .Relaxed)
     assert speaker_since(s, mut seen) is .None
+}
+
+/// Stands for a stream whose thread hangs in Windows. Its `Thread` is an event, which Windows waits for just as well: the
+/// thread has ended once that rings.
+priv fn hanging() -> MicRunning needs { Wasapi } fails { Fault } {
+    let bells = bells_new()?
+    errdefer bells_close(bells)
+    let end = event_new()?
+    MicRunning { link: std.sync.Shared.new(mic_link()), thread: Thread { raw: end.raw }, bells }
+}
+
+@target(os: "windows")
+test "streams whose device doesn't answer are set aside, so many and no more, and each is cleared away when it ends" {
+    provide { Wasapi } {
+        let owner = mic_owner()
+        defer mic_owner_end(move owner)
+        let threads: Vec<Thread> = []
+        for i in 0..ENDING {
+            let r = hanging()?
+            threads.push(r.thread)
+            owner.with { mut o =>
+                assert !mic_full(o)
+                mic_set_aside(mut o, .Some(move r))
+                mic_sweep(mut o)
+                assert o.ending.len() == i + 1 && o.ending[i].link.with { k => k.closed.load(.Acquire) }
+                // It was woken, too.
+                assert Wasapi.wait_event(o.ending[i].bells.asked, 0) == 0
+            }
+        }
+        assert owner.with { mut o => mic_full(o) }
+        // One in the middle ends, and only that one goes.
+        ring(Event { raw: threads[1].raw })
+        owner.with { mut o =>
+            mic_sweep(mut o)
+            assert !mic_full(o) && o.ending.len() == ENDING - 1
+            for x in o.ending { assert x.thread.raw != threads[1].raw }
+        }
+        // The end of the layer waits for the others, so they have to end.
+        for i in [0u64, 2, 3] { ring(Event { raw: threads[i].raw }) }
+    }
 }

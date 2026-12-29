@@ -26,11 +26,14 @@ priv struct Packet {
 priv service Listening {
     // As in `Endpoint`.
     fn enter() -> Entered fails { Fault }
+    /// Without the multimedia class, for a thread that nothing hurries.
+    fn enter_calm() -> Entered fails { Fault }
     fn leave(e: Entered)
-    fn tell(e: Event)
     fn watch(bells: Bells) -> Watch fails { Fault }
     fn unwatch(move w: Watch)
     fn wait(bells: Bells, ms: u32) -> Bell
+    /// The IDs of all microphones that are there.
+    fn all(w: Watch) -> Vec<str> fails { Fault }
 
     /// The microphone called `name`, or the default one for calls for an empty name, for a call if anything is
     /// wished for. It listens from here on.
@@ -121,11 +124,15 @@ priv fn effects_unwatch(w: Watched) needs { Capture } {
 
 priv layer OnMic: Listening needs { Wasapi, Capture, bgame_windows.thread.Threads } {
     fn enter() -> Entered fails { Fault } { thread_enter()? }
+    fn enter_calm() -> Entered fails { Fault } {
+        check(.EnterCom, Wasapi.com_enter())?
+        Entered.Usual { code: 0 }
+    }
     fn leave(e: Entered) { thread_leave(e) }
-    fn tell(e: Event) { ring(e) }
     fn watch(bells: Bells) -> Watch fails { Fault } { devices_watch(bells)? }
     fn unwatch(move w: Watch) { devices_unwatch(move w) }
     fn wait(bells: Bells, ms: u32) -> Bell { bells_wait(bells, ms) }
+    fn all(w: Watch) -> Vec<str> fails { Fault } { [id.clone() for (id, _) in mics_all(w.all, false)?] }
 
     fn open(w: Watch, name: [u16], wish: Wish, bells: Bells) -> Ear fails { Fault } {
         let d = mic_device(w, name)?
@@ -198,11 +205,19 @@ priv layer OnMic: Listening needs { Wasapi, Capture, bgame_windows.thread.Thread
     fn give(e: Ear, p: Packet) fails { Fault } { check(.ReleasePacket, Capture.give(e.capturer, p.frames))? }
 }
 
-/// Where Windows starts the microphone's thread, with the box that holds its `MicJob`.
+/// What a thread does that the microphone's driver starts.
+priv linear enum MicWork { Listen(MicJob), LookOut(LookJob) }
+
+/// Where Windows starts the threads of the microphone's driver, with the box that holds the `MicWork`.
 @target(os: "windows")
 @c_fn("bgame_wasapi_mic_thread")
 pub fn mic_thread(raw: u64) -> u32 needs { Wasapi, Capture, bgame_windows.thread.Threads } {
-    let .Some(job) = std.hot.try_box_into_inner<MicJob>(raw) else { return 1 }
-    provide { OnMic } { mic_sound(move job) }
+    let .Some(job) = std.hot.try_box_into_inner<MicWork>(raw) else { return 1 }
+    provide { OnMic } {
+        match move job {
+            .Listen(j) => mic_sound(move j)
+            .LookOut(j) => look_out(move j)
+        }
+    }
     0
 }
