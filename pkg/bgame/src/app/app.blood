@@ -1,13 +1,18 @@
-/// The fixed-timestep game loop primitives. One tick is one 1/60 s simulation step; games drive the
-/// world by an integer tick so the whole history — and any replay — stays deterministic.
+/// A game's time. It goes in steps of 1/60 s that are counted, not measured, so a run can be played again exactly.
 namespace bgame
 
-/// One simulation step.
-@derive(Copy, Eq)
-pub struct Tick { pub n: u64 }
+/// Which step. A run starts at 0, which is `Step {}`, and has room for a year at 60 a second.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct Step { priv n: u32 = 0 }
 
-pub fn Tick.new() -> Tick { Tick { n: 0 } }
-pub fn Tick.next(t: Tick) -> Tick { Tick { n: t.n + 1 } }
+const LAST_STEP: u32 = 0x7fffffff
+
+/// `.None` past the last step there is, so a number from outside never makes a `Step` that can't go on.
+pub fn Step.of(n: u32) -> Option<Step> { if n <= LAST_STEP { .Some(Step { n }) } else { .None } }
+pub fn Step.number(t: Step) -> u32 { t.n }
+pub fn Step.next(t: Step) -> Step { Step { n: t.n + 1 } }
+/// The one `steps` later, for something to be done then. Never past the last step there is.
+pub fn Step.later(t: Step, steps: u32) -> Step { Step { n: t.n + std.num.min(steps, LAST_STEP.saturating_sub(t.n)) } }
 
 /// How many whole 1/60 s steps fit in `elapsed` seconds.
 pub fn steps_in(elapsed: f32) -> u64 { (elapsed / DT).to_u64() }
@@ -26,6 +31,12 @@ pub fn Stepper.step(mut s: Stepper, elapsed: f32) -> u32 {
     let run = if want > s.max_steps { s.max_steps } else { want }
     s.acc -= run.to_f32() * DT
     run
+}
+
+test "a later step is never past the last one, and never an earlier one" {
+    let .Some(last) = Step.of(LAST_STEP) else { assert false; return }
+    assert Step {}.later(0) == Step {} && Step {}.later(7).number() == 7 && Step {}.next().later(7).number() == 8
+    assert Step {}.later(std.u32.MAX) == last && last.later(std.u32.MAX) == last && last.next().later(5) == last.next()
 }
 
 test "stepper turns wall time into fixed steps and caps catch-up" {

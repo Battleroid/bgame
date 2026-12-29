@@ -102,6 +102,8 @@ test "golden: vectors, turns and angles" {
 
 test "golden: matrices and cameras" {
     let r = Rng.new(17)
+    // What a camera sees by its place and direction, and the rest.
+    let seen = SEAL
     let h = SEAL
     for _ in 0u32..2000 {
         let at = golden_point(mut r, 50.0)
@@ -114,24 +116,32 @@ test "golden: matrices and cameras" {
             near: r.range(0.05, 1.0)
             far: r.range(50.0, 2000.0)
         }
-        for x in c.view().m { check_in(mut h, x) }
+        for x in c.view().m { check_in(mut seen, x) }
         // Recorded when clip space was +Y down, so Y is turned over here and below.
         let m = c.projection().m
         m[5] = -m[5]
         for x in m { check_in(mut h, x) }
         let vp = c.view_proj().m
         for i in [1u64, 5, 9, 13] { vp[i] = -vp[i] }
-        for x in vp { check_in(mut h, x) }
+        for x in vp { check_in(mut seen, x) }
         let p = c.view_proj().transform_point(golden_point(mut r, 50.0))
-        check_in3(mut h, vec3(p.x, -p.y, p.z))
+        check_in3(mut seen, vec3(p.x, -p.y, p.z))
         let up = golden_point(mut r, 1.0)
         for x in Mat4.look_at(at, golden_point(mut r, 50.0), up).m { check_in(mut h, x) }
     }
-    assert h == 7202668857503870756
+    assert h == 2622884081513303590
+    assert seen == 4699421670155868886
+}
+
+priv fn check_undone(mut h: u64, m: Mat4) {
+    check_in(mut h, if m.inverse().is_some() { 1.0 } else { 0.0 })
+    if m.inverse() is .Some(back) { for x in back.m { check_in(mut h, x) } }
+    if m.normal_matrix() is .Some(n) { for x in n.m { check_in(mut h, x) } }
 }
 
 test "golden: undone matrices and normals" {
     let r = Rng.new(37)
+    let seen = SEAL
     let h = SEAL
     for i in 0u32..3000 {
         let place = Place { at: golden_point(mut r, 50.0), rot: Quat.about(golden_point(mut r, 1.0).unit(), r.range(-3.0, 3.0)), scale: r.range(0.1, 4.0) }
@@ -140,11 +150,10 @@ test "golden: undone matrices and normals" {
         // Every seventh one is flat, and has neither.
         if i % 7 == 0 { for k in 4u64..8 { any.m[k] = 0.0 } }
         let c = Camera { at: place.at, yaw: r.range(-3.0, 3.0), pitch: r.range(-1.4, 1.4), near: r.range(0.01, 1.0) }
-        for m in [place.to_mat4(), any, c.view_proj()] {
-            check_in(mut h, if m.inverse().is_some() { 1.0 } else { 0.0 })
-            if m.inverse() is .Some(back) { for x in back.m { check_in(mut h, x) } }
-            if m.normal_matrix() is .Some(n) { for x in n.m { check_in(mut h, x) } }
-        }
+        check_undone(mut h, place.to_mat4())
+        check_undone(mut h, any)
+        check_undone(mut seen, c.view_proj())
     }
-    assert h == 16559220255608674607
+    assert h == 17877656036511451878
+    assert seen == 5695615880048390521
 }
