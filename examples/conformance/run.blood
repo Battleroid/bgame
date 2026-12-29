@@ -9,6 +9,8 @@ priv struct Run {
     priv picked: Vec<str>
     /// A card without units for rays is a failure.
     priv need_rays: bool
+    /// It is WARP, which builds meshes for rays wrong now and then.
+    priv builds_wrong: bool
     /// Only their names are wanted.
     priv listing: bool
     /// Where pictures of failures go.
