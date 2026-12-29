@@ -1,0 +1,13 @@
+/// Measures one shader in two builds against each other on the graphics card, by turns: docs/guide/shaders.md.
+Package {
+    name: "shader_speed"
+    entry: "shader_speed.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_linux", caps: [.Scheduler], allow_ffi: true }
+        Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
+        Dep { name: "gpu", source: .Blood, caps: [] }
+    ]
+}

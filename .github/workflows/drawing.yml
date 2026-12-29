@@ -36,31 +36,35 @@ jobs:
       - if: steps.naga.outputs.cache-hit != 'true'
         run: cargo install naga-cli --version 31.0.1 --locked --root "$RUNNER_TEMP/naga"
       - run: echo "$RUNNER_TEMP/naga/bin" >> "$GITHUB_PATH"
+      # Of the Vulkan SDK: the validation layer, and spirv-opt for the shaders.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: sdk
+        with:
+          path: ${{ runner.temp }}/vulkan-sdk
+          key: vulkan-sdk-1.4.370.0-${{ runner.os }}
+      - if: steps.sdk.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          f=vulkansdk-linux-x86_64-1.4.370.0.tar.xz
+          curl -fsSLO --retry 4 "https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/$f"
+          echo "bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  $f" | sha256sum -c
+          mkdir -p vulkan-sdk
+          tar xf "$f" -C vulkan-sdk --strip-components=2 --wildcards '*/x86_64/bin/spirv-opt' '*/x86_64/lib/libVkLayer_khronos_validation.so' '*/x86_64/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json'
+          rm "$f"
+      - run: |
+          "$RUNNER_TEMP/vulkan-sdk/bin/spirv-opt" --version
+          echo "$RUNNER_TEMP/vulkan-sdk/bin" >> "$GITHUB_PATH"
       - run: node tools/shaders/build.mjs --formats spv,glsl --out build/shaders/conformance examples/conformance/shaders/shaders.json
       - run: '"$BLOOD" build conformance.main -o build/conformance'
       - run: build/conformance sim
       - run: build/conformance vulkan software --save captures
       # Khronos' own checks, with those for barriers. Ubuntu's layer is too old: it doesn't follow timeline semaphores and
       # reports what isn't wrong.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: layer
-        with:
-          path: ${{ runner.temp }}/layer
-          key: vulkan-layer-1.4.370.0
-      - if: steps.layer.outputs.cache-hit != 'true'
-        run: |
-          cd "$RUNNER_TEMP"
-          f=vulkansdk-linux-x86_64-1.4.370.0.tar.xz
-          curl -fsSLO --retry 4 "https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/$f"
-          echo "bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  $f" | sha256sum -c
-          mkdir -p layer
-          tar xf "$f" -C layer --strip-components=2 --wildcards '*/x86_64/lib/libVkLayer_khronos_validation.so' '*/x86_64/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json'
-          rm "$f"
       - env:
           VK_LAYER_VALIDATE_SYNC: '1'
           VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC: '1' # without it no missing barrier of a shader is seen
         run: |
-          export VK_ADD_LAYER_PATH="$RUNNER_TEMP/layer/share/vulkan/explicit_layer.d"
+          export VK_ADD_LAYER_PATH="$RUNNER_TEMP/vulkan-sdk/share/vulkan/explicit_layer.d"
           "$BLOOD" build bgame_vulkan_tests.main -o build/vulkan
           build/vulkan software debug
           for k in memory lost surface date; do build/vulkan software debug $k; done
@@ -103,6 +107,14 @@ jobs:
         run: cargo install naga-cli --version 31.0.1 --locked --root "$RUNNER_TEMP/naga"
       - shell: pwsh
         run: Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\naga\bin"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}\spirv-opt
+          key: spirv-opt-1.4.370.0-${{ runner.os }}
+      - shell: pwsh
+        run: |
+          .github/scripts/get-spirv-opt.ps1 -Folder "$env:RUNNER_TEMP\spirv-opt"
+          Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\spirv-opt"
       - shell: bash
         run: node tools/shaders/build.mjs --out build/shaders/conformance examples/conformance/shaders/shaders.json
       - shell: bash
