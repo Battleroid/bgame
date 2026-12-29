@@ -129,3 +129,22 @@ test "golden: matrices and cameras" {
     }
     assert h == 7202668857503870756
 }
+
+test "golden: undone matrices and normals" {
+    let r = Rng.new(37)
+    let h = SEAL
+    for i in 0u32..3000 {
+        let place = Place { at: golden_point(mut r, 50.0), rot: Quat.about(golden_point(mut r, 1.0).unit(), r.range(-3.0, 3.0)), scale: r.range(0.1, 4.0) }
+        let any = Mat4.identity()
+        for x in mut any.m { x = r.range(-4.0, 4.0) }
+        // Every seventh one is flat, and has neither.
+        if i % 7 == 0 { for k in 4u64..8 { any.m[k] = 0.0 } }
+        let c = Camera { at: place.at, yaw: r.range(-3.0, 3.0), pitch: r.range(-1.4, 1.4), near: r.range(0.01, 1.0) }
+        for m in [place.to_mat4(), any, c.view_proj()] {
+            check_in(mut h, if m.inverse().is_some() { 1.0 } else { 0.0 })
+            if m.inverse() is .Some(back) { for x in back.m { check_in(mut h, x) } }
+            if m.normal_matrix() is .Some(n) { for x in n.m { check_in(mut h, x) } }
+        }
+    }
+    assert h == 16559220255608674607
+}

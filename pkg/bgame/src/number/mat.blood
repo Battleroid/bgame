@@ -77,13 +77,17 @@ priv fn minors(m: [f64], at: u64, sign: f64) -> [f64; 6] {
 /// What undoes `a`, or `.None` if nothing does because `a` flattens space. Worked out in `f64`, so that a camera's
 /// matrix can be undone to find what is under the mouse.
 pub fn Mat4.inverse(a: Mat4) -> Option<Mat4> {
-    let m = [x.to_f64() for x in a.m]
+    let m: [f64; 16] = [0.0; 16]
+    let n: [f64; 16] = [0.0; 16]
+    for i in 0u64..16 {
+        m[i] = a.m[i].to_f64()
+        n[i] = m[i].abs()
+    }
     let s = minors(m, 0, -1.0)
     let c = minors(m, 8, -1.0)
     let det = s[0] * c[5] - s[1] * c[4] + s[2] * c[3] + s[3] * c[2] - s[4] * c[1] + s[5] * c[0]
     // The same sum with nothing taken away. What is left of it for a flat matrix is the rounding of its `f32`s, up to
     // 1.4e-7 of it; a camera 10 km out that sees from a centimeter to 5 km still has 2.7e-7.
-    let n = [x.abs() for x in m]
     let u = minors(n, 0, 1.0)
     let v = minors(n, 8, 1.0)
     let most = u[0] * v[5] + u[1] * v[4] + u[2] * v[3] + u[3] * v[2] + u[4] * v[1] + u[5] * v[0]

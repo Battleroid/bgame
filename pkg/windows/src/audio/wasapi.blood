@@ -5,7 +5,6 @@ namespace bgame_windows.audio
 /// Handles and COM objects. C makes them and takes them as they are, and none is ever NULL.
 @repr(transparent) @derive(Copy) pub struct Event { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Thread { priv raw: u64 }
-@repr(transparent) @derive(Copy) pub struct Class { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Listener { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Enumerator { priv raw: u64 }
 @repr(transparent) @derive(Copy) pub struct Device { priv raw: u64 }
@@ -28,8 +27,6 @@ pub extern service Wasapi {
     fn thread_new(job: u64) -> Option<Thread> = "bgame_wasapi_thread_new"
     fn wait_thread(t: Thread, ms: u32) -> u32 = "bgame_wasapi_wait_one"
     fn thread_close(t: Thread) -> i32 = "bgame_wasapi_handle_close"
-    fn class_enter() -> Option<Class> = "bgame_wasapi_class_enter"
-    fn class_leave(c: Class) -> i32 = "bgame_wasapi_class_leave"
     fn com_enter() -> u32 = "bgame_wasapi_com_enter"
     fn com_leave() = "bgame_wasapi_com_leave"
 
@@ -67,4 +64,11 @@ pub extern service Wasapi {
     fn clock_free(c: Clock) = "bgame_wasapi_release"
     fn clock_rate(c: Clock, mut rate: u64) -> u32 = "bgame_wasapi_clock_rate"
     fn clock_at(c: Clock, mut at: u64) -> u32 = "bgame_wasapi_clock_at"
+}
+
+/// Windows' multimedia classes for threads. Each call is about the thread that makes it, so any thread may.
+pub shareable extern service Avrt {
+    fn enter() -> Option<bgame.ThreadPlace> = "bgame_wasapi_class_enter"
+    fn leave(p: bgame.ThreadPlace) -> i32 = "bgame_wasapi_class_leave"
+    fn why() -> u32 = "bgame_wasapi_last_error"
 }

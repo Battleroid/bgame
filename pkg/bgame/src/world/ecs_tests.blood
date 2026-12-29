@@ -164,3 +164,24 @@ test "a step of a world with room allocates nothing" {
     for _ in 0u32..200 { check_step_allocates_nothing(mut w, mut at, mut hp, mut r) }
     assert w.len() > 1000 && w.len() == at.len() && at.len() == hp.len()
 }
+
+@budget(max_heap_allocs: 0)
+priv fn check_lean_column(w: World, mut at: Column<Vec3>, e: Entity) -> u64 {
+    assert at.set(e, vec3(1.0, 2.0, 3.0)) && at.contains(e) && at.get(e).is_some()
+    assert at.remove(e).is_some() && at.get(e).is_none() && !at.set(e, Vec3 {}) && at.insert(e, Vec3 {})
+    let all = at.values_mut()
+    all[0] = vec3(4.0, 5.0, 6.0)
+    let alive: u64 = 0
+    for one in at.entities() { if w.is_alive(one) { alive += 1 } }
+    for p in at.values() { assert p.is_finite() }
+    alive + w.len() + at.len()
+}
+
+test "reading and changing a column allocates nothing" {
+    let w = World.new()
+    let at = Column.new<Vec3>()
+    let e = w.spawn()
+    at.insert(w.spawn(), Vec3 {})
+    at.insert(e, Vec3 {})
+    assert check_lean_column(w, mut at, e) == 6
+}

@@ -88,7 +88,7 @@ test "a device that isn't there is a typed failure, and the next stream may go t
 
 @target(os: "windows")
 test "a format that Windows refuses is a fault of Initialize" {
-    provide { Wasapi } {
+    provide { Wasapi, Avrt } {
         provide { OnWindows } {
             let entered = Endpoint.enter()?
             defer Endpoint.leave(entered)

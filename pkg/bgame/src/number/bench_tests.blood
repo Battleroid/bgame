@@ -46,3 +46,16 @@ pub fn bench_noise_fbm_each_4096(mut b: std.perf.Bencher) -> u64 {
     while b.step() { n.fbm_each(xs, zs, 5, mut out) }
     out[77].to_bits().to_u64()
 }
+
+/// Undoing 64 matrices that place something.
+pub fn bench_mat_inverse_64(mut b: std.perf.Bencher) -> u64 {
+    let r = Rng.new(1)
+    let places = [Mat4.look_at(golden_point(mut r, 5.0), golden_point(mut r, 5.0), vec3(0.0, 1.0, 0.0)) for _ in 0u32..64]
+    let out = Vec.filled(64, Mat4.identity())
+    while b.step() {
+        for i in 0u64..64 {
+            if places[i].inverse() is .Some(back) { out[i] = back }
+        }
+    }
+    out[5].m[3].to_bits().to_u64()
+}
