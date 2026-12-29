@@ -1,0 +1,244 @@
+namespace bgame
+
+@derive(Copy, Eq, Show)
+priv enum Part { Near, Far, Rest }
+
+/// A picture with a pass for each of `parts`, not handed in yet.
+priv fn timed(mut t: PassTimes<Part>, parts: [Part]) -> Encoder needs { Gpu } {
+    let e = Gpu.begin_encoder()
+    for p in parts { e = (move e).begin_compute(ComputePassDesc { timestamps: t.stamp(p) }).end() }
+    e
+}
+priv fn picture_of(mut t: PassTimes<Part>, parts: [Part]) -> Fence needs { Gpu } fails { GpuError } {
+    t.begin()?
+    let fence = Gpu.submit(timed(mut t, parts))?
+    t.end(fence)
+    fence
+}
+
+test "each part's time, of the last picture that the card has finished" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let t = PassTimes<Part>.new(4)?
+        defer t.free()
+        assert t.is_on() && t.measured() == 0 && t.all() == 0.0
+        let first = picture_of(mut t, [.Near, .Far, .Near])?
+        let second = picture_of(mut t, [.Far])?
+        t.look()?
+        assert t.measured() == 0
+        Gpu.wait_fence(first)?
+        t.look()?
+        assert t.measured() == 1
+        assert t.of(.Far) > 0.0 && t.of(.Near) == 2.0 * t.of(.Far) && t.of(.Rest) == 0.0
+        // From the first to the last there is more than what lies in them.
+        assert t.all() > t.of(.Near) + t.of(.Far)
+        Gpu.wait_fence(second)?
+        t.look()?
+        assert t.measured() == 2 && t.of(.Near) == 0.0 && t.of(.Far) == t.all()
+    }
+}
+
+test "a card that is far behind: pictures aren't measured, and nothing waits or breaks a rule" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let t = PassTimes<Part>.new(4)?
+        defer t.free()
+        for _ in 0..4 { let _ = picture_of(mut t, [.Near])? }
+        t.begin()?
+        assert t.stamp(.Near) is .None
+        let last = picture_of(mut t, [.Near])?
+        assert Gpu.in_flight() == 5
+        Gpu.wait_fence(last)?
+        // Those that were measured count all, the newest last.
+        t.look()?
+        assert t.measured() == 4
+        let _ = picture_of(mut t, [.Far])?
+        assert t.of(.Near) > 0.0
+    }
+}
+
+test "a picture that is thrown away is never measured, nor is a pass that was left out" {
+    provide { Gpu.Sim } {
+        let t = PassTimes<Part>.new(4)?
+        defer t.free()
+        // So that every set has old numbers in it.
+        for _ in 0..8 { let _ = picture_of(mut t, [.Near, .Far])? }
+        t.look()?
+        let (measured, near) = (t.measured(), t.of(.Near))
+        assert measured == 8 && near > 0.0
+        // Never handed in, and never ended.
+        for _ in 0..8 {
+            t.begin()?
+            Gpu.discard_encoder(timed(mut t, [.Far, .Far]))
+        }
+        t.look()?
+        assert t.measured() == measured && t.of(.Near) == near
+        // Ended, but another encoder was handed in.
+        for _ in 0..4 {
+            t.begin()?
+            Gpu.discard_encoder(timed(mut t, [.Far, .Far]))
+            t.end(Gpu.submit(Gpu.begin_encoder())?)
+        }
+        t.look()?
+        assert t.measured() == measured && t.of(.Near) == near
+        // One of two places wasn't used.
+        t.begin()?
+        let _ = t.stamp(.Far)
+        t.end(Gpu.submit(timed(mut t, [.Near]))?)
+        t.look()?
+        assert t.measured() == measured + 1 && t.of(.Far) == 0.0 && t.of(.Near) == t.all()
+    }
+}
+
+test "a picture that was handed in and never ended keeps its set until the card is done" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let t = PassTimes<Part>.new(2)?
+        defer t.free()
+        for _ in 0..4 {
+            t.begin()?
+            let _ = Gpu.submit(timed(mut t, [.Near]))?
+        }
+        t.begin()?
+        assert t.stamp(.Near) is .None
+        Gpu.wait_fence(Gpu.submit(Gpu.begin_encoder())?)?
+        let _ = Gpu.wait_fence(picture_of(mut t, [.Far])?)?
+        t.look()?
+        assert t.measured() == 1 && t.of(.Far) > 0.0
+    }
+}
+
+test "numbers of a picture that was never ended aren't taken for new ones" {
+    provide { Gpu.Sim } {
+        let t = PassTimes<Part>.new(2)?
+        defer t.free()
+        t.begin()?
+        Gpu.submit(timed(mut t, [.Near, .Rest]))?
+        // Only the first of its two passes runs.
+        t.begin()?
+        let e = timed(mut t, [.Near])
+        let _ = t.stamp(.Far)
+        t.end(Gpu.submit(move e)?)
+        t.look()?
+        assert t.measured() == 1 && t.of(.Far) == 0.0 && t.all() == t.of(.Near)
+        // Never ended, and then one of which nothing runs.
+        t.begin()?
+        Gpu.submit(timed(mut t, [.Near]))?
+        t.begin()?
+        Gpu.discard_encoder(timed(mut t, [.Far]))
+        t.end(Gpu.submit(Gpu.begin_encoder())?)
+        t.look()?
+        assert t.measured() == 1
+        // The same after an `end` that named an earlier submission.
+        GpuTape.finish_at_once(false)
+        let early = Gpu.submit(Gpu.begin_encoder())?
+        t.begin()?
+        let late = Gpu.submit(timed(mut t, [.Near]))?
+        t.end(early)
+        GpuTape.finish(early.number())
+        t.look()?
+        Gpu.wait_fence(late)?
+        t.begin()?
+        Gpu.discard_encoder(timed(mut t, [.Far]))
+        t.end(late)
+        t.look()?
+        assert t.measured() == 1 && t.of(.Far) == 0.0
+    }
+}
+
+test "who reads once in every picture sees each, also when the card finishes several at once" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let t = PassTimes<Part>.new(4)?
+        defer t.free()
+        let seen: u64 = 0
+        for n in 0..12u64 {
+            t.begin()?
+            assert t.measured() == seen || t.measured() == seen + 1
+            seen = t.measured()
+            let fence = Gpu.submit(timed(mut t, [.Near]))?
+            t.end(fence)
+            if n % 3 == 2 { Gpu.wait_fence(fence)? }
+        }
+        t.look()?
+        assert t.measured() == 12
+    }
+}
+
+test "an end that names an earlier submission doesn't free the set too soon" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let t = PassTimes<Part>.new(2)?
+        defer t.free()
+        let early = Gpu.submit(Gpu.begin_encoder())?
+        for _ in 0..4 {
+            t.begin()?
+            let _ = Gpu.submit(timed(mut t, [.Near]))?
+            t.end(early)
+        }
+        GpuTape.finish(early.number())
+        for _ in 0..4 { let _ = picture_of(mut t, [.Near])? }
+        assert t.measured() == 0
+    }
+}
+
+test "more passes than there is room for: the rest is counted" {
+    provide { Gpu.Sim } {
+        let t = PassTimes<Part>.new(2)?
+        defer t.free()
+        let _ = picture_of(mut t, [.Near, .Near, .Far, .Far, .Far])?
+        t.look()?
+        assert t.left_out() == 3 && t.of(.Near) > 0.0 && t.of(.Far) == 0.0
+        let _ = picture_of(mut t, [.Far])?
+        t.look()?
+        assert t.left_out() == 0 && t.of(.Far) > 0.0
+    }
+}
+
+test "switched off it takes every call and costs nothing on the card" {
+    provide { Gpu.Sim } {
+        let t = PassTimes<Part>.off()
+        defer t.free()
+        let _ = picture_of(mut t, [.Near])?
+        t.look()?
+        assert !t.is_on() && t.measured() == 0 && t.of(.Near) == 0.0
+        assert GpuTape.live().timestamps == 0
+    }
+}
+
+test "what the driver turns down leaves no set behind" {
+    provide { Gpu.Sim } {
+        GpuTape.fail(.CreateTimestamps, 2, .OutOfMemory)
+        match try PassTimes<Part>.new(2) {
+            .Ok(t) => {
+                t.free()
+                assert false
+            }
+            .Err(e) => assert e == .OutOfMemory
+        }
+        assert GpuTape.live().timestamps == 0
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn lean_times(mut t: PassTimes<Part>, parts: [Part]) needs { Gpu, GpuTape } fails { GpuError } {
+    let fence = picture_of(mut t, parts)?
+    // The card is two pictures behind.
+    if fence.number() > 2 { GpuTape.finish(fence.number() - 2) }
+    GpuTape.clear()
+}
+
+test "after the first few pictures the times take nothing from the heap" {
+    provide { Gpu.Sim } {
+        GpuTape.finish_at_once(false)
+        let t = PassTimes<Part>.new(8)?
+        defer t.free()
+        for _ in 0..6 {
+            let _ = picture_of(mut t, [.Near, .Near, .Near, .Near])?
+            GpuTape.finish(99)
+            GpuTape.clear()
+        }
+        for i in 0..20 { lean_times(mut t, if i % 3 == 0 { [.Near, .Far, .Rest, .Rest] } else { [.Rest, .Near, .Rest, .Rest] })? }
+        assert t.measured() > 20
+    }
+}

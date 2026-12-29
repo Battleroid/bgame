@@ -8,6 +8,7 @@ priv fn running_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs }
     if wants(mut r, "pipeline.ready") { took(mut r, try pipeline_ready(mut r.trial))? }
     if wants(mut r, "pipeline.missing_code") { took(mut r, try pipeline_missing_code(mut r.trial))? }
     if wants(mut r, "time.passes") { took(mut r, try time_passes(mut r.trial))? }
+    if wants(mut r, "time.parts") { took(mut r, try time_parts(mut r.trial))? }
     if wants(mut r, "surface.frame") { took(mut r, try surface_frame(mut r.trial))? }
 }
 
@@ -191,6 +192,63 @@ priv fn time_passes(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     let two: [u64; 2] = [0; 2]
     bgame.Gpu.read_timestamps(set, 4, mut two)?
     expect(mut t, "a part of the set", two[0] == times[4] && two[1] == times[5], "${two[0]} ${two[1]}, where all of it has $told")
+}
+
+@derive(Copy, Eq)
+priv enum Timed { Draw, Work }
+
+/// `PassTimes`: two parts of one picture, and only what ran is measured. Each picture here is waited for, so all of them write
+/// to the same set, over the numbers of the last. The first has two submissions, which only goes with a wait between them.
+priv fn time_parts(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let times = bgame.PassTimes<Timed>.new(2)?
+    defer times.free()
+    let can = bgame.Gpu.limits().timestamps
+    expect(mut t, "switched on", times.is_on() == can, "${times.is_on()}, and the card says $can")
+    if !can { return }
+    let to = texture(1024, 1024, .Rgba8Unorm, bgame.TEX_RENDER_ATTACHMENT)?
+    defer bgame.Gpu.destroy_texture(move to)
+
+    // D3D11 measures nothing when the card's clock changed on the way, so it may be asked again.
+    for _ in 0..3 {
+        times.begin()?
+        let colors = [bgame.ColorAttachment { view: to.view() }]
+        run(bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors, timestamps: times.stamp(.Draw) }).end())?
+        // The card has 20 ms in which it does nothing.
+        let until = std.perf.now_ns() + 20_000_000
+        while std.perf.now_ns() < until {}
+        hand_in_timed(mut times, .Work)?
+        if times.measured() > 0 { break }
+    }
+    let (draw, work, all) = (times.of(.Draw), times.of(.Work), times.all())
+    let told = "drawing $draw ms, computing $work, all $all"
+    expect(mut t, "measured", times.measured() == 1, "${times.measured()} pictures")
+    expect(mut t, "in order", all >= draw + work, told)
+    // Two clocks may go a little apart.
+    if t.draws { expect(mut t, "in milliseconds", all >= 19.8 && all < 10_000.0 && draw + work < all - 19.0, "$told, with 20 ms between them") }
+
+    // Its pass is thrown away: the numbers in the set are those of the last picture.
+    times.begin()?
+    bgame.Gpu.discard_encoder(bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc { timestamps: times.stamp(.Work) }).end())
+    times.end(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)?
+    times.look()?
+    expect(mut t, "a picture without a pass", times.measured() == 1 && times.all() == all, "${times.measured()} pictures, all ${times.all()}, before $all")
+
+    // The place of the first pass isn't used.
+    for _ in 0..3 {
+        times.begin()?
+        let _ = times.stamp(.Draw)
+        hand_in_timed(mut times, .Work)?
+        if times.measured() > 1 { break }
+    }
+    expect(mut t, "one pass of two", times.measured() == 2 && times.of(.Draw) == 0.0 && times.all() == times.of(.Work), "${times.measured()} pictures, drawing ${times.of(.Draw)} ms, computing ${times.of(.Work)}, all ${times.all()}")
+}
+/// The last pass of the picture, and a wait for it.
+priv fn hand_in_timed(mut times: bgame.PassTimes<Timed>, part: Timed) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let fence = bgame.Gpu.submit(bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc { timestamps: times.stamp(part) }).end())?
+    times.end(fence)
+    bgame.Gpu.wait_fence(fence)?
+    times.look()?
 }
 
 /// Without a window everything about one fails `NoSurface`. With one, two frames are shown and one is given back.
