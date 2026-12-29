@@ -1,9 +1,8 @@
-/// bgame: a direct-to-driver native game engine in Blood. M1 spike: Win32 windowing in pure Blood,
-/// no translation layer (no Dawn/wgpu-native/SDL) and no C shim — the window proc is DefWindowProcA
-/// fetched through GetProcAddress, and the message loop runs in Blood.
+/// A direct-to-driver native game engine/framework in Blood (Vulkan, D3D12, D3D11, OpenGL) with no
+/// Dawn/wgpu-native/SDL layer. Ships a backend-agnostic Gpu service, ECS, asset loading, a frame
+/// graph, and deterministic math/RNG/input/wire/netcode primitives.
 Package {
     name: "bgame"
-    entry: "bgame.main"
     caps: []
     ffi: Ffi {
         symbols: [
