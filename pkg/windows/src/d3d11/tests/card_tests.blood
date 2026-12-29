@@ -220,6 +220,112 @@ test "debug: without the debug layer it says so, and with it nothing is said" {
     }
 }
 
+/// The debug layer said something with these words in it, and only about this.
+priv fn heard(mut c: Card, words: view str) needs { D3d11 } {
+    assert hear(mut c)
+    if !c.words.contains(words) { never<()>("instead of $words: ${c.words}") }
+    // Nothing is left for the next.
+    assert !hear(mut c)
+}
+
+priv fn made_of<T>(got: Option<Com<T>>, hr: i32) -> Own<T> { must(try own(got, hr, .Unsupported)) }
+
+/// What a broken driver would do, straight to D3D. `hear` ends a submission, so a silent run means something.
+priv fn mistakes(mut c: Card) needs { D3d11 } {
+    let (d, cx, hr) = (c.device.it, c.context.it, 0i32)
+    let bits = bgame.BUF_STORAGE | bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
+    for i in 0..2u32 { must(try create_buffer(mut c, i, bgame.BufferDesc { size: 256, usage: bgame.BufferUsage.from_bits(bits) })) }
+    let (a, b) = (memory(held(c.buffers[0].it)), memory(held(c.buffers[1].it)))
+    let read = made_of(D3d11.view_words(d, a, 0, 64, mut hr), hr)
+    let write = made_of(D3d11.write_words(d, a, 0, 64, mut hr), hr)
+    let other = made_of(D3d11.write_words(d, b, 0, 64, mut hr), hr)
+    let count = made_of(D3d11.create_compute_shader(d, WORK_COUNT, mut hr), hr)
+    let look = made_of(D3d11.create_compute_shader(d, READ_LOOK, mut hr), hr)
+    // Making things is told as well, and is no mistake.
+    assert !hear(mut c)
+
+    // All as it should be, then without one of the three.
+    D3d11.set_compute_shader(cx, count.it)
+    D3d11.compute_constants(cx, 0, 1, [c.first.it], [0], [16])
+    D3d11.compute_views(cx, 0, 1, [read.it])
+    D3d11.compute_writes(cx, 0, 1, [other.it])
+    D3d11.dispatch(cx, 1, 1, 1)
+    assert !hear(mut c)
+    D3d11.compute_views(cx, 0, 1, [nothing()])
+    D3d11.dispatch(cx, 1, 1, 1)
+    heard(mut c, "expects a Shader Resource View at Slot 0")
+    D3d11.compute_views(cx, 0, 1, [read.it])
+    D3d11.compute_constants(cx, 0, 1, [nothing()], [0], [16])
+    D3d11.dispatch(cx, 1, 1, 1)
+    heard(mut c, "Constant Buffer expected at slot 0")
+    D3d11.compute_constants(cx, 0, 1, [c.first.it], [0], [16])
+    D3d11.compute_writes(cx, 0, 1, [nothing()])
+    D3d11.dispatch(cx, 1, 1, 1)
+    heard(mut c, "expects an Unordered Access View at Slot 0")
+
+    // Constants that don't begin, or end, at a multiple of 256 bytes.
+    D3d11.compute_constants(cx, 0, 1, [c.first.it], [1], [16])
+    heard(mut c, "pFirstConstant[0] = 1 ")
+    D3d11.compute_constants(cx, 0, 1, [c.first.it], [0], [8])
+    heard(mut c, "pNumConstants[0] = 8")
+
+    // To read what is bound to be written.
+    D3d11.compute_views(cx, 0, 1, [nothing()])
+    D3d11.compute_writes(cx, 0, 1, [write.it])
+    assert !hear(mut c)
+    D3d11.compute_views(cx, 0, 1, [read.it])
+    heard(mut c, "still bound on output")
+
+    // One layer of an array to write to is let through, and nothing else that isn't what the shader has.
+    D3d11.clear_state(cx)
+    let layers = made_of(D3d11.create_texture(d, 4, 4, 1, 2, pixel_format(.Rgba32Uint), USAGE_DEFAULT, BIND_WRITE, 0, mut hr), hr)
+    let colors = made_of(D3d11.create_texture(d, 4, 4, 1, 2, pixel_format(.Rgba8Unorm), USAGE_DEFAULT, BIND_WRITE, 0, mut hr), hr)
+    let layer = made_of(D3d11.write_layers(d, memory(layers.it), pixel_format(.Rgba32Uint), 0, 1, 1, mut hr), hr)
+    let all = made_of(D3d11.write_layers(d, memory(colors.it), pixel_format(.Rgba8Unorm), 0, 0, 2, mut hr), hr)
+    let store = made_of(D3d11.create_compute_shader(d, WORK_STORE, mut hr), hr)
+    D3d11.set_compute_shader(cx, store.it)
+    D3d11.compute_constants(cx, 0, 1, [c.first.it], [0], [16])
+    D3d11.compute_writes(cx, 1, 3, [nothing(), layer.it, all.it])
+    D3d11.dispatch(cx, 1, 1, 1)
+    assert !hear(mut c)
+    D3d11.compute_writes(cx, 1, 3, [nothing(), write.it, all.it])
+    D3d11.dispatch(cx, 0, 1, 1)
+    heard(mut c, "(TEXTURE2D) does not match the view type bound to slot 1")
+    drop_own(move layer)
+    drop_own(move all)
+    drop_own(move layers)
+    drop_own(move colors)
+    drop_own(move store)
+
+    // A buffer where the shader reads a texture. WARP falls over it, so nothing runs.
+    D3d11.clear_state(cx)
+    D3d11.set_compute_shader(cx, look.it)
+    D3d11.compute_views(cx, 0, 1, [read.it])
+    D3d11.dispatch(cx, 0, 1, 1)
+    heard(mut c, "dimension")
+
+    D3d11.copy_bytes(cx, b, 0, a, 4, 256)
+    heard(mut c, "pSrcBox is not a valid box")
+    drop_own(move read)
+    drop_own(move write)
+    drop_own(move other)
+    drop_own(move count)
+    drop_own(move look)
+}
+
+@target(os: "windows")
+test "debug: the debug layer hears a wrong slot, a wrong range, and what is read and written at once" {
+    provide { D3d11 } {
+        match move (try open_card(Options { debug: true, ..WARP }, .None)) {
+            .Ok(c) => {
+                mistakes(mut c)
+                assert close_card(move c) == 0
+            }
+            .Err(e) => assert e == .Unsupported
+        }
+    }
+}
+
 /// D3D and Blood see the same list of blend states.
 @target(os: "windows")
 test "layout: a target's blending is laid out as D3D has it" {

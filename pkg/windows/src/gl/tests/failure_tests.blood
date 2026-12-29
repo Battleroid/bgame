@@ -65,7 +65,10 @@ test "code that the driver turns down is told by name, in its words, before anyt
             done(a.end())
             for b in pixels(t) { assert b == 255 }
             assert bgame.Gpu.in_flight() == 0
-            expect_silence()
+            // Some drivers say what is wrong with the shader here as well.
+            let others = 0u32
+            while DebugLog.next_message() is .Some(m) { if m.source != GL_DEBUG_SOURCE_SHADER_COMPILER && m.id != COMPILED_AGAIN { others += 1 } }
+            assert others == 0
         }
     }
 }

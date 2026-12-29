@@ -1,0 +1,198 @@
+/// `write_buffer`, `write_texture` and the zeros of new things: copies that go ahead of the next submission.
+namespace bgame_vulkan
+
+/// Memory that the program writes and the card copies from. Used again once the card is done.
+priv linear struct Chunk { priv object: BufferObject, priv size: u64, priv used: u64 = 0, priv until: u64 = 0 }
+
+priv const CHUNK_SIZE: u64 = 8_388_608
+/// Where a copy may begin: more than any pixel or `optimalBufferCopyOffsetAlignment` wants on the cards there are.
+priv const STAGE_ALIGN: u64 = 256
+
+@derive(Copy)
+priv enum Pending {
+    ZeroBuffer { buffer: u32 }
+    ZeroTexture { texture: u32 }
+    CopyBuffer { buffer: u32, at: u64, size: u64, source: BufferHandle, offset: u64 }
+    CopyTexture { texture: u32, spot: Spot, width: u32, height: u32, source: BufferHandle, offset: u64 }
+}
+priv fn for_buffer(p: Pending, id: u64) -> bool {
+    match p { .ZeroBuffer(buffer) | .CopyBuffer { buffer, .. } => buffer == id, _ => false }
+}
+priv fn for_texture(p: Pending, id: u64) -> bool {
+    match p { .ZeroTexture(texture) | .CopyTexture { texture, .. } => texture == id, _ => false }
+}
+
+/// A place for `size` bytes that go with the next submission.
+@derive(Copy)
+priv struct Stage { priv source: BufferHandle, priv offset: u64, priv mapped: MappedHandle, priv at: u64 }
+
+priv fn stage(mut s: State, size: u64) -> Stage needs { Vk } fails { Refused } {
+    let room = s.filling.len() > 0 && s.filling[s.filling.len() - 1].size - round_up(s.filling[s.filling.len() - 1].used, STAGE_ALIGN) >= size
+    if !room {
+        if take_rested(mut s, size) is .Some(c) {
+            s.filling.push(move c)
+        } else {
+            let most = round_up(std.num.max<u64>(size, CHUNK_SIZE), STAGE_ALIGN)
+            s.filling.push(Chunk { object: make_buffer(s.d, mut s.heap, most, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .Upload)?, size: most })
+        }
+    }
+    let last = s.filling.len() - 1
+    let offset = round_up(s.filling[last].used, STAGE_ALIGN)
+    s.filling[last].used = offset + size
+    let .Some(mapped) = s.filling[last].object.room.mapped else { fail refused(.MapMemory, VK_ERROR_MEMORY_MAP_FAILED) }
+    Stage { source: s.filling[last].object.handle, offset, mapped, at: s.filling[last].object.room.at + offset }
+}
+
+/// The smallest free one with room for that.
+priv fn take_rested(mut s: State, size: u64) -> Option<Chunk> {
+    let best: Option<u64> = .None
+    for i in 0..s.resting.len() {
+        if s.resting[i].size < size { continue }
+        if best is .Some(b) && s.resting[b].size <= s.resting[i].size { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    (try s.resting.swap_remove(i)).ok()
+}
+
+priv fn close_chunk(d: Device, mut h: Heap, move c: Chunk) needs { Vk } {
+    let Chunk { object, .. } = move c
+    free_buffer(d, mut h, .Some(move object), 0)
+}
+
+/// The submission `number` reads what was staged so far.
+priv fn send_chunks(mut s: State, number: u64) {
+    while s.filling.try_pop() is .Some(c) {
+        c.until = number
+        s.flying.push(move c)
+    }
+}
+/// The card is done with `done` and all before.
+priv fn rest_chunks(mut s: State, done: u64) needs { Vk } {
+    let i: u64 = 0
+    while i < s.flying.len() {
+        if s.flying[i].until > done {
+            i += 1
+            continue
+        }
+        let .Some(c) = (try s.flying.swap_remove(i)).ok() else { return }
+        let rested = c.size
+        for x in s.resting { rested += x.size }
+        if rested <= MAX_RESTING {
+            c.used = 0
+            s.resting.push(move c)
+        } else {
+            close_chunk(s.d, mut s.heap, move c)
+        }
+    }
+}
+
+priv fn put_buffer(mut s: State, id: u32, at: u64, bytes: [u8]) needs { Vk } fails { Refused } {
+    let to = stage(mut s, bytes.len())?
+    Vk.put(to.mapped, to.at, bytes)
+    s.pending.push(.CopyBuffer { buffer: id, at, size: bytes.len(), source: to.source, offset: to.offset })
+    s.buffer_states[id].waits = true
+}
+
+priv fn put_texture(mut s: State, id: u32, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) needs { Vk } fails { Refused } {
+    let (row, step) = (layout.tight_bpr(), layout.aligned_bpr())
+    let to = stage(mut s, layout.tight_bytes())?
+    if row == step {
+        Vk.put(to.mapped, to.at, bytes[0..layout.tight_bytes()])
+    } else {
+        for y in 0..layout.height().to_u64() { Vk.put(to.mapped, to.at + y * row, bytes[y * step..y * step + row]) }
+    }
+    let spot = Spot { aspect: s.texture_states[id].part.aspect, mip: at.mip, layer: at.layer, x: at.x, y: at.y }
+    s.pending.push(.CopyTexture { texture: id, spot, width: layout.width(), height: layout.height(), source: to.source, offset: to.offset })
+    s.texture_states[id].waits = true
+}
+
+/// Records all that waits. Copies that don't touch each other run beside each other, as one run between two barriers; one
+/// that writes where a copy of the same run did begins the next.
+priv fn flush_pending(mut s: State, c: CommandsHandle) needs { Vk } {
+    s.run += 1
+    let first: u64 = 0
+    for i in 0..s.pending.len() {
+        if clashes(s, s.pending[i]) {
+            copy_run(mut s, c, first, i)
+            first = i
+            s.run += 1
+        }
+        let p = s.pending[i]
+        match p {
+            .ZeroBuffer(buffer) => {
+                let size = s.buffer_states[buffer].size
+                run_buffer(mut s, buffer, 0, size)
+            }
+            .CopyBuffer { buffer, at, size, .. } => run_buffer(mut s, buffer, at, size)
+            .ZeroTexture(texture) => {
+                let part = s.texture_states[texture].part
+                use_texture(mut s, texture, part, USE_COPY_TO, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                let run = s.run
+                for r in mut s.texture_states[texture].runs { r = run }
+            }
+            .CopyTexture { texture, spot, .. } => {
+                use_texture(mut s, texture, Part { aspect: spot.aspect, mip: spot.mip, layer: spot.layer }, USE_COPY_TO, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+                let at = spot.layer * s.texture_states[texture].part.mips + spot.mip
+                s.texture_states[texture].runs[at] = s.run
+            }
+        }
+    }
+    copy_run(mut s, c, first, s.pending.len())
+    s.pending.clear()
+}
+
+/// Whether it writes to something that this run writes to already.
+priv fn clashes(s: State, p: Pending) -> bool {
+    match p {
+        // Nothing comes before the zeros of a thing.
+        .ZeroBuffer(_) | .ZeroTexture(_) => false
+        .CopyBuffer { buffer, at, size, .. } => {
+            let b = s.buffer_states[buffer]
+            b.run == s.run && at < b.high && b.low < at + size
+        }
+        .CopyTexture { texture, spot, .. } => {
+            let t = s.texture_states[texture]
+            t.runs[spot.layer * t.part.mips + spot.mip] == s.run
+        }
+    }
+}
+
+priv fn run_buffer(mut s: State, buffer: u32, at: u64, size: u64) {
+    if s.buffer_states[buffer].run == s.run {
+        s.buffer_states[buffer].low = std.num.min<u64>(s.buffer_states[buffer].low, at)
+        s.buffer_states[buffer].high = std.num.max<u64>(s.buffer_states[buffer].high, at + size)
+        return
+    }
+    use_buffer(mut s, buffer, USE_COPY_TO)
+    s.buffer_states[buffer].run = s.run
+    s.buffer_states[buffer].low = at
+    s.buffer_states[buffer].high = at + size
+}
+
+priv fn copy_run(mut s: State, c: CommandsHandle, first: u64, end: u64) needs { Vk } {
+    flush_barrier(mut s, c)
+    let t = s.d.table
+    for i in first..end {
+        let p = s.pending[i]
+        match p {
+            .ZeroBuffer(buffer) => {
+                Vk.cmd_fill(t, c, s.buffer_states[buffer].handle, 0, s.buffer_states[buffer].size)
+                s.buffer_states[buffer].waits = false
+            }
+            .CopyBuffer { buffer, at, size, source, offset } => {
+                Vk.cmd_copy_buffer(t, c, source, offset, s.buffer_states[buffer].handle, at, size)
+                s.buffer_states[buffer].waits = false
+            }
+            .ZeroTexture(texture) => {
+                let (image, part) = (s.texture_states[texture].image, s.texture_states[texture].part)
+                if s.texture_states[texture].format.is_depth() { Vk.cmd_clear_depth(t, c, image, part) } else { Vk.cmd_clear_color(t, c, image, part) }
+                s.texture_states[texture].waits = false
+            }
+            .CopyTexture { texture, spot, width, height, source, offset } => {
+                Vk.cmd_buffer_to_image(t, c, source, offset, width, s.texture_states[texture].image, spot, width, height)
+                s.texture_states[texture].waits = false
+            }
+        }
+    }
+}

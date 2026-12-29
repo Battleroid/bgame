@@ -56,22 +56,21 @@ HRESULT bgame_d3d11_removed_reason(ID3D11Device* d) { return ID3D11Device_GetDev
 
 uint64_t bgame_d3d11_messages(ID3D11InfoQueue* q) { return ID3D11InfoQueue_GetNumStoredMessages(q); }
 void bgame_d3d11_clear_messages(ID3D11InfoQueue* q) { ID3D11InfoQueue_ClearStoredMessages(q); }
-HRESULT bgame_d3d11_message(ID3D11InfoQueue* q, uint64_t at, uint32_t* severity, uint8_t* text, size_t room, uint64_t* length) {
+HRESULT bgame_d3d11_message(ID3D11InfoQueue* q, uint64_t at, uint32_t* severity, uint32_t* id, uint8_t* text, size_t room, uint64_t* length) {
     alignas(D3D11_MESSAGE) char bytes[4096];
     D3D11_MESSAGE* m = (D3D11_MESSAGE*)bytes;
     SIZE_T size = sizeof bytes;
     HRESULT hr = ID3D11InfoQueue_GetMessage(q, at, m, &size);
     if (FAILED(hr)) return hr;
     *severity = (uint32_t)m->Severity;
+    *id = (uint32_t)m->ID;
     *length = min(m->DescriptionByteLength, room);
     memcpy(text, m->pDescription, *length);
     return hr;
 }
 
-HRESULT bgame_d3d11_deny(ID3D11InfoQueue* q, const uint32_t* ids, size_t count) {
-    D3D11_INFO_QUEUE_FILTER f = { .DenyList = { .NumIDs = (UINT)count, .pIDList = (D3D11_MESSAGE_ID*)ids } };
-    return ID3D11InfoQueue_AddStorageFilterEntries(q, &f);
-}
+HRESULT bgame_d3d11_hear_all(ID3D11InfoQueue* q) { return ID3D11InfoQueue_PushEmptyStorageFilter(q); }
+HRESULT bgame_d3d11_keep_messages(ID3D11InfoQueue* q, uint64_t count) { return ID3D11InfoQueue_SetMessageCountLimit(q, count); }
 
 // --- Things ---
 

@@ -37,6 +37,12 @@ priv fn is_picked(picked: Vec<str>, name: str) -> bool {
     false
 }
 
+/// What was asked for, but no case or group is called.
+priv fn unknown(r: Run) -> Option<str> {
+    for p in r.picked { if !r.known.any({ name => is_picked([p.clone()], name) }) { return .Some(p.clone()) } }
+    .None
+}
+
 /// Says how the last case went.
 priv fn took(mut r: Run, how: Result<(), bgame.GpuError>) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let name = r.known[r.known.len() - 1].clone()
@@ -46,6 +52,7 @@ priv fn took(mut r: Run, how: Result<(), bgame.GpuError>) needs { bgame.Gpu, std
         if e is .DeviceLost { r.lost = true }
         blame(mut r.trial, "a call", "failed with $e. The driver said: \"${bgame.Gpu.message()}\"")
     }
+    if r.trial.draws && r.trial.compared == 0 { blame(mut r.trial, "nothing", "was compared, so nothing is shown") }
     if r.trial.faults.is_empty() {
         let what = if r.trial.compared == 0 { "recorded, nothing to compare without a card" } else { "${r.trial.compared} compared" }
         std.sys.Stdio.write_out("ok      $name: $what, $time ms\n")?

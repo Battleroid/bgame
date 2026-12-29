@@ -11,7 +11,7 @@
 ```blood
 let w = Window.open(WindowDesc { title: "Works" })?
 defer Window.close(move w)
-provide { bgame_vulkan.Driver(w), Gpu.Hosted } { game(w)? }   // the card
+provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game(w)? }   // the card
 provide { Gpu.Sim } { game_test()? }                          // memory
 ```
 
@@ -102,7 +102,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `create_bind_group` | `vkAllocateDescriptorSets`, update | descriptors in a heap | a list of views | a list of names |
 | `create_render_pipeline` | `vkCreateGraphicsPipelines`, dynamic rendering or a render pass | root signature, `CreateGraphicsPipelineState` | input layout, shaders, blend, depth and raster state | program, vertex array, saved state |
 | `create_compute_pipeline` | `vkCreateComputePipelines` | `CreateComputePipelineState` | `CreateComputeShader` | program |
-| `*_pipeline_ready` | made on a thread of the backend | made in the call, so `true` | the same | `GL_COMPLETION_STATUS_KHR`, or `true` |
+| `*_pipeline_ready` | made in the call, so `true`: a Blood task can't outlive it | the same | the same | `GL_COMPLETION_STATUS_KHR`, or `true` |
 | `create_timestamps` | `VkQueryPool` | query heap and readback buffer | a `TIMESTAMP` query each, and `TIMESTAMP_DISJOINT` | `glCreateQueries(GL_TIMESTAMP)` |
 | `read_timestamps` | results times `timestampPeriod` | divided by the queue's frequency | divided by the disjoint query's frequency | nanoseconds already |
 
@@ -122,7 +122,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 | `ClearBuffer` | `vkCmdFillBuffer` | `CopyBufferRegion` from a buffer of zeros | the same, `CopySubresourceRegion` | `glClearNamedBufferSubData` |
 | `CopyTexture` | `vkCmdCopyImage` | `CopyTextureRegion` | `CopySubresourceRegion` | `glCopyImageSubData` |
 | `CopyTextureToBuffer` | `vkCmdCopyImageToBuffer` | `CopyTextureRegion` to a footprint | a staging texture, see below | `glGetTextureSubImage` into the buffer |
-| pass timestamps | `vkCmdWriteTimestamp2` | `EndQuery`, `ResolveQueryData` | `End` of the query | `glQueryCounter` |
+| pass timestamps | `vkCmdWriteTimestamp` | `EndQuery`, `ResolveQueryData` | `End` of the query | `glQueryCounter` |
 
 ### Submissions and the window
 
@@ -171,7 +171,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 - One context, on the thread that opened the layer. Make it 4.6 core, robust, with `LOSE_CONTEXT_ON_RESET`.
 - A texture unit stands for a pair of texture and sampler: `ShaderDesc.pairs`. A pair without a sampler gets sampler object 0 and the texture's own compare mode off.
 - Bind a storage view as a `glTextureView` with `layered` true. Without the view it begins at layer 0, whatever its base layer is.
-- Set both filters of every texture and `glTextureView` to `GL_NEAREST` once. The default asks for mips and mixing, which leaves `Rgba32Uint` incomplete, and then even `texelFetch` gives nothing.
+- Set both filters of every texture and `glTextureView` to `GL_NEAREST_MIPMAP_NEAREST` and `GL_NEAREST` once. The default asks for mips and mixing, which leaves `Rgba32Uint` incomplete, and then even `texelFetch` gives nothing.
 - `gl_unit` is counted over a whole module. The specification promises only 8 image units and 8 storage blocks for all stages together: compare with `GL_MAX_IMAGE_UNITS`, `GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS`, `GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES` and the like, and fail `Unsupported`.
 - A uniform buffer's memory and range are rounded up to 256, for a block's size may be more than what is in it. Take care that the range ends in the memory.
 - `glMemoryBarrier` after each dispatch that writes and before whatever uses it: storage, images, textures, vertex, index and indirect buffers, copies and uploads, framebuffers, mapped memory. After a list that writes to a `BUF_MAP_READ` buffer, `GL_CLIENT_MAPPED_BUFFER_BARRIER_BIT`.
@@ -212,5 +212,4 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 ## Not yet tried on a card
 
 The contract was checked against the four APIs on paper. `examples/conformance` should look at these first:
-- D3D11: raw views on a buffer that is also a vertex or index buffer, a part of a constant buffer copied over, and one layer of an array read as `Texture2D`, all with the debug layer on.
-- Depth bias on all four with the same picture.
+- D3D11: raw views on a buffer that is also a vertex or index buffer, with the debug layer on.

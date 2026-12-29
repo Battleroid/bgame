@@ -1,5 +1,5 @@
-# Whether drawing works without a graphics card on GitHub's runners: with Mesa on Linux, with WARP and Mesa on Windows.
-# A track that draws adds its program after the proof. docs/guide/ci.md says what works where, and what it takes.
+# Drawing without a graphics card: first that the runner can, then that bgame does, with Mesa on Linux and with WARP and
+# Mesa on Windows. docs/guide/ci.md says what works where, and what it takes.
 name: Drawing
 on:
   pull_request:
@@ -14,8 +14,9 @@ jobs:
   linux:
     name: Linux, Vulkan and OpenGL
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
+      BLOOD_TOOLCHAIN_AUTO: '0'
       VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
       LIBGL_ALWAYS_SOFTWARE: '1'
     steps:
@@ -26,10 +27,57 @@ jobs:
           sudo apt-get -o Acquire::Retries=5 update -q
           sudo apt-get -o Acquire::Retries=5 install -qy --no-install-recommends xvfb xauth mesa-vulkan-drivers vulkan-tools libgl1-mesa-dri mesa-utils
       - run: bash .github/scripts/prove-linux.sh
+      - uses: ./.github/actions/blood
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: naga
+        with:
+          path: ${{ runner.temp }}/naga
+          key: naga-31.0.1-${{ runner.os }}
+      - if: steps.naga.outputs.cache-hit != 'true'
+        run: cargo install naga-cli --version 31.0.1 --locked --root "$RUNNER_TEMP/naga"
+      - run: echo "$RUNNER_TEMP/naga/bin" >> "$GITHUB_PATH"
+      - run: node tools/shaders/build.mjs --formats spv,glsl --out build/shaders/conformance examples/conformance/shaders/shaders.json
+      - run: '"$BLOOD" build conformance.main -o build/conformance'
+      - run: build/conformance sim
+      - run: build/conformance vulkan software --save captures
+      # Khronos' own checks, with those for barriers. Ubuntu's layer is too old: it doesn't follow timeline semaphores and
+      # reports what isn't wrong.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: layer
+        with:
+          path: ${{ runner.temp }}/layer
+          key: vulkan-layer-1.4.370.0
+      - if: steps.layer.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          f=vulkansdk-linux-x86_64-1.4.370.0.tar.xz
+          curl -fsSLO --retry 4 "https://sdk.lunarg.com/sdk/download/1.4.370.0/linux/$f"
+          echo "bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4  $f" | sha256sum -c
+          mkdir -p layer
+          tar xf "$f" -C layer --strip-components=2 --wildcards '*/x86_64/lib/libVkLayer_khronos_validation.so' '*/x86_64/share/vulkan/explicit_layer.d/VkLayer_khronos_validation.json'
+          rm "$f"
+      - env:
+          VK_LAYER_VALIDATE_SYNC: '1'
+          VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC: '1' # without it no missing barrier of a shader is seen
+        run: |
+          export VK_ADD_LAYER_PATH="$RUNNER_TEMP/layer/share/vulkan/explicit_layer.d"
+          "$BLOOD" build bgame_vulkan_tests.main -o build/vulkan
+          build/vulkan software debug
+          for k in memory lost surface date; do build/vulkan software debug $k; done
+          build/conformance vulkan software debug
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-linux
+          path: captures
+          if-no-files-found: ignore
   windows:
     name: Windows, D3D12, D3D11, OpenGL and Vulkan
     runs-on: windows-2025
-    timeout-minutes: 10
+    timeout-minutes: 20
+    env:
+      BLOOD_TOOLCHAIN_AUTO: '0'
+      BLOOD_CC: C:\Program Files\LLVM\bin\clang.exe
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -42,3 +90,66 @@ jobs:
         run: .github/scripts/get-mesa.ps1 -Downloads "$env:RUNNER_TEMP\mesa-release" -Folder "$env:RUNNER_TEMP\mesa"
       - shell: pwsh
         run: .github/scripts/prove-windows.ps1 -Mesa "$env:RUNNER_TEMP\mesa"
+      - shell: bash
+        run: echo 'C:\Program Files\LLVM\bin' >> "$GITHUB_PATH" # for lld-link
+      - uses: ./.github/actions/blood
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: naga
+        with:
+          path: ${{ runner.temp }}\naga
+          key: naga-31.0.1-${{ runner.os }}
+      - if: steps.naga.outputs.cache-hit != 'true'
+        shell: bash
+        run: cargo install naga-cli --version 31.0.1 --locked --root "$RUNNER_TEMP/naga"
+      - shell: pwsh
+        run: Add-Content $env:GITHUB_PATH "$env:RUNNER_TEMP\naga\bin"
+      - shell: bash
+        run: node tools/shaders/build.mjs --out build/shaders/conformance examples/conformance/shaders/shaders.json
+      - shell: bash
+        run: |
+          "$BLOOD" build conformance.main -o build/conformance.exe
+      - shell: bash
+        run: build/conformance.exe d3d12 software --save captures
+      - if: ${{ !cancelled() }}
+        shell: bash
+        run: build/conformance.exe d3d11 software --save captures
+      - if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GALLIUM_DRIVER: llvmpipe
+          BGAME_OPENGL: ${{ runner.temp }}\mesa\opengl32.dll
+        run: build/conformance.exe opengl software --save captures
+      - if: ${{ !cancelled() }}
+        shell: bash
+        # The runner is an administrator, for whom Vulkan's loader leaves VK_DRIVER_FILES aside, so the driver is registered.
+        run: |
+          MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$RUNNER_TEMP\mesa\lvp_icd.x86_64.json" /t REG_DWORD /d 0 /f
+          build/conformance.exe vulkan software --save captures
+      # Shows that a wrong shader is noticed. Half a minute.
+      - if: ${{ !cancelled() }}
+        shell: bash
+        run: node examples/conformance/prove.mjs build/conformance.exe d3d11 software --formats dxbc
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-windows
+          path: captures
+          if-no-files-found: ignore
+  bgame-linux:
+    name: Linux, window, input, sound and surface
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BLOOD_TOOLCHAIN_AUTO: '0'
+      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/blood
+      - run: |
+          sudo apt-get -o Acquire::Retries=5 update -q
+          sudo apt-get -o Acquire::Retries=5 install -qy --no-install-recommends xvfb xauth mesa-vulkan-drivers libvulkan-dev libxcb1-dev x11proto-dev libxkbcommon-dev libxkbcommon-x11-dev libasound2-dev
+      - run: bash pkg/linux/proof/prove.sh window sound surface
+      - if: ${{ !cancelled() }}
+        run: bash pkg/linux/proof/headers.sh --all

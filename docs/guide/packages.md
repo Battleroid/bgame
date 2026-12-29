@@ -37,7 +37,7 @@ pub linear struct Device { priv t: Table }                // has to be closed, o
 
 `@repr(C)` structs go over as pointers and `[T]` as pointer and length. A struct that points to others is put together in C, on the stack.
 
-A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { bgame_vulkan.Driver(w), Gpu.Hosted } { game() } }`.
+A game's `main` gives access and picks the layer: `provide { bgame_vulkan.Vk } { … provide { bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options {}), Gpu.Hosted } { game() } }`.
 
 ## A new package
 

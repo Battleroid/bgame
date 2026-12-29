@@ -1,0 +1,172 @@
+/// The gamepads that are plugged in, read from /dev/input. The person may read those: whoever sits at the computer gets
+/// that from the system. The kernel tells when a file comes, or when it may be read.
+namespace bgame_linux
+
+priv linear struct OpenPad { priv file: i32, priv number: u64, priv pad: Pad }
+
+@derive(Copy)
+priv struct Folder { priv list: FolderHandle, priv watch: i32 }
+
+priv linear struct Pads {
+    /// `None`: there is no such folder, and never a pad.
+    priv folder: Option<Folder>
+    priv open: Vec<OpenPad>
+    priv look: bool
+    priv awake: bool
+    /// `Front.releases` when it was looked at last.
+    priv releases: u64
+    priv bytes: Vec<u8>
+}
+
+const IN_ATTRIB: u32 = 4
+const IN_CREATE: u32 = 0x100
+
+priv fn folder_open(path: std.ffi.CStr) -> Option<Folder> needs { Kernel } {
+    let .Some(list) = Kernel.folder(path) else { return .None }
+    let watch = Kernel.watch()
+    if watch >= 0 && Kernel.watch_add(watch, path, IN_CREATE | IN_ATTRIB) >= 0 { return .Some(Folder { list, watch }) }
+    if watch >= 0 { Kernel.close(watch) }
+    Kernel.folder_close(list)
+    .None
+}
+
+priv fn pads_open(path: std.ffi.CStr) -> Pads needs { Kernel } {
+    Pads { folder: folder_open(path), open: Vec.new_linear<OpenPad>(), look: true, awake: false, releases: 0, bytes: Vec.zeroed_u8(64 * EVENT_BYTES) }
+}
+
+priv fn pads_close(move p: Pads) needs { Kernel } {
+    let Pads { folder, open, .. } = move p
+    Vec.drain_with(move open) { move o => open_pad_close(move o) }
+    if folder is .Some(f) {
+        Kernel.close(f.watch)
+        Kernel.folder_close(f.list)
+    }
+}
+priv fn open_pad_close(move o: OpenPad) needs { Kernel } {
+    let OpenPad { file, .. } = move o
+    Kernel.close(file)
+}
+
+/// `_IOC(_IOC_READ, 'E', number, len)`
+priv fn request(number: u32, len: u32) -> u32 { 0x8000_0000 | len << 16 | 0x4500 | number }
+const ASK_ID: u32 = 0x02
+const ASK_DOWN: u32 = 0x18
+const ASK_BITS: u32 = 0x20
+const ASK_AXIS: u32 = 0x40
+
+/// Takes in what happened on the pads. Looking for new ones takes room, reading those that are there doesn't.
+priv fn pads_pump(mut p: Pads, mut f: Front) needs { Kernel } {
+    let .Some(folder) = p.folder else { return }
+    while Kernel.read(folder.watch, mut p.bytes.view_of_mut()) > 0 { p.look = true }
+    if p.look {
+        p.look = false
+        pads_look(mut p, folder.list, mut f)
+    }
+    let awake = front_focused(f)
+    // The game was told that everything is let go.
+    if p.releases != f.releases {
+        p.releases = f.releases
+        p.awake = false
+    }
+    let woke = awake && !p.awake
+    p.awake = awake
+    let i: u64 = 0
+    while i < p.open.len() {
+        if woke { pad_tell(mut p.open[i].pad, mut f) }
+        if pads_read(mut p, i, mut f) {
+            i += 1
+            continue
+        }
+        // Its place may be another's now.
+        p.look = true
+        front_say(mut f, .PadGone { pad: p.open[i].pad.slot })
+        for j in i + 1..p.open.len() { p.open.swap(j - 1, j) }
+        match move try p.open.pop_linear() { .Ok(o) => open_pad_close(move o), .Err(_) => {} }
+    }
+}
+
+/// False when the pad is gone.
+priv fn pads_read(mut p: Pads, i: u64, mut f: Front) -> bool needs { Kernel } {
+    let file = p.open[i].file
+    loop {
+        let got = Kernel.read(file, mut p.bytes.view_of_mut())
+        // EAGAIN: that was all.
+        if got == -11 { return true }
+        if got <= 0 { return false }
+        for at in 0..got.to_u64() / EVENT_BYTES {
+            pad_take(mut p.open[i].pad, p.bytes[at * EVENT_BYTES..(at + 1) * EVENT_BYTES], p.awake, mut f)
+        }
+        if p.open[i].pad.ask {
+            p.open[i].pad.ask = false
+            pad_ask(mut p.open[i].pad, file, p.awake, mut f)
+        }
+    }
+}
+
+/// Asks for everything, at the start and after events were lost.
+priv fn pad_ask(mut p: Pad, file: i32, awake: bool, mut f: Front) needs { Kernel } {
+    for code in 0..AXES {
+        let info: [u8; 24] = [0; 24]
+        if (p.has >> code) & 1 == 1 && Kernel.ask(file, request(ASK_AXIS + code, 24), mut info) >= 0 { pad_move(mut p, code, std.bytes.load_i32_le(info, 0), awake, mut f) }
+    }
+    let down: [u8; 96] = [0; 96]
+    if Kernel.ask(file, request(ASK_DOWN, 96), mut down) >= 0 {
+        for code in BTN_SOUTH..0x224 { if pad_button(p, code) is .Some(_) || code == BTN_TL2 || code == BTN_TR2 {
+            // A pad with a cross on an axis hasn't these buttons, and must not let go of it here.
+            if code < 0x220 || p.crossed { pad_key(mut p, code, bit_in(down, code), awake, mut f) }
+        } }
+    }
+    if awake { pad_tell(mut p, mut f) }
+}
+
+/// Opens pads that weren't there before.
+priv fn pads_look(mut p: Pads, folder: FolderHandle, mut f: Front) needs { Kernel } {
+    Kernel.folder_again(folder)
+    while Kernel.folder_next(folder) is .Some(name) {
+        let text = name.to_str() ?? ""
+        if !text.starts_with("event") { continue }
+        let number = std.num.parse_u64(text[5..text.len()]) ?? std.u64.MAX
+        if number == std.u64.MAX || pads_have(p, number) { continue }
+        let .Some(slot) = pads_free(p) else { break }
+        let file = Kernel.open(folder, name)
+        if file < 0 { continue }
+        match move pad_look(file, slot) {
+            .Some(pad) => {
+                front_say(mut f, .PadConnected { pad: slot })
+                pad_ask(mut pad, file, false, mut f)
+                p.open.push_linear(OpenPad { file, number, pad: move pad })
+                // Where its sticks are is said once the window has the focus.
+                p.awake = false
+            }
+            .None => Kernel.close(file)
+        }
+    }
+}
+priv fn pads_have(p: Pads, number: u64) -> bool {
+    for o in p.open { if o.number == number { return true } }
+    false
+}
+priv fn pads_free(p: Pads) -> Option<u32> {
+    for slot in 0..bgame.MAX_PADS {
+        let taken = false
+        for o in p.open { if o.pad.slot == slot { taken = true } }
+        if !taken { return .Some(slot) }
+    }
+    .None
+}
+
+priv fn pad_look(file: i32, slot: u32) -> Option<Pad> needs { Kernel } {
+    let id: [u8; 8] = [0; 8]
+    let keys: [u8; 96] = [0; 96]
+    let axes: [u8; 8] = [0; 8]
+    if Kernel.ask(file, request(ASK_ID, 8), mut id) < 0 { return .None }
+    if Kernel.ask(file, request(ASK_BITS + EV_KEY, 96), mut keys) < 0 || Kernel.ask(file, request(ASK_BITS + EV_ABS, 8), mut axes) < 0 { return .None }
+    let spans: [Span; 18] = [Span {}; 18]
+    for code in 0..AXES {
+        let info: [u8; 24] = [0; 24]
+        if bit_in(axes, code) && Kernel.ask(file, request(ASK_AXIS + code, 24), mut info) >= 0 {
+            spans[code.to_u64()] = Span { min: std.bytes.load_i32_le(info, 4), max: std.bytes.load_i32_le(info, 8) }
+        }
+    }
+    pad_new(slot, u16_at(id, 2), keys, axes, spans)
+}

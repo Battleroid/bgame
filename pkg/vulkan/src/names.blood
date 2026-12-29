@@ -1,0 +1,232 @@
+/// What the contract's words are called in Vulkan.
+namespace bgame_vulkan
+
+priv fn format_number(f: bgame.TextureFormat) -> u32 {
+    match f {
+        .R8Unorm => VK_FORMAT_R8_UNORM
+        .Rg8Unorm => VK_FORMAT_R8G8_UNORM
+        .Rgba8Unorm => VK_FORMAT_R8G8B8A8_UNORM
+        .Rgba8UnormSrgb => VK_FORMAT_R8G8B8A8_SRGB
+        .Bgra8Unorm => VK_FORMAT_B8G8R8A8_UNORM
+        .Bgra8UnormSrgb => VK_FORMAT_B8G8R8A8_SRGB
+        .R16Float => VK_FORMAT_R16_SFLOAT
+        .Rg16Float => VK_FORMAT_R16G16_SFLOAT
+        .Rgba16Float => VK_FORMAT_R16G16B16A16_SFLOAT
+        .R32Float => VK_FORMAT_R32_SFLOAT
+        .Rgba32Float => VK_FORMAT_R32G32B32A32_SFLOAT
+        .R32Uint => VK_FORMAT_R32_UINT
+        .Rgba32Uint => VK_FORMAT_R32G32B32A32_UINT
+        .Depth32Float => VK_FORMAT_D32_SFLOAT
+    }
+}
+
+/// What a card has to be able to do with images of that format, for the contract to hold.
+priv fn format_needs(f: bgame.TextureFormat) -> u32 {
+    if f.is_depth() {
+        // A comparing sampler may be linear.
+        return VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT
+    }
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
+        | (if f.is_filterable() { VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT } else { 0 })
+        | (if f.is_blendable() { VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT } else { 0 })
+        | (if f.is_storage() { VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT } else { 0 })
+}
+
+priv const ALL_FORMATS: [bgame.TextureFormat; 14] = [
+    .R8Unorm, .Rg8Unorm, .Rgba8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .Bgra8UnormSrgb, .R16Float, .Rg16Float, .Rgba16Float,
+    .R32Float, .Rgba32Float, .R32Uint, .Rgba32Uint, .Depth32Float,
+]
+
+@inline
+priv fn aspect_of(f: bgame.TextureFormat) -> u32 { if f.is_depth() { VK_IMAGE_ASPECT_DEPTH_BIT } else { VK_IMAGE_ASPECT_COLOR_BIT } }
+
+priv fn vertex_number(f: bgame.VertexFormat) -> u32 {
+    match f {
+        .Float32 => VK_FORMAT_R32_SFLOAT
+        .Float32x2 => VK_FORMAT_R32G32_SFLOAT
+        .Float32x3 => VK_FORMAT_R32G32B32_SFLOAT
+        .Float32x4 => VK_FORMAT_R32G32B32A32_SFLOAT
+        .Float16x2 => VK_FORMAT_R16G16_SFLOAT
+        .Float16x4 => VK_FORMAT_R16G16B16A16_SFLOAT
+        .Uint32 => VK_FORMAT_R32_UINT
+        .Uint32x4 => VK_FORMAT_R32G32B32A32_UINT
+        .Uint16x4 => VK_FORMAT_R16G16B16A16_UINT
+        .Uint8x4 => VK_FORMAT_R8G8B8A8_UINT
+        .Unorm16x2 => VK_FORMAT_R16G16_UNORM
+        .Unorm8x4 => VK_FORMAT_R8G8B8A8_UNORM
+        .Snorm8x4 => VK_FORMAT_R8G8B8A8_SNORM
+    }
+}
+
+/// Every buffer can be copied to: that is how it gets its zeros.
+priv fn buffer_number(u: bgame.BufferUsage) -> u32 {
+    VK_BUFFER_USAGE_TRANSFER_DST_BIT
+        | (if u.has(bgame.BUF_COPY_SRC) { VK_BUFFER_USAGE_TRANSFER_SRC_BIT } else { 0 })
+        | (if u.has(bgame.BUF_INDEX) { VK_BUFFER_USAGE_INDEX_BUFFER_BIT } else { 0 })
+        | (if u.has(bgame.BUF_VERTEX) { VK_BUFFER_USAGE_VERTEX_BUFFER_BIT } else { 0 })
+        | (if u.has(bgame.BUF_UNIFORM) { VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT } else { 0 })
+        | (if u.has(bgame.BUF_STORAGE) { VK_BUFFER_USAGE_STORAGE_BUFFER_BIT } else { 0 })
+        | (if u.has(bgame.BUF_INDIRECT) { VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT } else { 0 })
+}
+priv fn image_number(d: bgame.TextureDesc) -> u32 {
+    let u = d.usage
+    let target = if d.format.is_depth() { VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT } else { VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT }
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        | (if u.has(bgame.TEX_COPY_SRC) { VK_IMAGE_USAGE_TRANSFER_SRC_BIT } else { 0 })
+        | (if u.has(bgame.TEX_SAMPLED) { VK_IMAGE_USAGE_SAMPLED_BIT } else { 0 })
+        | (if u.has(bgame.TEX_STORAGE) { VK_IMAGE_USAGE_STORAGE_BIT } else { 0 })
+        | (if u.has(bgame.TEX_RENDER_ATTACHMENT) { target } else { 0 })
+}
+
+priv fn compare_number(c: bgame.CompareOp) -> u32 {
+    match c {
+        .Never => VK_COMPARE_OP_NEVER
+        .Less => VK_COMPARE_OP_LESS
+        .Equal => VK_COMPARE_OP_EQUAL
+        .LessEqual => VK_COMPARE_OP_LESS_OR_EQUAL
+        .Greater => VK_COMPARE_OP_GREATER
+        .NotEqual => VK_COMPARE_OP_NOT_EQUAL
+        .GreaterEqual => VK_COMPARE_OP_GREATER_OR_EQUAL
+        .Always => VK_COMPARE_OP_ALWAYS
+    }
+}
+
+priv fn address_number(a: bgame.AddressMode) -> u32 {
+    match a {
+        .ClampToEdge => VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
+        .Repeat => VK_SAMPLER_ADDRESS_MODE_REPEAT
+        .MirrorRepeat => VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT
+    }
+}
+@inline
+priv fn filter_number(f: bgame.FilterMode) -> u32 { if f is .Linear { VK_FILTER_LINEAR } else { VK_FILTER_NEAREST } }
+
+priv fn sampler_info(d: bgame.SamplerDesc) -> SamplerInfo {
+    SamplerInfo {
+        mag: filter_number(d.mag)
+        min: filter_number(d.min)
+        mip: if d.mip is .Linear { VK_SAMPLER_MIPMAP_MODE_LINEAR } else { VK_SAMPLER_MIPMAP_MODE_NEAREST }
+        address_u: address_number(d.address_u)
+        address_v: address_number(d.address_v)
+        compares: if d.compare is .Some(_) { 1 } else { 0 }
+        compare: if d.compare is .Some(c) { compare_number(c) } else { VK_COMPARE_OP_ALWAYS }
+        lod_min: d.lod_min
+        lod_max: d.lod_max
+        anisotropy: d.anisotropy.to_f32()
+    }
+}
+
+priv fn stage_number(s: bgame.ShaderStages) -> u32 {
+    (if s.has(bgame.STAGE_VERTEX) { VK_SHADER_STAGE_VERTEX_BIT } else { 0 })
+        | (if s.has(bgame.STAGE_FRAGMENT) { VK_SHADER_STAGE_FRAGMENT_BIT } else { 0 })
+        | (if s.has(bgame.STAGE_COMPUTE) { VK_SHADER_STAGE_COMPUTE_BIT } else { 0 })
+}
+priv fn binding_number(k: bgame.BindingKind) -> u32 {
+    match k {
+        .Uniform(dynamic) => if dynamic { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC } else { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER }
+        .ReadStorage | .Storage => VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        .Texture { .. } => VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+        .StorageTexture { .. } => VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+        .Sampler(_) => VK_DESCRIPTOR_TYPE_SAMPLER
+    }
+}
+
+priv fn topology_number(t: bgame.Topology) -> u32 {
+    match t {
+        .TriangleList => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST
+        .TriangleStrip => VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+        .LineList => VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+    }
+}
+priv fn cull_number(c: bgame.CullMode) -> u32 {
+    match c {
+        .None => VK_CULL_MODE_NONE
+        .Front => VK_CULL_MODE_FRONT_BIT
+        .Back => VK_CULL_MODE_BACK_BIT
+    }
+}
+priv fn factor_number(f: bgame.BlendFactor) -> u32 {
+    match f {
+        .Zero => VK_BLEND_FACTOR_ZERO
+        .One => VK_BLEND_FACTOR_ONE
+        .Src => VK_BLEND_FACTOR_SRC_COLOR
+        .OneMinusSrc => VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR
+        .SrcAlpha => VK_BLEND_FACTOR_SRC_ALPHA
+        .OneMinusSrcAlpha => VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+        .Dst => VK_BLEND_FACTOR_DST_COLOR
+        .OneMinusDst => VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR
+        .DstAlpha => VK_BLEND_FACTOR_DST_ALPHA
+        .OneMinusDstAlpha => VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA
+    }
+}
+priv fn blend_number(o: bgame.BlendOp) -> u32 {
+    match o {
+        .Add => VK_BLEND_OP_ADD
+        .Subtract => VK_BLEND_OP_SUBTRACT
+        .ReverseSubtract => VK_BLEND_OP_REVERSE_SUBTRACT
+        .Min => VK_BLEND_OP_MIN
+        .Max => VK_BLEND_OP_MAX
+    }
+}
+/// `WRITE_*` are Vulkan's own bits.
+priv fn blend_state(t: bgame.ColorTarget) -> BlendState {
+    let .Some(b) = t.blend else { return BlendState { write: t.write } }
+    BlendState {
+        on: 1
+        color_src: factor_number(b.color.src)
+        color_dst: factor_number(b.color.dst)
+        color_op: blend_number(b.color.op)
+        alpha_src: factor_number(b.alpha.src)
+        alpha_dst: factor_number(b.alpha.dst)
+        alpha_op: blend_number(b.alpha.op)
+        write: t.write
+    }
+}
+
+priv fn draw_state(d: bgame.RenderPipelineDesc) -> DrawState {
+    let s = DrawState {
+        topology: topology_number(d.topology)
+        cull: cull_number(d.cull)
+        front: if d.front is .Ccw { VK_FRONT_FACE_COUNTER_CLOCKWISE } else { VK_FRONT_FACE_CLOCKWISE }
+    }
+    if d.depth is .Some(z) {
+        s.depth_format = format_number(z.format)
+        s.depth_test = 1
+        s.depth_write = if z.write { 1 } else { 0 }
+        s.depth_compare = compare_number(z.compare)
+        s.depth_bias = if z.bias != 0 || z.bias_slope != 0.0 { 1 } else { 0 }
+        s.bias = z.bias.to_f32()
+        s.bias_slope = z.bias_slope
+    }
+    s
+}
+
+/// The four numbers of a clear as the card takes them.
+priv fn clear_bits(c: bgame.ClearColor, f: bgame.TextureFormat) -> [u32; 4] {
+    if f.is_uint() { return [c.r.to_u32(), c.g.to_u32(), c.b.to_u32(), c.a.to_u32()] }
+    [std.f32.to_bits(c.r), std.f32.to_bits(c.g), std.f32.to_bits(c.b), std.f32.to_bits(c.a)]
+}
+
+/// What a failed call means for the contract, unless it is about a shader or a pipeline.
+priv fn gpu_error(result: i32) -> bgame.GpuError {
+    if result == VK_ERROR_DEVICE_LOST { return .DeviceLost }
+    if result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_TOO_MANY_OBJECTS
+        || result == VK_ERROR_MEMORY_MAP_FAILED { return .OutOfMemory }
+    .Unsupported
+}
+
+priv fn result_name(result: i32) -> str {
+    let names: [(i32, str); 18] = [
+        (VK_NOT_READY, "VK_NOT_READY"), (VK_TIMEOUT, "VK_TIMEOUT"), (VK_ERROR_OUT_OF_HOST_MEMORY, "VK_ERROR_OUT_OF_HOST_MEMORY"),
+        (VK_ERROR_OUT_OF_DEVICE_MEMORY, "VK_ERROR_OUT_OF_DEVICE_MEMORY"), (VK_ERROR_INITIALIZATION_FAILED, "VK_ERROR_INITIALIZATION_FAILED"),
+        (VK_ERROR_DEVICE_LOST, "VK_ERROR_DEVICE_LOST"), (VK_ERROR_MEMORY_MAP_FAILED, "VK_ERROR_MEMORY_MAP_FAILED"),
+        (VK_ERROR_LAYER_NOT_PRESENT, "VK_ERROR_LAYER_NOT_PRESENT"), (VK_ERROR_EXTENSION_NOT_PRESENT, "VK_ERROR_EXTENSION_NOT_PRESENT"),
+        (VK_ERROR_FEATURE_NOT_PRESENT, "VK_ERROR_FEATURE_NOT_PRESENT"), (VK_ERROR_INCOMPATIBLE_DRIVER, "VK_ERROR_INCOMPATIBLE_DRIVER"),
+        (VK_ERROR_TOO_MANY_OBJECTS, "VK_ERROR_TOO_MANY_OBJECTS"), (VK_ERROR_FORMAT_NOT_SUPPORTED, "VK_ERROR_FORMAT_NOT_SUPPORTED"),
+        (VK_ERROR_FRAGMENTED_POOL, "VK_ERROR_FRAGMENTED_POOL"), (VK_ERROR_OUT_OF_POOL_MEMORY, "VK_ERROR_OUT_OF_POOL_MEMORY"),
+        (VK_ERROR_SURFACE_LOST_KHR, "VK_ERROR_SURFACE_LOST_KHR"), (VK_ERROR_OUT_OF_DATE_KHR, "VK_ERROR_OUT_OF_DATE_KHR"),
+        (VK_ERROR_NATIVE_WINDOW_IN_USE_KHR, "VK_ERROR_NATIVE_WINDOW_IN_USE_KHR"),
+    ]
+    for n in names { if n.0 == result { return n.1.clone() } }
+    "VkResult $result"
+}

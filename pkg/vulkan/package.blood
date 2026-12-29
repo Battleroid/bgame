@@ -6,4 +6,11 @@ Package {
     src: "src"
     caps: []
     deps: [Dep { name: "bgame", caps: [] }, Dep { name: "gpu", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["bgame_vk_*"]
+        common: Link {
+            c_flags: ["-std=c11"]
+            c_sources: ["src/vk.c"]
+        }
+    }
 }

@@ -1,0 +1,197 @@
+/// Without a window: uploads past one piece of staging memory, work in flight, and what a frame allocates.
+namespace bgame_vulkan_tests
+
+priv fn without_window(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
+    let l = bgame.Gpu.limits()
+    r.same("the backend's name", l.api, .Vulkan)
+    big_upload(mut r)?
+    churn(mut r)?
+    quiet_frames(mut r)?
+    many_dynamic(mut r)?
+}
+
+priv const STORE: u32 = bgame.BUF_COPY_SRC | bgame.BUF_COPY_DST
+
+priv fn buffer(size: u64, bits: u32) -> bgame.Buffer needs { bgame.Gpu } fails { bgame.GpuError } { bgame.Gpu.create_buffer(bgame.BufferDesc { size, usage: bgame.BufferUsage.from_bits(bits) })? }
+priv fn bytes_of(numbers: [u32]) -> Vec<u8> {
+    let bytes = Vec.filled(numbers.len() * 4, 0u8)
+    bgame.put_u32s(mut bytes, 0, numbers)
+    bytes
+}
+priv fn number(bytes: [u8], i: u64) -> u32 { std.bytes.load_u32_le(bytes, i * 4) }
+
+/// 80 MB: more than a block of the card's memory and ten times a piece of staging memory. Then a thousand small ones.
+priv fn big_upload(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
+    let many: u64 = 20_000_000
+    let b = buffer(many * 4, STORE)?
+    defer bgame.Gpu.destroy_buffer(move b)
+    let back = buffer(many * 4, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let bytes = bytes_of([i.to_u32() for i in 0..many])
+    bgame.Gpu.write_buffer(b, 0, bytes)?
+    // Every other one lies over an earlier one, so their order counts.
+    for i in 0u32..1000 { bgame.Gpu.write_buffer(b, (i / 2 * 400).to_u64(), bytes_of([1_000_000_000 + i]))? }
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(b.whole(), back.whole())
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)?
+    bgame.Gpu.read_buffer(back, 0, mut bytes)?
+    let wrong: u64 = 0
+    for i in 0..many {
+        let want = if i % 100 == 0 && i < 50_000 { 1_000_000_001 + i.to_u32() / 100 * 2 } else { i.to_u32() }
+        if number(bytes, i) != want { wrong += 1 }
+    }
+    r.same("wrong numbers after an upload of 80 MB", wrong, 0)
+}
+
+/// What `double_main` makes of a number.
+@overflow(wrap)
+priv fn doubled(n: u32, more: u32) -> u32 { n * 2 + more }
+
+/// Buffers and groups made, used and destroyed while the card still works on earlier ones.
+priv fn churn(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
+    let s = count_shader()?
+    defer bgame.Gpu.destroy_shader(move s)
+    let stage = bgame.ShaderStages.from_bits(bgame.STAGE_COMPUTE)
+    let l = bgame.Gpu.create_bind_group_layout([bgame.LayoutEntry { binding: 0, stages: stage, kind: .Storage }, bgame.LayoutEntry { binding: 1, stages: stage, kind: .ReadStorage }])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let p = bgame.Gpu.create_compute_pipeline(bgame.ComputePipelineDesc { shader: s.id(), entry: "double_main", groups: [l.id()] })?
+    defer bgame.Gpu.destroy_compute_pipeline(move p)
+    let size: u64 = 65536 * 4
+    let data = buffer(size, STORE | bgame.BUF_STORAGE)?
+    defer bgame.Gpu.destroy_buffer(move data)
+    let back = buffer(size, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let want: u32 = 0
+    for i in 0u32..300 {
+        // Of another size each time, so that they don't fall into the same places.
+        let more = buffer(size + (i % 7 * 1024).to_u64() * 16, bgame.BUF_STORAGE | bgame.BUF_COPY_DST)?
+        defer bgame.Gpu.destroy_buffer(move more)
+        bgame.Gpu.write_buffer(more, 0, bytes_of(Vec.filled(65536, i)))?
+        let g = bgame.Gpu.create_bind_group(l, [bgame.bind(0, data.whole().bound()), bgame.bind(1, more.whole().bound())])?
+        defer bgame.Gpu.destroy_bind_group(move g)
+        let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+        c.set_pipeline(p.id())
+        c.set_bind_group(0, g.id(), [])
+        c.dispatch(1024, 1, 1)
+        c.dispatch(1024, 1, 1)
+        let _ = bgame.Gpu.submit(c.end())?
+        want = doubled(doubled(want, i), i)
+    }
+    let e = bgame.Gpu.begin_encoder()
+    e.copy_buffer(data.whole(), back.whole())
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)?
+    let bytes = Vec.filled(size, 0u8)
+    bgame.Gpu.read_buffer(back, 0, mut bytes)?
+    let wrong: u64 = 0
+    for i in 0u64..65536 { if number(bytes, i) != want { wrong += 1 } }
+    r.same("wrong numbers after 600 dispatches in 300 submissions", wrong, 0)
+    r.same("nothing is in flight behind the last one", bgame.Gpu.in_flight(), 0)
+}
+
+/// What a frame draws with.
+priv linear struct Easel { priv shader: bgame.Shader, priv layout: bgame.BindGroupLayout, priv places: bgame.Buffer, priv group: bgame.BindGroup, priv pipeline: bgame.RenderPipeline }
+
+priv fn easel(format: bgame.TextureFormat) -> Easel needs { bgame.Gpu } fails { bgame.GpuError } {
+    let shader = draw_shader()?
+    errdefer bgame.Gpu.destroy_shader(move shader)
+    let layout = bgame.Gpu.create_bind_group_layout([bgame.LayoutEntry { binding: 0, stages: bgame.ShaderStages.from_bits(bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT), kind: .Uniform(true) }])?
+    errdefer bgame.Gpu.destroy_bind_group_layout(move layout)
+    let places = buffer(1024, bgame.BUF_UNIFORM | bgame.BUF_COPY_DST)?
+    errdefer bgame.Gpu.destroy_buffer(move places)
+    let group = bgame.Gpu.create_bind_group(layout, [bgame.bind(0, places.slice(0, 32)?.bound())])?
+    errdefer bgame.Gpu.destroy_bind_group(move group)
+    let pipeline = bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: shader.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [layout.id()], targets: [bgame.ColorTarget { format }] })?
+    Easel { shader, layout, places, group, pipeline }
+}
+priv fn put_away(move z: Easel) needs { bgame.Gpu } {
+    let Easel { shader, layout, places, group, pipeline } = move z
+    bgame.Gpu.destroy_render_pipeline(move pipeline)
+    bgame.Gpu.destroy_bind_group(move group)
+    bgame.Gpu.destroy_buffer(move places)
+    bgame.Gpu.destroy_bind_group_layout(move layout)
+    bgame.Gpu.destroy_shader(move shader)
+}
+
+/// The picture's upper left quarter in green on a red ground. `n` picks one of four places in the buffer.
+priv fn record(z: Easel, move e: bgame.Encoder, view: bgame.TextureView, n: u32) -> bgame.Encoder {
+    let p = e.begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view, load: .Clear(bgame.ClearColor { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }) }] })
+    p.set_pipeline(z.pipeline.id())
+    p.set_bind_group(0, z.group.id(), [n % 4 * 256])
+    p.draw(6, 1, 0, 0)
+    p.end()
+}
+priv fn write_place(z: Easel, n: u32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bytes: [u8; 32] = [0; 32]
+    for (i, x) in [(0u64, -1.0f32), (4, 0.0), (8, 0.0), (12, 1.0), (16, 0.0), (20, 1.0), (24, 0.0), (28, 1.0)] {
+        let four = std.f32.to_bits(x)
+        for k in 0u64..4 { bytes[i + k] = (four >> (k.to_u32() * 8) & 255).to_u8() }
+    }
+    bgame.Gpu.write_buffer(z.places, (n % 4 * 256).to_u64(), bytes)?
+}
+
+/// An upload, a pass, a copy to read back, the wait for an older frame.
+priv fn frame(z: Easel, t: bgame.TextureView, back: bgame.Buffer, rows: gpu.RowLayout, mut frames: bgame.Frames, n: u32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let _ = frames.begin()?
+    write_place(z, n)?
+    let e = record(z, bgame.Gpu.begin_encoder(), t, n)
+    e.copy_texture_to_buffer(t.texture(), bgame.TextureOrigin {}, back.whole(), rows)
+    frames.end(bgame.Gpu.submit(move e)?)
+}
+@budget(max_heap_allocs: 0)
+priv fn lean_frame(z: Easel, t: bgame.TextureView, back: bgame.Buffer, rows: gpu.RowLayout, mut frames: bgame.Frames, n: u32) needs { bgame.Gpu } fails { bgame.GpuError } { frame(z, t, back, rows, mut frames, n)? }
+
+/// An allocation in one of the lean ones traps.
+priv fn quiet_frames(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
+    let z = easel(.Rgba8Unorm)?
+    defer put_away(move z)
+    let t = bgame.Gpu.create_texture(bgame.TextureDesc { width: 8, height: 8, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_SRC) })?
+    defer bgame.Gpu.destroy_texture(move t)
+    let rows = bgame.TextureFormat.Rgba8Unorm.copy_rows(8, 8)?
+    let back = buffer(2048, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
+    defer bgame.Gpu.destroy_buffer(move back)
+    let frames = bgame.Frames.new(3)
+    for n in 0u32..16 { frame(z, t.view(), back, rows, mut frames, n)? }
+    for n in 16u32..200 { lean_frame(z, t.view(), back, rows, mut frames, n)? }
+    for _ in 0u32..3 {
+        let _ = frames.begin()?
+        frames.end(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)
+    }
+    let _ = frames.begin()?
+    let bytes: [u8; 2048] = [0; 2048]
+    bgame.Gpu.read_buffer(back, 0, mut bytes)?
+    let wrong: u32 = 0
+    for y in 0u64..8 { for x in 0u64..8 {
+        let want: u32 = if x < 4 && y < 4 { 0xFF00_FF00 } else { 0xFF00_00FF }
+        if number(bytes, y * 64 + x) != want { wrong += 1 }
+    } }
+    r.same("wrong pixels after 184 frames without an allocation", wrong, 0)
+}
+
+/// A layout of as many as one may have.
+priv fn four(stages: u32) -> bgame.BindGroupLayout needs { bgame.Gpu } fails { bgame.GpuError } {
+    bgame.Gpu.create_bind_group_layout([bgame.LayoutEntry { binding: b, stages: bgame.ShaderStages.from_bits(stages), kind: .Uniform(true) } for b in 0u32..4])?
+}
+
+/// The contract lets a pipeline have more dynamic uniform buffers than some cards do. Then it says so, and the driver isn't
+/// asked.
+priv fn many_dynamic(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
+    let s = draw_shader()?
+    defer bgame.Gpu.destroy_shader(move s)
+    let both = four(bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT)?
+    defer bgame.Gpu.destroy_bind_group_layout(move both)
+    let vertex = four(bgame.STAGE_VERTEX)?
+    defer bgame.Gpu.destroy_bind_group_layout(move vertex)
+    let fragment = four(bgame.STAGE_FRAGMENT)?
+    defer bgame.Gpu.destroy_bind_group_layout(move fragment)
+    let made = try bgame.Gpu.create_render_pipeline(bgame.RenderPipelineDesc { shader: s.id(), vertex: "rect_vertex", fragment: .Some("color_fragment"), groups: [both.id(), vertex.id(), fragment.id(), fragment.id()], targets: [bgame.ColorTarget { format: .Rgba8Unorm }] })
+    match move made {
+        .Ok(p) => {
+            std.sys.Stdio.eprintln("16 dynamic uniform buffers in a pipeline: this card has them")
+            bgame.Gpu.destroy_render_pipeline(move p)
+        }
+        .Err(x) => {
+            r.same("too many dynamic uniform buffers", x, .Unsupported)
+            std.sys.Stdio.eprintln("16 dynamic uniform buffers in a pipeline: ${bgame.Gpu.message()}")
+        }
+    }
+}

@@ -1,0 +1,141 @@
+/// The calls into the system, one C function each (`c/`). Whatever C hands out is a type of its own that Blood code can
+/// only pass on, and `Option` of it where C may say NULL.
+namespace bgame_linux
+
+/// A library's functions, all found: nothing can be called before that.
+@repr(transparent) @derive(Copy)
+priv struct Xcb { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Xkb { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct XkbX11 { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct AlsaLib { priv raw: u64 }
+
+@repr(transparent) @derive(Copy)
+priv struct Server { priv raw: u64 }
+/// An answer or event that libxcb allocated.
+@repr(transparent) @derive(Copy)
+priv struct Message { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct XkbContext { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct XkbKeymap { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct XkbState { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct ComposeTable { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct ComposeState { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct Pcm { priv raw: u64 }
+@repr(transparent) @derive(Copy)
+priv struct FolderHandle { priv raw: u64 }
+
+/// libxcb and libxkbcommon.
+pub extern service X11 {
+    priv fn load(file: std.ffi.CStr) -> Option<Xcb> = "bgame_x11_load"
+    priv fn xkb_load(file: std.ffi.CStr) -> Option<Xkb> = "bgame_x11_xkb_load"
+    priv fn xkb_x11_load(file: std.ffi.CStr) -> Option<XkbX11> = "bgame_x11_xkb_x11_load"
+
+    priv fn connect(x: Xcb, display: Option<std.ffi.CStr>, mut screen: i32) -> Server = "bgame_x11_connect"
+    priv fn disconnect(x: Xcb, c: Server) = "bgame_x11_disconnect"
+    priv fn broken(x: Xcb, c: Server) -> i32 = "bgame_x11_broken"
+    priv fn setup(x: Xcb, c: Server) -> Message = "bgame_x11_setup"
+    priv fn new_id(x: Xcb, c: Server) -> u32 = "bgame_x11_new_id"
+    priv fn flush(x: Xcb, c: Server) -> i32 = "bgame_x11_flush"
+    priv fn send(x: Xcb, c: Server, mut request: [u8], answered: bool) -> u32 = "bgame_x11_send"
+    priv fn answer(x: Xcb, c: Server, request: u32) -> Option<Message> = "bgame_x11_answer"
+    priv fn answer_now(x: Xcb, c: Server, request: u32) -> Option<Message> = "bgame_x11_answer_now"
+    priv fn event(x: Xcb, c: Server) -> Option<Message> = "bgame_x11_event"
+    priv fn copy(from: Message, at: u64, mut out: [u8]) = "bgame_x11_copy"
+    priv fn free(m: Message) = "bgame_x11_free"
+
+    priv fn context(k: Xkb) -> Option<XkbContext> = "bgame_x11_context"
+    priv fn context_free(k: Xkb, c: XkbContext) = "bgame_x11_context_free"
+    priv fn context_quiet(k: Xkb, c: XkbContext) = "bgame_x11_context_quiet"
+    priv fn xkb_setup(k: XkbX11, c: Server) -> i32 = "bgame_x11_xkb_setup"
+    priv fn keyboard(k: XkbX11, c: Server) -> i32 = "bgame_x11_keyboard"
+    priv fn keymap(k: XkbX11, x: XkbContext, c: Server, keyboard: i32) -> Option<XkbKeymap> = "bgame_x11_keymap"
+    priv fn keymap_free(k: Xkb, m: XkbKeymap) = "bgame_x11_keymap_free"
+    priv fn state(k: Xkb, m: XkbKeymap) -> Option<XkbState> = "bgame_x11_state"
+    priv fn state_free(k: Xkb, s: XkbState) = "bgame_x11_state_free"
+    priv fn state_set(k: Xkb, s: XkbState, base: u32, latched: u32, locked: u32, group_base: u32, group_latched: u32, group_locked: u32) = "bgame_x11_state_set"
+    priv fn keysym(k: Xkb, s: XkbState, key: u32) -> u32 = "bgame_x11_keysym"
+    priv fn character(k: Xkb, s: XkbState, key: u32) -> u32 = "bgame_x11_character"
+    priv fn compose_table(k: Xkb, c: XkbContext, locale: std.ffi.CStr) -> Option<ComposeTable> = "bgame_x11_compose_table"
+    priv fn compose_table_free(k: Xkb, t: ComposeTable) = "bgame_x11_compose_table_free"
+    priv fn compose(k: Xkb, t: ComposeTable) -> Option<ComposeState> = "bgame_x11_compose"
+    priv fn compose_free(k: Xkb, s: ComposeState) = "bgame_x11_compose_free"
+    priv fn compose_feed(k: Xkb, s: ComposeState, keysym: u32) = "bgame_x11_compose_feed"
+    priv fn compose_reset(k: Xkb, s: ComposeState) = "bgame_x11_compose_reset"
+    priv fn compose_status(k: Xkb, s: ComposeState) -> i32 = "bgame_x11_compose_status"
+    priv fn compose_text(k: Xkb, s: ComposeState, mut out: [u8]) -> i32 = "bgame_x11_compose_text"
+}
+
+/// libasound. The sound thread calls it.
+pub shareable extern service Alsa {
+    priv fn load(file: std.ffi.CStr) -> Option<AlsaLib> = "bgame_alsa_load"
+    priv fn quiet(a: AlsaLib) = "bgame_alsa_quiet"
+    priv fn open(a: AlsaLib, @ptr device: [u8], mut error: i32) -> Option<Pcm> = "bgame_alsa_open"
+    priv fn close(a: AlsaLib, p: Pcm) = "bgame_alsa_close"
+    priv fn set(a: AlsaLib, p: Pcm, channels: u32, rate: u32, latency_us: u32) -> i32 = "bgame_alsa_set"
+    priv fn sizes(a: AlsaLib, p: Pcm, mut buffer: u64, mut period: u64) -> i32 = "bgame_alsa_sizes"
+    priv fn state(a: AlsaLib, p: Pcm) -> i32 = "bgame_alsa_state"
+    priv fn prepare(a: AlsaLib, p: Pcm) -> i32 = "bgame_alsa_prepare"
+    priv fn drain(a: AlsaLib, p: Pcm) -> i32 = "bgame_alsa_drain"
+    priv fn drop(a: AlsaLib, p: Pcm) -> i32 = "bgame_alsa_drop"
+    priv fn wait(a: AlsaLib, p: Pcm, timeout_ms: i32) -> i32 = "bgame_alsa_wait"
+    priv fn recover(a: AlsaLib, p: Pcm, error: i32) -> i32 = "bgame_alsa_recover"
+    priv fn room(a: AlsaLib, p: Pcm) -> i64 = "bgame_alsa_room"
+    priv fn write(a: AlsaLib, p: Pcm, @ptr samples: [f32], frames: u64) -> i64 = "bgame_alsa_write"
+    priv fn words(a: AlsaLib, error: i32) -> Option<std.ffi.CStr> = "bgame_alsa_words"
+}
+
+/// The kernel, the C library and Vulkan's loader. Any thread may call it.
+pub shareable extern service Kernel {
+    priv fn library_words(mut out: [u8]) = "bgame_linux_library_words"
+    priv fn variable(name: std.ffi.CStr) -> Option<std.ffi.CStr> = "bgame_linux_variable"
+    priv fn process() -> u32 = "bgame_linux_process"
+    priv fn machine(mut out: [u8]) -> i32 = "bgame_linux_machine"
+
+    priv fn now() -> u64 = "bgame_linux_now"
+    priv fn sleep_until(ns: u64) -> i32 = "bgame_linux_sleep_until"
+    priv fn slack() -> i32 = "bgame_linux_slack"
+    priv fn set_slack(ns: u64) -> i32 = "bgame_linux_set_slack"
+
+    priv fn open(f: FolderHandle, name: std.ffi.CStr) -> i32 = "bgame_linux_open"
+    priv fn close(file: i32) = "bgame_linux_close"
+    priv fn read(file: i32, mut out: [u8]) -> i64 = "bgame_linux_read"
+    priv fn ask(file: i32, request: u32, mut out: [u8]) -> i32 = "bgame_linux_ask"
+    priv fn folder(path: std.ffi.CStr) -> Option<FolderHandle> = "bgame_linux_folder"
+    priv fn folder_next(f: FolderHandle) -> Option<std.ffi.CStr> = "bgame_linux_folder_next"
+    priv fn folder_again(f: FolderHandle) = "bgame_linux_folder_again"
+    priv fn folder_close(f: FolderHandle) = "bgame_linux_folder_close"
+    priv fn watch() -> i32 = "bgame_linux_watch"
+    priv fn watch_add(watch: i32, path: std.ffi.CStr, what: u32) -> i32 = "bgame_linux_watch_add"
+
+    priv fn bell() -> i32 = "bgame_linux_bell"
+    priv fn bell_ring(bell: i32) -> i32 = "bgame_linux_bell_ring"
+    priv fn bell_wait(bell: i32, timeout_ms: i32) -> i32 = "bgame_linux_bell_wait"
+    priv fn bell_clear(bell: i32) -> i32 = "bgame_linux_bell_clear"
+
+    priv fn vulkan(file: std.ffi.CStr) -> Option<bgame.VkLoader> = "bgame_linux_vulkan"
+    priv fn vulkan_surface(loader: bgame.VkLoader, instance: bgame.VkInstance, c: Server, window: u32, mut result: i32) -> Option<bgame.VkSurface> = "bgame_linux_vulkan_surface"
+}
+
+/// What C said, or `""`.
+priv fn words_of(c: Option<std.ffi.CStr>) -> str { match c { .Some(s) => s.to_str() ?? "", .None => "" } }
+
+/// Why the last library or function in one wasn't there.
+priv fn library_words() -> str needs { Kernel } {
+    let text: [u8; 512] = [0; 512]
+    Kernel.library_words(mut text)
+    text_of(text)
+}
+/// What stands before the first 0.
+priv fn text_of(text: [u8]) -> str {
+    let len: u64 = 0
+    while len < text.len() && text[len] != 0 { len += 1 }
+    std.text.from_utf8_lossy(text[0..len])
+}

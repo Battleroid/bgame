@@ -79,7 +79,8 @@ priv fn half_from(raw: u16) -> f64 {
     let bits = raw.to_u32()
     let mantissa = (bits & 0x3FF).to_f64()
     let exponent = (bits >> 10) & 0x1F
-    let size = if exponent == 0 { mantissa * std.f64.pow(2.0, -24.0) }
+    let size = if exponent == 31 { if mantissa == 0.0 { std.f64.INFINITY } else { std.f64.NAN } }
+        else if exponent == 0 { mantissa * std.f64.pow(2.0, -24.0) }
         else { (1024.0 + mantissa) * std.f64.pow(2.0, exponent.to_f64() - 25.0) }
     if bits & 0x8000 != 0 { 0.0 - size } else { size }
 }
@@ -147,9 +148,9 @@ priv fn png_of(p: Picture, count: u64, most: f64) -> Vec<u8> fails { image.Error
     let bytes: Vec<u8> = []
     for y in 0..p.height * zoom {
         for x in 0..p.width * zoom {
-            let c = pixel_at(p, x / zoom, y / zoom) ?? [0.5, 0.5, 0.5, 1.0]
+            let c = pixel_at(p, x / zoom, y / zoom)
             for i in 0..3u64 {
-                let v = if i < count { c[i] / most } else { 0.0 }
+                let v = if c is .Some(k) { if i < count { k[i] / most } else { 0.0 } } else { 0.5 }
                 bytes.push(std.f64.round(std.num.clamp<f64>(v, 0.0, 1.0) * 255.0).to_u8())
             }
             // Always opaque: alpha is told in words, and a picture that can't be seen helps nobody.

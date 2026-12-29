@@ -1,0 +1,125 @@
+/// Sound through ALSA's default device: the sound server's where there is one, PipeWire or PulseAudio, and then it also
+/// moves to other speakers with the person. Otherwise the first card.
+namespace bgame_linux
+
+/// Which files and device are opened. A test names others.
+@derive(Copy)
+priv struct Speakers { priv alsa: std.ffi.CStr, priv device: std.ffi.CStr }
+priv fn speakers() -> Speakers { Speakers { alsa: c"libasound.so.2", device: c"default" } }
+
+priv linear struct Playing { priv thread: std.sys.Thread<()>, priv shared: std.sync.Shared<Desired>, priv bell: i32 }
+
+/// `playing` has the open stream or nothing.
+priv linear struct Studio { priv playing: Vec<Playing>, priv lib: Option<AlsaLib>, priv words: str }
+
+/// Why there is no sound, with the words for a log.
+priv struct Silence { priv error: bgame.AudioError, priv words: str }
+
+/// ENOENT, ENXIO, ENODEV, and a sound server that isn't there: ECONNREFUSED, EHOSTDOWN.
+priv fn silence_of(lib: AlsaLib, code: i32) -> Silence needs { Alsa } {
+    let none = code == -2 || code == -6 || code == ENODEV || code == -111 || code == -112
+    Silence { error: if none { .NoDevice } else { .Refused }, words: words_of(Alsa.words(lib, code)) }
+}
+
+/// The library, and the device made ready.
+priv fn speakers_open(at: Speakers, name: [u8], desc: bgame.AudioDesc) -> Device needs { Alsa, Kernel } fails { Silence } {
+    let .Some(lib) = Alsa.load(at.alsa) else { fail Silence { error: .NoDevice, words: library_words() } }
+    Alsa.quiet(lib)
+    match move try device_open(lib, name, desc) { .Ok(d) => move d, .Err(e) => fail silence_of(lib, e.code) }
+}
+
+priv fn playing_open(at: Speakers, desc: bgame.AudioDesc, move tap: bgame.AudioTap) -> (Playing, AlsaLib) needs { Alsa, Kernel, std.sys.Threads } fails { Silence } {
+    let name = std.bytes.of_str(words_of(.Some(at.device)))
+    name.push(0)
+    let device = match move try speakers_open(at, name, desc) {
+        .Ok(d) => move d
+        .Err(e) => {
+            tap.close()
+            fail move e
+        }
+    }
+    let lib = device.lib
+    let bell = Kernel.bell()
+    let shared = desired_new()
+    let voice = voice_new(move device, name, desc, move tap, shared.share(), bell)
+    if bell < 0 {
+        voice_close(move voice)
+        std.sync.Shared.release(move shared)
+        fail Silence { error: .Refused, words: "no more files can be opened" }
+    }
+    match move std.sys.Thread.spawn(move voice, std.sys.Thread.Options { name: .Some("bgame sound"), stack_bytes: .Some(262_144) }, { move v => voice_run(move v) }) {
+        .Ok(thread) => (Playing { thread: move thread, shared: move shared, bell }, lib)
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            voice_close(move arg)
+            std.sync.Shared.release(move shared)
+            Kernel.close(bell)
+            fail Silence { error: .Refused, words: "no more threads can be started" }
+        }
+    }
+}
+
+priv fn playing_wants(p: Playing, what: u32) needs { Kernel } {
+    p.shared.with { s => s.want.store(what, .Release) }
+    let _ = Kernel.bell_ring(p.bell)
+}
+priv fn playing_state(p: Playing) -> bgame.AudioState {
+    p.shared.with { s => if s.lost.load(.Acquire) != 0 { .Lost } else if s.want.load(.Relaxed) == PLAYING { .Playing } else { .Paused } }
+}
+priv fn playing_close(move p: Playing) needs { Kernel } {
+    playing_wants(p, ENDED)
+    let Playing { thread, shared, bell } = move p
+    thread.join()
+    std.sync.Shared.release(move shared)
+    Kernel.close(bell)
+}
+
+priv fn studio_new() -> std.sync.Mutex<Studio> { std.sync.Mutex.new(Studio { playing: Vec.new_linear<Playing>(), lib: .None, words: "" }) }
+priv fn studio_close(move st: std.sync.Mutex<Studio>) needs { Kernel } {
+    let Studio { playing, .. } = std.sync.Mutex.into_inner(move st)
+    all_close(move playing)
+}
+priv fn all_close(move all: Vec<Playing>) needs { Kernel } { Vec.drain_with(move all) { move p => playing_close(move p) } }
+priv fn studio_empty(mut s: Studio) -> Vec<Playing> { std.mem.replace(mut s.playing, Vec.new_linear<Playing>()) }
+
+priv fn studio_wants(s: Studio, what: u32) needs { Kernel } { if !s.playing.is_empty() { playing_wants(s.playing[0], what) } }
+
+priv fn studio_words(s: Studio) -> str needs { Alsa } {
+    if !s.playing.is_empty() && s.lib is .Some(lib) {
+        let code = s.playing[0].shared.with { d => d.lost.load(.Acquire) }
+        if code != 0 { return words_of(Alsa.words(lib, code)) }
+    }
+    s.words.clone()
+}
+
+priv fn studio_keep(mut s: Studio, move made: std.Result<(Playing, AlsaLib), Silence>) fails { bgame.AudioError } {
+    match move made {
+        .Ok((p, lib)) => {
+            s.playing.push_linear(move p)
+            s.lib = .Some(lib)
+        }
+        .Err(e) => {
+            let Silence { error, words } = move e
+            s.words = move words
+            fail error
+        }
+    }
+}
+
+/// The speakers.
+pub layer Sound: bgame.AudioDriver needs { Alsa, Kernel, std.sys.Threads } {
+    let st: std.sync.Mutex<Studio> = studio_new()
+    defer studio_close(move st)
+
+    fn message() -> str { st.with { mut s => studio_words(s) } }
+    fn open(id: bgame.AudioId, desc: bgame.AudioDesc, move tap: bgame.AudioTap) fails { bgame.AudioError } {
+        let made = try playing_open(speakers(), desc, move tap)
+        st.with { mut s => studio_keep(mut s, move made)? }
+    }
+    fn close(id: bgame.AudioId) { all_close(st.with { mut s => studio_empty(mut s) }) }
+    fn start(id: bgame.AudioId) fails { bgame.AudioError } { st.with { mut s => studio_wants(s, PLAYING) } }
+    fn pause(id: bgame.AudioId) fails { bgame.AudioError } { st.with { mut s => studio_wants(s, PAUSED) } }
+    fn state(id: bgame.AudioId) -> bgame.AudioState {
+        st.with { mut s => if s.playing.is_empty() { .Paused } else { playing_state(s.playing[0]) } }
+    }
+}

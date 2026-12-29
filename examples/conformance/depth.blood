@@ -222,11 +222,11 @@ priv fn depth_bias(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
     let s = shader(t, .Rects)?
     defer bgame.Gpu.destroy_shader(move s)
     let v: Vec<f32> = []
-    // On the left all at 0.5. On the right from 0.25 to 0.5, a 32nd more with each of 8 pixels.
-    rect(mut v, area(0, 0, 8, 16), 0.5, ink(RED))
+    // On the left all at 0.625. On the right from 0.375 to 0.625, a 32nd more with each of 8 pixels.
+    rect(mut v, area(0, 0, 8, 16), 0.625, ink(RED))
     let slope: Vec<f32> = []
     rect(mut slope, area(8, 0, 16, 16), 0.0, ink(RED))
-    for i in 0..slope.len() { v.push(if i % 8 == 2 { if slope[i - 2] == 1.0 { 0.5 } else { 0.25 } } else { slope[i] }) }
+    for i in 0..slope.len() { v.push(if i % 8 == 2 { if slope[i - 2] == 1.0 { 0.625 } else { 0.375 } } else { slope[i] }) }
     let corners = filled_f32(v, bgame.BUF_VERTEX)?
     defer bgame.Gpu.destroy_buffer(move corners)
     let z = texture(SIDE, SIDE, .Depth32Float, DEPTH_TEXTURE)?
@@ -239,7 +239,7 @@ priv fn depth_bias(mut t: Trial) needs { bgame.Gpu } fails { bgame.GpuError } {
         defer bgame.Gpu.destroy_render_pipeline(move p)
         draw_depth(p, corners, 12, z.view(), 1.0)?
         plain_depth(mut t, "bias $bias, slope $bias_slope", z, within) { x, _ =>
-            let plain = if x < 8 { 0.5 } else { 0.25 + (x.to_f64() - 7.5) / 32.0 }
+            let plain = if x < 8 { 0.625 } else { 0.375 + (x.to_f64() - 7.5) / 32.0 }
             let steep = if x < 8 { 0.0 } else { 1.0 / 32.0 }
             plain + bias.to_f64() * step + bias_slope.to_f64() * steep
         }?

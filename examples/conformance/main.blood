@@ -1,28 +1,31 @@
 /// Every backend against the same cases: docs/guide/conformance.md.
 ///
-///     conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]
+///     conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]
 ///     conformance list
 namespace conformance
 
 /// Those that this program was built with.
 @derive(Copy, Eq)
-priv enum Backend { Sim, D3d11, D3d12, OpenGl }
+priv enum Backend { Sim, D3d11, D3d12, OpenGl, Vulkan }
 
 /// What it is called on the command line.
-priv const BACKENDS: [(str, Backend, bgame.GpuApi); 4] = [
+priv const BACKENDS: [(str, Backend, bgame.GpuApi); 5] = [
     ("sim", .Sim, .Simulated)
     ("d3d11", .D3d11, .D3d11)
     ("d3d12", .D3d12, .D3d12)
     ("opengl", .OpenGl, .OpenGl)
+    ("vulkan", .Vulkan, .Vulkan)
 ]
 
-priv const USAGE: str = "conformance <backend> [software] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
+priv const USAGE: str = "conformance <backend> [software] [debug] [case or group ...] [--shaders FOLDER] [--save FOLDER]\nconformance list\n"
 
 priv struct Order {
     priv backend: Backend = .Sim
     priv api: bgame.GpuApi = .Simulated
     /// For the backend's layer: the adapter that needs no card: WARP, or Mesa.
     priv software: bool = false
+    /// The API's own checks: D3D's debug layer, Khronos' validation, OpenGL's debug context. What they say is a failure.
+    priv debug: bool = false
     priv listing: bool = false
     priv picked: Vec<str> = []
     priv shaders: str = "build/shaders/conformance"
@@ -35,6 +38,7 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
     let o = Order {}
     if args.is_empty() { fail Unclear { words: "Which backend?" } }
     if args[0] == "list" {
+        if args.len() > 1 { fail Unclear { words: "`list` takes nothing else." } }
         o.listing = true
         return o
     }
@@ -51,12 +55,12 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
         if i >= args.len() { break }
         let a = args[i].clone()
         if a == "--shaders" || a == "--save" {
-            if i + 1 >= args.len() { fail Unclear { words: "$a wants a folder." } }
+            if i + 1 >= args.len() || args[i + 1].starts_with("-") { fail Unclear { words: "$a wants a folder." } }
             if a == "--save" { o.save = .Some(args[i + 1].clone()) } else { o.shaders = args[i + 1].clone() }
             continue(i + 2)
         }
         if a.starts_with("-") { fail Unclear { words: "What is $a?" } }
-        if a == "software" { o.software = true } else { o.picked.push(a) }
+        if a == "software" { o.software = true } else if a == "debug" { o.debug = true } else { o.picked.push(a) }
         continue(i + 1)
     }
     o
@@ -64,7 +68,8 @@ priv fn order_of(args: Vec<str>) -> Order fails { Unclear } {
 
 /// 0: all is well. 1: a case failed, or the backend didn't open. 64: nobody knows what was meant.
 ///
-/// A new backend is a name in `BACKENDS` and one line here, for only `main` itself may provide what calls C:
+/// A new backend is a name in `Backend` and `BACKENDS` and a line here, for only `main` itself may provide what calls C. What
+/// only one system has stands behind `if std.os.target() is .Windows { .. }`, so that the others link.
 ///
 ///     .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Driver(..), bgame.Gpu.Hosted } { all_cases(mut r)? } }
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -77,17 +82,29 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         match o.backend {
             .Sim => provide { bgame.Gpu.Sim } { all_cases(mut r)? }
             // Elsewhere nothing behind these questions is left to link.
+            .Vulkan => if std.os.target() is .Windows {
+                provide { bgame_vulkan.Vk, bgame_windows.window.Win } { provide { bgame_windows.window.Driver } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+            } else if std.os.target() is .Linux {
+                provide { bgame_vulkan.Vk, bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop } { provide { bgame_vulkan.Driver(.None, bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } } }
+            } else { fail bgame.GpuError.NoDevice }
             .D3d11 => if std.os.target() is .Windows {
-                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+                provide { bgame_windows.d3d11.D3d11, bgame_windows.d3d11.NoWindow } { provide { bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
             } else { fail bgame.GpuError.NoDevice }
             .D3d12 => if std.os.target() is .Windows {
-                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Offscreen(bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card } }), bgame.Gpu.Hosted } { all_cases(mut r)? } }
+                provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.NoWindow, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card }, debug: o.debug }), bgame.Gpu.Hosted } {
+                    all_cases(mut r)?
+                    // D3D11 and Vulkan fail by themselves over what their checks say.
+                    for words in bgame_windows.d3d12.Complaints.taken() { complain(mut r, words)? }
+                } }
             } else { fail bgame.GpuError.NoDevice }
             .OpenGl => if std.os.target() is .Windows {
                 provide { bgame_windows.gl.Gl, bgame_windows.window.Win } {
-                    let how = bgame_windows.gl.Options { library: other_opengl(o.software) }
+                    let how = bgame_windows.gl.Options { library: other_opengl(o.software), debug: o.debug }
                     if bgame_windows.gl.why_not(how) is .Some(why) { std.sys.Stdio.eprintln(why) }
-                    provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, how), bgame.Gpu.Hosted } { all_cases(mut r)? }
+                    provide { bgame_windows.window.Driver, bgame_windows.gl.Driver(.None, how), bgame.Gpu.Hosted } {
+                        all_cases(mut r)?
+                        while bgame_windows.gl.DebugLog.next_message() is .Some(m) { if m.severity == .High { complain(mut r, m.text)? } }
+                    }
                 }
             } else { fail bgame.GpuError.NoDevice }
         }
@@ -136,6 +153,12 @@ priv fn ready(o: Order) -> Run needs { std.sys.Fs } fails { ShaderError } {
     }
 }
 
+/// What an API's own checks found wrong.
+priv fn complain(mut r: Run, words: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    r.failed += 1
+    std.sys.Stdio.write_out("FAILED  the API says: $words\n")?
+}
+
 /// The last line, and what the program ends with.
 priv fn result(r: Run) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if r.listing {
@@ -143,11 +166,11 @@ priv fn result(r: Run) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         return 0
     }
     if r.lost { std.sys.Stdio.write_out("The card is gone, so the cases after that one did not run.\n")? }
-    if r.ran == 0 {
-        std.sys.Stdio.eprintln("No case is called that. `conformance list` has their names.")
-        return 64
-    }
     let time = (std.perf.now_ns() - r.opened) / 1_000_000
     std.sys.Stdio.write_out("${r.ran} cases, ${r.failed} failed, $time ms\n")?
+    if unknown(r) is .Some(name) {
+        std.sys.Stdio.eprintln("No case or group is called $name. `conformance list` has their names.")
+        return 64
+    }
     if r.failed > 0 || r.lost { 1 } else { 0 }
 }

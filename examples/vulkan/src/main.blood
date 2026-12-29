@@ -1,0 +1,115 @@
+/// Tries what `examples/conformance` can't see of `bgame_vulkan`: a window's pictures, work in flight, allocations.
+/// Two programs, for only one of them needs Windows:
+///
+///     main [software] [debug] [memory | lost | surface | date]
+///     main cards
+///     screen.main [software] [debug] [memory | lost | surface | date]
+///
+/// `software` asks for a driver that needs no card. `debug` switches the validation layer on, and
+/// then the program traps at the end if that found an error. The other words let every call that can fail in that way do so once: out of memory, card lost, surface lost,
+/// swapchain out of date. That opens the driver up to 230 times.
+///
+/// `main` draws to Vulkan's headless surface, and `screen.main` to a window. NVIDIA's driver and Mesa on Windows have no
+/// headless surface: there `main` draws offscreen alone, says so, and `screen.main` does the rest.
+namespace bgame_vulkan_tests
+
+priv const USAGE: str = "main [software] [debug] [memory | lost | surface | date]\nmain cards\nscreen.main [software] [debug] [memory | lost | surface | date]"
+
+priv struct Order { priv options: bgame_vulkan.Options = bgame_vulkan.Options {}, priv fault: Option<str> = .None, priv cards: bool = false }
+
+priv fn order_of(args: Vec<str>) -> Option<Order> {
+    let (renderer, debug, fault, cards) = (bgame_vulkan.Renderer.Card, false, Option<str>.None, false)
+    for a in args {
+        if a == "software" { renderer = .Software } else if a == "debug" { debug = true } else if a == "cards" { cards = true } else if is_fault(a) { fault = .Some(a.clone()) } else { return .None }
+    }
+    .Some(Order { options: bgame_vulkan.Options { renderer, debug }, fault, cards })
+}
+priv fn is_fault(word: str) -> bool {
+    for (kind, _, _) in FAULTS { if kind == word { return true } }
+    false
+}
+priv fn unclear() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(USAGE)
+    64
+}
+
+/// 0: all is well. 1: something isn't. 64: nobody knows what was meant.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let .Some(o) = order_of(std.os.args()) else { return unclear() }
+    let r = Report {}
+    provide { bgame_vulkan.Vk, Sys } {
+        provide { Platform, bgame.WindowDriver = bgame.WindowDriver.Sim, bgame.Window.Hosted } { verdict(r, try everywhere(mut r, o)) }
+    }
+}
+
+/// What the other program does, once it has provided the window.
+pub fn on_screen(args: Vec<str>) -> u8 needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, Sys, std.sys.Stdio } {
+    let .Some(o) = order_of(args) else { return unclear() }
+    if o.cards { return unclear() }
+    let r = Report {}
+    verdict(r, try at_a_window(mut r, o))
+}
+
+priv fn everywhere(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    if o.cards {
+        say_cards()?
+        return
+    }
+    if o.fault is .Some(word) {
+        let w = open_window()?
+        defer bgame.Window.close(move w)
+        all_faults(mut r, w, word, o.options)
+        return
+    }
+    provide { bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { without_window(mut r)? }
+    // A second time: the first one left nothing behind.
+    provide { bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { r.same("no surface without a window", bgame.Gpu.surface_format(), .None) }
+    if Sys.has_headless() == 0 {
+        std.sys.Stdio.eprintln("no driver here has a headless surface, so no picture was shown: screen.main does that")
+        return
+    }
+    let w = open_window()?
+    defer bgame.Window.close(move w)
+    provide { bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } { headless(mut r)? }
+}
+
+priv fn at_a_window(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatform, bgame.Win32Platform, bgame_vulkan.Vk, Hand, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    let w = open_window()?
+    defer bgame.Window.close(move w)
+    let .Some(native) = bgame.Win32Platform.native_window(w.id()) else { fail .NoSurface }
+    if o.fault is .Some(word) {
+        provide { WindowPlatform } { all_faults(mut r, w, word, o.options) }
+        return
+    }
+    provide { bgame_vulkan.Driver(.Some(w), o.options), bgame.Gpu.Hosted } {
+        without_window(mut r)?
+        with_window(mut r, w, native)?
+    }
+}
+
+priv fn open_window() -> bgame.OpenWindow needs { bgame.Window } fails { bgame.GpuError } { try { bgame.Window.open(bgame.WindowDesc { title: "bgame_vulkan", width: 240, height: 120 })? } catch { _ => fail .NoSurface } }
+
+priv fn say_cards() needs { bgame.VkPlatform, bgame_vulkan.Vk, std.sys.Stdio } fails { bgame.GpuError } {
+    for c in bgame_vulkan.cards()? {
+        let lacks = c.lacks ?? "nothing"
+        std.sys.Stdio.eprintln("${c.name}: Vulkan ${c.version.0}.${c.version.1}, lacks $lacks")
+    }
+}
+
+priv fn verdict(r: Report, how: Result<(), bgame.GpuError>) -> u8 needs { std.sys.Stdio } {
+    if how is .Err(e) { std.sys.Stdio.eprintln("stopped: $e") }
+    std.sys.Stdio.eprintln("${r.checks} compared, ${r.failed} wrong")
+    if how is .Ok(_) && r.failed == 0 { 0 } else { 1 }
+}
+
+/// Counts what was compared.
+@derive(Copy)
+pub struct Report { priv checks: u32 = 0, priv failed: u32 = 0 }
+
+/// One comparison. What differs is said at once.
+pub fn Report.same<T: std.Eq + std.Show>(mut r: Report, what: str, got: T, want: T) needs { std.sys.Stdio } {
+    r.checks += 1
+    if got == want { return }
+    r.failed += 1
+    std.sys.Stdio.eprintln("FAILED $what: got $got, want $want")
+}

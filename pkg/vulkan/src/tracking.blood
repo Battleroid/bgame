@@ -1,0 +1,188 @@
+/// Who used a buffer or an image last and how, and which barrier the next use needs. Pure: `submit.blood` hands the result
+/// to the driver.
+///
+/// Memory barriers here are for all of the card's memory at once, since that is what drivers make of the finer ones. Only a
+/// change of layout names its image.
+namespace bgame_vulkan
+
+/// Ways to use something, one bit each. A set of them says exactly which stage reads or writes how, which two separate
+/// masks of stages and accesses can't.
+priv const USE_VERTEX: u32 = 0x0001
+priv const USE_INDEX: u32 = 0x0002
+priv const USE_INDIRECT: u32 = 0x0004
+priv const USE_UNIFORM_VERTEX: u32 = 0x0008
+priv const USE_UNIFORM_FRAGMENT: u32 = 0x0010
+priv const USE_UNIFORM_COMPUTE: u32 = 0x0020
+priv const USE_READ_VERTEX: u32 = 0x0040
+priv const USE_READ_FRAGMENT: u32 = 0x0080
+priv const USE_READ_COMPUTE: u32 = 0x0100
+priv const USE_STORAGE: u32 = 0x0200
+priv const USE_COPY_FROM: u32 = 0x0400
+priv const USE_COPY_TO: u32 = 0x0800
+priv const USE_COLOR: u32 = 0x1000
+priv const USE_DEPTH: u32 = 0x2000
+/// Tests against a depth that stays as it is.
+priv const USE_DEPTH_TEST: u32 = 0x4000
+/// The program reads it once the submission is done.
+priv const USE_HOST: u32 = 0x8000
+/// The screen shows it. A semaphore does the rest.
+priv const USE_PRESENT: u32 = 0x1_0000
+
+/// Of what is bound: what a dispatch can see, and what a draw can.
+priv const COMPUTE_USES: u32 = USE_UNIFORM_COMPUTE | USE_READ_COMPUTE | USE_STORAGE
+priv const DRAW_USES: u32 = USE_UNIFORM_VERTEX | USE_UNIFORM_FRAGMENT | USE_READ_VERTEX | USE_READ_FRAGMENT
+
+priv const WRITING_USES: u32 = USE_STORAGE | USE_COPY_TO | USE_COLOR | USE_DEPTH
+
+/// What each use is to Vulkan: stages, accesses.
+priv const USE_MASKS: [(u32, u32); 17] = [
+    (VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT),
+    (VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_ACCESS_INDEX_READ_BIT),
+    (VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_ACCESS_INDIRECT_COMMAND_READ_BIT),
+    (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT),
+    (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT),
+    (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_UNIFORM_READ_BIT),
+    (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT),
+    (VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT),
+    (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT),
+    (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT),
+    (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT),
+    (VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT),
+    (VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT),
+    (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT),
+    (VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT),
+    (VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT),
+    (VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0),
+]
+/// Accesses that write. Only those have to be waited for as memory; a read only has to be over.
+priv const WRITING_ACCESSES: u32 = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT
+
+/// Stages and accesses of a set of uses.
+priv fn masks(uses: u32) -> (u32, u32) {
+    let (stages, accesses) = (0u32, 0u32)
+    for i in 0..USE_MASKS.len() {
+        if uses & (1u32 << i.to_u32()) != 0 {
+            stages |= USE_MASKS[i].0
+            accesses |= USE_MASKS[i].1
+        }
+    }
+    (stages, accesses)
+}
+
+/// How a buffer, or one mip of one layer, stands after all that was recorded so far.
+@derive(Copy, Eq, Show)
+priv struct Track {
+    /// The last write. After a change of layout for a read it is that read, which later ones go behind. Of something new it
+    /// is what the card did with the same memory before.
+    priv wrote: u32 = 0
+    /// The reads that a barrier has shown that write to.
+    priv shown: u32 = 0
+    /// The reads since then: the next write waits for them.
+    priv read: u32 = 0
+    /// Of an image. A buffer has none, and stays at 0.
+    priv layout: u32 = VK_IMAGE_LAYOUT_UNDEFINED
+}
+
+/// A barrier in the making: everything that has to be over, and everything that waits for it.
+priv struct Barrier {
+    priv before: u32 = 0
+    priv after: u32 = 0
+    priv images: Vec<ImageBarrier> = []
+}
+
+/// Uses it once more and adds to `b` what has to happen first. Gives whether the image changes its layout.
+priv fn track_use(mut t: Track, uses: u32, layout: u32, mut b: Barrier) -> bool {
+    let moves = t.layout != layout
+    if moves || uses & WRITING_USES != 0 {
+        if t.wrote | t.read != 0 || moves {
+            b.before |= t.wrote | t.read
+            b.after |= uses
+        }
+        let writes = uses & WRITING_USES != 0
+        t = Track { wrote: uses, shown: if writes { 0 } else { uses }, read: if writes { 0 } else { uses }, layout }
+        return moves
+    }
+    if t.wrote != 0 && uses & ~t.shown != 0 {
+        b.before |= t.wrote
+        b.after |= uses
+        t.shown |= uses
+    }
+    t.read |= uses
+    false
+}
+
+/// An image. While all of it is in one state, `whole` says which; otherwise `parts` does, layer by layer, all mips of one
+/// after the other.
+priv struct ImageTrack {
+    priv whole: Track = Track {}
+    priv parts: Vec<Track> = []
+    priv split: bool = false
+    priv mips: u32 = 1
+    priv layers: u32 = 1
+}
+
+/// `parts` gets its room at once, so that nothing allocates later.
+priv fn image_track(mips: u32, layers: u32, before: u32) -> ImageTrack {
+    let many = mips.to_u64() * layers.to_u64()
+    ImageTrack { whole: Track { wrote: before }, parts: if many > 1 { Vec.filled(many, Track {}) } else { [] }, mips, layers }
+}
+
+priv fn track_image(mut t: ImageTrack, image: ImageHandle, part: Part, uses: u32, layout: u32, mut b: Barrier) {
+    let all = part.mips == t.mips && part.layers == t.layers
+    if !t.split && all {
+        let from = t.whole.layout
+        if track_use(mut t.whole, uses, layout, mut b) { b.images.push(layout_change(image, part, from, layout)) }
+        return
+    }
+    if !t.split {
+        for p in mut t.parts { p = t.whole }
+        t.split = true
+    }
+    for mip in part.mip..part.mip + part.mips {
+        // Layers beside each other that come from one layout go together.
+        let (first, many, from) = (part.layer, 0u32, layout)
+        for layer in part.layer..part.layer + part.layers {
+            let at = (layer * t.mips + mip).to_u64()
+            let was = t.parts[at].layout
+            let moves = track_use(mut t.parts[at], uses, layout, mut b)
+            if many > 0 && (!moves || was != from) {
+                b.images.push(layout_change(image, Part { mip, mips: 1, layer: first, layers: many, ..part }, from, layout))
+                many = 0
+            }
+            if moves {
+                if many == 0 {
+                    first = layer
+                    from = was
+                }
+                many += 1
+            }
+        }
+        if many > 0 { b.images.push(layout_change(image, Part { mip, mips: 1, layer: first, layers: many, ..part }, from, layout)) }
+    }
+    if all { join_parts(mut t, layout) }
+}
+
+/// All parts have one layout again: from here on one state is enough. It asks for no less than any of them did.
+priv fn join_parts(mut t: ImageTrack, layout: u32) {
+    let w = Track { shown: std.u32.MAX, layout }
+    for p in t.parts {
+        w.wrote |= p.wrote
+        w.read |= p.read
+        if p.wrote != 0 { w.shown &= p.shown }
+    }
+    if w.wrote == 0 { w.shown = 0 }
+    t.whole = w
+    t.split = false
+}
+
+/// All that has to be over before the memory of the image is used for something else.
+priv fn uses_of(t: ImageTrack) -> u32 {
+    let uses = t.whole.wrote | t.whole.read
+    if t.split { for p in t.parts { uses |= p.wrote | p.read } }
+    uses
+}
+
+/// The accesses are filled in when the barrier is recorded and known as a whole.
+priv fn layout_change(image: ImageHandle, part: Part, from: u32, to: u32) -> ImageBarrier {
+    ImageBarrier { from_access: 0, to_access: 0, from_layout: from, to_layout: to, image, aspect: part.aspect, mip: part.mip, mips: part.mips, layer: part.layer, layers: part.layers }
+}

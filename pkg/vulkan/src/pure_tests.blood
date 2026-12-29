@@ -1,0 +1,227 @@
+/// What needs no driver: memory's holes, barriers, the choice among what a card has.
+namespace bgame_vulkan
+
+test "structs are as large as Vulkan's" {
+    assert std.mem.size_of<ImageBarrier>() == 72
+    assert std.mem.size_of<Target>() == 72
+    assert std.mem.size_of<AdapterMemory>() == 520
+}
+
+// --- Holes ------------------------------------------------------------------------------------
+
+test "nothing is given twice, all is in its place, and in the end there is one hole again" (seed: u64, mut t: std.Tape) {
+    let size: u64 = 256
+    let holes: Vec<Hole> = [Hole { at: 0, size }]
+    let taken: [bool; 256] = [false; 256]
+    let rooms: Vec<Hole> = []
+    for _ in 0u32..120 {
+        if t.pick(3) == 0 && rooms.len() > 0 {
+            let r = rooms.swap_remove(t.pick(rooms.len()))?
+            for i in r.at..r.at + r.size { taken[i] = false }
+            return_hole(mut holes, r.at, r.size)
+        } else {
+            let (want, align) = (t.pick(40) + 1, 1u64 << t.pick(5).to_u32())
+            match take_hole(mut holes, want, align) {
+                .Some(at) => {
+                    assert at % align == 0 && at + want <= size
+                    for i in at..at + want {
+                        assert !taken[i]
+                        taken[i] = true
+                    }
+                    rooms.push(Hole { at, size: want })
+                }
+                // Then there really is no room.
+                .None => {
+                    let at: u64 = 0
+                    while at + want <= size {
+                        let free = true
+                        for i in at..at + want { if taken[i] { free = false } }
+                        assert !free
+                        at += align
+                    }
+                }
+            }
+        }
+        // In order, none touching the next, and as much as isn't taken.
+        let (free, end) = (0u64, 0u64)
+        for i in 0..holes.len() {
+            assert holes[i].size > 0 && (i == 0 || holes[i].at > end)
+            end = holes[i].at + holes[i].size
+            for k in holes[i].at..end { assert !taken[k] }
+            free += holes[i].size
+        }
+        for b in taken { if b { free += 1 } }
+        assert free == size
+    }
+    while rooms.len() > 0 {
+        let r = rooms.swap_remove(0)?
+        return_hole(mut holes, r.at, r.size)
+    }
+    assert holes == [Hole { at: 0, size }]
+}
+
+// --- Barriers ---------------------------------------------------------------------------------
+
+priv const WAYS: [(u32, u32); 7] = [
+    (USE_READ_FRAGMENT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), (USE_READ_COMPUTE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL),
+    (USE_READ_FRAGMENT | USE_READ_VERTEX, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL), (USE_STORAGE, VK_IMAGE_LAYOUT_GENERAL),
+    (USE_COLOR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), (USE_COPY_FROM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+    (USE_COPY_TO, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL)
+]
+
+test "each mip of each layer gets the barriers it needs, and leaves the layout it has" (seed: u64, mut t: std.Tape) {
+    let (mips, layers) = (t.pick(4).to_u32() + 1, t.pick(4).to_u32() + 1)
+    let image = ImageHandle { raw: 1 }
+    let track = image_track(mips, layers, 0)
+    // Beside it the same for each part alone, in plain words: layout, the write that counts, reads since, reads that saw it.
+    let (layout, wrote, read, saw) = ([VK_IMAGE_LAYOUT_UNDEFINED; 16], [0u32; 16], [0u32; 16], [0u32; 16])
+    for _ in 0u32..40 {
+        let (uses, to) = WAYS[t.pick(WAYS.len())]
+        let (mip, layer) = (t.pick(mips.to_u64()).to_u32(), t.pick(layers.to_u64()).to_u32())
+        let all = t.pick(2) == 0
+        let part = if all { Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT, mips, layers } } else {
+            Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT, mip, mips: t.pick((mips - mip).to_u64()).to_u32() + 1, layer, layers: t.pick((layers - layer).to_u64()).to_u32() + 1 }
+        }
+        let b = Barrier {}
+        track_image(mut track, image, part, uses, to, mut b)
+        let moved: [u32; 16] = [0; 16]
+        for x in b.images {
+            assert x.to_layout == to && x.from_layout != to
+            for m in x.mip..x.mip + x.mips { for l in x.layer..x.layer + x.layers {
+                let at = (l * 4 + m).to_u64()
+                moved[at] += 1
+                assert layout[at] == x.from_layout
+            } }
+        }
+        for l in 0u32..4 { for m in 0u32..4 {
+            let at = (l * 4 + m).to_u64()
+            let inside = m >= part.mip && m < part.mip + part.mips && l >= part.layer && l < part.layer + part.layers
+            assert moved[at] == (if inside && layout[at] != to { 1u32 } else { 0 })
+            if !inside { continue }
+            if layout[at] != to || uses & WRITING_USES != 0 {
+                // It waits for all that went before.
+                let before = wrote[at] | read[at]
+                assert before & ~b.before == 0
+                assert before == 0 && layout[at] == to || uses & ~b.after == 0
+                wrote[at] = uses
+                read[at] = 0
+                saw[at] = if uses & WRITING_USES != 0 { 0 } else { uses }
+                layout[at] = to
+            } else {
+                if wrote[at] != 0 && uses & ~saw[at] != 0 { assert wrote[at] & ~b.before == 0 && uses & ~saw[at] & ~b.after == 0 }
+                read[at] |= uses
+                saw[at] |= uses
+            }
+        } }
+    }
+}
+
+test "reading again needs no barrier, and only the first reader of a kind waits for the write" {
+    let (t, b) = (Track {}, Barrier {})
+    let _ = track_use(mut t, USE_COPY_TO, 0, mut b)
+    assert b.after == 0
+    let _ = track_use(mut t, USE_VERTEX, 0, mut b)
+    assert b.before == USE_COPY_TO && b.after == USE_VERTEX
+    b = Barrier {}
+    let _ = track_use(mut t, USE_VERTEX, 0, mut b)
+    assert b.after == 0
+    let _ = track_use(mut t, USE_INDEX, 0, mut b)
+    assert b.before == USE_COPY_TO && b.after == USE_INDEX
+    b = Barrier {}
+    let _ = track_use(mut t, USE_STORAGE, 0, mut b)
+    assert b.before == USE_COPY_TO | USE_VERTEX | USE_INDEX && b.after == USE_STORAGE
+}
+
+test "a draw sees nothing that only a compute shader can, and the other way around" {
+    let (compute, both) = (bgame.ShaderStages.from_bits(bgame.STAGE_COMPUTE), bgame.ShaderStages.from_bits(bgame.STAGE_VERTEX | bgame.STAGE_FRAGMENT))
+    for kind in [bgame.BindingKind.Uniform(false), .ReadStorage, .Storage] { assert buffer_uses(bgame.LayoutEntry { binding: 0, stages: compute, kind }) & DRAW_USES == 0 }
+    assert read_uses(compute) & DRAW_USES == 0 && USE_STORAGE & DRAW_USES == 0
+    for kind in [bgame.BindingKind.Uniform(false), .ReadStorage] { assert buffer_uses(bgame.LayoutEntry { binding: 0, stages: both, kind }) & COMPUTE_USES == 0 }
+    assert read_uses(both) & COMPUTE_USES == 0
+}
+
+priv fn no_place() -> Room requires false { no_place() }
+priv fn taken(mut b: Block, needs: Needs) -> Room { match take_from(mut b, 0, needs) { .Some(r) => r, .None => no_place() } }
+
+test "what comes to a used place waits for all that the card did there" {
+    let b = Block { memory: .Some(MemoryHandle { raw: 1 }), size: 4096, holes: [Hole { at: 0, size: 4096 }] }
+    let needs = Needs { size: 1024, align: 256, types: 1 }
+    // New memory: nothing to wait for.
+    let first = taken(mut b, needs)
+    assert first.uses == 0
+    let t = Track { wrote: first.uses }
+    let bar = Barrier {}
+    let _ = track_use(mut t, USE_COPY_TO, 0, mut bar)
+    assert bar.after == 0
+    let _ = track_use(mut t, USE_STORAGE, 0, mut bar)
+    let _ = track_use(mut t, USE_READ_VERTEX, 0, mut bar)
+    put_back(mut b, move first, t.wrote | t.read)
+
+    // A buffer: its first copy goes behind the write and the read.
+    let second = taken(mut b, needs)
+    let (t, bar) = (Track { wrote: second.uses }, Barrier {})
+    let _ = track_use(mut t, USE_COPY_TO, 0, mut bar)
+    assert bar.before == USE_STORAGE | USE_READ_VERTEX && bar.after == USE_COPY_TO
+    assert masks(bar.before).1 & WRITING_ACCESSES == VK_ACCESS_SHADER_WRITE_BIT
+    // An image: its first layout does. It was used in parts, and all of them count.
+    let image = image_track(2, 1, second.uses)
+    let bar = Barrier {}
+    track_image(mut image, ImageHandle { raw: 1 }, Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT, mips: 2 }, USE_COPY_TO, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mut bar)
+    assert bar.before == USE_STORAGE | USE_READ_VERTEX && bar.images.len() == 1
+    track_image(mut image, ImageHandle { raw: 1 }, Part { aspect: VK_IMAGE_ASPECT_COLOR_BIT }, USE_COLOR, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, mut bar)
+    assert uses_of(image) & (USE_COPY_TO | USE_COLOR) == USE_COPY_TO | USE_COLOR
+    put_back(mut b, move second, uses_of(image))
+    assert b.uses & USE_COLOR != 0 && is_empty(b)
+    let Block { .. } = move b
+}
+
+test "each use has a stage, and a write has an access that writes" {
+    for i in 0u32..USE_MASKS.len().to_u32() {
+        let (stages, accesses) = masks(1 << i)
+        assert stages != 0
+        assert (accesses & WRITING_ACCESSES != 0) == (WRITING_USES & (1 << i) != 0)
+    }
+}
+
+// --- What a card has --------------------------------------------------------------------------
+
+priv fn card_with(flags: [u32]) -> AdapterMemory {
+    let m = AdapterMemory { type_count: flags.len().to_u32(), heap_count: 1 }
+    for i in 0..flags.len() { m.types[i] = MemoryType { flags: flags[i], heap: 0 } }
+    m
+}
+
+test "memory for the card, for uploads and for reading back" {
+    let (card, seen, cached) = (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+    // As cards with their own memory have it, with a kind that only protected content may use (0x20).
+    let big = card_with([0, card, seen, seen | cached, card | seen, card | 0x20])
+    assert pick_type(big, std.u32.MAX, .Card) == .Some(1)
+    assert pick_type(big, std.u32.MAX, .Upload) == .Some(2)
+    assert pick_type(big, std.u32.MAX, .Readback) == .Some(3)
+    // What the thing allows counts first.
+    assert pick_type(big, 0b10000, .Card) == .Some(4)
+    assert pick_type(big, 0b100000, .Card) == .None
+    assert pick_type(big, 0b11, .Upload) == .None
+    // One for everything, as phones and software have it.
+    let one = card_with([card | seen | cached])
+    for keep in [Keep.Card, .Upload, .Readback] { assert pick_type(one, 1, keep) == .Some(0) }
+}
+
+test "how pictures are shown, and how large they are" {
+    let (fifo, mailbox, now) = (VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR)
+    assert pick_mode([mailbox, now, fifo], .Vsync) == fifo
+    assert pick_mode([mailbox, fifo, now], .Immediate) == now
+    assert pick_mode([fifo, mailbox], .Immediate) == mailbox
+    assert pick_mode([fifo], .Immediate) == fifo
+    let desc = bgame.SurfaceDesc { width: 5000, height: 10 }
+    let caps = SurfaceCaps { width: 640, height: 480, min_width: 16, min_height: 16, max_width: 4096, max_height: 4096 }
+    assert pick_size(caps, desc) == bgame.SurfaceSize { width: 640, height: 480 }
+    // No size of its own: the pictures decide.
+    assert pick_size(SurfaceCaps { width: std.u32.MAX, height: std.u32.MAX, ..caps }, desc) == bgame.SurfaceSize { width: 4096, height: 16 }
+}
+
+test "ticks turn into nanoseconds without losing any, and what lies above the card's bits is left out" {
+    assert nanoseconds(1000, 64, 1.0) == 1000
+    assert nanoseconds(1_000_000_000_000_001, 64, 1.0) == 1_000_000_000_000_001
+    assert nanoseconds(0xFFFF_0000_0000_0010, 36, 2.5) == 40
+}

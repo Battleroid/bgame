@@ -47,7 +47,10 @@ test "the window has row 0 of the picture on top, byte for byte" {
                 key.colors[0] = Attached { name: texture_name(c, seen.id()).0 }
                 let copy = must(try frame_for(mut c, key, "test"))
                 Gl.disable(c.t, GL_SCISSOR_TEST)
+                // Some drivers take the window for sRGB, and would turn it into light here.
+                Gl.disable(c.t, GL_FRAMEBUFFER_SRGB)
                 Gl.blit(c.t, 0, copy, [0, 0, w.to_i32(), h.to_i32()], [0, 0, w.to_i32(), h.to_i32()])
+                Gl.enable(c.t, GL_FRAMEBUFFER_SRGB)
                 Gl.enable(c.t, GL_SCISSOR_TEST)
                 Gl.bind_buffer(c.t, GL_PIXEL_PACK_BUFFER, buffer_name(c, read.id()))
                 Gl.texture_read(c.t, texture_name(c, seen.id()).0, 0, 0, 0, 0, w, h, 0x1908, 0x1401, bytes.to_u32(), 0)

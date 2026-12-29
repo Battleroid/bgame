@@ -1,0 +1,12 @@
+/// Shows what bgame_linux does on the computer it runs on: `look surface`, `look tour`, `look window 10`, `look tone 2`.
+Package {
+    name: "look"
+    src: "src"
+    entry: "look.main"
+    caps: [.Env, .Stdio, .Scheduler]
+    deps: [Dep { name: "bgame", caps: [] }, Dep { name: "bgame_linux", caps: [.Scheduler], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["look_instance", "look_instance_end"]
+        linux: Link { c_sources: ["instance.c"] }
+    }
+}
