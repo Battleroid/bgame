@@ -1,5 +1,5 @@
-// node src/assets/fixtures/make.mjs [--glb FOLDER]
-// Writes `src/assets/fixtures_tests.blood`: small GLB files, and what has to come out of them. The results are worked out
+// node pkg/bgame/src/assets/fixtures/make.mjs [--glb FOLDER]
+// Writes `pkg/bgame/src/assets/fixtures_tests.blood`: small GLB files, and what has to come out of them. The results are worked out
 // here in double precision and in another way than bgame does it (matrices put together one by one, rotations by turning
 // the axes, pictures by the area each pixel covers), so that a mistake in bgame isn't repeated on both sides.
 // `--glb` also writes the files themselves, to look at in a viewer.
@@ -304,7 +304,7 @@ const normalPicture = [...Array(16).keys()].flatMap((i) => { const n = unit([Mat
   numbers('NUMBERS_POSITIONS', want); numbers('NUMBERS_MATRICES', placed.flat());
 }
 
-writeFileSync(fileURLToPath(new URL('../fixtures_tests.blood', import.meta.url)), `/// Made by \`node src/assets/fixtures/make.mjs\`: don't edit. Small GLB files as Base64, and what has to come out of them.
+writeFileSync(fileURLToPath(new URL('../fixtures_tests.blood', import.meta.url)), `/// Made by \`node pkg/bgame/src/assets/fixtures/make.mjs\`: don't edit. Small GLB files as Base64, and what has to come out of them.
 namespace bgame
 
 ${out.join('\n')}

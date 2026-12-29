@@ -1,20 +1,20 @@
 // Programs that must not compile, each next to its twin that must.
 //
-//     node src/contract/refused/check.mjs [path to blood.exe]
+//     node pkg/bgame/src/contract/refused/check.mjs [path to blood.exe]
 //
 // Every case is a function in a package outside of the contract, where a game or a backend stands. `good`
 // compiles. `bad` is the same with one mistake, and has to be refused with the error named in `why`: so a
 // case can't pass because of a typo. It works in a temporary folder.
 import { execFile } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-// The package that holds the contract: this folder's own, or bgame once the contract is part of it.
-const beside = join(dirname(fileURLToPath(import.meta.url)), "..");
-const contract = existsSync(join(beside, "package.blood")) ? beside : join(beside, "../..");
-const blood = process.argv[2] ?? join(homedir(), ".local/blood-0.0.26/bin/blood.exe");
+const contract = join(dirname(fileURLToPath(import.meta.url)), "../../..");
+const top = readFileSync(join(contract, "../../workspace.blood"), "utf8");
+const toolchain = top.match(/toolchain: "([^"]*)"/);
+const blood = process.argv[2] ?? process.env.BLOOD ?? join(homedir(), `.local/blood-${toolchain[1]}`, process.platform === "win32" ? "bin/blood.exe" : "blood");
 
 const row = "needs { bgame.Gpu } fails { bgame.GpuError }";
 const make = "bgame.Gpu.create_buffer(bgame.BufferDesc { size: 16, usage: bgame.BufferUsage.from_bits(bgame.BUF_COPY_DST) })?";
@@ -98,15 +98,10 @@ const run = (args, cwd) => new Promise((done) => execFile(blood, args, { cwd, en
 async function prepare() {
     const dir = join(root, "base");
     mkdirSync(join(dir, "outside"), { recursive: true });
-    const skipped = /[\\/](tests|refused|fixtures|examples|pkg|docs|tools|build|\.[^\\/]*|workspace\.blood|package\.lock|[^\\/]*_tests\.blood)$/;
+    const skipped = /[\\/](tests|refused|fixtures|examples|pkg|docs|tools|build|\.[^\\/]*|[^\\/]*_tests\.blood)$/;
     cpSync(contract, join(dir, "contract"), { recursive: true, filter: (p) => p === contract || !skipped.test(p) });
-    // Only the root of a workspace may name the toolchain.
-    const own = readFileSync(join(contract, "package.blood"), "utf8");
-    const pin = /toolchain: "[^"]*"/;
-    const toolchain = (own.match(pin) ?? readFileSync(join(contract, "workspace.blood"), "utf8").match(pin))[0];
-    const name = own.match(/name: "([^"]*)"/)[1];
-    writeFileSync(join(dir, "contract/package.blood"), own.replace(toolchain, ""));
-    writeFileSync(join(dir, "workspace.blood"), `Workspace { members: ["contract", "outside"], ${toolchain} }\n`);
+    const name = readFileSync(join(contract, "package.blood"), "utf8").match(/name: "([^"]*)"/)[1];
+    writeFileSync(join(dir, "workspace.blood"), `Workspace { members: ["contract", "outside"], ${toolchain[0]} }\n`);
     writeFileSync(join(dir, "outside/package.blood"), `Package { name: "outside", caps: [], deps: [Dep { name: "${name}", caps: [] }] }\n`);
     const locked = await run(["pkg", "lock"], dir);
     if (!locked.ok) throw new Error(locked.text);

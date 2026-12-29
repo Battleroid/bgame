@@ -2,7 +2,7 @@
 
 | Package | Folder | What |
 |---|---|---|
-| `bgame` | `/` | the core: contracts, math, chance, netcode, entities. Pure |
+| `bgame` | `pkg/bgame/` | the core: contracts, math, chance, netcode, entities. Pure |
 | `bgame_vulkan` | `pkg/vulkan/` | Vulkan, for Windows and Linux |
 | `bgame_windows` | `pkg/windows/` | window, input, clock, sound, D3D12, D3D11, OpenGL: each a folder in `src/` and a namespace of its own |
 | `bgame_linux` | `pkg/linux/` | X11, ALSA, and the surface for Vulkan |
@@ -19,6 +19,7 @@ Blood is stricter with a package that somebody downloads than with the same code
 - **It may not even mention a capability it wasn't given,** such as `std.sys.Fs` in a `needs`.
 - **Its test dependencies aren't fetched,** so `verify` is only used in files named `*_tests.blood`, which are skipped then. In a `test` inside another file it fails the check.
 - **Its `main` counts as a program's.** Programs live in `examples/`, each a package with an `entry`.
+- **No package of ours at the root of the repository:** the ones beside it couldn't depend on it once downloaded (`must resolve to a subdirectory`). So the core is in `pkg/bgame/`.
 
 ## Calling a driver without `std.Unsafe`
 

@@ -15,11 +15,11 @@ Read what covers the area you touch before you start. This file is only the inde
 | `docs/guide/packages.md` | anything in a `package.blood`, native code, or a new package |
 | `docs/guide/bank.md` | the label on Blood Bank, or a failing `bank-check` |
 | `docs/guide/gpu.md` | the graphics contract: using it, or writing a backend |
-| `docs/guide/core.md` | `src/number/`, `src/world/`: math, chance, noise, entities, particles, paths |
+| `docs/guide/core.md` | `pkg/bgame/src/number/`, `pkg/bgame/src/world/`: math, chance, noise, entities, particles, paths |
 | `docs/guide/shaders.md` | any shader, or how a backend finds its bindings |
-| `docs/guide/assets.md` | models, animation, pictures, sound, settings: anything in `src/assets/` |
+| `docs/guide/assets.md` | models, animation, pictures, sound, settings: anything in `pkg/bgame/src/assets/` |
 | `docs/guide/build-and-test.md` | building, running, testing, tools and their versions |
-| `docs/guide/network.md` | `src/net/`, replays, or a game that several play |
+| `docs/guide/network.md` | `pkg/bgame/src/net/`, replays, or a game that several play |
 | `docs/guide/ci.md` | anything in `.github/`, a red check, tests for one system or a graphics card |
 
 - **Growth rule:** new detail goes into a topic guide in `docs/guide/`, started by the session that owns the area and added to the table above. This file gets at most a one-line pointer. Keep guides short: what someone needs to change the thing, nothing else.

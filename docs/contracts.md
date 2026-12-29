@@ -18,10 +18,10 @@ What the packages agree on. The coordinator owns this file; everyone else asks. 
 
 | Folder | Track |
 |---|---|
-| root manifests, `AGENTS.md`, `docs/contracts.md`, `src/app/`, `src/contract/`, `docs/guide/gpu.md` | coordinator |
-| `src/number/`, `src/world/` | core: numbers and world |
-| `src/net/` | core: network |
-| `src/assets/` | assets |
+| root manifests, `AGENTS.md`, `docs/contracts.md`, `pkg/bgame/src/app/`, `pkg/bgame/src/contract/`, `docs/guide/gpu.md` | coordinator |
+| `pkg/bgame/src/number/`, `pkg/bgame/src/world/` | core: numbers and world |
+| `pkg/bgame/src/net/` | core: network |
+| `pkg/bgame/src/assets/` | assets |
 | `.github/`, `pkg/macos/`, `docs/guide/ci.md` | CI and macOS |
 | `tools/shaders/`, `docs/guide/shaders.md` | shader tool |
 | `pkg/vulkan/` | Vulkan |

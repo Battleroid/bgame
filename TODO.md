@@ -2,10 +2,10 @@
 
 Work nobody has finished and no session owns. One bullet each: `**<prefix>: <title>**`, the owner's words if there are any, where to start. Delete the item in the merge that finishes it. The tracks of the first milestone are in `docs/plans/first-milestone.md`, not here.
 
-- **feat: frame graph that runs.** `src/app/frame.blood` orders passes and knows how long each target lives, but nothing carries it out. Start once the GPU contract has a backend.
+- **feat: frame graph that runs.** `pkg/bgame/src/app/frame.blood` orders passes and knows how long each target lives, but nothing carries it out. Start once the GPU contract has a backend.
 - **feat: Metal.** `bgame_macos` is a skeleton until somebody has a Mac to look at it.
-- **feat: hot reload of code.** `src/assets/hotreload.blood` only compares file times. Blood can build a game's code as a library that is swapped while it runs (`blood guide ffi`, `--emit dylib`).
-- **feat: morph targets.** `Model.from_glb` refuses a mesh with `targets` and a clip that moves `weights`. Start in `read_part` in `src/assets/glb.blood`; faces need them, bodies don't.
-- **refactor: one count of steps.** `Tick` in `src/app/app.blood` (used by `src/world/scheduler.blood`) and `Step` in `src/net/step.blood` are the same thing. Keep `Step`, which can't overflow.
-- **fix: a camera's direction far from the origin.** `Camera.view` goes through a point ahead and back, which costs about 0.001 rad at 10 km. Use the rotation's own direction; recorded values in `src/number/golden_tests.blood` change with it.
-- **test: what must not compile.** Several misuses were tried by hand, such as a forged entity and an unfinished walk of a page. `src/contract/refused/check.mjs` does it for the contracts; give it programs for the rest.
+- **feat: hot reload of code.** `pkg/bgame/src/assets/hotreload.blood` only compares file times. Blood can build a game's code as a library that is swapped while it runs (`blood guide ffi`, `--emit dylib`).
+- **feat: morph targets.** `Model.from_glb` refuses a mesh with `targets` and a clip that moves `weights`. Start in `read_part` in `pkg/bgame/src/assets/glb.blood`; faces need them, bodies don't.
+- **refactor: one count of steps.** `Tick` in `pkg/bgame/src/app/app.blood` (used by `pkg/bgame/src/world/scheduler.blood`) and `Step` in `pkg/bgame/src/net/step.blood` are the same thing. Keep `Step`, which can't overflow.
+- **fix: a camera's direction far from the origin.** `Camera.view` goes through a point ahead and back, which costs about 0.001 rad at 10 km. Use the rotation's own direction; recorded values in `pkg/bgame/src/number/golden_tests.blood` change with it.
+- **test: what must not compile.** Several misuses were tried by hand, such as a forged entity and an unfinished walk of a page. `pkg/bgame/src/contract/refused/check.mjs` does it for the contracts; give it programs for the rest.

@@ -5,7 +5,7 @@ description: Write or change a graphics backend of bgame, a layer for GpuDriver 
 
 # A graphics backend
 
-Read `docs/guide/gpu.md` first: it says what each call becomes on each API and what a backend has to watch. Then `src/contract/gpu.blood` (its second half), `commands.blood` and `shader.blood`, `docs/guide/shaders.md` for where bindings go, and "Calling a driver without `std.Unsafe`" in `docs/guide/packages.md`. `blood-code` applies as well.
+Read `docs/guide/gpu.md` first: it says what each call becomes on each API and what a backend has to watch. Then `pkg/bgame/src/contract/gpu.blood` (its second half), `commands.blood` and `shader.blood`, `docs/guide/shaders.md` for where bindings go, and "Calling a driver without `std.Unsafe`" in `docs/guide/packages.md`. `blood-code` applies as well.
 
 ## How it is built
 
