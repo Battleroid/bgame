@@ -41,6 +41,10 @@ The foundation sits beside it: deterministic `math.blood` (Vec3/Quat/Mat4 + pers
     ray march + closest-point, the geometry core abyssal's `World.distance`/`ray` use.
   - `math.blood` — `Place` (hierarchical transform: `within`/`place_point`/`place_dir`) for model
     placement, alongside `Vec3`/`Quat`/`Mat4`.
+  - `bits.blood` — bit-packed wire I/O (`Pen`/`Reader`: exponential-Golomb `uint`/`int`, `exact`
+    floats, defensive reads that never trap on malformed bytes).
+  - `page.blood` — deterministic lockstep `Page`: delta-compressed state sync (`tell`/`hear` + the
+    `num`/`vec`/`moved`/`timer`/`clock`/`chance` carries), ported from roundup2's `net.Page`.
 
 All four Windows backends drive the GPU directly — no Dawn, wgpu-native, SDL or GLFW. macOS
 Metal is deferred (requires a Mac host).
