@@ -137,7 +137,7 @@ pub service WindowDriver {
     /// Text of more than twice `CLIPBOARD_BYTES` need not be read to its end: that is `TooLong`.
     fn clipboard_get(id: WindowId)
     fn clipboard_next(id: WindowId) -> Option<ClipboardDone>
-    /// Hands `SENTENCE_BYTES` at most to a screen reader, if one listens. Never waits. The latest counts.
+    /// Hands `SENTENCE_BYTES` at most to a screen reader, if one listens, with the next `poll` or later. Never waits. The latest counts.
     fn say(id: WindowId, sentence: str) fails { ReaderError }
 }
 

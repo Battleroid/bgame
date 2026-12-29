@@ -78,11 +78,13 @@ test "text goes to the clipboard and comes back" {
 }
 
 @target(os: "windows")
-test "a sentence is said, and a window that closes meanwhile isn't held up" {
+test "the latest sentence is taken, and one that takes long doesn't hold up the end of the window" {
     provide { Win } {
+        let st = station_begin()?
+        defer station_end(move st)
         let room = room_new()?
         defer room_end(move room)
-        for _ in 0..3 {
+        for stuck in [false, true] {
             let st = desk_new()
             defer desk_end(move st)
             let id = some_id()
@@ -91,13 +93,31 @@ test "a sentence is said, and a window that closes meanwhile isn't held up" {
                 for s in ["one", "two", "three"] { desk_say(mut d, id, s) }
                 assert d.saying.next == .Some("three")
                 while desk_poll(mut d, id) is .Some(_) {}
-                assert d.saying.next is .None && d.saying.said
-                desk_say(mut d, id, "four")
+                assert d.saying.next is .None && d.saying.said && d.fault.what == .Nothing
+                if stuck {
+                    // One that waits for the clipboard stands in for a sentence that a program holds up.
+                    assert Win.board_open_none() == 0
+                    desk_board(mut d, id, .None)
+                    if std.mem.take(mut d.board) is .Some(b) { stand_in(mut d.saying, move b) }
+                    desk_say(mut d, id, "four")
+                    while desk_poll(mut d, id) is .Some(_) {}
+                    assert d.saying.next == .Some("four")
+                }
+                let from = Win.milliseconds()
                 desk_close(mut d, id)
-                assert d.saying.next is .None && !d.saying.said && d.saying.thread is .None
+                // Twice 100 ms, and what a busy PC adds.
+                assert Win.milliseconds() - from < 2000
+                assert d.saying.next is .None && d.saying.thread is .None
+                if stuck { assert Win.board_close() }
             }
         }
     }
+}
+priv fn stand_in(mut s: Saying, move b: Board) needs { Win } {
+    let Board { slot, thread } = move b
+    board_slot_drop(move slot)
+    let over = std.sync.Shared.new(SayOver { over: std.sync.Atomic.new(false) })
+    match move std.mem.replace(mut s.thread, .Some(SayThread { thread, over })) { .Some(old) => say_leave(move old), .None => {} }
 }
 
 test "UTF-16 as it comes becomes UTF-8, or something that isn't text" {

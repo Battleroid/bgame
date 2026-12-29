@@ -104,6 +104,7 @@ priv enum Doing {
     Pads
     Another
     Title
+    Say
 }
 
 priv fn doing_words(d: Doing) -> str {
@@ -130,6 +131,7 @@ priv fn doing_words(d: Doing) -> str {
         .Pads => "starting the thread for pads"
         .Another => "another window is open"
         .Title => "changing the title"
+        .Say => "starting the thread for a sentence"
     }
 }
 
@@ -384,11 +386,9 @@ priv fn desk_new() -> std.sync.Mutex<Desk> needs { Win } { std.sync.Mutex.new(De
 priv fn desk_end(move st: std.sync.Mutex<Desk>) needs { Win } {
     let Desk { live, r, vulkan, board, saying, .. } = std.sync.Mutex.into_inner(move st)
     match move board { .Some(b) => board_shut(move b), .None => {} }
+    say_end(move saying)
     match move live {
-        .Some(v) => {
-            say_shut(v.w, mut saying)
-            shut(move v, mut r)
-        }
+        .Some(v) => shut(move v, mut r)
         .None => {}
     }
     if vulkan is .Some(file) { Win.vk_close(file) }
@@ -411,7 +411,7 @@ priv fn desk_close(mut d: Desk, id: bgame.WindowId) needs { Win } {
     assert v.id == id
     d.board_failed = .None
     match move std.mem.take(mut d.board) { .Some(b) => board_shut(move b), .None => {} }
-    say_shut(v.w, mut d.saying)
+    say_shut(mut d.saying)
     shut(move v, mut d.r)
 }
 
@@ -419,7 +419,7 @@ priv fn desk_poll(mut d: Desk, id: bgame.WindowId) -> Option<bgame.WindowEvent> 
     if d.r.events.pop_front() is .Some(e) { return .Some(e) }
     if d.live is .Some(v) && v.id == id {
         take_in(v, mut d.kept, mut d.r, mut d.fault)
-        say_go_on(v.w, mut d.saying)
+        say_go_on(v.w, mut d.saying, mut d.fault)
     }
     d.r.events.pop_front()
 }
@@ -464,6 +464,15 @@ priv fn desk_hide(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } {
         d.kept.turned = true
         if !on { d.kept.large = false }
     }
+}
+
+/// How long the end of a backend waits for that.
+priv const SETTLE_MS: u32 = 1000
+
+/// Has the window's thread do now what `desk_hide` left word of. When it takes longer the backend ends all the same, and the
+/// window goes afterwards.
+priv fn desk_settle(d: Desk, id: bgame.WindowId) needs { Win } {
+    if d.live is .Some(v) && v.id == id && d.kept.turned { let _ = Win.send_for(v.w, TURN, SETTLE_MS) }
 }
 
 /// As `desk_hide`, it only leaves word for the window's thread.

@@ -11,7 +11,7 @@
 #include <stdint.h>
 
 // The window it speaks for, or none. Programs that listen may keep the object for as long as they like, and ask it from any
-// thread. So it is never freed, knows nothing else, and answers the same after the window is gone.
+// thread. So it is never freed, knows nothing else, and without a window it answers with an error of Windows.
 static HWND speaker;
 
 static HRESULT STDMETHODCALLTYPE query(IRawElementProviderSimple* me, REFIID id, void** out) {
@@ -34,8 +34,7 @@ static IRawElementProviderSimple provider = { &table };
 
 bool bgame_win_say_heard(void) { return UiaClientsAreListening(); }
 // Each of these waits for the programs that listen.
-int32_t bgame_win_say(HWND h, const wchar_t* text) {
-    __atomic_store_n(&speaker, h, __ATOMIC_RELEASE);
+int32_t bgame_win_say(const wchar_t* text) {
     BSTR words = SysAllocString(text), about = SysAllocString(L"bgame");
     HRESULT r = words && about ? UiaRaiseNotificationEvent(&provider, NotificationKind_Other, NotificationProcessing_MostRecent, words, about) : E_OUTOFMEMORY;
     SysFreeString(words);
@@ -43,4 +42,4 @@ int32_t bgame_win_say(HWND h, const wchar_t* text) {
     return r;
 }
 int32_t bgame_win_say_end(void) { return UiaDisconnectProvider(&provider); }
-void bgame_win_say_nobody(void) { __atomic_store_n(&speaker, NULL, __ATOMIC_RELEASE); }
+void bgame_win_say_for(HWND h) { __atomic_store_n(&speaker, h, __ATOMIC_RELEASE); }

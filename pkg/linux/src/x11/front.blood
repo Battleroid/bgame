@@ -36,7 +36,7 @@ priv struct Atoms {
     priv timestamp: u32 = 0
     priv incr: u32 = 0
     priv board_now: u32 = 0
-    /// Taken in turn, so that a text which was given up in the middle never gets into the next.
+    /// Taken in turn, so that a text which was given up in the middle doesn't get into the next three.
     priv paste: [u32; 4] = [0; 4]
 }
 priv const ATOM_NAMES: [str; 21] = [

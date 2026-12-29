@@ -123,6 +123,8 @@ pub extern service Win {
     priv fn set_title(w: Native, @ptr title: [u16]) -> u32 = "bgame_win_set_title"
     /// What the procedure answers. Waits for the window's thread, which never waits for this one.
     priv fn send(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_send"
+    /// The same for so many milliseconds at most. False: it isn't done yet.
+    priv fn send_for(w: Native, id: u32, ms: u32) -> bool = "bgame_win_send_for"
     priv fn post(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_post"
     /// Says how the window should be, from `GONE` to `LARGE`, and which capture is over, and has another thread post `TURN`.
     priv fn turn(w: Native, shown: u32, ended: u32) -> bool = "bgame_win_turn"
@@ -147,10 +149,10 @@ pub extern service Win {
     /// Whether some program listens to what others say. It may say yes without one.
     priv fn say_heard() -> bool = "bgame_win_say_heard"
     /// These two answer an `HRESULT`, and wait for whoever listens. What still holds the window's object lets go of it.
-    priv fn say(window: bgame.Win32Window, @ptr text: [u16]) -> i32 = "bgame_win_say"
+    priv fn say(@ptr text: [u16]) -> i32 = "bgame_win_say"
     priv fn say_end() -> i32 = "bgame_win_say_end"
-    /// The object belongs to no window any more.
-    priv fn say_nobody() = "bgame_win_say_nobody"
+    /// Whose the object is from here on.
+    priv fn say_for(window: Option<bgame.Win32Window>) = "bgame_win_say_for"
     priv fn cursor(mut p: Point) -> u32 = "bgame_win_cursor"
     priv fn clip(mut r: Rect) -> u32 = "bgame_win_clip"
     priv fn metric(which: i32) -> i32 = "bgame_win_metric"

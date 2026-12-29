@@ -30,7 +30,7 @@ A game that downloads the package also allows its two callbacks, the starts of t
 
 Windows keeps the thread of a window for itself while somebody drags it. So each window has a thread that does nothing but its messages, and a second one asks for the pads. Both put what they find into a ring without a lock.
 
-- **`poll` calls nothing of Windows.** It empties the rings when it has no event left. Most calls to the window system take a lock that all programs share, and a program that holds it and loses its turn keeps everyone waiting, whatever their priority. Two exceptions post a message: after messages were lost, and for a capture that began while word of a lost focus was on its way.
+- **`poll` calls nothing of Windows.** It empties the rings when it has no event left. Most calls to the window system take a lock that all programs share, and a program that holds it and loses its turn keeps everyone waiting, whatever their priority. Two exceptions post a message: after messages were lost, and for a capture that began while word of a lost focus was on its way. A third starts a thread, in the frame after `ScreenReader.say`.
 - What needs an answer from Windows is asked by the window's thread, in `window.c`: where a key without a place lies, which Shift is up, whether the cursor is still in the middle, whether the window covers its screen.
 - Opening, titles, fullscreen and capture do wait for the window's thread, for the time of a message.
 - **When the ring is full,** messages are counted, not kept. Then the program hears `FocusLost` and `AllReleased`, and the window's thread is asked how all is now (`LOOK`): `FocusGained` follows if it has that. So a capture ends, too. A click on the close button may be lost that way.
@@ -87,6 +87,15 @@ A window of 640 by 360 with D3D11 on the real screen, in milliseconds after `hid
 
 Once, while the driver took 10 seconds, a program that watched from outside saw the window go only at the end of that. In the 94 rounds, two of which took 11 seconds, the window itself was done within 5 ms, so it may have been the watcher that waited. Nobody has shown which.
 
+**OpenGL needs more.** NVIDIA's driver has a hook in the window's thread, which waits for a lock during `ShowWindow`. The thread that calls `wglMakeCurrent` at the end holds that lock until the last program is compiled. So `gl.Driver` first calls `Win32Platform.settle`, which has the window's thread do what `hide` asked for and waits for that, 1 s at most. With 31 programs that no driver had seen, hidden after 0.7 s in the middle of `create_pipelines`, on NVIDIA's driver:
+
+| | off the screen | the window closed |
+|---|---|---|
+| without waiting, 7 times | 1.2 to 10.5 s | 7 to 10.5 s |
+| **with it, 16 times** | 6 to 23 ms | 5.7 to 12.4 s |
+
+With a limit of 200 ms it took 466 ms once in 10 times. D3D12 and Vulkan don't hold the window up, nor does D3D11: there it went at once, also when the driver was already ending.
+
 Other ways to tell the window's thread, on a hidden desktop, in milliseconds:
 
 | | came back: middle, worst | busy, off the screen: middle, worst |
@@ -118,8 +127,8 @@ The answer was there after 1.6 ms in the middle of three runs, asked for each mi
 `ScreenReader.say` raises `UiaRaiseNotificationEvent` with `NotificationProcessing_MostRecent`.
 
 - **The object in `say.c` has to be our own.** With the one that `UiaHostProviderFromHwnd` has for a window the call answers `S_OK`, and nobody hears it. `WM_GETOBJECT` needs no answer for this.
-- The object is static and never freed, for a program that listens may hold on to it. When the window closes, `UiaDisconnectProvider` makes them let go, and what they still hold answers `UIA_E_ELEMENTNOTAVAILABLE`. A second window is heard all the same.
-- **Each sentence has a thread,** one at a time, begun by `poll`. The call takes 0.25 to 3.7 ms with one program that listens. While it lasts, only the latest sentence is kept. A program that hangs keeps `close` for 0.2 s at most, and no frame.
+- The object is static and never freed, for a program that listens may hold on to it. When the window closes, `UiaDisconnectProvider` makes them let go, and what they still hold answers `UIA_E_ELEMENTNOTAVAILABLE`. That has a thread of its own, too, and doesn't happen when it gets no turn in time. A second window is heard all the same.
+- **Each sentence has a thread,** one at a time, begun by `poll`. The call takes 0.25 to 3.7 ms with one program that listens. While it lasts, only the latest sentence is kept. `close` waits 0.1 s at most for that thread, and as long for the one that disconnects; a test has a thread that is stuck. What was said after the last `poll` isn't heard.
 - `UiaClientsAreListening` said yes in every call here, also when no such program was started. So a thread per sentence is what it costs without a reader, too.
 
 **Heard by a small program, never by a real reader.** `proof/hear.c` in `pkg/windows/` listens and writes what it hears; it can also keep the elements (`keep`) or never come back (`hang`). Tried with `examples/window --say` and with two windows after each other in one program: all three ways every window was heard, closed after 3 to 42 ms, and `poll` took 0.23 ms at worst.

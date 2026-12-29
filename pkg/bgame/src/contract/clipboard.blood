@@ -61,14 +61,28 @@ priv enum ClipboardWait { Nothing, Put, Get }
 /// Up to a 0, with `\n` at the end of a line.
 priv fn clipboard_text(raw: [u8]) -> str fails { ClipboardError } {
     let out = Vec.with_capacity<u8>(std.num.min<u64>(raw.len(), CLIPBOARD_BYTES))
-    for i in 0..raw.len() {
-        if raw[i] == 0 { break }
-        if raw[i] == '\n' { while out.len() > 0 && out[out.len() - 1] == '\r' { out.truncate(out.len() - 1) } }
+    // Seen, and only text if no `\n` follows.
+    let returns: u64 = 0
+    for b in raw {
+        if b == 0 { break }
+        if b == '\r' {
+            returns += 1
+            continue
+        }
+        if b == '\n' { returns = 0 }
+        clipboard_returns(mut out, mut returns)?
         if out.len() == CLIPBOARD_BYTES { fail .TooLong }
-        out.push(raw[i])
+        out.push(b)
     }
+    clipboard_returns(mut out, mut returns)?
     let .Ok(text) = (try std.bytes.to_str(out)) else { fail .NotText }
     text
+}
+
+priv fn clipboard_returns(mut out: Vec<u8>, mut returns: u64) fails { ClipboardError } {
+    if returns > CLIPBOARD_BYTES - out.len() { fail .TooLong }
+    for _ in 0..returns { out.push('\r') }
+    returns = 0
 }
 
 priv fn clipboard_answer(asked: ClipboardWait, move done: ClipboardDone) -> ClipboardAnswer {

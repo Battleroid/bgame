@@ -240,6 +240,8 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
         st.with { mut d => if d.open == .Some(window) { .Some(Win32Window { raw: 1 }) } else { .None } }
     }
 
+    fn settle(window: WindowId) {}
+
     // --- WindowTape ---
     fn happen(event: WindowEvent) { st.with { mut d => d.queue.push(.Window(event)) } }
     fn act(event: InputEvent) { st.with { mut d => d.queue.push(.Input(event)) } }

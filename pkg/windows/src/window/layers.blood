@@ -34,6 +34,7 @@ pub layer Driver: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, bg
 
     // --- Win32Platform ---
     fn native_window(window: bgame.WindowId) -> Option<bgame.Win32Window> { st.with { mut d => desk_native(d, window) } }
+    fn settle(window: bgame.WindowId) { st.with { mut d => desk_settle(d, window) } }
 
     // --- VkPlatform ---
     fn loader() -> bgame.VkLoader fails { bgame.VkPlatformError } { st.with { mut d => desk_loader(mut d)? } }

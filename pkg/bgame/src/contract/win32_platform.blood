@@ -10,4 +10,7 @@ pub struct Win32Window { priv raw: u64 }
 pub service Win32Platform {
     /// `None` when that window isn't open. Its messages are the platform's alone.
     fn native_window(window: WindowId) -> Option<Win32Window>
+    /// Waits until a window that `Window.hide` or `show` was called for is so, but not for long. For the end of a backend
+    /// whose driver would hold up the window's thread.
+    fn settle(window: WindowId)
 }

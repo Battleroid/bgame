@@ -44,6 +44,9 @@ test "what is on the clipboard comes from outside" {
             Clipboard.get()?
             assert clipboard_frame(w) == .Some(.GetFailed(.NotText))
         }
+        WindowTape.set_clipboard(std.bytes.of_str("a\r\r"))
+        Clipboard.get()?
+        assert clipboard_frame(w) == .Some(.Text("a\r\r"))
         let long = Vec.zeroed_u8(CLIPBOARD_BYTES + 1)
         for i in 0..long.len() { long[i] = 'x' }
         WindowTape.set_clipboard(long)

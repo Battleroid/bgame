@@ -15,7 +15,7 @@ pub enum ReaderError {
 pub service ScreenReader {
     /// One sentence, such as the entry of a menu that was just chosen. The latest counts: it takes the place of one that
     /// still waits, and asks the reader to stop with what it says. Never waits, and whether somebody listens
-    /// isn't told.
+    /// isn't told. `Window.poll` passes it on, so what is said right before the window closes may not be heard.
     fn say(sentence: str) fails { ReaderError }
 }
 

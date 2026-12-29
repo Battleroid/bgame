@@ -168,6 +168,9 @@ test "text goes to another program and comes from it" {
 
         bgame.Clipboard.get()?
         let c = hand_event(mut h, w, SELECTION_REQUEST)
+        // Another one each time.
+        assert u32_at(c, 24) != property
+        property = u32_at(c, 24)
         put_events(mut h.out, to, PROPERTY_CHANGE)
         put_property(mut h.out, to, property, incr, [6])
         put_handed(mut h.out, to, board, utf8, property, u32_at(c, 4))
@@ -175,7 +178,7 @@ test "text goes to another program and comes from it" {
         for piece in ["one ", "two", ""] {
             // Until the window took the one before away.
             let taken = false
-            for _ in 0..200 {
+            for _ in 0..20 {
                 let e = hand_event(mut h, w, PROPERTY_NOTIFY)
                 if e.len() >= 32 && u32_at(e, 4) == to && u32_at(e, 8) == property && e[16] == 1 {
                     taken = true

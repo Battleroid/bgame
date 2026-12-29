@@ -1,7 +1,7 @@
 // What only C can do for a window: its procedure, and the thread that Windows wants for it. The procedure puts
 // messages into a ring that Blood empties (`desk.blood`) and answers those that can't wait for that.
 // The program's own thread calls nothing of Windows in a frame: every such call can wait for a lock that a program without
-// its turn holds (`docs/guide/windows.md`). Below it, one short function for each call.
+// its turn holds (`docs/guide/windows.md`, which has the exceptions, too). Below it, one short function for each call.
 #define UNICODE
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
@@ -319,6 +319,7 @@ uint32_t bgame_win_set_placement(Window* w, const WINDOWPLACEMENT* p) { return f
 void bgame_win_restore(Window* w) { ShowWindow(w->hwnd, SW_RESTORE); }
 uint32_t bgame_win_set_title(Window* w, const wchar_t* title) { return failed(SetWindowTextW(w->hwnd, title)); }
 uint32_t bgame_win_send(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return (uint32_t)SendMessageW(w->hwnd, id, wp, lp); }
+bool bgame_win_send_for(Window* w, uint32_t id, uint32_t ms) { DWORD_PTR said; return SendMessageTimeoutW(w->hwnd, id, 0, 0, SMTO_NORMAL, ms, &said) != 0; }
 uint32_t bgame_win_post(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return failed(PostMessageW(w->hwnd, id, wp, lp)); }
 
 bool bgame_win_turn(Window* w, uint32_t shown, uint32_t ended) {
