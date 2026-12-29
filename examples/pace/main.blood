@@ -37,7 +37,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { bgame.WindowErr
             if wish.draw {
                 let w = bgame.Window.open(bgame.WindowDesc { title: "bgame: pace", width: 640, height: 360, resizable: false })?
                 defer bgame.Window.close(move w)
-                provide { bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted, OnCard(w) } {
+                provide { bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted, OnCard(w) } {
                     let s = bgame.Window.state(w)
                     bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: s.width, height: s.height, present: .Immediate })?
                     turns(wish)?

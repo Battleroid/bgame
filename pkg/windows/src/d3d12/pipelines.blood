@@ -50,6 +50,8 @@ priv fn no_pipeline() -> PipelineSlot {
     PipelineSlot { own_program: .None, own_layout: .None, program: Ref { raw: 0 }, layout: Ref { raw: 0 }, plan: RootPlan {}, topology: 0, strides: [0; 8], buffers: 0 }
 }
 priv fn put_pipeline(mut table: Vec<PipelineSlot>, index: u32, move p: PipelineSlot) needs { Dx12 } {
+    // Several get their numbers before the first is made.
+    while table.len_linear() < index.to_u64() { table.push_linear(no_pipeline()) }
     let before = put_at(mut table, index, move p)
     if move before is .Some(old) { free_pipeline(move old) }
 }
@@ -150,7 +152,7 @@ priv fn plan_root(c: Card, groups: [bgame.BindGroupLayoutId], slots: [bgame.Bind
     r
 }
 
-priv fn make_layout(mut l: Log, device: Own<Device>, r: RootParts, flags: u32) -> Own<RootLayout> needs { Dx12 } fails { bgame.GpuError } requires r.parameters.len() <= 64 {
+priv fn make_layout(mut l: Log, device: Ref<Device>, r: RootParts, flags: u32) -> Own<RootLayout> needs { Dx12 } fails { bgame.GpuError } requires r.parameters.len() <= 64 {
     let hr = NOT_FAILED
     let .Some(bytes) = Dx12.layout_bytes(r.parameters, r.ranges, flags, mut hr) else { fail wrong(mut l, hr, "D3D12SerializeRootSignature", .PipelineRefused) }
     defer free(move bytes)
@@ -182,23 +184,42 @@ priv fn drawing_state(d: bgame.RenderPipelineDesc) -> Drawing {
     w
 }
 
-priv fn make_drawing(mut l: Log, device: Own<Device>, layout: Own<RootLayout>, vertex: [u8], fragment: [u8], elements: [Element], state: Drawing) -> Own<Program> needs { Dx12 } fails { bgame.GpuError } requires elements.len() <= bgame.MAX_VERTEX_ATTRIBUTES.to_u64() {
-    let hr = NOT_FAILED
-    let .Some(p) = Dx12.drawing(device, layout, vertex, fragment, elements, state, mut hr) else { fail wrong(mut l, hr, "CreateGraphicsPipelineState", .PipelineRefused) }
-    p
+/// All that a pipeline is made from. It holds nothing of `Card`, so the driver can work on it while others use the card.
+priv struct PipelinePlan {
+    priv root: RootParts
+    /// `None`: it computes.
+    priv state: Option<Drawing>
+    /// Vertex or compute shader.
+    priv first: Vec<u8>
+    priv pixels: Vec<u8> = []
+    priv elements: Vec<Element> = []
+    priv topology: u32 = 0
+    priv strides: [u32; 8] = [0; 8]
+    priv buffers: u32 = 0
 }
 
-priv fn create_render_pipeline(mut c: Card, index: u32, d: bgame.RenderPipelineDesc) needs { Dx12 } fails { bgame.GpuError } {
+priv fn make_drawing(mut l: Log, device: Ref<Device>, layout: Own<RootLayout>, p: PipelinePlan, state: Drawing) -> Own<Program> needs { Dx12 } fails { bgame.GpuError } requires p.elements.len() <= bgame.MAX_VERTEX_ATTRIBUTES.to_u64() {
+    let hr = NOT_FAILED
+    let .Some(made) = Dx12.drawing(device, layout, p.first, p.pixels, p.elements, state, mut hr) else { fail wrong(mut l, hr, "CreateGraphicsPipelineState", .PipelineRefused) }
+    made
+}
+priv fn make_computing(mut l: Log, device: Ref<Device>, layout: Own<RootLayout>, code: [u8]) -> Own<Program> needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(made) = Dx12.computing(device, layout, code, mut hr) else { fail wrong(mut l, hr, "CreateComputePipelineState", .PipelineRefused) }
+    made
+}
+
+priv fn plan_render(mut c: Card, d: bgame.RenderPipelineDesc) -> PipelinePlan fails { bgame.GpuError } {
     alive(c)?
     let .Some(code) = c.shaders[d.shader.index()] else { fail .Unsupported }
     let vertex = find_entry(mut c.log, code, d.vertex, .Vertex)?
     let slots: Vec<bgame.BindingSlot> = []
     add_slots(mut slots, code, vertex)
-    let fragment: Option<u32> = .None
+    let pixels: Vec<u8> = []
     if d.fragment is .Some(name) {
         let at = find_entry(mut c.log, code, name, .Fragment)?
         add_slots(mut slots, code, at)
-        fragment = .Some(at)
+        pixels = code.entries[at].dxil.clone()
     }
     let elements: Vec<Element> = []
     let strides: [u32; 8] = [0; 8]
@@ -209,27 +230,131 @@ priv fn create_render_pipeline(mut c: Card, index: u32, d: bgame.RenderPipelineD
             elements.push(Element { location: a.location, format: vertex_format(a.format), slot: i.to_u32(), offset: a.offset, per_instance: if b.step is .Instance { 1 } else { 0 } })
         }
     }
-    let root = plan_root(c, d.groups, slots, code.entries[vertex].reads_first)
-    let layout = make_layout(mut c.log, c.device, root, DRAWING_FLAGS)?
-    errdefer free(move layout)
-    let nothing: Vec<u8> = []
-    let pixels = if fragment is .Some(at) { code.entries[at].dxil.view_of() } else { nothing.view_of() }
-    let program = make_drawing(mut c.log, c.device, layout, code.entries[vertex].dxil, pixels, elements, drawing_state(d))?
-    let (p, l) = (lend(program), lend(layout))
-    put_pipeline(mut c.renders, index, PipelineSlot { own_program: .Some(program), own_layout: .Some(layout), program: p, layout: l, plan: root.plan, topology: topology_of(d.topology), strides, buffers: d.buffers.len().to_u32() })
+    PipelinePlan {
+        root: plan_root(c, d.groups, slots, code.entries[vertex].reads_first)
+        state: .Some(drawing_state(d))
+        first: code.entries[vertex].dxil.clone()
+        pixels
+        elements
+        topology: topology_of(d.topology)
+        strides
+        buffers: d.buffers.len().to_u32()
+    }
 }
-
-priv fn create_compute_pipeline(mut c: Card, index: u32, d: bgame.ComputePipelineDesc) needs { Dx12 } fails { bgame.GpuError } {
+priv fn plan_compute(mut c: Card, d: bgame.ComputePipelineDesc) -> PipelinePlan fails { bgame.GpuError } {
     alive(c)?
     let .Some(code) = c.shaders[d.shader.index()] else { fail .Unsupported }
     let entry = find_entry(mut c.log, code, d.entry, .Compute)?
     let slots: Vec<bgame.BindingSlot> = []
     add_slots(mut slots, code, entry)
-    let root = plan_root(c, d.groups, slots, false)
-    let layout = make_layout(mut c.log, c.device, root, 0)?
-    errdefer free(move layout)
-    let hr = NOT_FAILED
-    let .Some(program) = Dx12.computing(c.device, layout, code.entries[entry].dxil, mut hr) else { fail wrong(mut c.log, hr, "CreateComputePipelineState", .PipelineRefused) }
-    let (p, l) = (lend(program), lend(layout))
-    put_pipeline(mut c.computes, index, PipelineSlot { own_program: .Some(program), own_layout: .Some(layout), program: p, layout: l, plan: root.plan, topology: 0, strides: [0; 8], buffers: 0 })
+    PipelinePlan { root: plan_root(c, d.groups, slots, false), state: .None, first: code.entries[entry].dxil.clone() }
 }
+
+/// What takes long. Any thread may do it, beside any other call.
+priv fn compile(mut l: Log, device: Ref<Device>, p: PipelinePlan) -> PipelineSlot needs { Dx12 } fails { bgame.GpuError } {
+    let layout = make_layout(mut l, device, p.root, if p.state is .Some(_) { DRAWING_FLAGS } else { 0 })?
+    errdefer free(move layout)
+    let program = match p.state {
+        .Some(state) => make_drawing(mut l, device, layout, p, state)?
+        .None => make_computing(mut l, device, layout, p.first)?
+    }
+    let (a, b) = (lend(program), lend(layout))
+    PipelineSlot { own_program: .Some(program), own_layout: .Some(layout), program: a, layout: b, plan: p.root.plan.clone(), topology: p.topology, strides: p.strides, buffers: p.buffers }
+}
+
+priv fn create_render_pipeline(mut c: Card, index: u32, d: bgame.RenderPipelineDesc) needs { Dx12 } fails { bgame.GpuError } {
+    let plan = plan_render(mut c, d)?
+    let made = compile(mut c.log, lend(c.device), plan)?
+    put_pipeline(mut c.renders, index, move made)
+}
+priv fn create_compute_pipeline(mut c: Card, index: u32, d: bgame.ComputePipelineDesc) needs { Dx12 } fails { bgame.GpuError } {
+    let plan = plan_compute(mut c, d)?
+    let made = compile(mut c.log, lend(c.device), plan)?
+    put_pipeline(mut c.computes, index, move made)
+}
+
+// --- Many at once ----------------------------------------------------------------------------
+
+/// One of `bgame.Gpu.begin_pipelines`. `plan` until somebody takes it, `went` once that one is done.
+priv linear struct Ticket { priv name: bgame.PipelineName, priv device: Ref<Device>, priv plan: Option<PipelinePlan>, priv went: Went = .Nothing }
+priv linear enum Went { Nothing, Made { slot: PipelineSlot }, Failed { error: bgame.GpuError, log: Log } }
+
+/// Where `Driver` leaves plans, and threads leave what they made of them. `Compiler` gives it.
+pub shareable service Desk {
+    priv fn leave(name: bgame.PipelineName, device: Ref<Device>, plan: PipelinePlan)
+    /// Whether nobody else had taken it: then it's made now.
+    priv fn make_here(name: bgame.PipelineName) -> bool
+    /// What became of it, once and for good. `None`: it isn't done, unless `anyway`.
+    priv fn collect(name: bgame.PipelineName, anyway: bool) -> Option<Went>
+}
+
+/// Stands before `Driver` in the same `provide`, and lets `bgame_tasks.create_pipelines` use threads.
+pub layer Compiler: bgame.PipelineMaker, Desk needs { Dx12 } {
+    let st: std.sync.Mutex<Vec<Ticket>> = no_tickets()
+    defer end_tickets(move st)
+
+    fn make(name: bgame.PipelineName) -> bool { make_ticket(st, name) ?? true }
+    fn leave(name: bgame.PipelineName, device: Ref<Device>, plan: PipelinePlan) { st.with { mut all => all.push_linear(Ticket { name, device, plan: .Some(plan.clone()) }) } }
+    fn make_here(name: bgame.PipelineName) -> bool { make_ticket(st, name) is .Some(_) }
+    fn collect(name: bgame.PipelineName, anyway: bool) -> Option<Went> {
+        st.with { mut all =>
+            let .Some(i) = find_ticket(all, name) else { return .None }
+            if !anyway && all.view_linear()[i].went is .Nothing { return .None }
+            match move try all.swap_remove(i) {
+                .Ok(t) => {
+                    let Ticket { went, .. } = move t
+                    .Some(move went)
+                }
+                .Err(_) => .None
+            }
+        }
+    }
+}
+priv fn no_tickets() -> std.sync.Mutex<Vec<Ticket>> { std.sync.Mutex.new(Vec.new_linear()) }
+priv fn end_tickets(move st: std.sync.Mutex<Vec<Ticket>>) needs { Dx12 } {
+    std.sync.Mutex.into_inner(move st).drain_with { move t =>
+        let Ticket { went, .. } = move t
+        free_went(move went)
+    }
+}
+priv fn free_went(move w: Went) needs { Dx12 } { match move w { .Made { slot } => free_pipeline(move slot), .Nothing | .Failed { .. } => {} } }
+priv fn find_ticket(all: Vec<Ticket>, name: bgame.PipelineName) -> Option<u64> {
+    for i in 0..all.len_linear() { if all.view_linear()[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Whether the driver took it, or `None` when it is somebody else's. The lock isn't held while the driver works.
+priv fn make_ticket(st: std.sync.Mutex<Vec<Ticket>>, name: bgame.PipelineName) -> Option<bool> needs { Dx12 } {
+    let job = st.with { mut all =>
+        let .Some(i) = find_ticket(all, name) else { return Option<(Ref<Device>, PipelinePlan)>.None }
+        let device = all.view_linear()[i].device
+        match std.mem.replace(mut all[i].plan, .None) { .Some(p) => .Some((device, p)), .None => .None }
+    }
+    let .Some((device, plan)) = job else { return .None }
+    let log = Log {}
+    let went: Went = match move try compile(mut log, device, plan) { .Ok(slot) => .Made { slot }, .Err(error) => .Failed { error, log } }
+    let ok = went is .Made { .. }
+    st.with { mut all => if find_ticket(all, name) is .Some(i) { free_went(std.mem.replace(mut all[i].went, move went)) } else { free_went(move went) } }
+    .Some(ok)
+}
+
+priv fn plan_pipeline(mut c: Card, job: bgame.PipelineJob) needs { Desk } fails { bgame.GpuError } {
+    let plan = match job { .Render { desc, .. } => plan_render(mut c, desc)?, .Compute { desc, .. } => plan_compute(mut c, desc)? }
+    Desk.leave(job.name(), lend(c.device), plan)
+}
+priv fn finish_pipeline(st: std.sync.Mutex<Card>, name: bgame.PipelineName, alone: bool) -> bgame.PipelineStep needs { Dx12, Desk } fails { bgame.GpuError } {
+    let made_here = alone && Desk.make_here(name)
+    match move Desk.collect(name, false) {
+        .Some(.Made { slot }) => st.with { mut c => match name { .Render(id) => put_pipeline(mut c.renders, id.index(), move slot), .Compute(id) => put_pipeline(mut c.computes, id.index(), move slot) } }
+        .Some(.Failed { error, log }) => {
+            st.with { mut c =>
+                c.log.words = log.words.clone()
+                if log.lost { c.log.lost = true }
+            }
+            fail error
+        }
+        .Some(.Nothing) | .None => return .Waiting
+    }
+    if made_here { .Made } else { .Ready }
+}
+priv fn forget_pipeline(name: bgame.PipelineName) needs { Dx12, Desk } { if move Desk.collect(name, true) is .Some(w) { free_went(move w) } }

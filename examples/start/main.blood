@@ -1,0 +1,148 @@
+/// How long a game waits for its pipelines, and how long its window stands still meanwhile:
+///
+///     start <vulkan | d3d12 | d3d11 | opengl> <turns | once> <folder>
+///
+/// `turns` makes one after another, `once` all with `bgame_tasks.create_pipelines` and a picture offscreen in between. It
+/// prints one line of JSON. The driver keeps what it compiled for a program of this name, so `cold.mjs` beside this makes the
+/// shaders, runs copies with new names, and has the table.
+namespace start
+
+priv const COMPUTES: u32 = 11
+priv const DRAWS: u32 = 20
+
+@derive(Show)
+priv struct Unreadable { path: str }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    let apis = [("vulkan", bgame.GpuApi.Vulkan), ("d3d12", .D3d12), ("d3d11", .D3d11), ("opengl", .OpenGl)]
+    let api: Option<bgame.GpuApi> = .None
+    if args.len() == 3 && (args[1] == "turns" || args[1] == "once") { for (name, a) in apis { if name == args[0] { api = .Some(a) } } }
+    let .Some(api) = api else {
+        std.sys.Stdio.eprintln("start <vulkan | d3d12 | d3d11 | opengl> <turns | once> <folder>")
+        return 64
+    }
+    let once = args[1] == "once"
+    try {
+        let all = [load(args[2], "work$i", api)? for i in 0..COMPUTES]
+        for i in 0..DRAWS { all.push(load(args[2], "draw$i", api)?) }
+        provide { std.tasks.PoolTasks, bgame_windows.window.Win, bgame_windows.window.Ticks } { provide { bgame_windows.window.Driver, bgame_windows.window.Time } {
+            match api {
+                .Vulkan => provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, bgame_vulkan.Options {}), bgame.Gpu.Hosted } { measure(all, once)? } }
+                .D3d12 => provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.None, bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { measure(all, once)? } }
+                .D3d11 => provide { bgame_windows.d3d11.D3d11 } { provide { bgame.PipelineMaker.Idle, bgame_windows.d3d11.Driver(.None, bgame_windows.d3d11.Options {}), bgame.Gpu.Hosted } { measure(all, once)? } }
+                _ => provide { bgame_windows.gl.Gl } { provide { bgame.PipelineMaker.Idle, bgame_windows.gl.Driver(.None, bgame_windows.gl.Options {}), bgame.Gpu.Hosted } { measure(all, once)? } }
+            }
+        } }
+        0
+    } catch {
+        Unreadable { path } => failed("$path is missing. node examples/start/cold.mjs makes it")
+        bgame.ShaderFileError { file, entry, fault, .. } => failed("$file $entry: $fault")
+        std.sys.IoError { kind, path } => failed("$path: $kind")
+        e => failed("$e")
+    }
+}
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}
+
+priv fn load(folder: str, name: str, api: bgame.GpuApi) -> bgame.ShaderModule needs { std.sys.Fs } fails { Unreadable, bgame.ShaderFileError } {
+    let path = std.path.join(folder, "$name.json")
+    let json = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Unreadable { path } }
+    let map = bgame.ShaderMap.from_json(path, json, api, bgame.ShaderLimits {})?
+    let codes = [read_code(std.path.join(folder, file))? for file in map.files()]
+    map.with_code(move codes)?
+}
+priv fn read_code(move path: str) -> Vec<u8> needs { std.sys.Fs } fails { Unreadable } { std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Unreadable { path } } }
+
+/// Times in ms. `still`: the longest that nothing was drawn. `first`: a picture afterwards that uses all of them, for a driver
+/// may have left some of the work for then.
+@derive(Copy)
+priv struct Went { priv all: f64 = 0.0, priv first: f64 = 0.0, priv still: f64 = 0.0, priv pictures: u64 = 0 }
+priv fn ms(from: u64) -> f64 { (std.perf.now_ns() - from).to_f64() / 1_000_000.0 }
+
+priv fn measure(modules: [bgame.ShaderModule], once: bool) needs { bgame.Clock, bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks, std.sys.Stdio } fails { bgame.GpuError, std.sys.IoError } {
+    let bag = bgame.GpuBag.new()
+    defer bag.free()
+    let shaders: Vec<bgame.ShaderId> = []
+    for m in modules { shaders.push(bag.keep_shader(m.create()?)) }
+    let layout = bag.create_bind_group_layout([bgame.LayoutEntry { binding: 0, stages: bgame.ShaderStages.from_bits(bgame.STAGE_COMPUTE), kind: .Storage }])?
+    let to = bag.create_texture(bgame.TextureDesc { width: 64, height: 64, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT) })?
+    // So that nothing else is done for the first time.
+    picture(to.view())?
+
+    let none: Vec<bgame.BindGroupLayoutId> = []
+    let groups = [layout.id()]
+    let buffers: Vec<bgame.VertexLayout> = []
+    let targets = [bgame.ColorTarget { format: .Rgba8Unorm }]
+    let computes = [bgame.ComputePipelineDesc { shader: shaders[i], entry: "work", groups } for i in 0..COMPUTES]
+    let renders = [bgame.RenderPipelineDesc { shader: shaders[COMPUTES + i], vertex: "cover", fragment: .Some("paint"), groups: none, buffers, targets } for i in 0..DRAWS]
+    let data = bag.create_buffer(bgame.BufferDesc { size: 1024, usage: bgame.BufferUsage.from_bits(bgame.BUF_STORAGE) })?
+    let group = bag.create_bind_group(layout, [bgame.bind(0, data.whole().bound())])?
+    let (work, draw): (Vec<bgame.ComputePipelineId>, Vec<bgame.RenderPipelineId>) = ([], [])
+    let w = Went {}
+    let from = std.perf.now_ns()
+    if once {
+        let last = from
+        let made = try bgame_tasks.create_pipelines(renders, computes, { _ =>
+            w.still = std.num.max<f64>(w.still, ms(last))
+            last = std.perf.now_ns()
+            w.pictures += 1
+            let went = try picture(to.view())
+            // A game waits for the screen here.
+            bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + 4_000_000 })
+            match went { .Ok(_) => .Ok(true), .Err(e) => .Err(e) }
+        })
+        match move made {
+            .Ok(p) => {
+                let ids = bag.keep_pipelines(move p)
+                draw = ids.0
+                work = ids.1
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("$e")
+                fail e.cause() ?? .PipelineRefused
+            }
+        }
+        w.still = std.num.max<f64>(w.still, ms(last))
+    } else {
+        // Until each can be used, for OpenGL's driver may go on by itself.
+        for d in computes {
+            let p = bgame.Gpu.create_compute_pipeline(d)?
+            let ready = try is_ready(p)
+            work.push(bag.keep_compute_pipeline(move p))
+            ready?
+        }
+        for d in renders {
+            let p = bgame.Gpu.create_render_pipeline(d)?
+            let ready = try is_drawing(p)
+            draw.push(bag.keep_render_pipeline(move p))
+            ready?
+        }
+        w.still = ms(from)
+    }
+    w.all = ms(from)
+    let before = std.perf.now_ns()
+    let c = bgame.Gpu.begin_encoder().begin_compute(bgame.ComputePassDesc {})
+    c.set_bind_group(0, group, [])
+    for p in work {
+        c.set_pipeline(p)
+        c.dispatch(1, 1, 1)
+    }
+    let r = c.end().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to.view() }] })
+    for p in draw {
+        r.set_pipeline(p)
+        r.draw(3, 1, 0, 0)
+    }
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(r.end())?)?
+    w.first = ms(before)
+    std.sys.Stdio.write_out("{\"ms\": ${w.all}, \"first\": ${w.first}, \"still\": ${w.still}, \"pictures\": ${w.pictures}}\n")?
+}
+priv fn is_ready(p: bgame.ComputePipeline) needs { bgame.Gpu } fails { bgame.GpuError } { while !bgame.Gpu.compute_pipeline_ready(p)? {} }
+priv fn is_drawing(p: bgame.RenderPipeline) needs { bgame.Gpu } fails { bgame.GpuError } { while !bgame.Gpu.render_pipeline_ready(p)? {} }
+
+priv fn picture(to: bgame.TextureView) needs { bgame.Gpu } fails { bgame.GpuError } {
+    let e = bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: to }] }).end()
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(move e)?)?
+}

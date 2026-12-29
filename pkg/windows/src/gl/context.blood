@@ -245,6 +245,17 @@ priv fn aligned(t: Table, what: u32, name: str) needs { Gl } fails { Refusal } {
     if is <= 0 || bgame.BINDING_ALIGN % is.to_u64() != 0 { fail no_device("$name is $is, and bgame's bindings begin at multiples of ${bgame.BINDING_ALIGN}") }
 }
 
+/// Lets the driver compile on as many threads as it likes. NVIDIA's has the extension and uses none until it's told.
+priv fn start_compilers(t: Table) -> bool needs { Gl } {
+    if !has_extension(t, "GL_KHR_parallel_shader_compile") { return false }
+    let i = Gl.count_library() + Gl.count_first() + Gl.count_context()
+    let pointer = Gl.ask_driver(t, i)
+    if !is_function(pointer) { return false }
+    Gl.keep(t, i, pointer)
+    Gl.compiler_threads(t, std.u32.MAX)
+    true
+}
+
 /// Checks once what `desc.blood` promises of every card, and reads what differs.
 priv fn abilities(t: Table) -> Abilities needs { Gl } fails { Refusal } {
     at_least(t, GL_MAX_COLOR_ATTACHMENTS, "GL_MAX_COLOR_ATTACHMENTS", bgame.MAX_COLOR_TARGETS)?
@@ -291,6 +302,6 @@ priv fn abilities(t: Table) -> Abilities needs { Gl } fails { Refusal } {
         outputs: count_of(t, GL_MAX_COMBINED_SHADER_OUTPUT_RESOURCES)
         anisotropy: Gl.get_f32(t, GL_MAX_TEXTURE_MAX_ANISOTROPY)
         bias_unit: 1.0
-        parallel: has_extension(t, "GL_KHR_parallel_shader_compile")
+        parallel: start_compilers(t)
     }
 }

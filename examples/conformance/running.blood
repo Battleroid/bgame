@@ -1,12 +1,14 @@
 /// Submissions, fences, what may be destroyed when, pipelines on their way, time, and a backend without a window.
 namespace conformance
 
-priv fn running_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+priv fn running_cases(mut r: Run) needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     if wants(mut r, "submit.order") { took(mut r, try submit_order(mut r.trial))? }
     if wants(mut r, "submit.fences") { took(mut r, try submit_fences(mut r.trial))? }
     if wants(mut r, "submit.destroy") { took(mut r, try submit_destroy(mut r.trial))? }
     if wants(mut r, "pipeline.ready") { took(mut r, try pipeline_ready(mut r.trial))? }
     if wants(mut r, "pipeline.missing_code") { took(mut r, try pipeline_missing_code(mut r.trial))? }
+    if wants(mut r, "pipeline.many") { took(mut r, try pipeline_many(mut r.trial))? }
+    if wants(mut r, "pipeline.many_failed") { took(mut r, try pipeline_many_failed(mut r.trial))? }
     if wants(mut r, "time.passes") { took(mut r, try time_passes(mut r.trial))? }
     if wants(mut r, "time.parts") { took(mut r, try time_parts(mut r.trial))? }
     if wants(mut r, "surface.frame") { took(mut r, try surface_frame(mut r.trial))? }
@@ -146,6 +148,138 @@ priv fn pipeline_missing_code(mut t: Trial) needs { bgame.Gpu } fails { bgame.Gp
         }
     }
     expect(mut t, "a pipeline for entry 3, which has no code", ok, "$words, and should have failed with MissingBlob")
+}
+
+/// What goes on while pipelines are made.
+priv struct Meanwhile {
+    /// Draws a triangle with that pipeline and those corners, each time but at most 200.
+    priv draws: Option<(bgame.TextureView, bgame.RenderPipelineId, bgame.BufferSlice)> = .None
+    priv stops: bool = false
+    priv times: u64 = 0
+    /// How many were made when it was last asked. More than 1000: it went back.
+    priv made: u64 = 0
+}
+
+/// `bgame_tasks.create_pipelines` for `rects.wgsl` and `shape.wgsl`: one pipeline for each set of channels that can be written, and
+/// both that compute. The one at `without` asks for a fragment shader that has no code, and so does every second after it.
+priv fn many(rects: bgame.Shader, shape: bgame.Shader, l: bgame.BindGroupLayout, without: u32, mut meanwhile: Meanwhile) -> bgame.Pipelines needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks } fails { bgame.PipelinesError } {
+    let corners = CORNERS
+    let none: Vec<bgame.BindGroupLayoutId> = []
+    let buffers = [bgame.VertexLayout { stride: CORNER, attributes: corners }]
+    let targets = [bgame.ColorTarget { format: .Rgba8Unorm, write: i } for i in 1u32..16]
+    let renders = [bgame.RenderPipelineDesc {
+        shader: rects.id()
+        vertex: "place"
+        fragment: .Some(if i >= without && (i - without) % 2 == 0 { "show_side" } else { "paint" })
+        groups: none
+        buffers
+        targets: targets[i..i + 1]
+    } for i in 0u32..15]
+    let groups = [l.id()]
+    let computes = [bgame.ComputePipelineDesc { shader: shape.id(), entry: name, groups } for name in ["number", "add_up"]]
+    bgame_tasks.create_pipelines(renders, computes, { done =>
+        meanwhile.made = if done < meanwhile.made { 1000 } else { done }
+        meanwhile.times += 1
+        if meanwhile.times > 200 { return .Ok(true) }
+        if meanwhile.draws is .Some((to, p, corners)) { try one_picture(to, p, corners) } else { .Ok(!meanwhile.stops) }
+    })?
+}
+
+/// Many at once, and pictures drawn in between. Then each does what it was asked for: number `i` writes the channels of `i + 1`.
+priv fn pipeline_many(mut t: Trial) needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks } fails { bgame.GpuError } {
+    let s = shader(t, .Rects)?
+    defer bgame.Gpu.destroy_shader(move s)
+    let c = shader(t, .Shape)?
+    defer bgame.Gpu.destroy_shader(move c)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage), entry(1, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let ready = rects(s, Rects {})?
+    defer bgame.Gpu.destroy_render_pipeline(move ready)
+    let v: Vec<f32> = []
+    rect(mut v, EVERYWHERE, 0.0, ink(WHITE))
+    let corners = filled_f32(v, bgame.BUF_VERTEX)?
+    defer bgame.Gpu.destroy_buffer(move corners)
+    let shown = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move shown)
+
+    let m = Meanwhile { draws: .Some((shown.view(), ready.id(), corners.whole())) }
+    let bag = bgame.GpuBag.new()
+    defer bag.free()
+    let made = match move try many(s, c, l, 15, mut m) {
+        .Ok(p) => p
+        .Err(why) => {
+            expect(mut t, "many pipelines", false, "failed with $why")
+            return
+        }
+    }
+    let (renders, computes) = bag.keep_pipelines(move made)
+    expect(mut t, "how many are made", m.made <= 17, "went back, or was more than 17: ${m.made}")
+    let to = target(.Rgba8Unorm)?
+    defer bgame.Gpu.destroy_texture(move to)
+    let pass = onto(bgame.Gpu.begin_encoder(), to.view(), bgame.ClearColor {})
+    pass.set_vertex_buffer(0, corners.whole())
+    for i in 0u32..15 {
+        pass.set_pipeline(renders[i])
+        pass.set_scissor(cut(area(i, 0, i + 1, 16)))
+        pass.draw(6, 1, 0, 0)
+    }
+    run(pass.end())?
+    picture(mut t, "a column for each", to, bgame.TextureOrigin {}, EXACT, .Drawing) { x, _ =>
+        let on = if x < 15 { x + 1 } else { 0 }
+        .Some([(on & 1).to_f64(), (on >> 1 & 1).to_f64(), (on >> 2 & 1).to_f64(), (on >> 3 & 1).to_f64()])
+    }?
+    count_shape(mut t, l, computes[0], computes[1])?
+}
+
+/// With something that comes and goes, as a game's own frame has it.
+priv fn one_picture(to: bgame.TextureView, p: bgame.RenderPipelineId, corners: bgame.BufferSlice) -> bool needs { bgame.Gpu } fails { bgame.GpuError } {
+    let b = bgame.Gpu.create_buffer(bgame.BufferDesc { size: 256, usage: bgame.BufferUsage.from_bits(bgame.BUF_COPY_DST) })?
+    defer bgame.Gpu.destroy_buffer(move b)
+    bgame.Gpu.write_buffer(b, 0, Vec.filled(256, 7u8))?
+    let pass = onto(bgame.Gpu.begin_encoder(), to, bgame.ClearColor {})
+    pass.set_pipeline(p)
+    pass.set_vertex_buffer(0, corners)
+    pass.draw(6, 1, 0, 0)
+    run(pass.end())?
+    true
+}
+
+/// Some in the middle can't be made: the first of them is named, whichever thread was faster. And the game ends it itself.
+priv fn pipeline_many_failed(mut t: Trial) needs { bgame.Gpu, bgame.PipelineMaker, std.tasks.Tasks } fails { bgame.GpuError } {
+    let s = make_without(module(t, .Rects), "show_side")?
+    defer bgame.Gpu.destroy_shader(move s)
+    let c = shader(t, .Shape)?
+    defer bgame.Gpu.destroy_shader(move c)
+    let l = bgame.Gpu.create_bind_group_layout([entry(0, bgame.STAGE_COMPUTE, .Storage), entry(1, bgame.STAGE_COMPUTE, .Storage)])?
+    defer bgame.Gpu.destroy_bind_group_layout(move l)
+    let m = Meanwhile {}
+    for at in [7u32, 0, 14] {
+        let went = "came out fine"
+        // `Gpu.Sim` looks at no code.
+        let ok = !t.draws
+        match move try many(s, c, l, at, mut m) {
+            .Ok(p) => p.free()
+            .Err(e) => {
+                went = "failed with $e"
+                ok = e == .Render { at, error: .MissingBlob(3) }
+            }
+        }
+        expect(mut t, "number $at without code", ok, "$went, and should have failed with that one's MissingBlob")
+    }
+    let m = Meanwhile { stops: true }
+    match move try many(s, c, l, 15, mut m) {
+        .Ok(p) => {
+            p.free()
+            expect(mut t, "stopped", m.times == 0, "went on to the end")
+        }
+        .Err(e) => expect(mut t, "stopped", m.times > 0 && e is .Stopped, "failed with $e")
+    }
+    // And after all that they can be made.
+    let m = Meanwhile {}
+    match move try many(s, c, l, 15, mut m) {
+        .Ok(p) => p.free()
+        .Err(e) => expect(mut t, "again", false, "failed with $e")
+    }
 }
 
 /// Passes note when they begin and end, in the order they run in. What was never written is 0.

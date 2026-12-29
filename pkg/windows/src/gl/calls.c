@@ -139,12 +139,15 @@ typedef struct SyncObject *Sync;
     X(void, glDeleteSync, (Sync)) \
     X(Enum, glClientWaitSync, (Sync, uint32_t, uint64_t))
 
+// Of extensions that a driver may lack, found with the same context. A pointer that is 0 is never called.
+#define FROM_EXTENSIONS(X) \
+    X(void, glMaxShaderCompilerThreadsKHR, (uint32_t))
 
 #define FIELD(R, N, P) R(WINAPI *N) P;
 #define TEXT_OF(R, N, P) #N,
 #define PLUS_ONE(R, N, P) +1
-typedef struct Table { FROM_LIBRARY(FIELD) FROM_FIRST_CONTEXT(FIELD) FROM_CONTEXT(FIELD) } Table;
-static const char *const names[] = { FROM_LIBRARY(TEXT_OF) FROM_FIRST_CONTEXT(TEXT_OF) FROM_CONTEXT(TEXT_OF) };
+typedef struct Table { FROM_LIBRARY(FIELD) FROM_FIRST_CONTEXT(FIELD) FROM_CONTEXT(FIELD) FROM_EXTENSIONS(FIELD) } Table;
+static const char *const names[] = { FROM_LIBRARY(TEXT_OF) FROM_FIRST_CONTEXT(TEXT_OF) FROM_CONTEXT(TEXT_OF) FROM_EXTENSIONS(TEXT_OF) };
 static_assert(sizeof(Table) == sizeof(names), "a name for each pointer, in the same order");
 
 // --- The library and its functions ---
@@ -278,6 +281,7 @@ Name bgame_gl_create_program(const Table *t) { return t->glCreateProgram(); }
 void bgame_gl_delete_program(const Table *t, Name p) { t->glDeleteProgram(p); }
 void bgame_gl_attach_shader(const Table *t, Name p, Name s) { t->glAttachShader(p, s); }
 void bgame_gl_detach_shader(const Table *t, Name p, Name s) { t->glDetachShader(p, s); }
+void bgame_gl_compiler_threads(const Table *t, uint32_t count) { t->glMaxShaderCompilerThreadsKHR(count); }
 void bgame_gl_link(const Table *t, Name p) { t->glLinkProgram(p); }
 int32_t bgame_gl_program_i32(const Table *t, Name p, Enum what) { int32_t v = 0; t->glGetProgramiv(p, what, &v); return v; }
 int32_t bgame_gl_program_log(const Table *t, Name p, uint8_t *text, size_t room) { int32_t n = 0; t->glGetProgramInfoLog(p, (int32_t)room, &n, (char *)text); return n; }

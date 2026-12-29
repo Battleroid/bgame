@@ -139,6 +139,10 @@ priv struct HostState {
     priv gone: std.VecDeque<Waits>
     /// Recordings that are done, for the next encoders.
     priv spare: Vec<Recording> = []
+    /// How many `create_pipelines` are under way. Other threads use shaders and layouts then.
+    priv making: u32 = 0
+    /// Shaders and layouts that were given up meanwhile. They go back into `gone` when `making` is 0.
+    priv held: Vec<Waits> = []
     priv surface: Option<SurfaceDesc> = .None
     priv frame: Option<TextureId> = .None
     /// Something was submitted that draws to it.
@@ -199,12 +203,18 @@ priv fn not_made(st: std.sync.Mutex<HostState>, what: Gone, e: GpuError) {
 /// The first in the line that the card is done with. Those behind it may be done sooner; they wait
 /// for it, which is never longer than a few frames.
 priv fn take_gone(mut s: HostState) -> Option<Gone> {
-    let .Some(first) = s.gone.front() else { return .None }
-    if first.until > s.done && !s.lost && !s.closing { return .None }
-    let what = first.what
-    let _ = s.gone.pop_front()
-    free_place(mut s, what)
-    .Some(what)
+    loop {
+        let .Some(first) = s.gone.front() else { return .None }
+        if first.until > s.done && !s.lost && !s.closing { return .None }
+        let (what, until) = (first.what, first.until)
+        let _ = s.gone.pop_front()
+        if s.making > 0 && what is .Shader(_) | .Layout(_) {
+            s.held.push(Waits { what, until })
+            continue
+        }
+        free_place(mut s, what)
+        return .Some(what)
+    }
 }
 
 /// Asks the driver how far the card is.
@@ -298,6 +308,61 @@ priv fn readable(st: std.sync.Mutex<HostState>, id: ObjectId, stamps: bool) need
 /// anew for each frame allocates nothing.
 priv fn make_group(st: std.sync.Mutex<HostState>, id: BindGroupId, layout: BindGroupLayoutId) needs { GpuDriver } fails { GpuError } {
     st.with { mut s => GpuDriver.create_bind_group(id, layout, s.group_records[id.raw.index].entries)? }
+}
+
+/// A place for a pipeline that the rules allow.
+priv fn new_render(mut s: HostState, desc: RenderPipelineDesc) -> RenderPipelineId fails { GpuError } {
+    desc.validate()?
+    check_groups(s, desc.groups)?
+    let sizes: Vec<SizeNeed> = []
+    let at = check_entry(s, desc.shader, desc.vertex, .Vertex, desc.groups, mut sizes)?
+    check_inputs(s.shader_records[desc.shader.raw.index].entries[at].inputs, desc.buffers)?
+    if desc.fragment is .Some(name) {
+        let at = check_entry(s, desc.shader, name, .Fragment, desc.groups, mut sizes)?
+        check_outputs(s.shader_records[desc.shader.raw.index].entries[at].outputs, desc.targets)?
+    }
+    let id = RenderPipelineId { raw: slots_add(mut s.renders, s.scope) }
+    put_at(mut s.render_infos, id.raw.index, render_info(desc))
+    put_at(mut s.render_sizes, id.raw.index, move sizes)
+    id
+}
+priv fn new_compute(mut s: HostState, desc: ComputePipelineDesc) -> ComputePipelineId fails { GpuError } {
+    check_groups(s, desc.groups)?
+    let sizes: Vec<SizeNeed> = []
+    let _ = check_entry(s, desc.shader, desc.entry, .Compute, desc.groups, mut sizes)?
+    let id = ComputePipelineId { raw: slots_add(mut s.computes, s.scope) }
+    put_at(mut s.compute_infos, id.raw.index, compute_info(desc))
+    put_at(mut s.compute_sizes, id.raw.index, move sizes)
+    id
+}
+/// Places for all, or for none.
+priv fn new_pipelines(mut s: HostState, renders: [RenderPipelineDesc], computes: [ComputePipelineDesc]) -> (Vec<RenderPipelineId>, Vec<ComputePipelineId>) fails { PipelinesError } {
+    let (a, b): (Vec<RenderPipelineId>, Vec<ComputePipelineId>) = ([], [])
+    if s.lost { fail .Card { error: .DeviceLost } }
+    for i in 0..renders.len() {
+        match try new_render(mut s, renders[i]) {
+            .Ok(id) => a.push(id)
+            .Err(error) => {
+                forget_pipelines(mut s, a, b)
+                fail .Render { at: i.to_u32(), error }
+            }
+        }
+    }
+    for i in 0..computes.len() {
+        match try new_compute(mut s, computes[i]) {
+            .Ok(id) => b.push(id)
+            .Err(error) => {
+                forget_pipelines(mut s, a, b)
+                fail .Compute { at: i.to_u32(), error }
+            }
+        }
+    }
+    s.making += 1
+    (a, b)
+}
+priv fn forget_pipelines(mut s: HostState, renders: [RenderPipelineId], computes: [ComputePipelineId]) {
+    for id in renders { free_place(mut s, .Render(id)) }
+    for id in computes { free_place(mut s, .Compute(id)) }
 }
 
 pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
@@ -435,21 +500,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
     // --- Pipelines ---
 
     fn create_render_pipeline(desc: RenderPipelineDesc) -> RenderPipeline fails { GpuError } {
-        desc.validate()?
-        let id = st.with { mut s =>
-            check_groups(s, desc.groups)?
-            let sizes: Vec<SizeNeed> = []
-            let at = check_entry(s, desc.shader, desc.vertex, .Vertex, desc.groups, mut sizes)?
-            check_inputs(s.shader_records[desc.shader.raw.index].entries[at].inputs, desc.buffers)?
-            if desc.fragment is .Some(name) {
-                let at = check_entry(s, desc.shader, name, .Fragment, desc.groups, mut sizes)?
-                check_outputs(s.shader_records[desc.shader.raw.index].entries[at].outputs, desc.targets)?
-            }
-            let id = RenderPipelineId { raw: slots_add(mut s.renders, s.scope) }
-            put_at(mut s.render_infos, id.raw.index, render_info(desc))
-            put_at(mut s.render_sizes, id.raw.index, move sizes)
-            id
-        }
+        let id = st.with { mut s => new_render(mut s, desc)? }
         try { GpuDriver.create_render_pipeline(id, desc)? } catch { e => { not_made(st, .Render(id), e); fail e } }
         RenderPipeline { id }
     }
@@ -463,15 +514,7 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
     }
 
     fn create_compute_pipeline(desc: ComputePipelineDesc) -> ComputePipeline fails { GpuError } {
-        let id = st.with { mut s =>
-            check_groups(s, desc.groups)?
-            let sizes: Vec<SizeNeed> = []
-            let _ = check_entry(s, desc.shader, desc.entry, .Compute, desc.groups, mut sizes)?
-            let id = ComputePipelineId { raw: slots_add(mut s.computes, s.scope) }
-            put_at(mut s.compute_infos, id.raw.index, compute_info(desc))
-            put_at(mut s.compute_sizes, id.raw.index, move sizes)
-            id
-        }
+        let id = st.with { mut s => new_compute(mut s, desc)? }
         try { GpuDriver.create_compute_pipeline(id, desc)? } catch { e => { not_made(st, .Compute(id), e); fail e } }
         ComputePipeline { id }
     }
@@ -482,6 +525,72 @@ pub layer Gpu.Hosted: Gpu needs { GpuDriver } {
     fn compute_pipeline_ready(p: ComputePipeline) -> bool fails { GpuError } {
         st.with { mut s => known(s, s.computes, p.id.raw)? }
         try { GpuDriver.compute_pipeline_ready(p.id)? } catch { e => { failed(st, e)?; false } }
+    }
+
+    fn begin_pipelines(renders: [RenderPipelineDesc], computes: [ComputePipelineDesc]) -> PipelineBatch fails { PipelinesError } {
+        let (a, b) = st.with { mut s => new_pipelines(mut s, renders, computes)? }
+        let (n, all) = (a.len(), a.len() + b.len())
+        let batch = PipelineBatch { renders: a, computes: b, until: all, left: Vec.filled(all, PipelineLeft.Nothing) }
+        for i in 0..all {
+            let went = if i < n { try GpuDriver.plan_pipeline(.Render { id: batch.renders[i], desc: renders[i] }) } else { try GpuDriver.plan_pipeline(.Compute { id: batch.computes[i - n], desc: computes[i - n] }) }
+            if went is .Err(e) {
+                st.with { mut s => note(mut s, e) }
+                batch_failed(mut batch, i, e)
+                break
+            }
+            batch.left[i] = .Plan
+            batch.planned += 1
+        }
+        batch
+    }
+    fn look_pipelines(mut b: PipelineBatch, alone: bool) -> bool {
+        // The game found it out in between.
+        if b.until > 0 && st.with({ mut s => s.lost }) { b.stop(.Card { error: .DeviceLost }) }
+        let waiting = false
+        for i in 0..b.until {
+            if b.left[i] != .Plan { continue }
+            match try GpuDriver.finish_pipeline(batch_name(b, i), alone) {
+                .Ok(.Waiting) => waiting = true
+                .Ok(how) => {
+                    b.left[i] = .Pipeline
+                    b.done += 1
+                    if how is .Made { return batch_waits(b) }
+                }
+                .Err(e) => {
+                    st.with { mut s => note(mut s, e) }
+                    batch_failed(mut b, i, e)
+                    return waiting && b.until > 0
+                }
+            }
+        }
+        waiting
+    }
+    fn end_pipelines(move b: PipelineBatch) -> Pipelines fails { PipelinesError } {
+        // Ended without a look at the last: none is given that isn't made.
+        if batch_waits(b) { b.stop(.Stopped) }
+        if b.why is .Some(_) {
+            for i in 0..b.planned {
+                match (b.left[i], batch_name(b, i)) {
+                    (.Nothing, _) => {}
+                    (.Plan, name) => GpuDriver.forget_pipeline(name)
+                    (.Pipeline, .Render(id)) => GpuDriver.destroy_render_pipeline(id)
+                    (.Pipeline, .Compute(id)) => GpuDriver.destroy_compute_pipeline(id)
+                }
+            }
+        }
+        let PipelineBatch { renders, computes, why, .. } = move b
+        st.with { mut s =>
+            s.making -= 1
+            if s.making == 0 { for w in std.mem.replace(mut s.held, []) { s.gone.push_back(w) } }
+            if why is .Some(_) { forget_pipelines(mut s, renders, computes) }
+        }
+        // Shaders that the game gave up in between.
+        sweep(st)
+        if why is .Some(e) { fail e }
+        let made = Pipelines { renders: Vec.new_linear(), computes: Vec.new_linear() }
+        for i in 0..renders.len() { made.renders.push_linear(RenderPipeline { id: renders[renders.len() - 1 - i] }) }
+        for i in 0..computes.len() { made.computes.push_linear(ComputePipeline { id: computes[computes.len() - 1 - i] }) }
+        made
     }
 
     // --- Time ---

@@ -142,6 +142,8 @@ pub extern service Gl {
     fn delete_program(t: Table, p: u32) = "bgame_gl_delete_program"
     fn attach_shader(t: Table, p: u32, s: u32) = "bgame_gl_attach_shader"
     fn detach_shader(t: Table, p: u32, s: u32) = "bgame_gl_detach_shader"
+    /// Only with `Abilities.parallel`.
+    fn compiler_threads(t: Table, count: u32) = "bgame_gl_compiler_threads"
     fn link(t: Table, p: u32) = "bgame_gl_link"
     fn program_i32(t: Table, p: u32, what: u32) -> i32 = "bgame_gl_program_i32"
     fn program_log(t: Table, p: u32, mut text: [u8]) -> i32 = "bgame_gl_program_log"

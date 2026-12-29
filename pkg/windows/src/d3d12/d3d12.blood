@@ -1,7 +1,7 @@
 /// `bgame.GpuDriver` over D3D12, for Windows 10 1803 and later.
 ///
 ///     provide { bgame_windows.d3d12.Dx12 } {
-///         provide { bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { game()? }
+///         provide { bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options {}), bgame.Gpu.Hosted } { game()? }
 ///     }
 ///
 /// Without a window, give `.None` and `NoWindow` for the platform. `Driver` also gives `Complaints`.
@@ -46,7 +46,7 @@ priv fn open_driver(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mu
 }
 
 /// Draws to `w`, which can't be closed before the layer is gone. With `.None` there is no surface.
-pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver, Complaints needs { bgame.Win32Platform, Dx12 } fails { bgame.GpuError } {
+pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver, Complaints needs { bgame.Win32Platform, Dx12, Desk } fails { bgame.GpuError } {
     let st: std.sync.Mutex<Card> = open_driver(w, o)?
     defer end_card(move st)
 
@@ -93,6 +93,9 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver,
     }
     fn destroy_compute_pipeline(id: bgame.ComputePipelineId) { st.with { mut c => put_pipeline(mut c.computes, id.index(), no_pipeline()) } }
     fn compute_pipeline_ready(id: bgame.ComputePipelineId) -> bool { true }
+    fn plan_pipeline(job: bgame.PipelineJob) fails { bgame.GpuError } { st.with { mut c => plan_pipeline(mut c, job)? } }
+    fn finish_pipeline(name: bgame.PipelineName, alone: bool) -> bgame.PipelineStep fails { bgame.GpuError } { finish_pipeline(st, name, alone)? }
+    fn forget_pipeline(name: bgame.PipelineName) { forget_pipeline(name) }
 
     fn create_timestamps(id: bgame.TimestampSetId, count: u32) fails { bgame.GpuError } { st.with { mut c => create_timestamps(mut c, id.index(), count)? } }
     fn destroy_timestamps(id: bgame.TimestampSetId) { st.with { mut c => destroy_timestamps(mut c, id.index()) } }
