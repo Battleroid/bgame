@@ -36,6 +36,9 @@ priv linear struct State {
     priv renders: Vec<Option<PipelineObject>> = []
     priv computes: Vec<Option<PipelineObject>> = []
 
+    // rays.blood
+    priv rays: Rays
+
     // submit.blood
     /// The last submission, and the last that was found to be done.
     priv sent: u64 = 0
@@ -47,6 +50,8 @@ priv linear struct State {
     /// Chunks that the card may still read, and those that are free.
     priv flying: Vec<Chunk> = []
     priv resting: Vec<Chunk> = []
+    /// The chunks that are there from the first upload on have been made.
+    priv staged: bool = false
     /// Counts groups of copies, to find those that touch what one before them wrote.
     priv run: u64 = 0
     priv barrier: Barrier = Barrier {}
@@ -54,9 +59,6 @@ priv linear struct State {
     // surface.blood
     priv screen: Screen
 }
-
-/// Bytes of staging memory that are kept for later uploads.
-priv const MAX_RESTING: u64 = 67_108_864
 
 priv fn open_state(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mutex<State> needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } {
     let window: Option<bgame.WindowId> = if w is .Some(x) { .Some(x.id()) } else { .None }
@@ -80,7 +82,8 @@ priv fn open_state(w: Option<view bgame.OpenWindow>, o: Options) -> std.sync.Mut
         queue: Vk.queue(d.table, d.handle, family)
         cache
         timeline
-        heap: heap_new(types)
+        heap: heap_new(types, card.rays is .Some(_))
+        rays: rays_new(card.rays)
         screen: screen_new(window, format)
         card: move card
         up: move up
@@ -99,7 +102,7 @@ priv fn limits_of(c: Adapter) -> bgame.GpuLimits {
         max_buffer_size: most
         max_storage_size: std.num.min<u64>(c.info.storage_range.to_u64(), most)
         timestamps: c.time_bits > 0 && c.info.period > 0.0
-        rays: false
+        rays: c.rays is .Some(_)
     }
 }
 
@@ -109,7 +112,7 @@ priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
     // When this doesn't work the device is gone, and then nothing uses anything any more.
     let _ = rest(s.d)
     close_screen(mut s)
-    let State { up, d, cache, timeline, heap, buffers, textures, texture_states, samplers, stamps, shaders, layouts, set_pools, renders, computes, slots, filling, flying, resting, screen, .. } = move s
+    let State { up, d, cache, timeline, heap, buffers, textures, texture_states, samplers, stamps, shaders, layouts, set_pools, renders, computes, slots, filling, flying, resting, rays, screen, .. } = move s
     let Screen { images, drawn, ready, swapchain, .. } = move screen
     Vec.drain_with(move images) { move t => free_state(d, move t) }
     Vec.drain_with(move drawn) { move x => free_signal(d, move x) }
@@ -129,6 +132,7 @@ priv fn close_state(move m: std.sync.Mutex<State>) needs { Vk } {
     Vec.drain_with(move filling) { move c => close_chunk(d, mut heap, move c) }
     Vec.drain_with(move flying) { move c => close_chunk(d, mut heap, move c) }
     Vec.drain_with(move resting) { move c => close_chunk(d, mut heap, move c) }
+    close_rays(d, mut heap, move rays)
     heap_close(d, move heap)
     Vk.destroy_semaphore(d.table, d.handle, timeline)
     Vk.destroy_cache(d.table, d.handle, cache)

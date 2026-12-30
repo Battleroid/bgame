@@ -25,7 +25,7 @@ priv const REFIT: u32 = 0x20
 priv const RAY_STEP: u64 = 256
 
 /// The most places of a scene that go up at once, in bytes.
-priv const PIECE: u64 = CHUNK / 4
+priv const PIECE: u64 = FIRST_CHUNK
 
 /// The least there is to work in, and the most that is kept only so that builds can run beside each other.
 priv const LEAST_WORK: u64 = 1_048_576
@@ -301,7 +301,7 @@ priv fn write_ray_scene(mut c: Card, index: u32, all: [bgame.RayInstance]) needs
     c.rays.scenes[index].count = std.num.max<u64>(all.len(), 1).to_u32()
 }
 
-/// In pieces that chunks of the usual size hold, for larger ones are made anew each time.
+/// In pieces that the smallest chunk holds: small ones are always kept.
 priv fn put_places(mut c: Card, index: u32, all: [bgame.RayInstance]) needs { Dx12 } fails { bgame.GpuError } {
     // Mask 0: no ray sees that point, wherever it stands.
     if all.is_empty() {

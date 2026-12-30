@@ -17,8 +17,9 @@ provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driv
 | `vk.c`, `vk_api.h`, `native.blood` | one C function a call, the part of Khronos's header it uses, and how Blood sees both. A new call needs all three; copy its declaration from `vulkan_core.h` 1.3.204 |
 | `numbers.blood`, `names.blood` | Vulkan's numbers, and which of them a word of the contract is |
 | `device.blood` | instance, choice of card, device, validation |
-| `memory.blood`, `holes.blood` | blocks of 64 MB, and what is free in them |
+| `memory.blood`, `holes.blood` | blocks of memory, and what is free in them |
 | `resources.blood`, `pipelines.blood` | everything with a `create_*` |
+| `rays.blood` | meshes and scenes for rays, their builds, the memory to build in |
 | `upload.blood` | copies that wait for the next `submit` |
 | `tracking.blood` | which barrier a use needs. Pure |
 | `submit.blood` | recording a list |
@@ -35,6 +36,20 @@ provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driv
 - **The next picture is fetched by `present` and `configure_surface`,** which wait up to 100 ms for it. `acquire` asks once more without waiting, and gives `None` when there is none, as the contract wants it (`gpu.md`). It also asks for the window's size each time, 3 us on Windows with NVIDIA's driver, since the picture may be older than a change of that.
 - **A picture that is given back** stays for the next `acquire`, since Vulkan can't take one back.
 - **Uploads use memory that needs no flush** (`HOST_COHERENT`), which every card has.
+- **Blocks grow:** the first of a kind has 4 MB, 1 MB where the program reads, and each one after it is as large as all of its kind before, up to 32 MB. What needs more than half of that has memory of its own.
+- **Uploads wait in chunks,** each with memory of its own. The first of a submission has 1 MB, and each one after it is as large as all before it, up to 16 MB, so 160 MB for a level are about 14 pieces. Four of 1 MB are made at the first upload, one for each picture that the card may be behind, so that it can fall behind for the first time without new memory. A free chunk that 120 submissions did without goes back to the driver, one with each submission. Those of up to 8 MB only go while 8 MB are left without them. So pictures that upload up to about 2 MB each never ask for memory. The next level takes its chunks anew, which costs 6 ms for 160 MB on an RTX 4090.
+
+## Rays
+
+A card says `limits().rays` with `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` and the features `accelerationStructure`, `rayQuery` and `bufferDeviceAddress`. All of them are turned on or none, and without them nothing below is reached. What builds have to wait for is in [gpu.md](gpu.md).
+
+- **Memory with addresses:** a buffer that is asked for its address needs memory with a flag, and the flag counts for a whole block. Where the card has rays, all blocks for buffers of the card alone have it, so `BUF_RAYS` splits nothing into more blocks. Those for pictures, uploads and reading back don't.
+- **Builds in a row** wait in `Rays.builds` until another command comes, then all go behind one barrier, beside each other. When one has to wait for one before it, or the memory to build in is used up, those before it are recorded first. `built_in` and `read_in` say in which such run a mesh or a scene was last used.
+- **Memory to build in** is one buffer for everything. It grows at `create_ray_mesh` and `create_ray_scene`, never in a frame, until all that is there could be built at once, but for that only up to 16 MB. It never shrinks. The one before is freed at a `submit` or at the next growth, once the card is done with all that was submitted. When there is no memory to grow, that fails only if what is there is too little for the largest.
+- **Instances** go with the next `submit` like every other upload, into a buffer of the scene's own. A second `write_ray_scene` before that takes the place of the first.
+- **What a build reads is `SHADER_READ`** at the stage `ACCELERATION_STRUCTURE_BUILD`: corners, indices and instances. Meshes and scenes themselves are `ACCELERATION_STRUCTURE_READ` and `WRITE`.
+- **NVIDIA's driver takes about 31 MB of the system's memory and some 40 MB of the card's** as soon as a device has the extensions, whether a game uses rays or not. A game's level, ten seconds in, two runs each, RTX 4090, driver 610.88: 81 to 83 MB shared and 550 to 622 on the card with the extensions, 50 to 52 and 516 to 556 without. Leaving out the features or the flag for addresses changed nothing, so it isn't bgame's memory.
+- **A pool of sets has scenes only where the card has rays.** Another driver doesn't know that kind of descriptor.
 
 ## Test it
 
@@ -47,10 +62,11 @@ blood build bgame_vulkan_tests.screen.main -o build/screen.exe
 ```
 
 - `examples/conformance` proves what is drawn. `examples/vulkan` tries what that can't see: a swapchain, resizing, minimizing, work in flight, frames without an allocation. `vulkan` draws to a headless surface. NVIDIA's driver and Mesa on Windows have none: there it draws offscreen alone and says so. `screen` needs Windows: it opens a window on top of all others and reads its pixels from the screen.
-- **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. That the device is asked for `robustImageAccess`, and that a card without is refused, every run looks at: on NVIDIA's driver, Mesa and SwiftShader the pictures are the same without it, so `conformance` can't tell. `hidden` lets the screen give no picture back, and adds up who waits for one. Run it after a change to how anything is made or freed. `screen` takes the same words, for a driver without a headless surface.
+- **`vulkan software memory`** lets every call that can run out of memory do so once, and then counts what was made and not destroyed. `lost`, `surface` and `date` do the same for a lost card, a lost surface and a swapchain that is out of date. That the device is asked for `robustImageAccess`, and that a card without is refused, every run looks at: on NVIDIA's driver, Mesa and SwiftShader the pictures are the same without it, so `conformance` can't tell. That memory for a level goes back, and that a thousand pictures after it ask for none, every run looks at as well. Where the card has rays, so are 400 frames that build and look, up to three of them on their way at once, and a device that is told there are none. `hidden` lets the screen give no picture back, and adds up who waits for one. Run it after a change to how anything is made or freed. `screen` takes the same words, for a driver without a headless surface.
 - **`software` without a software driver installed:** Chrome and Edge bring SwiftShader. Set `VK_DRIVER_FILES` to the `vk_swiftshader_icd.json` beside their program.
 - **`debug`** needs the validation layer (`vulkan-validationlayers` on Ubuntu) and fails `Unsupported` without it. When that found an error, the program traps as the driver closes; a warning or a note is only printed. `vulkan`, `screen` and `conformance vulkan` take the word `debug`.
 - **Barriers** are looked at only with `VK_LAYER_VALIDATE_SYNC=1` in the environment, and what shaders do to storage only with `VK_LAYER_SYNCVAL_SHADER_ACCESSES_HEURISTIC=1` as well: without that a missing barrier before a dispatch goes unnoticed. Layers before 1.3.296, Ubuntu 24.04's among them, don't follow a timeline semaphore in this check and call a hazard what the program waited for. They take `VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT`.
+- **The layer doesn't see two of the barriers for rays,** for a scene knows its meshes only by address: a mesh that is refitted after a scene that was built from it, and one that is refitted after a dispatch that looked through it. Left out on purpose, neither made a message, nor a wrong picture on Mesa. The others did: `rays.*` in `conformance` with `debug`, or `vulkan`. So look at `read_in` and `use_scene` twice when you change them.
 - **llvmpipe passes all of conformance. SwiftShader fails two cases of the conformance program,** and not because of this backend: `depth.bias` (it takes the step of a float at each pixel's depth, not at the triangle's largest) and `load.views` (`textureLoad` from a view that begins at mip 1 reads one mip further).
 
 ## How long the start takes

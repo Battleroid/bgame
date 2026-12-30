@@ -9,7 +9,7 @@ priv enum Call {
     CreateGraphicsPipelines, CreateComputePipelines, CreateQueryPool, GetQueryPoolResults, CreateSemaphore, GetSemaphoreCounterValue, WaitSemaphores
     CreateCommandPool, ResetCommandPool, AllocateCommandBuffers, BeginCommandBuffer, EndCommandBuffer, QueueSubmit, DeviceWaitIdle
     GetPhysicalDeviceSurfaceCapabilitiesKHR, GetPhysicalDeviceSurfaceFormatsKHR, GetPhysicalDeviceSurfacePresentModesKHR
-    CreateSwapchainKHR, GetSwapchainImagesKHR, AcquireNextImageKHR, QueuePresentKHR
+    CreateAccelerationStructureKHR, CreateSwapchainKHR, GetSwapchainImagesKHR, AcquireNextImageKHR, QueuePresentKHR
 }
 
 /// What the driver answered instead of doing it.
@@ -192,7 +192,12 @@ priv struct Adapter {
     /// Dynamic rendering and `robustImageAccess` come from extensions: a driver of 1.2.
     priv by_extension: bool = false
     priv swapchain: bool = false
+    /// `None`: it has no units for rays, or not all that bgame needs of them.
+    priv rays: Option<RayInfo> = .None
 }
+
+/// All of them or none are turned on.
+priv const RAY_EXTENSIONS: [str; 3] = ["VK_KHR_acceleration_structure", "VK_KHR_ray_query", "VK_KHR_deferred_host_operations"]
 
 priv fn adapters_of(i: Instance) -> Vec<AdapterHandle> needs { Vk } fails { bgame.GpuError } {
     let found: Vec<AdapterHandle> = []
@@ -220,6 +225,14 @@ priv fn card_of(i: Instance, a: AdapterHandle) -> Adapter needs { Vk } {
     let rendering = !c.by_extension || extensions.any({ e => is_name(e.name, "VK_KHR_dynamic_rendering") })
     let images = !c.by_extension || extensions.any({ e => is_name(e.name, "VK_EXT_image_robustness") })
     Vk.adapter_features(i.table, a, if rendering { 1 } else { 0 }, if images { 1 } else { 0 }, mut c.features)
+
+    let found: u64 = 0
+    for name in RAY_EXTENSIONS { if extensions.any({ e => is_name(e.name, name) }) { found += 1 } }
+    if found == RAY_EXTENSIONS.len() {
+        let rays = RayInfo {}
+        Vk.adapter_rays(i.table, a, mut rays)
+        if rays.structures != 0 && rays.queries != 0 && rays.addresses != 0 && rays.scratch_align != 0 { c.rays = .Some(rays) }
+    }
 
     Vk.adapter_families(i.table, a, mut count, mut no_families)
     let families = Vec.filled(count.to_u64(), QueueFamily {})
@@ -295,12 +308,15 @@ priv fn open_device(i: Instance, c: Adapter, family: u32) -> Device needs { Vk }
         push_name(mut extensions, "VK_KHR_dynamic_rendering")
         push_name(mut extensions, "VK_EXT_image_robustness")
     }
+    let rays = c.rays is .Some(_)
+    if rays { for name in RAY_EXTENSIONS { push_name(mut extensions, name) } }
     let r: i32 = 0
-    let .Some(handle) = Vk.create_device(i.table, c.handle, family, extensions, c.features.int8, mut r) else { fail open_error(r) }
+    let .Some(handle) = Vk.create_device(i.table, c.handle, family, extensions, c.features.int8, if rays { 1 } else { 0 }, mut r) else { fail open_error(r) }
     let d = Device { table: i.table, handle }
     errdefer Vk.destroy_device(i.table, handle)
     let missing = if c.by_extension { Vk.load_device(i.table, handle, c"vkCmdBeginRenderingKHR", c"vkCmdEndRenderingKHR") } else { Vk.load_device(i.table, handle, c"vkCmdBeginRendering", c"vkCmdEndRendering") }
     if missing != 0 { fail .NoDevice }
+    if rays && Vk.load_rays(i.table, handle) != 0 { fail .NoDevice }
     if i.surface is .Some(_) && Vk.load_swapchain(i.table, handle) != 0 { fail .NoDevice }
     d
 }

@@ -1,0 +1,363 @@
+/// Meshes and scenes that the card's own units for rays look through: Vulkan's acceleration structures. Nothing here is reached on a
+/// card without them. The rules between builds are in docs/guide/gpu.md, "Rays".
+namespace bgame_vulkan
+
+/// A mesh or a scene, and the memory it is in. Neither ever moves, for instances and bind groups know where it is.
+priv linear struct RayObject { priv handle: RayHandle, priv store: BufferObject }
+
+@derive(Copy)
+priv struct RayMeshState {
+    priv address: Address = Address {}
+    /// Of its description, the same at every build.
+    priv flags: u32 = 0
+    priv index_type: u32 = VK_INDEX_TYPE_NONE_KHR
+    /// Bytes of memory to build in.
+    priv build: u64 = 0
+    priv refit: u64 = 0
+    priv track: Track = Track {}
+    /// The last run of builds that built it, and the last that built a scene from it.
+    priv built_in: u64 = 0
+    priv read_in: u64 = 0
+    /// The last list of instances that it was found in.
+    priv seen: u64 = 0
+}
+
+priv struct RaySceneState {
+    priv flags: u32 = 0
+    priv build: u64 = 0
+    priv track: Track = Track {}
+    priv built_in: u64 = 0
+    /// The instances of the last `write_ray_scene`: how many, and where they are.
+    priv count: u32 = 0
+    priv instances: Address = Address {}
+    /// Where in their buffer they begin.
+    priv instances_from: u64 = 0
+    priv instances_track: Track = Track {}
+    /// They are in `pending` yet.
+    priv waits: bool = false
+    /// The meshes of those, and the meshes that it was last built with, each once.
+    priv written: Vec<u32> = []
+    priv holds: Vec<u32> = []
+    /// The meshes know that a shader looks through them since that build.
+    priv traced: bool = false
+}
+
+/// Memory to build in that became too small. `until`: the last submission that may use it.
+priv linear struct OldScratch { priv object: BufferObject, priv until: u64 }
+
+priv linear struct Rays {
+    /// Where memory to build in may begin.
+    priv align: u64
+    priv meshes: Vec<Option<RayObject>> = []
+    priv mesh_states: Vec<RayMeshState> = []
+    priv scenes: Vec<Option<RayObject>> = []
+    priv scene_states: Vec<RaySceneState> = []
+    /// Of each scene.
+    priv instances: Vec<Option<BufferObject>> = []
+
+    /// All builds share it: those that run beside each other have parts of their own.
+    priv scratch: Option<BufferObject> = .None
+    priv scratch_at: Address = Address {}
+    priv scratch_size: u64 = 0
+    priv scratch_used: u64 = 0
+    priv scratch_track: Track = Track {}
+    priv old_scratch: Vec<OldScratch> = []
+    /// What all that is there needs to build, in bytes.
+    priv wanted: u64 = 0
+
+    /// Builds that wait to be recorded, all beside each other, and the number of that run.
+    priv builds: Vec<RayBuildInfo> = []
+    priv run: u64 = 1
+    /// Counts lists of instances, for `RayMeshState.seen`.
+    priv lists: u64 = 0
+}
+
+/// As `MAX_BUILDS` in `vk.c`.
+priv const MAX_BUILDS: u64 = 64
+/// The memory to build in begins with this. It grows until all that is there can be built at once, but only up to `MOST_SCRATCH` for
+/// that, and never shrinks.
+priv const FIRST_SCRATCH: u64 = 262_144
+priv const MOST_SCRATCH: u64 = 16_777_216
+
+/// Where a list of instances may begin. A buffer of its own needn't begin there.
+priv const INSTANCES_ALIGN: u64 = 16
+
+priv fn rays_new(info: Option<RayInfo>) -> Rays {
+    Rays { align: if info is .Some(i) { i.scratch_align.to_u64() } else { 1 }, builds: if info is .Some(_) { Vec.with_capacity(MAX_BUILDS) } else { [] } }
+}
+
+priv fn close_rays(d: Device, mut h: Heap, move r: Rays) needs { Vk } {
+    let Rays { meshes, scenes, instances, scratch, old_scratch, .. } = move r
+    Vec.drain_with(move meshes) { move x => free_ray(d, mut h, move x, 0) }
+    Vec.drain_with(move scenes) { move x => free_ray(d, mut h, move x, 0) }
+    Vec.drain_with(move instances) { move x => free_buffer(d, mut h, move x, 0) }
+    free_buffer(d, mut h, move scratch, 0)
+    Vec.drain_with(move old_scratch) { move x => free_scratch(d, mut h, move x, 0) }
+}
+priv fn free_ray(d: Device, mut h: Heap, move x: Option<RayObject>, uses: u32) needs { Vk } {
+    let .Some(it) = move x else { return }
+    let RayObject { handle, store } = move it
+    Vk.destroy_ray(d.table, d.handle, handle)
+    free_buffer(d, mut h, .Some(move store), uses)
+}
+priv fn free_scratch(d: Device, mut h: Heap, move x: OldScratch, uses: u32) needs { Vk } {
+    let OldScratch { object, .. } = move x
+    free_buffer(d, mut h, .Some(move object), uses)
+}
+
+// --- Creating ---------------------------------------------------------------------------------
+
+priv fn made_for(m: bgame.RayBuild) -> u32 { if m is .FastToTrace { VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR } else { VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR } }
+
+/// Room for what `info` describes, and memory to build it in. Gives the bytes that a build and a refit need, too.
+priv fn new_ray(mut s: State, info: RayBuildInfo) -> (RayObject, RaySizes) needs { Vk } fails { Refused } {
+    let sizes = RaySizes {}
+    Vk.ray_sizes(s.d.table, s.d.handle, info, mut sizes)
+    let need = std.num.max<u64>(sizes.build, sizes.refit)
+    grow_scratch(mut s, need)?
+    let store = make_buffer(s.d, mut s.heap, sizes.size, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, .Card)?
+    let r: i32 = 0
+    let .Some(handle) = Vk.create_ray(s.d.table, s.d.handle, store.handle, sizes.size, info.kind, mut r) else {
+        free_buffer(s.d, mut s.heap, .Some(move store), 0)
+        fail refused(.CreateAccelerationStructureKHR, r)
+    }
+    s.rays.wanted += round_up(need, s.rays.align)
+    (RayObject { handle, store: move store }, sizes)
+}
+
+/// How much memory to build in there should be. `one`: what the largest needs. `all`: what all of them need.
+priv fn scratch_for(now: u64, one: u64, all: u64) -> u64 {
+    let least = std.num.max<u64>(one, std.num.min<u64>(all, MOST_SCRATCH))
+    if least <= now { return now }
+    // Twice as much each time up to there, so that many that are created one after the other take few pieces.
+    std.num.max<u64>(least, std.num.max<u64>(FIRST_SCRATCH, std.num.min<u64>(now * 2, MOST_SCRATCH)))
+}
+
+/// Sees to it that something that needs `need` bytes to build can be built, so that no frame has to.
+priv fn grow_scratch(mut s: State, need: u64) needs { Vk } fails { Refused } {
+    let one = round_up(need, s.rays.align)
+    let size = scratch_for(s.rays.scratch_size, one, s.rays.wanted + one)
+    if size == s.rays.scratch_size { return }
+    // Many that grow, one after the other, leave nothing behind that the card is done with.
+    if !s.rays.old_scratch.is_empty() { sweep_scratch(mut s, finished(s)?) }
+    // Memory begins where the driver likes, so there is a bit more of it.
+    let made = try make_buffer(s.d, mut s.heap, size + s.rays.align, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, .Card)
+    let b = match move made {
+        .Ok(b) => move b
+        // What is there is enough for each by itself: they only don't all run beside each other.
+        .Err(r) => {
+            if one <= s.rays.scratch_size { return }
+            fail r
+        }
+    }
+    let at = round_up(Vk.buffer_address(s.d.table, s.d.handle, b.handle).raw, s.rays.align)
+    let before = b.room.uses
+    let old = std.mem.replace(mut s.rays.scratch, .Some(move b))
+    if move old is .Some(object) { s.rays.old_scratch.push(OldScratch { object: move object, until: s.sent }) }
+    s.rays.scratch_at = Address { raw: at }
+    s.rays.scratch_size = size
+    s.rays.scratch_used = 0
+    s.rays.scratch_track = Track { wrote: before }
+}
+
+/// The card is done with `done` and all before.
+priv fn sweep_scratch(mut s: State, done: u64) needs { Vk } {
+    let i: u64 = 0
+    while i < s.rays.old_scratch.len() {
+        if s.rays.old_scratch[i].until > done {
+            i += 1
+            continue
+        }
+        let .Some(x) = (try s.rays.old_scratch.swap_remove(i)).ok() else { return }
+        free_scratch(s.d, mut s.heap, move x, USE_RAY_BUILD)
+    }
+}
+
+priv fn new_ray_mesh(mut s: State, id: u32, desc: bgame.RayMeshDesc) needs { Vk } fails { Refused } {
+    let index_type = if desc.indices is .Some(f) { if f is .U16 { VK_INDEX_TYPE_UINT16 } else { VK_INDEX_TYPE_UINT32 } } else { VK_INDEX_TYPE_NONE_KHR }
+    let flags = made_for(desc.made) | (if desc.moves { VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR } else { 0 })
+    let (object, sizes) = new_ray(mut s, RayBuildInfo { kind: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, flags, count: desc.triangles, index_type, max_vertex: desc.corners - 1, stride: 12 })?
+    let address = Vk.ray_address(s.d.table, s.d.handle, object.handle)
+    let track = Track { wrote: object.store.room.uses }
+    reach(mut s.rays.meshes, id, { => .None })
+    reach(mut s.rays.mesh_states, id, { => RayMeshState {} })
+    free_ray(s.d, mut s.heap, std.mem.replace(mut s.rays.meshes[id], .Some(move object)), 0)
+    s.rays.mesh_states[id] = RayMeshState { address, flags, index_type, build: sizes.build, refit: sizes.refit, track }
+}
+
+priv fn drop_ray_mesh(mut s: State, id: u64) needs { Vk } {
+    let m = s.rays.mesh_states[id]
+    s.rays.wanted -= round_up(std.num.max<u64>(m.build, m.refit), s.rays.align)
+    let uses = m.track.wrote | m.track.read
+    free_ray(s.d, mut s.heap, std.mem.replace(mut s.rays.meshes[id], .None), uses)
+}
+
+priv fn new_ray_scene(mut s: State, id: u32, desc: bgame.RaySceneDesc) needs { Vk } fails { Refused } {
+    let flags = made_for(desc.made)
+    let (object, sizes) = new_ray(mut s, RayBuildInfo { kind: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, flags, count: desc.instances })?
+    let usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+    let list = try make_buffer(s.d, mut s.heap, desc.instances.to_u64() * bgame.RAY_INSTANCE_SIZE + INSTANCES_ALIGN, usage, .Card)
+    match move list {
+        .Err(r) => {
+            s.rays.wanted -= round_up(std.num.max<u64>(sizes.build, sizes.refit), s.rays.align)
+            free_ray(s.d, mut s.heap, .Some(move object), 0)
+            fail r
+        }
+        .Ok(b) => {
+            let begins = Vk.buffer_address(s.d.table, s.d.handle, b.handle).raw
+            let instances = Address { raw: round_up(begins, INSTANCES_ALIGN) }
+            // Room for as many meshes as most games have, so that a scene that grows takes none in a frame.
+            let room = std.num.min<u32>(desc.instances, 1024).to_u64()
+            let state = RaySceneState { flags, build: std.num.max<u64>(sizes.build, sizes.refit), track: Track { wrote: object.store.room.uses }, instances, instances_from: instances.raw - begins, instances_track: Track { wrote: b.room.uses }, written: Vec.with_capacity(room), holds: Vec.with_capacity(room) }
+            reach(mut s.rays.scenes, id, { => .None })
+            reach(mut s.rays.instances, id, { => .None })
+            reach(mut s.rays.scene_states, id, { => RaySceneState {} })
+            free_ray(s.d, mut s.heap, std.mem.replace(mut s.rays.scenes[id], .Some(move object)), 0)
+            free_buffer(s.d, mut s.heap, std.mem.replace(mut s.rays.instances[id], .Some(move b)), 0)
+            s.rays.scene_states[id] = move state
+        }
+    }
+}
+
+priv fn drop_ray_scene(mut s: State, id: u64) needs { Vk } {
+    forget_instances(mut s, id)
+    s.rays.wanted -= round_up(s.rays.scene_states[id].build, s.rays.align)
+    let (t, i) = (s.rays.scene_states[id].track, s.rays.scene_states[id].instances_track)
+    free_ray(s.d, mut s.heap, std.mem.replace(mut s.rays.scenes[id], .None), t.wrote | t.read)
+    free_buffer(s.d, mut s.heap, std.mem.replace(mut s.rays.instances[id], .None), i.wrote | i.read)
+}
+
+// --- Instances --------------------------------------------------------------------------------
+
+/// They go with the next submission. Until then a newer list takes the place of an older one.
+priv fn put_instances(mut s: State, id: u32, instances: [bgame.RayInstance]) needs { Vk } fails { Refused } {
+    if instances.len() > 0 {
+        let size = instances.len() * bgame.RAY_INSTANCE_SIZE
+        let to = stage(mut s, size)?
+        let bytes: [u8; 64] = [0; 64]
+        for i in 0..instances.len() {
+            instances[i].put(mut bytes, 0, s.rays.mesh_states[instances[i].mesh.index()].address.raw)
+            Vk.put(to.mapped, to.at + i * bgame.RAY_INSTANCE_SIZE, bytes)
+        }
+        forget_instances(mut s, id.to_u64())
+        s.pending.push(.CopyInstances { scene: id, size, source: to.source, offset: to.offset })
+        s.rays.scene_states[id].waits = true
+    }
+    // From here on nothing can fail, so a list that couldn't be written changed nothing. An empty one needs no copy.
+    if instances.len() == 0 { forget_instances(mut s, id.to_u64()) }
+    s.rays.scene_states[id].count = instances.len().to_u32()
+    s.rays.lists += 1
+    s.rays.scene_states[id].written.clear()
+    for i in instances {
+        let mesh = i.mesh.index()
+        if s.rays.mesh_states[mesh].seen == s.rays.lists { continue }
+        s.rays.mesh_states[mesh].seen = s.rays.lists
+        s.rays.scene_states[id].written.push(mesh)
+    }
+}
+
+priv fn forget_instances(mut s: State, id: u64) {
+    if s.rays.scene_states[id].waits { s.pending.retain { p => !for_scene(p, id) } }
+    s.rays.scene_states[id].waits = false
+}
+
+priv fn instances_at(s: State, id: u32) -> BufferHandle { if s.rays.instances[id] is .Some(b) { b.handle } else { BufferHandle { raw: 0 } } }
+
+// --- Recording --------------------------------------------------------------------------------
+
+/// Room for the next build in the memory to build in. When it has to wait for one of those before it, or there is no room left,
+/// those are recorded first and it begins the next run.
+priv fn begin_build(mut s: State, c: CommandsHandle, waits: bool, need: u64) -> Address needs { Vk } {
+    let size = round_up(need, s.rays.align)
+    if waits || size > s.rays.scratch_size - s.rays.scratch_used { flush_builds(mut s, c) }
+    // The run before used the same memory.
+    if s.rays.builds.is_empty() { let _ = track_use(mut s.rays.scratch_track, USE_RAY_BUILD, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier) }
+    let at = s.rays.scratch_at.raw + s.rays.scratch_used
+    s.rays.scratch_used += size
+    Address { raw: at }
+}
+
+priv fn build_mesh(mut s: State, c: CommandsHandle, id: u32, t: bgame.RayTriangles, refit: bool) needs { Vk } {
+    let m = s.rays.mesh_states[id]
+    let run = s.rays.run
+    let scratch = begin_build(mut s, c, m.built_in == run || m.read_in == run, if refit { m.refit } else { m.build })
+    use_buffer(mut s, t.corners.buffer().index(), USE_RAY_INPUT)
+    let indices = Address {}
+    if t.indices is .Some(i) {
+        use_buffer(mut s, i.buffer().index(), USE_RAY_INPUT)
+        indices = Address { raw: s.buffer_states[i.buffer().index()].address.raw + i.offset() }
+    }
+    let _ = track_use(mut s.rays.mesh_states[id].track, USE_RAY_BUILD, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+    s.rays.mesh_states[id].built_in = s.rays.run
+    let to = ray_handle(s.rays.meshes[id])
+    s.rays.builds.push(RayBuildInfo {
+        kind: VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR
+        flags: m.flags
+        mode: if refit { VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR } else { VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR }
+        count: t.triangles
+        index_type: m.index_type
+        max_vertex: t.corner_count - 1
+        stride: t.stride.to_u64()
+        data: Address { raw: s.buffer_states[t.corners.buffer().index()].address.raw + t.corners.offset() }
+        indices
+        scratch
+        source: if refit { to } else { RayHandle { raw: 0 } }
+        to
+    })
+}
+
+priv fn build_scene(mut s: State, c: CommandsHandle, id: u32) needs { Vk } {
+    let run = s.rays.run
+    let waits = s.rays.scene_states[id].built_in == run
+    for k in 0..s.rays.scene_states[id].written.len() { if s.rays.mesh_states[s.rays.scene_states[id].written[k]].built_in == run { waits = true } }
+    let scratch = begin_build(mut s, c, waits, s.rays.scene_states[id].build)
+    let run = s.rays.run
+    let _ = track_use(mut s.rays.scene_states[id].instances_track, USE_RAY_INPUT, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+    let _ = track_use(mut s.rays.scene_states[id].track, USE_RAY_BUILD, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+    s.rays.scene_states[id].built_in = run
+    s.rays.scene_states[id].traced = false
+    s.rays.scene_states[id].holds.clear()
+    for k in 0..s.rays.scene_states[id].written.len() {
+        let mesh = s.rays.scene_states[id].written[k]
+        s.rays.scene_states[id].holds.push(mesh)
+        let _ = track_use(mut s.rays.mesh_states[mesh].track, USE_RAY_LIST, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+        s.rays.mesh_states[mesh].read_in = run
+    }
+    s.rays.builds.push(RayBuildInfo {
+        kind: VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR
+        flags: s.rays.scene_states[id].flags
+        count: s.rays.scene_states[id].count
+        data: s.rays.scene_states[id].instances
+        scratch
+        to: ray_handle(s.rays.scenes[id])
+    })
+}
+
+/// Records the builds that wait, beside each other, behind all that they need.
+priv fn flush_builds(mut s: State, c: CommandsHandle) needs { Vk } {
+    if s.rays.builds.is_empty() { return }
+    flush_barrier(mut s, c)
+    // Calls in a row without a barrier between them run beside each other, too.
+    let first: u64 = 0
+    while first < s.rays.builds.len() {
+        let end = std.num.min<u64>(first + MAX_BUILDS, s.rays.builds.len())
+        Vk.cmd_build_rays(s.d.table, c, s.rays.builds[first..end])
+        first = end
+    }
+    s.rays.builds.clear()
+    s.rays.scratch_used = 0
+    s.rays.run += 1
+}
+
+/// A dispatch sends rays into it.
+priv fn use_scene(mut s: State, id: u32) {
+    let _ = track_use(mut s.rays.scene_states[id].track, USE_RAY_TRACE, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+    // No mesh of it is built or refitted before it is built again itself: `RaySceneBehind`. So they are told once.
+    if s.rays.scene_states[id].traced { return }
+    s.rays.scene_states[id].traced = true
+    for k in 0..s.rays.scene_states[id].holds.len() {
+        let _ = track_use(mut s.rays.mesh_states[s.rays.scene_states[id].holds[k]].track, USE_RAY_TRACE, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+    }
+}
+
+priv fn ray_handle(x: Option<RayObject>) -> RayHandle { if x is .Some(r) { r.handle } else { RayHandle { raw: 0 } } }

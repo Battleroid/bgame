@@ -175,12 +175,112 @@ test "what comes to a used place waits for all that the card did there" {
     let Block { .. } = move b
 }
 
+test "blocks begin small, are as large as all of their kind before them, and stop at 32 MB" {
+    let mb: u64 = 1_048_576
+    let h = heap_new(card_with([0]), false)
+    let sizes: Vec<u64> = []
+    for _ in 0u32..7 {
+        let size = next_block(h, 0, .Card, true, 1000, BLOCK_SIZE)
+        sizes.push(size / mb)
+        h.blocks.push(Block { memory: .Some(MemoryHandle { raw: 1 }), size, images: true })
+    }
+    assert sizes == [4, 4, 8, 16, 32, 32, 32]
+    // Another kind begins anew, what doesn't fit makes it larger, and a card with little memory gives less.
+    assert next_block(h, 0, .Card, false, 1000, BLOCK_SIZE) == 4 * mb
+    assert next_block(h, 0, .Card, false, 12 * mb, BLOCK_SIZE) == 12 * mb
+    assert next_block(h, 0, .Readback, false, 1000, BLOCK_SIZE) == mb
+    assert next_block(h, 0, .Card, true, 1000, 3 * mb) == 3 * mb
+    let Heap { blocks, .. } = move h
+    Vec.drain_with(move blocks) { move b => let Block { .. } = move b }
+}
+
+priv fn chunk_of(size: u64, until: u64) -> Chunk { Chunk { object: BufferObject { handle: BufferHandle { raw: 1 }, room: Room { uses: 0, block: 0, at: 0, size, memory: MemoryHandle { raw: 1 }, mapped: .None } }, size, until } }
+priv fn drop_chunk(move c: Chunk) {
+    let Chunk { object, .. } = move c
+    let BufferObject { room, .. } = move object
+    let Room { .. } = move room
+}
+
+test "what a level needed goes when nothing wants it, the largest first, and enough for a picture stays" {
+    let mb: u64 = 1_048_576
+    let all: u64 = 0
+    let rested: Vec<Chunk> = []
+    for _ in 0u32..8 {
+        let size = next_chunk(1000, all)
+        rested.push(chunk_of(size, 10))
+        all += size
+    }
+    assert [c.size / mb for c in rested] == [1, 1, 2, 4, 8, 16, 16, 16]
+    assert next_chunk(20 * mb + 1, 0) == 20 * mb + 256
+    assert spare_chunk(rested, 0, 10 + KEPT_FOR - 1) == .None
+    // One of them is in use again.
+    rested[2].until = 100
+    let went: Vec<u64> = []
+    while spare_chunk(rested, 0, 10 + KEPT_FOR) is .Some(i) {
+        let .Some(c) = (try rested.swap_remove(i)).ok() else { break }
+        went.push(c.size / mb)
+        drop_chunk(move c)
+    }
+    assert went == [16, 16, 16, 8]
+    // With enough of them in use the last ones go, too.
+    assert spare_chunk(rested, 8 * mb, 10 + KEPT_FOR) is .Some(_)
+    Vec.drain_with(move rested) { move c => drop_chunk(move c) }
+    // One huge upload doesn't stay, alone or beside small ones.
+    let rested: Vec<Chunk> = []
+    rested.push(chunk_of(200 * mb, 10))
+    assert spare_chunk(rested, 0, 10 + KEPT_FOR) == .Some(0)
+    for _ in 0u32..3 { rested.push(chunk_of(mb, 10)) }
+    assert spare_chunk(rested, 0, 10 + KEPT_FOR) == .Some(0)
+    Vec.drain_with(move rested) { move c => drop_chunk(move c) }
+}
+
 test "each use has a stage, and a write has an access that writes" {
     for i in 0u32..USE_MASKS.len().to_u32() {
         let (stages, accesses) = masks(1 << i)
         assert stages != 0
         assert (accesses & WRITING_ACCESSES != 0) == (WRITING_USES & (1 << i) != 0)
     }
+}
+
+// --- Rays -------------------------------------------------------------------------------------
+
+test "memory to build in is enough for the largest, and for all of them only up to a limit" {
+    let mb: u64 = 1_048_576
+    assert scratch_for(0, 1000, 1000) == FIRST_SCRATCH
+    // Enough for all: nothing new.
+    assert scratch_for(FIRST_SCRATCH, 1000, FIRST_SCRATCH) == FIRST_SCRATCH
+    // Too small by a little: twice as much.
+    assert scratch_for(FIRST_SCRATCH, 1000, FIRST_SCRATCH + 1) == 2 * FIRST_SCRATCH
+    assert scratch_for(12 * mb, mb, 13 * mb) == MOST_SCRATCH
+    assert scratch_for(MOST_SCRATCH, mb, 400 * mb) == MOST_SCRATCH
+    // One that needs more than that gets it, and no more.
+    assert scratch_for(MOST_SCRATCH, 40 * mb, 400 * mb) == 40 * mb
+    assert scratch_for(40 * mb, mb, 500 * mb) == 40 * mb
+}
+
+test "what has to wait between builds and rays" {
+    let b = Barrier {}
+    let t = Track {}
+    let _ = track_use(mut t, USE_RAY_BUILD, VK_IMAGE_LAYOUT_UNDEFINED, mut b)
+    assert b.before == 0
+    // A scene is built from the mesh, then a shader looks through both.
+    let _ = track_use(mut t, USE_RAY_LIST, VK_IMAGE_LAYOUT_UNDEFINED, mut b)
+    assert b.before == USE_RAY_BUILD
+    b = Barrier {}
+    let _ = track_use(mut t, USE_RAY_TRACE, VK_IMAGE_LAYOUT_UNDEFINED, mut b)
+    assert b.before == USE_RAY_BUILD
+    // A refit waits for all that read it.
+    b = Barrier {}
+    let _ = track_use(mut t, USE_RAY_BUILD, VK_IMAGE_LAYOUT_UNDEFINED, mut b)
+    assert b.before & (USE_RAY_LIST | USE_RAY_TRACE) == USE_RAY_LIST | USE_RAY_TRACE
+    // Corners are read by two builds at once, and written behind them.
+    let corners = Track {}
+    b = Barrier {}
+    let _ = track_use(mut corners, USE_RAY_INPUT, VK_IMAGE_LAYOUT_UNDEFINED, mut b)
+    let _ = track_use(mut corners, USE_RAY_INPUT, VK_IMAGE_LAYOUT_UNDEFINED, mut b)
+    assert b.before == 0
+    let _ = track_use(mut corners, USE_COPY_TO, VK_IMAGE_LAYOUT_UNDEFINED, mut b)
+    assert b.before == USE_RAY_INPUT
 }
 
 // --- What a card has --------------------------------------------------------------------------
