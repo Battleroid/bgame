@@ -35,10 +35,10 @@ typedef uint64_t U;
 // The calls that make something, and further errors that each can have.
 #define MAKES(X) X(CreateSwapchainKHR, | SURFACE) X(CreateSemaphore, ) X(CreateBuffer, ) X(CreateImage, ) X(CreateImageView, ) X(CreateSampler, ) X(CreateShaderModule, ) \
     X(CreateDescriptorSetLayout, ) X(CreateDescriptorPool, ) X(CreatePipelineLayout, ) X(CreatePipelineCache, ) X(CreateQueryPool, ) \
-    X(CreateCommandPool, ) X(AllocateMemory, ) X(CreateHeadlessSurfaceEXT, ) X(CreateWin32SurfaceKHR, )
+    X(CreateCommandPool, ) X(AllocateMemory, ) X(CreateAccelerationStructureKHR, ) X(CreateHeadlessSurfaceEXT, ) X(CreateWin32SurfaceKHR, )
 #define DESTROYS(X) X(DestroySemaphore) X(DestroyBuffer) X(DestroyImage) X(DestroyImageView) X(DestroySampler) X(DestroyShaderModule) \
     X(DestroyDescriptorSetLayout) X(DestroyDescriptorPool) X(DestroyPipelineLayout) X(DestroyPipelineCache) X(DestroyQueryPool) \
-    X(DestroyCommandPool) X(FreeMemory) X(DestroySurfaceKHR) X(DestroySwapchainKHR) X(DestroyPipeline)
+    X(DestroyCommandPool) X(FreeMemory) X(DestroyAccelerationStructureKHR) X(DestroySurfaceKHR) X(DestroySwapchainKHR) X(DestroyPipeline)
 #define ENDS(X) X(DestroyDevice) X(DestroyInstance)
 #define PIPELINES(X) X(CreateGraphicsPipelines) X(CreateComputePipelines)
 // Others that may fail: what they take, how it is handed on, which errors, and whether they are done all the same: a card that
@@ -105,22 +105,26 @@ static int32_t CALL my_CreateInstance(P a, P b, P* out) {
     return r;
 }
 
-// `robustImageAccess`: whether the backend asked the last device for it, and whether the cards pretend not to have it.
+// `robustImageAccess` and the units for rays: whether the backend asked the last device for them, and whether the cards
+// pretend not to have them.
 typedef struct Info { uint32_t kind; struct Info* next; uint32_t on; } Info;
-enum { IMAGE_ROBUSTNESS = 1000335000 };
-static uint32_t image_checks, no_image_checks;
+enum { IMAGE_ROBUSTNESS = 1000335000, RAY_STRUCTURES = 1000150013 };
+static uint32_t image_checks, no_image_checks, rays, no_rays;
 uint32_t bgame_vkt_image_checks(void) { return image_checks; }
 void bgame_vkt_no_image_checks(uint32_t on) { no_image_checks = on; }
-static Info* robustness(void* info) {
+uint32_t bgame_vkt_rays(void) { return rays; }
+void bgame_vkt_no_rays(uint32_t on) { no_rays = on; }
+static Info* find(void* info, uint32_t kind) {
     Info* i = info;
-    while (i && i->kind != IMAGE_ROBUSTNESS) i = i->next;
+    while (i && i->kind != kind) i = i->next;
     return i;
 }
 static int32_t(CALL* real_CreateDevice)(P, P, P, P*);
 static int32_t CALL my_CreateDevice(P a, P b, P c, P* out) {
     if (fails("CreateDevice", MEMORY)) return error;
-    Info* asked = robustness(b);
-    image_checks = asked && asked->on;
+    Info *checks = find(b, IMAGE_ROBUSTNESS), *structures = find(b, RAY_STRUCTURES);
+    image_checks = checks && checks->on;
+    rays = structures && structures->on;
     int32_t r = real_CreateDevice(a, b, c, out);
     live += r == 0;
     return r;
@@ -128,8 +132,9 @@ static int32_t CALL my_CreateDevice(P a, P b, P c, P* out) {
 static void(CALL* real_GetPhysicalDeviceFeatures2)(P, P);
 static void CALL my_GetPhysicalDeviceFeatures2(P a, P b) {
     real_GetPhysicalDeviceFeatures2(a, b);
-    Info* told = robustness(b);
-    if (told && no_image_checks) told->on = 0;
+    Info *checks = find(b, IMAGE_ROBUSTNESS), *structures = find(b, RAY_STRUCTURES);
+    if (checks && no_image_checks) checks->on = 0;
+    if (structures && no_rays) structures->on = 0;
 }
 
 // A window that nobody can see: the screen gives no picture back, however long one waits. Adds up those nanoseconds.

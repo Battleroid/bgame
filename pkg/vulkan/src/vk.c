@@ -42,10 +42,15 @@ _Static_assert(sizeof(void*) == 8, "bgame_vulkan needs a system with 64 bits");
 #define SWAPCHAIN_CALLS(X) \
     X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) X(AcquireNextImageKHR) X(QueuePresentKHR)
 
+// Only where the card has units for rays.
+#define RAY_CALLS(X) \
+    X(GetBufferDeviceAddress) X(CreateAccelerationStructureKHR) X(DestroyAccelerationStructureKHR) X(GetAccelerationStructureBuildSizesKHR) \
+    X(GetAccelerationStructureDeviceAddressKHR) X(CmdBuildAccelerationStructuresKHR)
+
 #define FIELD(name) PFN_vk##name name;
 typedef struct {
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr;
-    GLOBAL_CALLS(FIELD) INSTANCE_CALLS(FIELD) SURFACE_CALLS(FIELD) DEBUG_CALLS(FIELD) DEVICE_CALLS(FIELD) SWAPCHAIN_CALLS(FIELD)
+    GLOBAL_CALLS(FIELD) INSTANCE_CALLS(FIELD) SURFACE_CALLS(FIELD) DEBUG_CALLS(FIELD) DEVICE_CALLS(FIELD) SWAPCHAIN_CALLS(FIELD) RAY_CALLS(FIELD)
     PFN_vkCmdBeginRendering CmdBeginRendering;
     PFN_vkCmdEndRendering CmdEndRendering;
 } Table;
@@ -74,6 +79,7 @@ uint32_t bgame_vk_load_device(Table* t, VkDevice device, const char* begin_rende
     return missing;
 }
 uint32_t bgame_vk_load_swapchain(Table* t, VkDevice device) { uint32_t missing = 0; SWAPCHAIN_CALLS(FROM_DEVICE) return missing; }
+uint32_t bgame_vk_load_rays(Table* t, VkDevice device) { uint32_t missing = 0; RAY_CALLS(FROM_DEVICE) return missing; }
 
 // --- What the validation layer says ------------------------------------------------------------
 
@@ -194,6 +200,20 @@ void bgame_vk_adapter_features(const Table* t, VkPhysicalDevice adapter, uint32_
     *out = (AdapterFeatures){ f.features.robustBufferAccess, f.features.independentBlend, f.features.samplerAnisotropy,
         f.features.fullDrawIndexUint32, v12.timelineSemaphore, v12.shaderInt8, dynamic.dynamicRendering, robust.robustImageAccess };
 }
+typedef struct { uint32_t structures, queries, addresses, scratch_align; } RayInfo;
+
+// Only for a driver that has the extensions for rays: another one doesn't know what it is asked.
+void bgame_vk_adapter_rays(const Table* t, VkPhysicalDevice adapter, RayInfo* out) {
+    VkPhysicalDeviceRayQueryFeaturesKHR queries = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR structures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &queries };
+    VkPhysicalDeviceVulkan12Features v12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &structures };
+    VkPhysicalDeviceFeatures2 f = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &v12 };
+    t->GetPhysicalDeviceFeatures2(adapter, &f);
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR limits = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR };
+    VkPhysicalDeviceProperties2 p = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &limits };
+    t->GetPhysicalDeviceProperties2(adapter, &p);
+    *out = (RayInfo){ structures.accelerationStructure, queries.rayQuery, v12.bufferDeviceAddress, limits.minAccelerationStructureScratchOffsetAlignment };
+}
 int32_t bgame_vk_adapter_extensions(const Table* t, VkPhysicalDevice adapter, uint32_t* count, VkExtensionProperties* out, size_t n) {
     *count = (uint32_t)n;
     return t->EnumerateDeviceExtensionProperties(adapter, NULL, count, n ? out : NULL);
@@ -210,14 +230,19 @@ uint32_t bgame_vk_format_features(const Table* t, VkPhysicalDevice adapter, uint
     return p.optimalTilingFeatures;
 }
 
+// `rays`: `extensions` has those for rays.
 VkDevice bgame_vk_create_device(const Table* t, VkPhysicalDevice adapter, uint32_t family, const char* extensions, size_t extension_bytes, uint32_t int8,
-    int32_t* result) {
+    uint32_t rays, int32_t* result) {
     const char* names[MAX_NAMES];
     float priority = 1.0f;
-    VkPhysicalDeviceImageRobustnessFeatures robust = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES, .robustImageAccess = VK_TRUE };
+    VkPhysicalDeviceRayQueryFeaturesKHR queries = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .rayQuery = VK_TRUE };
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR structures = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &queries,
+        .accelerationStructure = VK_TRUE };
+    VkPhysicalDeviceImageRobustnessFeatures robust = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES, .pNext = rays ? &structures : NULL,
+        .robustImageAccess = VK_TRUE };
     VkPhysicalDeviceDynamicRenderingFeatures dynamic = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES, .pNext = &robust, .dynamicRendering = VK_TRUE };
     VkPhysicalDeviceVulkan12Features v12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &dynamic,
-        .timelineSemaphore = VK_TRUE, .shaderInt8 = int8 };
+        .timelineSemaphore = VK_TRUE, .shaderInt8 = int8, .bufferDeviceAddress = rays };
     VkPhysicalDeviceFeatures features = { .robustBufferAccess = VK_TRUE, .independentBlend = VK_TRUE, .samplerAnisotropy = VK_TRUE,
         .fullDrawIndexUint32 = VK_TRUE };
     VkDeviceQueueCreateInfo queue = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority };
@@ -259,9 +284,11 @@ int32_t bgame_vk_queue_submit(const Table* t, VkQueue queue, VkCommandBuffer cmd
 
 // --- Memory ------------------------------------------------------------------------------------
 
-VkDeviceMemory bgame_vk_allocate(const Table* t, VkDevice d, uint64_t size, uint32_t type, int32_t* result) {
+// `addresses`: buffers in it may be asked for theirs.
+VkDeviceMemory bgame_vk_allocate(const Table* t, VkDevice d, uint64_t size, uint32_t type, uint32_t addresses, int32_t* result) {
     VkDeviceMemory made = VK_NULL_HANDLE;
-    VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size, .memoryTypeIndex = type };
+    VkMemoryAllocateFlagsInfo flags = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
+    VkMemoryAllocateInfo info = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = addresses ? &flags : NULL, .allocationSize = size, .memoryTypeIndex = type };
     *result = t->AllocateMemory(d, &info, NULL, &made);
     return made;
 }
@@ -334,6 +361,78 @@ VkSampler bgame_vk_create_sampler(const Table* t, VkDevice d, const SamplerInfo*
 }
 void bgame_vk_destroy_sampler(const Table* t, VkDevice d, VkSampler s) { t->DestroySampler(d, s, NULL); }
 
+// --- Rays --------------------------------------------------------------------------------------
+
+VkDeviceAddress bgame_vk_buffer_address(const Table* t, VkDevice d, VkBuffer b) {
+    VkBufferDeviceAddressInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b };
+    return t->GetBufferDeviceAddress(d, &info);
+}
+
+// One mesh or one scene. `data` has the corners or the instances.
+typedef struct {
+    uint32_t type, flags, mode, count, index_type, max_vertex;
+    uint64_t stride;
+    VkDeviceAddress data, indices, scratch;
+    VkAccelerationStructureKHR from, to;
+} RayBuildInfo;
+typedef struct { uint64_t size, build, refit; } RaySizes;
+
+static VkAccelerationStructureGeometryKHR ray_geometry(const RayBuildInfo* b) {
+    VkAccelerationStructureGeometryKHR g = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR };
+    if (b->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
+        g.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+        g.geometry.instances = (VkAccelerationStructureGeometryInstancesDataKHR){ .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR,
+            .data.deviceAddress = b->data };
+    } else {
+        g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+        g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+        g.geometry.triangles = (VkAccelerationStructureGeometryTrianglesDataKHR){ .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR,
+            .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT, .vertexData.deviceAddress = b->data, .vertexStride = b->stride, .maxVertex = b->max_vertex,
+            .indexType = b->index_type, .indexData.deviceAddress = b->indices };
+    }
+    return g;
+}
+static VkAccelerationStructureBuildGeometryInfoKHR ray_build(const RayBuildInfo* b, const VkAccelerationStructureGeometryKHR* g) {
+    return (VkAccelerationStructureBuildGeometryInfoKHR){ .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, .type = b->type, .flags = b->flags,
+        .mode = b->mode, .srcAccelerationStructure = b->from, .dstAccelerationStructure = b->to, .geometryCount = 1, .pGeometries = g,
+        .scratchData.deviceAddress = b->scratch };
+}
+// With at most `count` triangles or instances.
+void bgame_vk_ray_sizes(const Table* t, VkDevice d, const RayBuildInfo* b, RaySizes* out) {
+    VkAccelerationStructureGeometryKHR g = ray_geometry(b);
+    VkAccelerationStructureBuildGeometryInfoKHR info = ray_build(b, &g);
+    VkAccelerationStructureBuildSizesInfoKHR s = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+    t->GetAccelerationStructureBuildSizesKHR(d, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, &b->count, &s);
+    *out = (RaySizes){ s.accelerationStructureSize, s.buildScratchSize, s.updateScratchSize };
+}
+// At the start of `b`, with an address of its own.
+VkAccelerationStructureKHR bgame_vk_create_ray(const Table* t, VkDevice d, VkBuffer b, uint64_t size, uint32_t type, int32_t* result) {
+    VkAccelerationStructureKHR made = VK_NULL_HANDLE;
+    VkAccelerationStructureCreateInfoKHR info = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, .buffer = b, .size = size, .type = type };
+    *result = t->CreateAccelerationStructureKHR(d, &info, NULL, &made);
+    return made;
+}
+void bgame_vk_destroy_ray(const Table* t, VkDevice d, VkAccelerationStructureKHR a) { t->DestroyAccelerationStructureKHR(d, a, NULL); }
+VkDeviceAddress bgame_vk_ray_address(const Table* t, VkDevice d, VkAccelerationStructureKHR a) {
+    VkAccelerationStructureDeviceAddressInfoKHR info = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR, .accelerationStructure = a };
+    return t->GetAccelerationStructureDeviceAddressKHR(d, &info);
+}
+// All beside each other. Whoever calls it has no more than `MAX_BUILDS`.
+enum { MAX_BUILDS = 64 };
+void bgame_vk_cmd_build_rays(const Table* t, VkCommandBuffer c, const RayBuildInfo* b, size_t n) {
+    VkAccelerationStructureGeometryKHR g[MAX_BUILDS];
+    VkAccelerationStructureBuildGeometryInfoKHR infos[MAX_BUILDS];
+    VkAccelerationStructureBuildRangeInfoKHR ranges[MAX_BUILDS];
+    const VkAccelerationStructureBuildRangeInfoKHR* each[MAX_BUILDS];
+    for (size_t i = 0; i < n && i < MAX_BUILDS; i++) {
+        g[i] = ray_geometry(b + i);
+        infos[i] = ray_build(b + i, g + i);
+        ranges[i] = (VkAccelerationStructureBuildRangeInfoKHR){ .primitiveCount = b[i].count };
+        each[i] = ranges + i;
+    }
+    t->CmdBuildAccelerationStructuresKHR(c, (uint32_t)(n < MAX_BUILDS ? n : MAX_BUILDS), infos, each);
+}
+
 // --- Shaders, groups, pipelines ----------------------------------------------------------------
 
 VkShaderModule bgame_vk_create_shader(const Table* t, VkDevice d, const uint32_t* words, size_t n, int32_t* result) {
@@ -378,6 +477,14 @@ void bgame_vk_set_image(const Table* t, VkDevice d, VkDescriptorSet set, uint32_
     VkDescriptorImageInfo what = { sampler, view, layout };
     VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binding, .descriptorCount = 1,
         .descriptorType = type, .pImageInfo = &what };
+    t->UpdateDescriptorSets(d, 1, &write, 0, NULL);
+}
+
+void bgame_vk_set_ray(const Table* t, VkDevice d, VkDescriptorSet set, uint32_t binding, VkAccelerationStructureKHR scene) {
+    VkWriteDescriptorSetAccelerationStructureKHR what = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+        .accelerationStructureCount = 1, .pAccelerationStructures = &scene };
+    VkWriteDescriptorSet write = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &what, .dstSet = set, .dstBinding = binding, .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR };
     t->UpdateDescriptorSets(d, 1, &write, 0, NULL);
 }
 

@@ -13,6 +13,8 @@ priv struct BufferState {
     /// For `BUF_MAP_READ`: where the program sees it.
     priv mapped: Option<MappedHandle> = .None
     priv at: u64 = 0
+    /// For `BUF_RAYS`: where the card sees it.
+    priv address: Address = Address {}
     priv track: Track = Track {}
     /// Something in `pending` is for it.
     priv waits: bool = false
@@ -24,8 +26,9 @@ priv struct BufferState {
 
 priv fn new_buffer(mut s: State, id: u32, desc: bgame.BufferDesc) needs { Vk } fails { Refused } {
     let reads = desc.usage.has(bgame.BUF_MAP_READ)
-    let b = make_buffer(s.d, mut s.heap, desc.size, buffer_number(desc.usage), if reads { .Readback } else { .Card })?
+    let b = make_buffer(s.d, mut s.heap, desc.size, buffer_number(desc.usage, s.heap.addresses), if reads { .Readback } else { .Card })?
     let state = BufferState { handle: b.handle, size: desc.size, mapped: b.room.mapped, at: b.room.at, track: Track { wrote: b.room.uses } }
+    if s.heap.addresses && desc.usage.has(bgame.BUF_RAYS) { state.address = Vk.buffer_address(s.d.table, s.d.handle, b.handle) }
     if state.mapped is .Some(m) {
         Vk.zero(m, state.at, state.size)
     } else {

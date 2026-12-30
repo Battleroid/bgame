@@ -1,0 +1,140 @@
+/// Rays while the card is still busy with earlier frames, and cards that have no units for them. What rays meet is proven by
+/// `examples/conformance`.
+namespace bgame_vulkan_tests
+
+priv fn ray_life(mut r: Report, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    // No call has this number, so none fails.
+    Sys.fail_at(std.u32.MAX, -2)
+    defer Sys.fail_at(0, 0)
+    let on = false
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } {
+        on = bgame.Gpu.limits().rays
+        r.same("the device was asked for rays", Sys.rays() == 1, on)
+        if on { ray_frames(mut r)? } else { std.sys.Stdio.eprintln("no units for rays here") }
+    }
+    r.same("things left after that", Sys.live(), 0)
+    Sys.no_rays(1)
+    defer Sys.no_rays(0)
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } {
+        r.same("rays on a card without", bgame.Gpu.limits().rays, false)
+        r.same("the device was asked for rays all the same", Sys.rays(), 0)
+        let b = buffer(1024, bgame.BUF_RAYS | bgame.BUF_COPY_DST)?
+        bgame.Gpu.destroy_buffer(move b)
+        big_upload(mut r)?
+        quiet_frames(mut r)?
+    }
+}
+
+priv const RAY_SLOTS: u32 = 3
+
+/// One triangle that a ray along z meets, `body`, in `world`.
+priv struct RayStage {
+    priv corners: bgame.BagBuffer
+    priv met: bgame.BagBuffer
+    priv backs: Vec<bgame.BagBuffer>
+    priv body: bgame.RayMeshId
+    priv world: bgame.BagRayScene
+    priv group: bgame.BindGroupId
+    priv look: bgame.ComputePipelineId
+}
+
+priv fn ray_stage(mut bag: bgame.GpuBag) -> RayStage needs { bgame.Gpu } fails { bgame.GpuError } {
+    let shader = bag.keep_shader(look_shader()?)
+    let stage = bgame.ShaderStages.from_bits(bgame.STAGE_COMPUTE)
+    let shape = bag.create_bind_group_layout([bgame.LayoutEntry { binding: 0, stages: stage, kind: .RayScene }, bgame.LayoutEntry { binding: 1, stages: stage, kind: .Storage }])?
+    let look = bag.create_compute_pipeline(bgame.ComputePipelineDesc { shader, entry: "look_main", groups: [shape.id()] })?
+    let corners = bag.create_buffer(bgame.BufferDesc { size: 36, usage: bgame.BufferUsage.from_bits(bgame.BUF_RAYS | bgame.BUF_COPY_DST) })?
+    let met = bag.create_buffer(bgame.BufferDesc { size: 16, usage: bgame.BufferUsage.from_bits(bgame.BUF_STORAGE | bgame.BUF_COPY_SRC) })?
+    let backs = [bag.create_buffer(bgame.BufferDesc { size: 16, usage: bgame.BufferUsage.from_bits(bgame.BUF_MAP_READ | bgame.BUF_COPY_DST) })? for _ in 0..RAY_SLOTS]
+    let body = bag.create_ray_mesh(bgame.RayMeshDesc { corners: 3, triangles: 1, indices: .None, moves: true, made: .FastToBuild })?
+    let world = bag.create_ray_scene(bgame.RaySceneDesc { instances: 8 })?
+    let group = bag.create_bind_group(shape, [bgame.bind(0, world.bound()), bgame.bind(1, met.whole().bound())])?
+    RayStage { corners, met, backs, body, world, group, look }
+}
+
+/// How far away the triangle is in frame `n`.
+priv fn far(n: u32) -> u32 { 1 + n % 50 }
+
+/// Moves the triangle by its corners, builds, looks, and leaves what was met in the frame's own buffer.
+priv fn ray_frame(s: RayStage, bag: bgame.GpuBag, more: Option<(bgame.RayMeshId, bgame.RayTriangles)>, n: u32) -> bgame.Fence needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bytes: [u8; 36] = [0; 36]
+    let z = far(n).to_f32()
+    bgame.put_f32s(mut bytes, 0, [0.0 - 1.0, 0.0 - 1.0, z, 3.0, 0.0 - 1.0, z, 0.0 - 1.0, 3.0, z])
+    bag.write_buffer(s.corners, 0, bytes)?
+    // Written twice before it counts: the later one is meant.
+    bag.write_ray_scene(s.world, [])?
+    bag.write_ray_scene(s.world, [bgame.RayInstance { mesh: s.body, place: bgame.Mat4.identity(), number: n }])?
+    let e = bgame.Gpu.begin_encoder()
+    let t = bgame.RayTriangles { corners: s.corners.whole(), corner_count: 3, triangles: 1 }
+    if n == 0 { e.build_ray_mesh(s.body, t) } else { e.refit_ray_mesh(s.body, t) }
+    if more is .Some(m) { for _ in 0..10 { e.build_ray_mesh(m.0, m.1) } }
+    e.build_ray_scene(s.world.id())
+    let p = e.begin_compute(bgame.ComputePassDesc {})
+    p.set_pipeline(s.look)
+    p.set_bind_group(0, s.group, [])
+    p.dispatch(1, 1, 1)
+    let after = p.end()
+    after.copy_buffer(s.met.whole(), s.backs[n % RAY_SLOTS].whole())
+    bgame.Gpu.submit(move after)?
+}
+@budget(max_heap_allocs: 0)
+priv fn lean_ray_frame(s: RayStage, bag: bgame.GpuBag, n: u32) -> bgame.Fence needs { bgame.Gpu } fails { bgame.GpuError } { ray_frame(s, bag, .None, n)? }
+
+/// What frame `n` met isn't what it should.
+priv fn saw_wrong(s: RayStage, bag: bgame.GpuBag, n: u32) -> bool needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bytes: [u8; 16] = [0; 16]
+    bag.read_buffer(s.backs[n % RAY_SLOTS], 0, mut bytes)?
+    number(bytes, 0) != far(n) || number(bytes, 1) != n
+}
+
+/// Up to three frames at once. Meanwhile meshes come that need more and more memory to build in, are built ten times over so that
+/// the card has something to do, and go before it is done.
+priv fn ray_frames(mut r: Report) needs { bgame.Gpu, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    let bag = bgame.GpuBag.new()
+    defer bag.free()
+    let s = ray_stage(mut bag)?
+    let cloud = bag.create_buffer(bgame.BufferDesc { size: 3_600_000, usage: bgame.BufferUsage.from_bits(bgame.BUF_RAYS | bgame.BUF_COPY_DST) })?
+    let places: Vec<u8> = Vec.zeroed_u8(3_600_000)
+    bgame.put_f32s(mut places, 0, [(i % 1009 * 7919 % 1000).to_f32() for i in 0u32..900_000])
+    bag.write_buffer(cloud, 0, places)?
+    let frames = bgame.Frames.new(RAY_SLOTS)
+    let (wrong, early) = (0u32, 0u32)
+    for n in 0u32..60 {
+        let _ = frames.begin()?
+        if n >= RAY_SLOTS && saw_wrong(s, bag, n - RAY_SLOTS)? { wrong += 1 }
+        if n % 5 == 4 {
+            let triangles = (n + 1) * 1600
+            let m = bgame.Gpu.create_ray_mesh(bgame.RayMeshDesc { corners: triangles * 3, triangles, indices: .None })?
+            let sent = try ray_frame(s, bag, .Some((m.id(), bgame.RayTriangles { corners: cloud.whole(), corner_count: triangles * 3, triangles })), n)
+            bgame.Gpu.destroy_ray_mesh(move m)
+            let fence = sent?
+            if !bgame.Gpu.poll_fence(fence) { early += 1 }
+            frames.end(fence)
+        } else { frames.end(ray_frame(s, bag, .None, n)?) }
+    }
+    let before = Sys.taken()
+    for n in 60u32..400 {
+        let _ = frames.begin()?
+        if saw_wrong(s, bag, n - RAY_SLOTS)? { wrong += 1 }
+        frames.end(lean_ray_frame(s, bag, n)?)
+    }
+    for n in 400 - RAY_SLOTS..400 {
+        let _ = frames.begin()?
+        if saw_wrong(s, bag, n)? { wrong += 1 }
+        frames.end(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)
+    }
+    r.same("frames whose ray met something else", wrong, 0)
+    std.sys.Stdio.eprintln("$early of 12 meshes were given up while the card built them")
+    r.same("pieces of memory for 340 frames with rays", Sys.taken() - before, 0)
+}
+
+/// Each call for rays once, for the faults.
+priv fn one_look() needs { bgame.Gpu } fails { bgame.GpuError } {
+    let bag = bgame.GpuBag.new()
+    defer bag.free()
+    let s = ray_stage(mut bag)?
+    for n in 0u32..2 {
+        bgame.Gpu.wait_fence(ray_frame(s, bag, .None, n)?)?
+        if saw_wrong(s, bag, n)? { fail .Unsupported }
+    }
+}

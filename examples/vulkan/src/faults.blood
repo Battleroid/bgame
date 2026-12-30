@@ -63,6 +63,7 @@ priv fn a_little_of_everything() -> u32 needs { bgame.Gpu } fails { bgame.GpuErr
     defer bgame.Gpu.destroy_sampler(move sampler)
     let t = bgame.Gpu.create_texture(bgame.TextureDesc { width: 16, height: 16, mips: 2, layers: 2, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_DST | bgame.TEX_SAMPLED) })?
     defer bgame.Gpu.destroy_texture(move t)
+    if bgame.Gpu.limits().rays { one_look()? }
     let clocks = bgame.Gpu.create_timestamps(2)?
     defer bgame.Gpu.destroy_timestamps(move clocks)
 

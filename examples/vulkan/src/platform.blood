@@ -14,6 +14,8 @@ pub extern service Sys {
     fn waited() -> u64 = "bgame_vkt_waited"
     fn image_checks() -> u32 = "bgame_vkt_image_checks"
     fn no_image_checks(on: u32) = "bgame_vkt_no_image_checks"
+    fn rays() -> u32 = "bgame_vkt_rays"
+    fn no_rays(on: u32) = "bgame_vkt_no_rays"
     fn has_headless() -> u32 = "bgame_vkt_has_headless"
     fn headless(i: bgame.VkInstance) -> Option<bgame.VkSurface> = "bgame_vkt_headless"
 }

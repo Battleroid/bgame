@@ -34,7 +34,9 @@ priv linear struct Block {
 /// Part of a block. Goes back with `give_back`. `uses`: how the card used the place before.
 priv linear struct Room { priv uses: u32, priv block: u32, priv at: u64, priv size: u64, priv memory: MemoryHandle, priv mapped: Option<MappedHandle> }
 
-priv linear struct Heap { priv blocks: Vec<Block>, priv types: AdapterMemory }
+/// `addresses`: buffers for the card alone may be asked where they are. That is a flag of the whole block, so all of them have it,
+/// where the card has units for rays, and buffers with `BUF_RAYS` need no blocks of their own.
+priv linear struct Heap { priv blocks: Vec<Block>, priv types: AdapterMemory, priv addresses: bool = false }
 
 /// What blocks begin with, and what they grow to: each is as large as all of its kind before it. So a program that needs little
 /// holds little, and one that needs much takes few pieces.
@@ -43,7 +45,7 @@ priv const FIRST_BLOCK: u64 = 4_194_304
 priv const FIRST_READBACK: u64 = 1_048_576
 priv const BLOCK_SIZE: u64 = 33_554_432
 
-priv fn heap_new(types: AdapterMemory) -> Heap { Heap { blocks: [], types } }
+priv fn heap_new(types: AdapterMemory, addresses: bool) -> Heap { Heap { blocks: [], types, addresses } }
 
 /// The type of memory that fits best among those that `allowed` has a bit for.
 priv fn pick_type(types: AdapterMemory, allowed: u32, keep: Keep) -> Option<u32> {
@@ -108,7 +110,7 @@ priv fn take_from(mut b: Block, i: u32, needs: Needs) -> Option<Room> {
 /// Gives its place.
 priv fn add_block(d: Device, mut h: Heap, size: u64, kind: u32, images: bool, single: bool, keep: Keep) -> u64 needs { Vk } fails { Refused } {
     let r: i32 = 0
-    let memory = made(.AllocateMemory, Vk.allocate(d.table, d.handle, size, kind, mut r), r)?
+    let memory = made(.AllocateMemory, Vk.allocate(d.table, d.handle, size, kind, if h.addresses && keep is .Card && !images { 1 } else { 0 }, mut r), r)?
     let mapped: Option<MappedHandle> = .None
     if !(keep is .Card) {
         mapped = Vk.map(d.table, d.handle, memory, mut r)
