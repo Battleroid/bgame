@@ -46,10 +46,10 @@ priv linear struct State {
     priv slots: Vec<Slot> = []
     /// Copies for the next submission, and the memory they come from: the last chunk has room.
     priv pending: Vec<Pending> = []
-    priv filling: Vec<Chunk> = []
+    priv filling: Vec<Chunk> = Vec.with_capacity(CHUNK_ROOM)
     /// Chunks that the card may still read, and those that are free.
-    priv flying: Vec<Chunk> = []
-    priv resting: Vec<Chunk> = []
+    priv flying: Vec<Chunk> = Vec.with_capacity(CHUNK_ROOM)
+    priv resting: Vec<Chunk> = Vec.with_capacity(CHUNK_ROOM)
     /// The chunks that are there from the first upload on have been made.
     priv staged: bool = false
     /// Counts groups of copies, to find those that touch what one before them wrote.

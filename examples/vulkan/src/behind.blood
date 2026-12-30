@@ -1,0 +1,83 @@
+/// The card falls behind for the first time, as far as `bgame.Frames` lets it: nothing is made for that.
+namespace bgame_vulkan_tests
+
+priv fn falls_behind(mut r: Report, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    // No call has this number, so none fails.
+    Sys.fail_at(std.u32.MAX, -2)
+    defer Sys.fail_at(0, 0)
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } {
+        let to = buffer(8_388_608, STORE)?
+        defer bgame.Gpu.destroy_buffer(move to)
+        let bytes = Vec.filled(7_340_032, 1u8)
+        let large = bytes[0..900_000]
+        // The card keeps up, until it doesn't.
+        bgame.Gpu.wait_fence(send_things(to, large)?)?
+        stands_still(mut r, "the first time", to, large)?
+        // And long after something large came through.
+        bgame.Gpu.write_buffer(to, 0, bytes)?
+        bgame.Gpu.wait_fence(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)?
+        for _ in 0u32..300 { bgame.Gpu.wait_fence(send_things(to, large)?)? }
+        stands_still(mut r, "after a large upload", to, large)?
+    }
+}
+
+priv fn stands_still(mut r: Report, when: str, to: bgame.Buffer, large: [u8]) needs { bgame.Gpu, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    let before = Sys.made()
+    Sys.stand_still(1)
+    let last = try send_many(to, large)
+    let stood = if last is .Ok(fence) { !bgame.Gpu.poll_fence(fence) } else { false }
+    Sys.stand_still(0)
+    let last = last?
+    r.same("the card stood still, $when", stood, true)
+    r.same("things made when the card falls behind, $when", Sys.made() - before, 0)
+    bgame.Gpu.wait_fence(last)?
+    bgame.Gpu.wait_fence(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)?
+}
+
+/// As many pictures as can be on their way, and what the next one begins with before `Frames.begin` waits.
+@budget(max_heap_allocs: 0)
+priv fn send_many(to: bgame.Buffer, large: [u8]) -> bgame.Fence needs { bgame.Gpu } fails { bgame.GpuError } {
+    for _ in 1u32..bgame.MAX_FRAMES { let _ = send_things(to, large)? }
+    let last = send_things(to, large)?
+    bgame.Gpu.write_buffer(to, 0, large)?
+    last
+}
+/// A picture of many small things and a large one.
+priv fn send_things(to: bgame.Buffer, large: [u8]) -> bgame.Fence needs { bgame.Gpu } fails { bgame.GpuError } {
+    for i in 0u64..2000 { bgame.Gpu.write_buffer(to, i * 64, large[0..64])? }
+    bgame.Gpu.write_buffer(to, 0, large)?
+    bgame.Gpu.submit(bgame.Gpu.begin_encoder())?
+}
+
+/// The same with a window, whose pictures need a semaphore each.
+priv fn shows_behind(mut r: Report, w: bgame.OpenWindow, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    Sys.fail_at(std.u32.MAX, -2)
+    defer Sys.fail_at(0, 0)
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), options), bgame.Gpu.Hosted } {
+        let .Some(format) = bgame.Gpu.surface_format() else { fail .NoSurface }
+        let z = easel(format)?
+        defer put_away(move z)
+        let frames = bgame.Frames.new(bgame.MAX_FRAMES)
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: 240, height: 120 })?
+        // One after the other, so that nothing is learned from them.
+        for n in 0u32..6 {
+            let _ = show(z, mut frames, n)?
+            bgame.Gpu.wait_fence(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)?
+        }
+        let before = Sys.made()
+        Sys.stand_still(1)
+        let shown = try show_many(z, mut frames)
+        Sys.stand_still(0)
+        r.same("pictures shown while the card stands still", shown?, bgame.MAX_FRAMES)
+        r.same("things made when the card falls behind with a window", Sys.made() - before, 0)
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn show_many(z: Easel, mut frames: bgame.Frames) -> u32 needs { bgame.Gpu } fails { bgame.GpuError } {
+    let shown: u32 = 0
+    for n in 0u32..1000 {
+        if shown == bgame.MAX_FRAMES { break }
+        if show(z, mut frames, n)? { shown += 1 }
+    }
+    shown
+}

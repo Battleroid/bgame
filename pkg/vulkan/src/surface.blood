@@ -164,8 +164,9 @@ priv fn take_images(mut s: State, swapchain: SwapchainHandle) needs { Vk } fails
         s.screen.drawn.push(Signal { semaphore: made(.CreateSemaphore, Vk.create_semaphore(s.d.table, s.d.handle, VK_SEMAPHORE_TYPE_BINARY, mut r), r)? })
     }
     check(.GetSwapchainImagesKHR, r)?
-    // One for each picture on its way and one to ask with, so that no frame has to make one.
-    while s.screen.ready.len_linear() <= s.screen.images.len() {
+    // One for each picture on its way and one to ask with, so that no frame has to make one. A picture may come back from the screen
+    // while the card still counts as busy with it.
+    while s.screen.ready.len_linear() <= std.num.max<u64>(s.screen.images.len(), BEHIND) {
         s.screen.ready.push(Ready { semaphore: made(.CreateSemaphore, Vk.create_semaphore(s.d.table, s.d.handle, VK_SEMAPHORE_TYPE_BINARY, mut r), r)? })
     }
 }
