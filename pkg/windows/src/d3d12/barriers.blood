@@ -26,7 +26,7 @@ priv fn buffer_reads(u: bgame.BufferUsage) -> u32 {
     (if u.has(bgame.BUF_COPY_SRC) { IS_COPY_SRC } else { 0 })
         | (if u.has(bgame.BUF_INDEX) { IS_INDEX } else { 0 })
         | (if u.bits & (bgame.BUF_VERTEX | bgame.BUF_UNIFORM) != 0 { IS_CONSTANTS } else { 0 })
-        | (if u.has(bgame.BUF_STORAGE) { IS_READ } else { 0 })
+        | (if u.bits & (bgame.BUF_STORAGE | bgame.BUF_RAYS) != 0 { IS_READ } else { 0 })
         | (if u.has(bgame.BUF_INDIRECT) { IS_ARGUMENT } else { 0 })
 }
 
@@ -45,18 +45,17 @@ priv fn change(memory: Ref<Memory>, part: u32, before: u32, after: u32) -> Barri
 @inline
 priv fn after_writes(memory: Ref<Memory>) -> Barrier { Barrier { kind: 2, memory } }
 
-/// From the next `flush` on the buffer can be used as `need`.
-priv fn want_buffer(mut c: Card, index: u32, need: u32) {
-    let s = c.buffers[index].state
-    if s.fixed { return }
-    if s.at != c.submitted { s = BufferState { reads: s.reads, at: c.submitted } }
-    let memory = c.buffers[index].memory
+/// The state after the next `flush`, in which the buffer can be used as `need`. `submitted`: the submission it is for.
+priv fn next_state(mut barriers: Vec<Barrier>, memory: Ref<Memory>, before: BufferState, submitted: u64, need: u32) -> BufferState {
+    let s = before
+    if s.fixed { return s }
+    if s.at != submitted { s = BufferState { reads: s.reads, at: submitted } }
     if is_write(need) {
         if s.now == need {
-            if s.wrote { c.barriers.push(after_writes(memory)) }
+            if s.wrote { barriers.push(after_writes(memory)) }
         } else {
             if s.now == IS_COMMON { s.by_itself = true } else {
-                c.barriers.push(change(memory, WHOLE, s.now, need))
+                barriers.push(change(memory, WHOLE, s.now, need))
                 s.by_itself = false
             }
             s.now = need
@@ -67,13 +66,20 @@ priv fn want_buffer(mut c: Card, index: u32, need: u32) {
             s.now |= need
             s.by_itself = true
         } else {
-            c.barriers.push(change(memory, WHOLE, s.now, s.reads))
+            barriers.push(change(memory, WHOLE, s.now, s.reads))
             s.now = s.reads
             s.by_itself = false
         }
         s.wrote = false
     }
-    c.buffers[index].state = s
+    s
+}
+
+/// From the next `flush` on the buffer can be used as `need`.
+priv fn want_buffer(mut c: Card, index: u32, need: u32) {
+    let (memory, before, now) = (c.buffers[index].memory, c.buffers[index].state, c.submitted)
+    let after = next_state(mut c.barriers, memory, before, now, need)
+    c.buffers[index].state = after
 }
 
 /// Some mips and layers of a texture.

@@ -18,6 +18,7 @@ const kind = (b) => ({
   uniform: () => '.Uniform(false)',
   storage: () => (b.access === 'read' ? '.ReadStorage' : '.Storage'),
   texture: () => `.Texture { sample: ${known(SAMPLES, b.sample)}, dimension: ${dimension(b)} }`,
+  rayScene: () => '.RayScene',
   sampler: () => `.Sampler(${b.comparison ? '.Comparison' : '.Filtering'})`,
   storageTexture: () => `.StorageTexture { format: ${known(FORMATS, b.format)}, dimension: ${dimension(b)} }`,
 })[b.kind]();

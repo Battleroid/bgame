@@ -5,13 +5,13 @@
 namespace conformance
 
 priv fn ray_cases(mut r: Run) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    if wants_rays(mut r, "rays.triangle", true)? { took(mut r, try with_bag(mut r.trial, .Triangle))? }
-    if wants_rays(mut r, "rays.instances", true)? { took(mut r, try with_bag(mut r.trial, .Instances))? }
-    if wants_rays(mut r, "rays.against_walk", true)? { took(mut r, try with_bag(mut r.trial, .AgainstWalk))? }
-    if wants_rays(mut r, "rays.refit", true)? { took(mut r, try with_bag(mut r.trial, .Refit))? }
-    if wants_rays(mut r, "rays.order", true)? { took(mut r, try with_bag(mut r.trial, .Order))? }
-    if wants_rays(mut r, "rays.rebuild", true)? { took(mut r, try with_bag(mut r.trial, .Rebuild))? }
-    if wants_rays(mut r, "rays.many", true)? { took(mut r, try with_bag(mut r.trial, .Many))? }
+    if wants_rays(mut r, "rays.triangle", true)? { ray_case(mut r, .Triangle)? }
+    if wants_rays(mut r, "rays.instances", true)? { ray_case(mut r, .Instances)? }
+    if wants_rays(mut r, "rays.against_walk", true)? { ray_case(mut r, .AgainstWalk)? }
+    if wants_rays(mut r, "rays.refit", true)? { ray_case(mut r, .Refit)? }
+    if wants_rays(mut r, "rays.order", true)? { ray_case(mut r, .Order)? }
+    if wants_rays(mut r, "rays.rebuild", true)? { ray_case(mut r, .Rebuild)? }
+    if wants_rays(mut r, "rays.many", true)? { ray_case(mut r, .Many)? }
     if wants_rays(mut r, "rays.without", false)? { took(mut r, try rays_without(mut r.trial))? }
 }
 
@@ -25,6 +25,22 @@ priv fn wants_rays(mut r: Run, name: str, on: bool) -> bool needs { bgame.Gpu, s
         std.sys.Stdio.write_out("FAILED  $name: the card has no units for rays, and --need-rays says that it has\n")?
     } else { std.sys.Stdio.write_out("skipped $name: the card has ${if on { "no " } else { "" }}units for rays\n")? }
     false
+}
+
+/// Runs it, on WARP up to three times, each time with everything made anew. WARP builds a mesh wrong now and then, and then
+/// misses triangles that are there: `docs/guide/conformance.md`. What a backend does wrong is wrong every time. Only what
+/// was compared counts for that, never a call that failed, and each further round is told.
+priv fn ray_case(mut r: Run, case: RayCase) needs { bgame.Gpu, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let name = r.known[r.known.len() - 1].clone()
+    let how = try with_bag(mut r.trial, case)
+    for round in 2..=3u32 {
+        if !r.builds_wrong || how is .Err(_) || r.trial.faults.is_empty() { break }
+        std.sys.Stdio.write_out("again   $name, round $round, for WARP: ${r.trial.faults[0].label}: ${r.trial.faults[0].words}\n")?
+        r.trial.faults.clear()
+        r.trial.compared = 0
+        how = try with_bag(mut r.trial, case)
+    }
+    took(mut r, how)?
 }
 
 @derive(Copy, Eq)

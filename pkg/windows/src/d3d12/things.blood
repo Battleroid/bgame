@@ -131,6 +131,8 @@ priv fn destroy_texture(mut c: Card, index: u32) needs { Dx12 } {
 priv enum Use {
     Buffer { index: u32, need: u32, stages: bgame.ShaderStages }
     Texture { index: u32, part: Part, need: u32, stages: bgame.ShaderStages }
+    /// A scene for rays, which only compute shaders have. It has no state of its own: `RayOrder`.
+    Rays
 }
 
 priv struct GroupSlot {
@@ -183,10 +185,12 @@ priv fn write_view(mut c: Card, group: u32, e: bgame.LayoutEntry, r: bgame.Bindi
             }
             c.groups[group].uses.push(.Texture { index: t, part: p, need: if writes { IS_WRITTEN } else { texture_reads(v.desc()) }, stages: e.stages })
         }
+        .RayScene(s) => {
+            Dx12.view_rays(c.device, c.rays.scenes[s.index()].address, at)
+            c.groups[group].uses.push(.Rays)
+        }
         // Those are in the other heap.
         .Sampler { .. } => {}
-        // Without `limits().rays` none comes.
-        .RayScene(_) => {}
     }
 }
 

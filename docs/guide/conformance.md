@@ -18,6 +18,7 @@ build/conformance.exe sim
 - It ends with 0 when all is well, 1 when a case failed or the backend didn't open, 64 when it didn't understand.
 - A failure says the case, the comparison, the first wrong pixel with what came and what was wanted, how much it may be off and why, and how many pixels are wrong. `--save` writes both pictures as PNG, enlarged so that one pixel is easy to see, always opaque, gray where nothing is expected.
 - **`rays.*`** needs a card with units for rays, and says `skipped` on another, which has `rays.without` instead. With `--need-rays` that is a failure: say it wherever the card is known to have them, WARP and Mesa's Vulkan included, so that nothing is skipped by accident.
+- **On WARP a case for rays gets three rounds,** and says `again` for each further one. WARP builds a mesh wrong now and then, a C program without bgame shows the same, and rays then miss what is there. Every case can meet it, `rays.against_walk` in 3 to 5 of 100 runs. A mistake of the backend's that comes and goes can hide in this, so run the cases on a card as well, where one round has to do.
 - **`sim`** draws nothing and looks at no `software`. There a case has to keep every rule, and what copies, uploads and clears leave is compared.
 
 ## Add a backend
