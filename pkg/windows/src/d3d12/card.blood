@@ -65,6 +65,12 @@ priv linear struct Card {
     priv indexed_draws: Own<Indirect>
     priv dispatches: Own<Indirect>
     priv chunks: Vec<Chunk>
+    priv blocks: Vec<Block>
+    priv late: Vec<Late>
+    /// There are new buffers in blocks, and nobody told the card so far.
+    priv shared: bool
+    /// Those that may have to be zeroed: `BufferSlot.blank`.
+    priv blanks: Vec<u32>
     priv uploads: Vec<Upload>
     /// Some of them were for a submission that came to nothing.
     priv carried: bool
@@ -287,6 +293,8 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
     let target_step = Dx12.heap_step(device, TARGETS)
     let tears = Dx12.can_tear(factory) != 0
     let has_rays = rays.device is .Some(_)
+    let blocks: Vec<Block> = Vec.new_linear()
+    let late: Vec<Late> = Vec.new_linear()
     let limits = bgame.GpuLimits {
         api: .D3d12
         max_texture_size: 16_384
@@ -322,6 +330,10 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         indexed_draws: move indexed_draws
         dispatches: move dispatches
         chunks: Vec.new_linear()
+        blocks: move blocks
+        late: move late
+        shared: false
+        blanks: []
         uploads: []
         carried: false
         buffers: Vec.new_linear()
@@ -356,7 +368,7 @@ priv fn close_card(move m: std.sync.Mutex<Card>) -> u32 needs { Dx12 } {
     let c = std.sync.Mutex.into_inner(move m)
     // A card that is gone does nothing any more.
     let _ = try wait_until_quiet(mut c)
-    let Card { factory, device, notes, queue, timeline, quiet, list, recorders, views, samplers, targets, depths, zeros, draws, indexed_draws, dispatches, chunks, buffers, textures, renders, computes, stamps, rays, screen, .. } = move c
+    let Card { factory, device, notes, queue, timeline, quiet, list, recorders, views, samplers, targets, depths, zeros, draws, indexed_draws, dispatches, chunks, blocks, late, buffers, textures, renders, computes, stamps, rays, screen, .. } = move c
     close_rays(move rays)
     free(move list)
     recorders.drain_with { move r => free_recorder(move r) }
@@ -367,6 +379,11 @@ priv fn close_card(move m: std.sync.Mutex<Card>) -> u32 needs { Dx12 } {
     computes.drain_with { move p => free_pipeline(move p) }
     stamps.drain_with { move s => free_stamps(move s) }
     chunks.drain_with { move k => free_chunk(move k) }
+    late.drain_with { move l =>
+        let Late { held, .. } = move l
+        drop_held(move held)
+    }
+    close_blocks(move blocks)
     close_screen(move screen)
     close_views(move views)
     close_samplers(move samplers)

@@ -82,6 +82,8 @@ priv fn begin_submission(mut c: Card, number: u64) -> u32 needs { Dx12 } fails {
     c.submitted = number
     still_there(mut c)?
     sweep_chunks(mut c)
+    sweep_late(mut c)
+    sweep_blocks(mut c.blocks, number)
     sweep_views(mut c.views, c.done)
     sweep_rays(mut c.rays, c.done)
     let opened = try open_list(mut c)
@@ -236,10 +238,14 @@ priv fn clear_buffer(mut c: Card, slice: bgame.BufferSlice) needs { Dx12 } {
     let to = slice.buffer().index()
     want_buffer(mut c, to, IS_COPY_DST)
     flush(mut c)
+    zero(mut c, to, slice.offset(), slice.size())
+}
+/// Of a buffer that is ready for copies.
+priv fn zero(mut c: Card, to: u32, offset: u64, count: u64) needs { Dx12 } {
     let at: u64 = 0
-    while at < slice.size() {
-        let size = std.num.min<u64>(slice.size() - at, ZEROS)
-        Dx12.copy_buffer(c.list, c.buffers[to].memory, slice.offset() + at, lend(c.zeros), 0, size)
+    while at < count {
+        let size = std.num.min<u64>(count - at, ZEROS)
+        Dx12.copy_buffer(c.list, c.buffers[to].memory, offset + at, lend(c.zeros), 0, size)
         at += size
     }
 }

@@ -1,0 +1,278 @@
+/// The card's memory, for buffers and for what rays meet. A driver takes 0.2 ms for each piece that is asked of it, so many
+/// things share one, and get their part without it.
+///
+/// A buffer is a resource of its own in a heap that several share, for D3D12 keeps one state for all of a resource. Meshes and
+/// scenes for rays never change theirs, so they are parts of one large buffer.
+///
+/// `Gpu.Hosted` destroys nothing that the card still uses in a command. It doesn't know what this driver does by itself, zeros and
+/// the first contents of a scene, so for those `leave` waits.
+namespace bgame_windows.d3d12
+
+/// Where buffers in a heap begin.
+priv const BUFFER_ROOM: u64 = 65_536
+
+/// What the first block of a kind has, and what each one has when those before it have as much. They are no larger, for a single
+/// thing that outlives a level keeps all of its block: with 16 MB there were 130 MB left of a level that needed 535, and nothing
+/// was faster.
+priv const FIRST_BLOCK: u64 = 1_048_576
+priv const MOST_BLOCK: u64 = 2_097_152
+/// Something larger has its memory to itself.
+priv const MOST_SHARED: u64 = 524_288
+
+@derive(Copy, Eq)
+priv enum BlockKind { Buffers, Rays }
+
+/// Free bytes of a block.
+@derive(Copy, Eq, Show)
+priv struct Hole { priv at: u64, priv size: u64 }
+
+/// With neither of the two its place is free for the next one.
+priv linear struct Block {
+    priv kind: BlockKind
+    priv heap: Option<Own<Space>>
+    priv buffer: Option<Own<Memory>>
+    priv address: Address = Address {}
+    priv size: u64 = 0
+    /// In order, no two touching.
+    priv holes: Vec<Hole> = []
+    /// The last submission when it became empty.
+    priv empty_at: u64 = 0
+}
+
+/// A part of a block, until `let_go`.
+priv linear struct Spot { priv block: u32, priv at: u64, priv size: u64 }
+
+/// What a thing has of the card: an object, a part of a block, or both.
+priv linear struct Held { priv own: Option<Own<Memory>>, priv spot: Option<Spot> }
+
+@inline
+priv fn nothing_held() -> Held { Held { own: .None, spot: .None } }
+
+// --- Holes -----------------------------------------------------------------------------------
+
+/// Takes `size` bytes from the smallest hole that has them.
+priv fn take_hole(mut holes: Vec<Hole>, size: u64) -> Option<u64> requires size > 0 {
+    let best: Option<u64> = .None
+    for i in 0..holes.len() {
+        if holes[i].size < size { continue }
+        if best is .Some(b) && holes[b].size <= holes[i].size { continue }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .None }
+    let h = holes[i]
+    if h.size == size { let _ = holes.try_remove(i) } else { holes[i] = Hole { at: h.at + size, size: h.size - size } }
+    .Some(h.at)
+}
+
+/// Gives back what `take_hole` gave.
+priv fn give_hole(mut holes: Vec<Hole>, at: u64, size: u64) {
+    let i: u64 = 0
+    while i < holes.len() && holes[i].at < at { i += 1 }
+    let left = i > 0 && holes[i - 1].at + holes[i - 1].size == at
+    let right = i < holes.len() && at + size == holes[i].at
+    if left && right {
+        holes[i - 1].size += size + holes[i].size
+        let _ = holes.try_remove(i)
+    } else if left {
+        holes[i - 1].size += size
+    } else if right {
+        holes[i] = Hole { at, size: size + holes[i].size }
+    } else {
+        holes.push(Hole { at, size })
+        let k = holes.len() - 1
+        while k > i {
+            holes.swap(k, k - 1)
+            k -= 1
+        }
+    }
+}
+
+// --- Blocks ----------------------------------------------------------------------------------
+
+priv fn is_there(b: Block) -> bool { b.size > 0 }
+priv fn is_empty(b: Block) -> bool { b.holes.len() == 1 && b.holes[0].size == b.size }
+
+/// How large the next block is, when those of its kind have `before` bytes and `size` has to fit.
+priv fn next_block(size: u64, before: u64) -> u64 { std.num.max<u64>(size, std.num.clamp<u64>(before, FIRST_BLOCK, MOST_BLOCK)) }
+
+priv fn make_block(mut l: Log, device: Own<Device>, kind: BlockKind, size: u64) -> Block needs { Dx12 } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let b = Block { kind, heap: .None, buffer: .None, size }
+    match kind {
+        .Buffers => {
+            let made = Dx12.space(device, size, mut hr)
+            free_if(std.mem.replace(mut b.heap, move made))
+        }
+        .Rays => {
+            let made = Dx12.buffer(device, HEAP_DEFAULT, size, ALLOW_WRITES, IS_RAYS, mut hr)
+            if made is .Some(m) { b.address = Dx12.address(m) }
+            free_if(std.mem.replace(mut b.buffer, move made))
+        }
+    }
+    if b.heap is .None && b.buffer is .None {
+        free_block(move b)
+        fail wrong(mut l, hr, "memory for several things: CreateHeap or CreateCommittedResource", .OutOfMemory)
+    }
+    b.holes.push(Hole { at: 0, size })
+    b
+}
+priv fn free_block(move b: Block) needs { Dx12 } {
+    let Block { heap, buffer, .. } = move b
+    free_if(move heap)
+    free_if(move buffer)
+}
+/// After all that had a part of them.
+priv fn close_blocks(move all: Vec<Block>) needs { Dx12 } { all.drain_with { move b => free_block(move b) } }
+
+/// `size` bytes, a multiple of what begins where in that kind of block. An earlier block goes first, so that later and larger
+/// ones become empty.
+priv fn take_spot(mut l: Log, device: Own<Device>, mut all: Vec<Block>, kind: BlockKind, size: u64) -> Spot needs { Dx12 } fails { bgame.GpuError } {
+    let before: u64 = 0
+    let gap: Option<u64> = .None
+    for i in 0..all.len_linear() {
+        if !is_there(all.view_linear()[i]) {
+            gap = .Some(i)
+            continue
+        }
+        if all[i].kind != kind { continue }
+        if take_hole(mut all[i].holes, size) is .Some(at) { return Spot { block: i.to_u32(), at, size } }
+        before += all[i].size
+    }
+    let (whole, small) = (next_block(size, before), next_block(size, 0))
+    let made = try make_block(mut l, device, kind, whole)
+    let b = match move made {
+        .Ok(b) => b
+        // There may be enough for this one thing.
+        .Err(e) => if whole > small && e is .OutOfMemory { make_block(mut l, device, kind, small)? } else { fail e }
+    }
+    let at = take_hole(mut b.holes, size) ?? 0
+    let i = gap ?? all.len_linear()
+    if put_at(mut all, i.to_u32(), move b) is .Some(empty) { free_block(move empty) }
+    Spot { block: i.to_u32(), at, size }
+}
+
+/// Gives back all that a thing had. `now`: the last submission.
+priv fn let_go(mut all: Vec<Block>, move h: Held, now: u64) needs { Dx12 } {
+    let Held { own, spot } = move h
+    free_if(move own)
+    let .Some(s) = move spot else { return }
+    let Spot { block, at, size } = move s
+    give_hole(mut all[block].holes, at, size)
+    all[block].empty_at = now
+}
+/// The same when everything ends: `close_blocks` comes after it.
+priv fn drop_held(move h: Held) needs { Dx12 } {
+    let Held { own, spot } = move h
+    free_if(move own)
+    if move spot is .Some(s) { let Spot { .. } = move s }
+}
+
+/// What is destroyed while the card still fills it.
+priv linear struct Late { priv held: Held, priv until: u64 }
+
+/// Gives back what a thing had, once the card is done with submission `until`.
+priv fn leave(mut c: Card, move h: Held, until: u64) needs { Dx12 } {
+    if until > c.done { c.late.push_linear(Late { held: move h, until }) } else { let_go(mut c.blocks, move h, c.submitted) }
+}
+priv fn sweep_late(mut c: Card) needs { Dx12 } {
+    let i: u64 = 0
+    while i < c.late.len_linear() {
+        if c.late[i].until > c.done {
+            i += 1
+            continue
+        }
+        let gone = try c.late.swap_remove(i)
+        if move gone is .Ok(l) {
+            let Late { held, .. } = move l
+            let_go(mut c.blocks, move held, c.submitted)
+        }
+    }
+}
+
+/// The largest block that was empty for long. The first two small ones of each kind stay: those that it begins with. There are
+/// more when the card had no room for larger ones.
+priv fn spare_block(all: Vec<Block>, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let (buffers, rays) = (0u32, 0u32)
+    for i in 0..all.len_linear() {
+        if is_there(all.view_linear()[i]) && all[i].size <= FIRST_BLOCK {
+            let nth = if all[i].kind is .Rays { rays } else { buffers }
+            if all[i].kind is .Rays { rays += 1 } else { buffers += 1 }
+            if nth < 2 { continue }
+        }
+        if !is_there(all.view_linear()[i]) || !is_empty(all.view_linear()[i]) || all[i].empty_at + KEPT_FOR > now { continue }
+        if best is .Some(b) && all[b].size >= all[i].size { continue }
+        best = .Some(i)
+    }
+    best
+}
+/// Called once with each submission.
+priv fn sweep_blocks(mut all: Vec<Block>, now: u64) needs { Dx12 } {
+    if spare_block(all, now) is .Some(i) { free_block(std.mem.replace(mut all[i], Block { kind: .Buffers, heap: .None, buffer: .None })) }
+}
+
+// --- What has a part of them -----------------------------------------------------------------
+
+/// A buffer for the card alone, in the common state. Whether it holds anything at all, and not zeros: then `Card.shared` has to
+/// be set. That goes for new heaps, too: WARP gives what this program had in memory that it freed, whatever D3D12 promises.
+priv fn hold_buffer(mut l: Log, device: Own<Device>, mut all: Vec<Block>, size: u64, flags: u32) -> (Held, bool) needs { Dx12 } fails { bgame.GpuError } {
+    if size > MOST_SHARED {
+        let own = make_buffer(mut l, device, HEAP_DEFAULT, size, flags)?
+        return (Held { own: .Some(own), spot: .None }, false)
+    }
+    let spot = take_spot(mut l, device, mut all, .Buffers, round_up(size, BUFFER_ROOM))?
+    let (block, at) = (spot.block, spot.at)
+    let h = Held { own: .None, spot: .Some(spot) }
+    let hr = NOT_FAILED
+    let made: Option<Own<Memory>> = .None
+    if all[block].heap is .Some(heap) { free_if(std.mem.replace(mut made, Dx12.placed(device, heap, at, size, flags, IS_COMMON, mut hr))) }
+    if made is .None {
+        let_go(mut all, move h, all[block].empty_at)
+        free_if(move made)
+        fail wrong(mut l, hr, "CreatePlacedResource", .OutOfMemory)
+    }
+    free_if(std.mem.replace(mut h.own, move made))
+    (move h, true)
+}
+
+/// Memory that is an acceleration structure from its first moment to its last, and where it is.
+priv fn hold_rays(mut l: Log, device: Own<Device>, mut all: Vec<Block>, size: u64) -> (Held, Address) needs { Dx12 } fails { bgame.GpuError } {
+    // What a card says that is gone, before anybody noticed.
+    if size == 0 { fail wrong(mut l, NOT_FAILED, "asking for the size of what rays meet", .DeviceLost) }
+    let whole = round_up(size, RAY_STEP)
+    if whole > MOST_SHARED {
+        let hr = NOT_FAILED
+        let .Some(m) = Dx12.buffer(device, HEAP_DEFAULT, whole, ALLOW_WRITES, IS_RAYS, mut hr) else { fail wrong(mut l, hr, "CreateCommittedResource", .OutOfMemory) }
+        let address = Dx12.address(m)
+        return (Held { own: .Some(m), spot: .None }, address)
+    }
+    let spot = take_spot(mut l, device, mut all, .Rays, whole)?
+    let address = address_after(all[spot.block].address, spot.at)
+    (Held { own: .None, spot: .Some(spot) }, address)
+}
+
+/// Buffers have memory that others had before them, and D3D12 wants to hear that before their first use.
+@inline
+priv fn after_others() -> Barrier { Barrier { kind: 1, memory: NOWHERE } }
+
+/// Zeros for new buffers in a block, unless all of it is written anyway. Before the uploads.
+priv fn begin_buffers(mut c: Card) needs { Dx12 } {
+    if !c.shared { return }
+    c.shared = false
+    c.barriers.push(after_others())
+    flush(mut c)
+    for i in 0..c.blanks.len() { if c.buffers[c.blanks[i]].blank > 0 { want_buffer(mut c, c.blanks[i], IS_COPY_DST) } }
+    flush(mut c)
+    for i in 0..c.blanks.len() {
+        let b = c.blanks[i]
+        let size = c.buffers[b].blank
+        if size == 0 { continue }
+        zero(mut c, b, 0, size)
+        c.buffers[b].blank = 0
+        c.buffers[b].filled = c.submitted
+        // Nothing orders two copies to one place in a list, and an upload may come next.
+        want_buffer(mut c, b, IS_COPY_SRC)
+    }
+    c.blanks.clear()
+    flush(mut c)
+}
