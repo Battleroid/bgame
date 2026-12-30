@@ -91,6 +91,16 @@ priv linear struct Card {
     priv screen: Screen
 }
 
+// --- Room ------------------------------------------------------------------------------------
+
+// The lists that get longer when the card falls behind, or with what one picture happens to do, have their room from the start.
+// Otherwise one of them would ask for more in the middle of a game. All of it is a quarter of a megabyte.
+
+/// Submissions on their way at once, each with an allocator and maybe a chunk. More would be four pictures of 16.
+priv const MANY_SENT: u64 = 64
+/// What one submission writes, needs barriers for or measures, and what is given up while the card still fills it.
+priv const MANY_THINGS: u64 = 1024
+
 // --- Failures --------------------------------------------------------------------------------
 
 priv const NOT_FAILED: i32 = 0
@@ -288,13 +298,13 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
     errdefer free(move indexed_draws)
     let dispatches = make_indirect(mut log, device, 2, bgame.DISPATCH_INDIRECT_SIZE)?
     let rays = open_rays(device, list)
-    let recorders: Vec<Recorder> = Vec.new_linear()
+    let recorders: Vec<Recorder> = Vec.with_capacity(MANY_SENT)
     recorders.push_linear(move first)
     let target_step = Dx12.heap_step(device, TARGETS)
     let tears = Dx12.can_tear(factory) != 0
     let has_rays = rays.device is .Some(_)
-    let blocks: Vec<Block> = Vec.new_linear()
-    let late: Vec<Late> = Vec.new_linear()
+    let blocks: Vec<Block> = Vec.with_capacity(MANY_SENT)
+    let late: Vec<Late> = Vec.with_capacity(MANY_THINGS)
     let limits = bgame.GpuLimits {
         api: .D3d12
         max_texture_size: 16_384
@@ -329,12 +339,12 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         draws: move draws
         indexed_draws: move indexed_draws
         dispatches: move dispatches
-        chunks: Vec.new_linear()
+        chunks: Vec.with_capacity(MANY_SENT)
         blocks: move blocks
         late: move late
         shared: false
-        blanks: []
-        uploads: []
+        blanks: Vec.with_capacity(MANY_THINGS)
+        uploads: Vec.with_capacity(MANY_THINGS)
         carried: false
         buffers: Vec.new_linear()
         textures: Vec.new_linear()
@@ -346,8 +356,8 @@ priv fn open_card(window: Option<bgame.Win32Window>, o: Options) -> std.sync.Mut
         computes: Vec.new_linear()
         stamps: Vec.new_linear()
         rays: move rays
-        barriers: []
-        stamped: []
+        barriers: Vec.with_capacity(MANY_THINGS)
+        stamped: Vec.with_capacity(MANY_THINGS)
         screen: Screen { window, chain: .None, turn: .None, begun: false, pictures: Vec.new_linear(), size: bgame.SurfaceSize { width: 0, height: 0 }, vsync: true, tears, frame: .None }
     })
 }
