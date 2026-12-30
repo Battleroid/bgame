@@ -82,7 +82,7 @@ A thread that has no turn is late with everything, so `poll` can still end late 
 - **Tests change no real screen:** after `Win.rehearse` the thread only acts as if it had. Everything else is as it is.
 - **`examples/modes`** goes through all modes with each graphics API and its own checks on. `modes list` changes nothing, `modes d3d12` covers each screen for a moment, `modes d3d12 take` really changes one, and `modes stay` keeps it for ten seconds, to switch away from it or kill it.
 
-Measured with two screens of 2560 x 1440, one of them taken with 1280 x 720: `set_mode` takes 1.2 to 3.3 s, which is the screen's own time, and 10 ms where no mode changes. After a kill the screen was back in a second. With Vulkan on NVIDIA up to 1.2 s pass without a picture after a change, with the others 20 ms.
+Measured with two screens of 2560 x 1440, one of them taken with 1280 x 720: `set_mode` takes 1.2 to 3.3 s, which is the screen's own time, and 10 ms where no mode changes. After a kill the screen was back in a second. After a change up to 1.2 s more may pass without a picture, while `present` waits for the screen: seen with Vulkan and D3D11 on NVIDIA, not each time.
 
 D3D11 and D3D12 switch off DXGI's own Alt+Enter.
 
