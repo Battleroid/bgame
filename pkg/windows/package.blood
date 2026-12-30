@@ -190,6 +190,8 @@ Package {
             "bgame_d3d12_shader_model",
             "bgame_d3d12_removed",
             "bgame_d3d12_remove",
+            "bgame_d3d12_fence_set",
+            "bgame_d3d12_queue_wait",
             "bgame_d3d12_device5",
             "bgame_d3d12_notes",
             "bgame_d3d12_notes_leave_out",

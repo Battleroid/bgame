@@ -212,25 +212,33 @@ test "what a level needed goes when nothing wants it, the largest first, and eno
     }
     assert [c.size / mb for c in rested] == [1, 1, 2, 4, 8, 16, 16, 16]
     assert next_chunk(20 * mb + 1, 0) == 20 * mb + 256
-    assert spare_chunk(rested, 0, 10 + KEPT_FOR - 1) == .None
+    assert spare_chunk(rested, Kept {}, 10 + KEPT_FOR - 1) == .None
     // One of them is in use again.
     rested[2].until = 100
     let went: Vec<u64> = []
-    while spare_chunk(rested, 0, 10 + KEPT_FOR) is .Some(i) {
+    while spare_chunk(rested, Kept {}, 10 + KEPT_FOR) is .Some(i) {
         let .Some(c) = (try rested.swap_remove(i)).ok() else { break }
         went.push(c.size / mb)
         drop_chunk(move c)
     }
-    assert went == [16, 16, 16, 8]
-    // With enough of them in use the last ones go, too.
-    assert spare_chunk(rested, 8 * mb, 10 + KEPT_FOR) is .Some(_)
+    // As many small ones stay as pictures can be on their way, however much is in them.
+    assert went == [16, 16, 16]
+    // With one more in use the largest of them may go.
+    assert spare_chunk(rested, Kept { count: 1, bytes: 8 * mb }, 10 + KEPT_FOR) is .Some(_)
+    Vec.drain_with(move rested) { move c => drop_chunk(move c) }
+    // Those that a picture needs outlive one of 7 MB, and it stays with them: without it too little is left.
+    let rested: Vec<Chunk> = [chunk_of(7 * mb, 10)]
+    for _ in 0..LEAST_CHUNKS { rested.push(chunk_of(mb, 10)) }
+    assert spare_chunk(rested, Kept {}, 10 + KEPT_FOR) == .Some(1)
+    if rested.try_pop() is .Some(c) { drop_chunk(move c) }
+    assert spare_chunk(rested, Kept {}, 10 + KEPT_FOR) == .None
     Vec.drain_with(move rested) { move c => drop_chunk(move c) }
     // One huge upload doesn't stay, alone or beside small ones.
     let rested: Vec<Chunk> = []
     rested.push(chunk_of(200 * mb, 10))
-    assert spare_chunk(rested, 0, 10 + KEPT_FOR) == .Some(0)
+    assert spare_chunk(rested, Kept {}, 10 + KEPT_FOR) == .Some(0)
     for _ in 0u32..3 { rested.push(chunk_of(mb, 10)) }
-    assert spare_chunk(rested, 0, 10 + KEPT_FOR) == .Some(0)
+    assert spare_chunk(rested, Kept {}, 10 + KEPT_FOR) == .Some(0)
     Vec.drain_with(move rested) { move c => drop_chunk(move c) }
 }
 

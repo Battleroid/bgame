@@ -10,13 +10,19 @@ priv const FIRST_CHUNK: u64 = 1_048_576
 priv const MOST_CHUNK: u64 = 16_777_216
 /// So many bytes of chunks are never given back, so that what a picture needs is there. A larger one doesn't count for that.
 priv const ALWAYS_KEPT: u64 = 8_388_608
+/// How many chunks the lists hold without growing. A level of 200 MB needs fewer.
+priv const CHUNK_ROOM: u64 = 32
 /// The others go when so many submissions did without them, one with each submission.
 priv const KEPT_FOR: u64 = 120
-/// As many pictures as `bgame.Frames` lets the card be behind, each with a chunk of its own. They are made at the first upload:
-/// otherwise the last of them would only be made when the card falls behind for the first time, in the middle of a game.
-priv const PICTURES: u64 = 4
-/// Where a copy may begin: more than any pixel or `optimalBufferCopyOffsetAlignment` wants on the cards there are.
-priv const STAGE_ALIGN: u64 = 256
+/// As many pictures as `bgame.Frames` lets the card be behind. Each needs commands and a chunk of its own, and the next one may be
+/// written before `Frames.begin` waits. So many are there from the first one on, and stay: otherwise the last of them would be made
+/// when the card falls behind for the first time, in the middle of a game.
+priv const BEHIND: u64 = bgame.MAX_FRAMES.to_u64()
+priv const LEAST_CHUNKS: u64 = BEHIND + 1
+/// Where the bytes of a picture may begin: more than any pixel or `optimalBufferCopyOffsetAlignment` wants on the cards there are.
+/// Those of a buffer may begin anywhere.
+priv const TEXTURE_STEP: u64 = 256
+priv const BUFFER_STEP: u64 = 16
 
 @derive(Copy)
 priv enum Pending {
@@ -42,11 +48,12 @@ priv fn for_scene(p: Pending, id: u64) -> bool {
 @derive(Copy)
 priv struct Stage { priv source: BufferHandle, priv offset: u64, priv mapped: MappedHandle, priv at: u64 }
 
-priv fn stage(mut s: State, size: u64) -> Stage needs { Vk } fails { Refused } {
-    let room = s.filling.len() > 0 && s.filling[s.filling.len() - 1].size - round_up(s.filling[s.filling.len() - 1].used, STAGE_ALIGN) >= size
+/// It begins at a multiple of `step`.
+priv fn stage(mut s: State, size: u64, step: u64) -> Stage needs { Vk } fails { Refused } {
+    let room = s.filling.len() > 0 && round_up(s.filling[s.filling.len() - 1].used, step) + size <= s.filling[s.filling.len() - 1].size
     if !room {
         if !s.staged {
-            while s.resting.len() < PICTURES { s.resting.push(new_chunk(mut s, FIRST_CHUNK)?) }
+            while s.resting.len() < LEAST_CHUNKS { s.resting.push(new_chunk(mut s, FIRST_CHUNK)?) }
             s.staged = true
         }
         // A picture has waited for an older one by now, and what that had is free before anything new is made.
@@ -60,7 +67,7 @@ priv fn stage(mut s: State, size: u64) -> Stage needs { Vk } fails { Refused } {
         }
     }
     let last = s.filling.len() - 1
-    let offset = round_up(s.filling[last].used, STAGE_ALIGN)
+    let offset = round_up(s.filling[last].used, step)
     s.filling[last].used = offset + size
     let .Some(mapped) = s.filling[last].object.room.mapped else { fail refused(.MapMemory, VK_ERROR_MEMORY_MAP_FAILED) }
     Stage { source: s.filling[last].object.handle, offset, mapped, at: s.filling[last].object.room.at + offset }
@@ -72,7 +79,7 @@ priv fn new_chunk(mut s: State, size: u64) -> Chunk needs { Vk } fails { Refused
 
 /// How large a chunk for `size` bytes is, when the same submission already has chunks of `before` bytes.
 priv fn next_chunk(size: u64, before: u64) -> u64 {
-    round_up(std.num.max<u64>(size, std.num.min<u64>(MOST_CHUNK, std.num.max<u64>(FIRST_CHUNK, before))), STAGE_ALIGN)
+    round_up(std.num.max<u64>(size, std.num.min<u64>(MOST_CHUNK, std.num.max<u64>(FIRST_CHUNK, before))), TEXTURE_STEP)
 }
 
 priv fn has_rested(s: State, size: u64) -> bool {
@@ -121,24 +128,33 @@ priv fn free_flown(mut s: State, done: u64) {
 /// Called once with each submission.
 priv fn rest_chunks(mut s: State, done: u64) needs { Vk } {
     free_flown(mut s, done)
-    let busy: u64 = 0
-    for c in s.filling { busy += c.size }
-    for c in s.flying { busy += c.size }
+    let busy = Kept {}
+    for c in s.filling { busy.add(c.size) }
+    for c in s.flying { busy.add(c.size) }
     if spare_chunk(s.resting, busy, s.sent) is .Some(i) {
         let .Some(c) = (try s.resting.swap_remove(i)).ok() else { return }
         close_chunk(s.d, mut s.heap, move c)
     }
 }
 
-/// The largest free chunk that nothing wanted for long, unless it is a small one and too little would be left. `busy`: bytes of those that
-/// aren't free. `now`: the submission that is being made.
-priv fn spare_chunk(resting: Vec<Chunk>, busy: u64, now: u64) -> Option<u64> {
+/// Chunks that are small enough to stay, and their bytes.
+@derive(Copy)
+priv struct Kept { priv count: u64 = 0, priv bytes: u64 = 0 }
+priv fn Kept.add(mut k: Kept, size: u64) {
+    if size > ALWAYS_KEPT { return }
+    k.count += 1
+    k.bytes += size
+}
+
+/// The largest free chunk that nothing wanted for long, unless it is a small one and too few or too little would be left. `busy`: those
+/// that aren't free. `now`: the submission that is being made.
+priv fn spare_chunk(resting: Vec<Chunk>, busy: Kept, now: u64) -> Option<u64> {
     let all = busy
-    for c in resting { all += c.size }
+    for c in resting { all.add(c.size) }
     let best: Option<u64> = .None
     for i in 0..resting.len() {
         let c = resting[i]
-        if c.until + KEPT_FOR > now || (c.size <= ALWAYS_KEPT && all - c.size < ALWAYS_KEPT) { continue }
+        if c.until + KEPT_FOR > now || (c.size <= ALWAYS_KEPT && (all.count <= LEAST_CHUNKS || all.bytes - c.size < ALWAYS_KEPT)) { continue }
         if best is .Some(b) && resting[b].size >= c.size { continue }
         best = .Some(i)
     }
@@ -146,7 +162,7 @@ priv fn spare_chunk(resting: Vec<Chunk>, busy: u64, now: u64) -> Option<u64> {
 }
 
 priv fn put_buffer(mut s: State, id: u32, at: u64, bytes: [u8]) needs { Vk } fails { Refused } {
-    let to = stage(mut s, bytes.len())?
+    let to = stage(mut s, bytes.len(), BUFFER_STEP)?
     Vk.put(to.mapped, to.at, bytes)
     s.pending.push(.CopyBuffer { buffer: id, at, size: bytes.len(), source: to.source, offset: to.offset })
     s.buffer_states[id].waits = true
@@ -154,7 +170,7 @@ priv fn put_buffer(mut s: State, id: u32, at: u64, bytes: [u8]) needs { Vk } fai
 
 priv fn put_texture(mut s: State, id: u32, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) needs { Vk } fails { Refused } {
     let (row, step) = (layout.tight_bpr(), layout.aligned_bpr())
-    let to = stage(mut s, layout.tight_bytes())?
+    let to = stage(mut s, layout.tight_bytes(), TEXTURE_STEP)?
     if row == step {
         Vk.put(to.mapped, to.at, bytes[0..layout.tight_bytes()])
     } else {
