@@ -141,7 +141,7 @@ priv fn after_rays() -> Barrier { Barrier { kind: 2, memory: NOWHERE } }
 
 /// Asks for what rays need, and goes without if it isn't all there.
 priv fn open_rays(device: Own<Device>, list: Own<Commands>) -> Rays needs { Dx12 } {
-    let r = Rays { device: .None, list: .None, work: .None, work_at: Address {}, work_size: 0, wanted: 0, old: Vec.new_linear(), order: RayOrder {}, meshes: Vec.new_linear(), nobody: RayMeshSlot { held: nothing_held() }, scenes: Vec.new_linear(), bytes: [] }
+    let r = Rays { device: .None, list: .None, work: .None, work_at: Address {}, work_size: 0, wanted: 0, old: Vec.with_capacity(8), order: RayOrder {}, meshes: Vec.new_linear(), nobody: RayMeshSlot { held: nothing_held() }, scenes: Vec.new_linear(), bytes: [] }
     if Dx12.ray_tier(device) < RAYS_FROM_SHADERS || Dx12.shader_model(device, RAY_SHADERS) < RAY_SHADERS { return r }
     let hr = NOT_FAILED
     let .Some(later) = Dx12.device5(device, mut hr) else { return r }

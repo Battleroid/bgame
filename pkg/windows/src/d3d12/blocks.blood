@@ -113,6 +113,8 @@ priv fn make_block(mut l: Log, device: Own<Device>, kind: BlockKind, size: u64) 
         free_block(move b)
         fail wrong(mut l, hr, "memory for several things: CreateHeap or CreateCommittedResource", .OutOfMemory)
     }
+    // At worst every other of the smallest parts is free.
+    b.holes.reserve(size / (if kind is .Rays { RAY_STEP } else { BUFFER_ROOM }) / 2 + 1)
     b.holes.push(Hole { at: 0, size })
     b
 }

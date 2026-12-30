@@ -11,7 +11,16 @@ priv struct Room { priv size: u32, priv next: u32 = 0, priv taken: u32 = 0, priv
 
 priv const SIZES: u32 = 5
 
-priv fn room_new(size: u32) -> Room { Room { size, free: [[], [], [], [], []] } }
+/// Its lists have room for all that can ever be free, so giving back never allocates.
+priv fn room_new(size: u32) -> Room {
+    let r = Room { size: 0, free: [[], [], [], [], []] }
+    room_grow(mut r, size)
+    r
+}
+priv fn room_grow(mut r: Room, size: u32) {
+    r.size = size
+    for i in 0..SIZES { r.free[i].reserve((size >> i).to_u64() - r.free[i].len()) }
+}
 
 /// The smallest run that `count` places fit in, as a power of 2.
 priv fn run_for(count: u32) -> u32 requires count >= 1 && count <= 16 {
@@ -81,7 +90,7 @@ priv fn open_views(mut l: Log, device: Own<Device>) -> ViewHeap needs { Dx12 } f
     errdefer free(move kept)
     let shown = make_heap(mut l, device, VIEWS, FIRST_VIEWS, true)?
     let (kept_at, shown_at, card_at) = (Dx12.heap_cpu(kept), Dx12.heap_cpu(shown), Dx12.heap_gpu(shown))
-    ViewHeap { kept: move kept, shown: move shown, kept_at, shown_at, card_at, step: Dx12.heap_step(device, VIEWS), room: room_new(FIRST_VIEWS), old: Vec.new_linear() }
+    ViewHeap { kept: move kept, shown: move shown, kept_at, shown_at, card_at, step: Dx12.heap_step(device, VIEWS), room: room_new(FIRST_VIEWS), old: Vec.with_capacity(8) }
 }
 
 priv fn close_views(move v: ViewHeap) needs { Dx12 } {
@@ -120,7 +129,7 @@ priv fn take_views(mut l: Log, device: Own<Device>, mut v: ViewHeap, run: u32, u
     let (kept_at, shown_at) = (Dx12.heap_cpu(kept), Dx12.heap_cpu(shown))
     Dx12.copy_descriptors(device, size, kept_at, v.kept_at, VIEWS)
     Dx12.copy_descriptors(device, size, shown_at, v.kept_at, VIEWS)
-    v.room.size = more
+    room_grow(mut v.room, more)
     // The new half is as long as all there was, so any run fits.
     let .Some(at) = room_take(mut v.room, run) else { fail .OutOfMemory }
     v.card_at = Dx12.heap_gpu(shown)
@@ -149,7 +158,7 @@ priv const NO_SAMPLER: SamplerState = SamplerState { filter: 0, u: 3, v: 3, anis
 priv fn open_samplers(mut l: Log, device: Own<Device>) -> SamplerHeap needs { Dx12 } fails { bgame.GpuError } {
     let heap = make_heap(mut l, device, SAMPLERS, MOST_SAMPLERS, true)?
     let (at, card_at) = (Dx12.heap_cpu(heap), Dx12.heap_gpu(heap))
-    SamplerHeap { heap: move heap, at, card_at, step: Dx12.heap_step(device, SAMPLERS), room: room_new(MOST_SAMPLERS), sets: [] }
+    SamplerHeap { heap: move heap, at, card_at, step: Dx12.heap_step(device, SAMPLERS), room: room_new(MOST_SAMPLERS), sets: Vec.with_capacity(64) }
 }
 priv fn close_samplers(move s: SamplerHeap) needs { Dx12 } {
     let SamplerHeap { heap, .. } = move s

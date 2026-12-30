@@ -283,6 +283,86 @@ test "life: nothing is made when the card falls behind" { provide { Dx12, Hold }
 @tag("gpu")
 test "life: nothing is made when the card falls behind, on the card" { provide { Dx12, Hold } { verify_behind(ON_CARD)? } }
 
+/// How many submissions the card can be behind when a game with two pictures on their way draws each in four: a menu, a scene, a
+/// panel over it, and all of it stretched to the window.
+priv const SENT: u32 = 8
+priv const EACH: u32 = 12
+
+/// Everything that makes a list of the driver longer while the card stands: submissions with writes of their own, new buffers and
+/// scenes, places for the views of groups. All of it is given up while the card still stands, out of order.
+priv fn send_and_drop(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
+    let rays = c.rays.device is .Some(_)
+    let views: [u32; 96] = [0; 96]
+    for i in 0..SENT {
+        for k in 0..EACH {
+            let b = i * EACH + k
+            new_buffer(mut c, b, 256)?
+            write_buffer(mut c, b, 16, b"0123456789abcdef")?
+            views[b] = take_views(mut c.log, c.device, mut c.views, k % 3, c.submitted)?
+        }
+        if rays { create_ray_scene(mut c, i, bgame.RaySceneDesc { instances: 4 })? }
+        let number = c.submitted + 1
+        let r = begin_submission(mut c, number)?
+        for k in 0..EACH { want_buffer(mut c, i * EACH + k, IS_COPY_SRC) }
+        end_submission(mut c, r, number)?
+    }
+    for i in 0..SENT * EACH {
+        let k = i * 5 % (SENT * EACH)
+        destroy_buffer(mut c, k)
+        room_give(mut c.views.room, views[k], k % EACH % 3)
+    }
+    if rays { for i in 0..SENT { destroy_ray_scene(mut c, i * 3 % SENT) } }
+}
+@budget(max_heap_allocs: 0)
+priv fn fall_far_behind(mut c: Card, gate: Own<Timeline>) needs { Dx12, Hold } fails { bgame.GpuError } {
+    if Hold.wait(c.queue, gate, 1) < 0 { fail .Unsupported }
+    let sent = try send_and_drop(mut c)
+    let went = Hold.go_on(gate, 1)
+    sent?
+    if went < 0 { fail .Unsupported }
+    wait_for(mut c, c.submitted)?
+    sweep_late(mut c)
+}
+priv fn lists_hold(mut c: Card) needs { Dx12, Hold } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(gate) = Dx12.fence(c.device, mut hr) else { fail .Unsupported }
+    defer free(move gate)
+    // What a program has at once has its places, and its memory, from when it was made. Chunks and allocators are asked of the
+    // driver, but the lists that hold them are ours.
+    c.buffers.reserve(128)
+    c.rays.scenes.reserve(16)
+    for i in 0..SENT * EACH {
+        new_buffer(mut c, i, 256)?
+        send_nothing(mut c)?
+    }
+    if c.rays.device is .Some(_) {
+        for i in 0..SENT { create_ray_scene(mut c, i, bgame.RaySceneDesc { instances: 4 })? }
+        for i in 0..SENT { destroy_ray_scene(mut c, i) }
+    }
+    for i in 0..SENT * EACH { destroy_buffer(mut c, i) }
+    for _ in 0..4u32 {
+        new_buffer(mut c, 0, 256)?
+        write_buffer(mut c, 0, 0, b"0123456789abcdef")?
+        send_nothing(mut c)?
+        destroy_buffer(mut c, 0)
+    }
+    fall_far_behind(mut c, gate)?
+    // It really was that far behind.
+    assert c.recorders.len_linear() >= SENT.to_u64() && c.late.len_linear() == 0
+}
+priv fn verify_lists(o: Options) needs { Dx12, Hold } fails { bgame.GpuError } {
+    let before = close_card(open_card(.None, o)?)
+    let m = open_card(.None, o)?
+    let r = m.with { mut c => try lists_hold(mut c) }
+    assert r is .Ok(_)
+    assert close_card(move m) == before
+}
+@target(os: "windows")
+test "life: no list grows when the card falls behind" { provide { Dx12, Hold } { verify_lists(ON_WARP)? } }
+@target(os: "windows")
+@tag("gpu")
+test "life: no list grows when the card falls behind, on the card" { provide { Dx12, Hold } { verify_lists(ON_CARD)? } }
+
 test "life: parts of a block never overlap, and all of it comes back" (seed: u64, mut t: std.Tape) {
     let holes: Vec<Hole> = [Hole { at: 0, size: 256 }]
     let taken: Vec<bool> = Vec.filled(256, false)
@@ -514,6 +594,23 @@ test "life: a driver that gives no memory" {
         let _ = close_card(move m)
         assert holders()? == 0
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_a_room(mut r: Room, run: u32) -> bool {
+    let count = r.size >> run
+    for _ in 0..count { if room_take(mut r, run) is .None { return false } }
+    // The last one stays, for with nobody left the lists are cleared.
+    for i in 1..count { room_give(mut r, i << run, run) }
+    let whole = r.free[run].len() == count.to_u64() - 1
+    room_give(mut r, 0, run)
+    whole
+}
+test "life: giving back places for descriptors never allocates" {
+    let r = room_new(512)
+    for run in 0..SIZES { assert empty_a_room(mut r, run) }
+    room_grow(mut r, 1024)
+    for run in 0..SIZES { assert empty_a_room(mut r, run) }
 }
 
 test "life: runs of descriptors never overlap" (seed: u64, mut t: std.Tape) {
