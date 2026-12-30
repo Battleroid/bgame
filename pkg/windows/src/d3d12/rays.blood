@@ -322,7 +322,7 @@ priv fn put_places(mut c: Card, index: u32, all: [bgame.RayInstance]) needs { Dx
     }
 }
 priv fn put_piece(mut c: Card, index: u32, offset: u64, size: u64) needs { Dx12 } fails { bgame.GpuError } {
-    let (chunk, from) = take_room(mut c, size)?
+    let (chunk, from) = take_room(mut c, size, BUFFER_STEP)?
     let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
     Dx12.put(m, from, c.rays.bytes[0..size])
     c.uploads.push(.Places { chunk, from, to: index, offset, size })

@@ -187,11 +187,13 @@ test "life: memory of uploads goes when nothing wants it, the largest first, and
         let Chunk { own, .. } = std.mem.replace(mut chunks[i], no_chunk())
         no_object(move own)
     }
-    // Without the 4 there would be less than 8 in small ones. The large one that is being filled doesn't count.
-    assert went == [16, 16, 8]
-    // As many small ones as there are pictures on their way stay, however much is in them.
-    chunks[3].size = 7 * mb
-    chunks[2].size = 7 * mb
+    // The large one that is being filled doesn't count, and of small ones as many stay as pictures can be on their way.
+    assert went == [16, 16]
+    // With more of them, too little may not be left either.
+    chunks[4].size = mb
+    chunks[5].size = 2 * mb
+    assert spare_chunk(chunks, 10, 10 + KEPT_FOR) == .Some(2)
+    chunks[3].size = mb
     assert spare_chunk(chunks, 10, 10 + KEPT_FOR) == .None
     // One huge upload doesn't stay, though little is left without it.
     chunks[7].until = 10
@@ -221,15 +223,25 @@ priv fn made_so_far(c: Card) -> (u64, u64) {
     for i in 0..c.chunks.len_linear() { if c.chunks[i].own is .Some(_) { count += 1 } }
     (count, c.recorders.len_linear())
 }
-/// Four pictures while the card stands still.
+/// Four pictures of many small things and a large one, and what the next one begins with.
+priv fn send_four(mut c: Card, bytes: [u8]) needs { Dx12 } fails { bgame.GpuError } {
+    for _ in 0..BEHIND {
+        for i in 0..2000u64 { write_buffer(mut c, 0, i * 64, bytes[0..64])? }
+        send_bytes(mut c, bytes)?
+    }
+    write_buffer(mut c, 0, 0, bytes)?
+}
+/// While the card stands still.
 priv fn fall_behind(mut c: Card, gate: Own<Timeline>, turn: u64, bytes: [u8]) needs { Dx12, Hold } fails { bgame.GpuError } {
     let before = c.submitted
     assert Hold.wait(c.queue, gate, turn) >= 0
-    for _ in 0..BEHIND { send_bytes(mut c, bytes)? }
+    let sent = try send_four(mut c, bytes)
     look(mut c)
     // It really stood still.
-    assert c.done == before
+    let stood = c.done == before
     assert Hold.go_on(gate, turn) >= 0
+    sent?
+    assert stood
     wait_for(mut c, c.submitted)?
 }
 

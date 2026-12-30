@@ -6,10 +6,14 @@ namespace bgame_windows.d3d12
 /// a picture gets by with little, and a level that is loaded at once with few chunks.
 priv const FIRST_CHUNK: u64 = 1_048_576
 priv const MOST_CHUNK: u64 = 16_777_216
-/// As many pictures as `bgame.Frames` lets the card be behind. Each needs a chunk and an allocator of its own, so that many are
-/// there from the first one on, and stay: otherwise the last of them would be made when the card falls behind for the first
-/// time, in the middle of a game.
+/// As many pictures as `bgame.Frames` lets the card be behind. Each needs an allocator and a chunk of its own, and the next one
+/// may be written before `Frames.begin` waits. So many are there from the first one on, and stay: otherwise the last of them
+/// would be made when the card falls behind for the first time, in the middle of a game.
 priv const BEHIND: u64 = bgame.MAX_FRAMES.to_u64()
+priv const LEAST_CHUNKS: u64 = BEHIND + 1
+/// Where the bytes of a texture begin in a chunk, as D3D12 wants it. Those of a buffer may begin anywhere.
+priv const TEXTURE_STEP: u64 = 512
+priv const BUFFER_STEP: u64 = 16
 /// So many bytes of chunks are never given back, so that what a picture needs is there. A larger one doesn't count for that.
 priv const ALWAYS_KEPT: u64 = 8_388_608
 /// The others go when so many submissions did without them, one with each submission.
@@ -42,9 +46,9 @@ priv fn free_chunk(move k: Chunk) needs { Dx12 } {
 }
 
 /// Whether an open chunk, or one that the card is done with, has room.
-priv fn chunk_fits(k: Chunk, size: u64, done: u64) -> bool {
-    let used = if k.until == STILL_OPEN { k.used } else if k.until <= done { 0 } else { return false }
-    k.own is .Some(_) && size <= k.size - used
+priv fn chunk_fits(k: Chunk, size: u64, step: u64, done: u64) -> bool {
+    let used = if k.until == STILL_OPEN { round_up(k.used, step) } else if k.until <= done { 0 } else { return false }
+    k.own is .Some(_) && used + size <= k.size
 }
 
 /// How large a chunk for `size` bytes is, when the same submission already has chunks of `before` bytes.
@@ -52,13 +56,13 @@ priv fn next_chunk(size: u64, before: u64) -> u64 { std.num.max<u64>(size, std.n
 
 /// A chunk with room for `size` bytes, and how much the open ones have. An open one if there is one, else the smallest free
 /// one: so the large ones rest first.
-priv fn find_chunk(chunks: Vec<Chunk>, size: u64, done: u64) -> (Option<u32>, u64) {
+priv fn find_chunk(chunks: Vec<Chunk>, size: u64, step: u64, done: u64) -> (Option<u32>, u64) {
     let at: Option<u32> = .None
     let before: u64 = 0
     for i in 0..chunks.len_linear() {
         let open = chunks[i].until == STILL_OPEN
         if open { before += chunks[i].size }
-        if !chunk_fits(chunks.view_linear()[i], size, done) { continue }
+        if !chunk_fits(chunks.view_linear()[i], size, step, done) { continue }
         if open { return (.Some(i.to_u32()), before) }
         if at is .Some(b) && chunks[b].size <= chunks[i].size { continue }
         at = .Some(i.to_u32())
@@ -66,23 +70,22 @@ priv fn find_chunk(chunks: Vec<Chunk>, size: u64, done: u64) -> (Option<u32>, u6
     (at, before)
 }
 
-/// `size` bytes from a multiple of 512 on, as textures want them: which chunk, and where in it.
-priv fn take_room(mut c: Card, size: u64) -> (u32, u64) needs { Dx12 } fails { bgame.GpuError } {
-    while c.chunks.len_linear() < BEHIND { let _ = add_chunk(mut c, FIRST_CHUNK)? }
-    let whole = round_up(size, 512)
-    let (at, before) = find_chunk(c.chunks, whole, c.done)
+/// `size` bytes from a multiple of `step` on: which chunk, and where in it.
+priv fn take_room(mut c: Card, size: u64, step: u64) -> (u32, u64) needs { Dx12 } fails { bgame.GpuError } {
+    while c.chunks.len_linear() < LEAST_CHUNKS { let _ = add_chunk(mut c, FIRST_CHUNK)? }
+    let (at, before) = find_chunk(c.chunks, size, step, c.done)
     if at is .None {
         // Before anything new is made: the card may have come further since somebody asked.
         still_there(mut c)?
-        at = find_chunk(c.chunks, whole, c.done).0
+        at = find_chunk(c.chunks, size, step, c.done).0
     }
-    let i = at ?? add_chunk(mut c, next_chunk(whole, before))?
+    let i = at ?? add_chunk(mut c, next_chunk(size, before))?
     if c.chunks[i].until != STILL_OPEN {
         c.chunks[i].used = 0
         c.chunks[i].until = STILL_OPEN
     }
-    let from = c.chunks[i].used
-    c.chunks[i].used += whole
+    let from = round_up(c.chunks[i].used, step)
+    c.chunks[i].used = from + size
     (i, from)
 }
 
@@ -119,7 +122,7 @@ priv fn spare_chunk(chunks: Vec<Chunk>, done: u64, now: u64) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..chunks.len_linear() {
         let (size, until) = (chunks[i].size, chunks[i].until)
-        if size == 0 || until > done || until + KEPT_FOR > now || (size <= ALWAYS_KEPT && (count <= BEHIND || all - size < ALWAYS_KEPT)) { continue }
+        if size == 0 || until > done || until + KEPT_FOR > now || (size <= ALWAYS_KEPT && (count <= LEAST_CHUNKS || all - size < ALWAYS_KEPT)) { continue }
         if best is .Some(b) && chunks[b].size >= size { continue }
         best = .Some(i)
     }
@@ -128,7 +131,7 @@ priv fn spare_chunk(chunks: Vec<Chunk>, done: u64, now: u64) -> Option<u64> {
 
 priv fn write_buffer(mut c: Card, index: u32, offset: u64, bytes: [u8]) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
-    let (chunk, from) = take_room(mut c, bytes.len())?
+    let (chunk, from) = take_room(mut c, bytes.len(), BUFFER_STEP)?
     let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
     Dx12.put(m, from, bytes)
     c.uploads.push(.Buffer { chunk, from, to: index, offset, size: bytes.len() })
@@ -138,7 +141,7 @@ priv fn write_texture(mut c: Card, index: u32, at: bgame.TextureOrigin, layout: 
     alive(c)?
     let (row, rows, apart) = (layout.tight_bpr(), layout.height().to_u64(), layout.aligned_bpr())
     let pitch = round_up(row, 256)
-    let (chunk, from) = take_room(mut c, pitch * rows)?
+    let (chunk, from) = take_room(mut c, pitch * rows, TEXTURE_STEP)?
     let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
     if apart == pitch { Dx12.put(m, from, bytes[0..pitch * (rows - 1) + row]) }
     else { for y in 0..rows { Dx12.put(m, from + y * pitch, bytes[y * apart..y * apart + row]) } }
