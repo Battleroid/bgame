@@ -19,7 +19,7 @@ priv fn bytes_of(numbers: [u32]) -> Vec<u8> {
 }
 priv fn number(bytes: [u8], i: u64) -> u32 { std.bytes.load_u32_le(bytes, i * 4) }
 
-/// 80 MB: more than a block of the card's memory and ten times a piece of staging memory. Then a thousand small ones.
+/// 80 MB: more than a block of the card's memory or a usual piece of staging memory. Then a thousand small ones.
 priv fn big_upload(mut r: Report) needs { bgame.Gpu, std.sys.Stdio } fails { bgame.GpuError } {
     let many: u64 = 20_000_000
     let b = buffer(many * 4, STORE)?

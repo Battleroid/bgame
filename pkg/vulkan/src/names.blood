@@ -59,7 +59,8 @@ priv fn vertex_number(f: bgame.VertexFormat) -> u32 {
 }
 
 /// Every buffer can be copied to: that is how it gets its zeros.
-priv fn buffer_number(u: bgame.BufferUsage) -> u32 {
+/// `rays`: the card has units for them.
+priv fn buffer_number(u: bgame.BufferUsage, rays: bool) -> u32 {
     VK_BUFFER_USAGE_TRANSFER_DST_BIT
         | (if u.has(bgame.BUF_COPY_SRC) { VK_BUFFER_USAGE_TRANSFER_SRC_BIT } else { 0 })
         | (if u.has(bgame.BUF_INDEX) { VK_BUFFER_USAGE_INDEX_BUFFER_BIT } else { 0 })
@@ -67,6 +68,7 @@ priv fn buffer_number(u: bgame.BufferUsage) -> u32 {
         | (if u.has(bgame.BUF_UNIFORM) { VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT } else { 0 })
         | (if u.has(bgame.BUF_STORAGE) { VK_BUFFER_USAGE_STORAGE_BUFFER_BIT } else { 0 })
         | (if u.has(bgame.BUF_INDIRECT) { VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT } else { 0 })
+        | (if rays && u.has(bgame.BUF_RAYS) { VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT } else { 0 })
 }
 priv fn image_number(d: bgame.TextureDesc) -> u32 {
     let u = d.usage

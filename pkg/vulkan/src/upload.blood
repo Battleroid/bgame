@@ -1,10 +1,20 @@
 /// `write_buffer`, `write_texture` and the zeros of new things: copies that go ahead of the next submission.
 namespace bgame_vulkan
 
-/// Memory that the program writes and the card copies from. Used again once the card is done.
+/// Memory that the program writes and the card copies from. Used again once the card is done with the submission `until`.
 priv linear struct Chunk { priv object: BufferObject, priv size: u64, priv used: u64 = 0, priv until: u64 = 0 }
 
-priv const CHUNK_SIZE: u64 = 8_388_608
+/// What the first chunk of a submission has at least. The ones after it are as large as all before them, up to `MOST_CHUNK`:
+/// a picture gets by with little, and a level that is loaded at once with few chunks.
+priv const FIRST_CHUNK: u64 = 1_048_576
+priv const MOST_CHUNK: u64 = 16_777_216
+/// So many bytes of chunks are never given back, so that what a picture needs is there. A larger one doesn't count for that.
+priv const ALWAYS_KEPT: u64 = 8_388_608
+/// The others go when so many submissions did without them, one with each submission.
+priv const KEPT_FOR: u64 = 120
+/// As many pictures as `bgame.Frames` lets the card be behind, each with a chunk of its own. They are made at the first upload:
+/// otherwise the last of them would only be made when the card falls behind for the first time, in the middle of a game.
+priv const PICTURES: u64 = 4
 /// Where a copy may begin: more than any pixel or `optimalBufferCopyOffsetAlignment` wants on the cards there are.
 priv const STAGE_ALIGN: u64 = 256
 
@@ -14,12 +24,18 @@ priv enum Pending {
     ZeroTexture { texture: u32 }
     CopyBuffer { buffer: u32, at: u64, size: u64, source: BufferHandle, offset: u64 }
     CopyTexture { texture: u32, spot: Spot, width: u32, height: u32, source: BufferHandle, offset: u64 }
+    /// The whole list of a scene for rays: at most one for each scene.
+    CopyInstances { scene: u32, size: u64, source: BufferHandle, offset: u64 }
 }
 priv fn for_buffer(p: Pending, id: u64) -> bool {
     match p { .ZeroBuffer(buffer) | .CopyBuffer { buffer, .. } => buffer == id, _ => false }
 }
 priv fn for_texture(p: Pending, id: u64) -> bool {
     match p { .ZeroTexture(texture) | .CopyTexture { texture, .. } => texture == id, _ => false }
+}
+
+priv fn for_scene(p: Pending, id: u64) -> bool {
+    match p { .CopyInstances { scene, .. } => scene == id, _ => false }
 }
 
 /// A place for `size` bytes that go with the next submission.
@@ -29,11 +45,18 @@ priv struct Stage { priv source: BufferHandle, priv offset: u64, priv mapped: Ma
 priv fn stage(mut s: State, size: u64) -> Stage needs { Vk } fails { Refused } {
     let room = s.filling.len() > 0 && s.filling[s.filling.len() - 1].size - round_up(s.filling[s.filling.len() - 1].used, STAGE_ALIGN) >= size
     if !room {
+        if !s.staged {
+            while s.resting.len() < PICTURES { s.resting.push(new_chunk(mut s, FIRST_CHUNK)?) }
+            s.staged = true
+        }
+        // A picture has waited for an older one by now, and what that had is free before anything new is made.
+        if !has_rested(s, size) { free_flown(mut s, finished(s)?) }
         if take_rested(mut s, size) is .Some(c) {
             s.filling.push(move c)
         } else {
-            let most = round_up(std.num.max<u64>(size, CHUNK_SIZE), STAGE_ALIGN)
-            s.filling.push(Chunk { object: make_buffer(s.d, mut s.heap, most, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .Upload)?, size: most })
+            let before: u64 = 0
+            for c in s.filling { before += c.size }
+            s.filling.push(new_chunk(mut s, next_chunk(size, before))?)
         }
     }
     let last = s.filling.len() - 1
@@ -43,7 +66,21 @@ priv fn stage(mut s: State, size: u64) -> Stage needs { Vk } fails { Refused } {
     Stage { source: s.filling[last].object.handle, offset, mapped, at: s.filling[last].object.room.at + offset }
 }
 
-/// The smallest free one with room for that.
+priv fn new_chunk(mut s: State, size: u64) -> Chunk needs { Vk } fails { Refused } {
+    Chunk { object: make_buffer(s.d, mut s.heap, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, .Upload)?, size }
+}
+
+/// How large a chunk for `size` bytes is, when the same submission already has chunks of `before` bytes.
+priv fn next_chunk(size: u64, before: u64) -> u64 {
+    round_up(std.num.max<u64>(size, std.num.min<u64>(MOST_CHUNK, std.num.max<u64>(FIRST_CHUNK, before))), STAGE_ALIGN)
+}
+
+priv fn has_rested(s: State, size: u64) -> bool {
+    for c in s.resting { if c.size >= size { return true } }
+    false
+}
+
+/// The smallest free one with room for that. So the large ones rest first.
 priv fn take_rested(mut s: State, size: u64) -> Option<Chunk> {
     let best: Option<u64> = .None
     for i in 0..s.resting.len() {
@@ -68,7 +105,7 @@ priv fn send_chunks(mut s: State, number: u64) {
     }
 }
 /// The card is done with `done` and all before.
-priv fn rest_chunks(mut s: State, done: u64) needs { Vk } {
+priv fn free_flown(mut s: State, done: u64) {
     let i: u64 = 0
     while i < s.flying.len() {
         if s.flying[i].until > done {
@@ -76,15 +113,36 @@ priv fn rest_chunks(mut s: State, done: u64) needs { Vk } {
             continue
         }
         let .Some(c) = (try s.flying.swap_remove(i)).ok() else { return }
-        let rested = c.size
-        for x in s.resting { rested += x.size }
-        if rested <= MAX_RESTING {
-            c.used = 0
-            s.resting.push(move c)
-        } else {
-            close_chunk(s.d, mut s.heap, move c)
-        }
+        c.used = 0
+        s.resting.push(move c)
     }
+}
+
+/// Called once with each submission.
+priv fn rest_chunks(mut s: State, done: u64) needs { Vk } {
+    free_flown(mut s, done)
+    let busy: u64 = 0
+    for c in s.filling { busy += c.size }
+    for c in s.flying { busy += c.size }
+    if spare_chunk(s.resting, busy, s.sent) is .Some(i) {
+        let .Some(c) = (try s.resting.swap_remove(i)).ok() else { return }
+        close_chunk(s.d, mut s.heap, move c)
+    }
+}
+
+/// The largest free chunk that nothing wanted for long, unless it is a small one and too little would be left. `busy`: bytes of those that
+/// aren't free. `now`: the submission that is being made.
+priv fn spare_chunk(resting: Vec<Chunk>, busy: u64, now: u64) -> Option<u64> {
+    let all = busy
+    for c in resting { all += c.size }
+    let best: Option<u64> = .None
+    for i in 0..resting.len() {
+        let c = resting[i]
+        if c.until + KEPT_FOR > now || (c.size <= ALWAYS_KEPT && all - c.size < ALWAYS_KEPT) { continue }
+        if best is .Some(b) && resting[b].size >= c.size { continue }
+        best = .Some(i)
+    }
+    best
 }
 
 priv fn put_buffer(mut s: State, id: u32, at: u64, bytes: [u8]) needs { Vk } fails { Refused } {
@@ -136,6 +194,9 @@ priv fn flush_pending(mut s: State, c: CommandsHandle) needs { Vk } {
                 let at = spot.layer * s.texture_states[texture].part.mips + spot.mip
                 s.texture_states[texture].runs[at] = s.run
             }
+            .CopyInstances { scene, .. } => {
+                let _ = track_use(mut s.rays.scene_states[scene].instances_track, USE_COPY_TO, VK_IMAGE_LAYOUT_UNDEFINED, mut s.barrier)
+            }
         }
     }
     copy_run(mut s, c, first, s.pending.len())
@@ -146,7 +207,7 @@ priv fn flush_pending(mut s: State, c: CommandsHandle) needs { Vk } {
 priv fn clashes(s: State, p: Pending) -> bool {
     match p {
         // Nothing comes before the zeros of a thing.
-        .ZeroBuffer(_) | .ZeroTexture(_) => false
+        .ZeroBuffer(_) | .ZeroTexture(_) | .CopyInstances { .. } => false
         .CopyBuffer { buffer, at, size, .. } => {
             let b = s.buffer_states[buffer]
             b.run == s.run && at < b.high && b.low < at + size
@@ -192,6 +253,10 @@ priv fn copy_run(mut s: State, c: CommandsHandle, first: u64, end: u64) needs { 
             .CopyTexture { texture, spot, width, height, source, offset } => {
                 Vk.cmd_buffer_to_image(t, c, source, offset, width, s.texture_states[texture].image, spot, width, height)
                 s.texture_states[texture].waits = false
+            }
+            .CopyInstances { scene, size, source, offset } => {
+                Vk.cmd_copy_buffer(t, c, source, offset, instances_at(s, scene), s.rays.scene_states[scene].instances_from, size)
+                s.rays.scene_states[scene].waits = false
             }
         }
     }

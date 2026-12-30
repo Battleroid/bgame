@@ -66,19 +66,21 @@ priv fn entry_of(s: State, shader: bgame.ShaderId, name: str) -> (u64, ShaderHan
 // --- Bind group layouts -----------------------------------------------------------------------
 
 /// How many descriptors of each kind, in the order of `KINDS`.
-priv const KIND_COUNT: u64 = 6
-priv const KINDS: [u32; 6] = [
+priv const KIND_COUNT: u64 = 7
+priv const KINDS: [u32; 7] = [
     VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
     VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+    // The last one: a driver without rays doesn't know it, and gets no pools with it.
+    VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
 ]
 /// In one pool. Each is at least `MAX_BINDINGS`, so that any group fits into an empty one.
-priv const POOL_KINDS: [u32; 6] = [512, 1024, 256, 512, 512, 256]
+priv const POOL_KINDS: [u32; 7] = [512, 1024, 256, 512, 512, 256, 64]
 priv const POOL_SETS: u32 = 256
 
-priv linear struct LayoutObject { priv handle: SetLayoutHandle, priv entries: Vec<bgame.LayoutEntry>, priv counts: [u32; 6] }
+priv linear struct LayoutObject { priv handle: SetLayoutHandle, priv entries: Vec<bgame.LayoutEntry>, priv counts: [u32; 7] }
 
 priv fn new_layout(mut s: State, id: u32, entries: [bgame.LayoutEntry]) needs { Vk } fails { Refused } {
-    let counts: [u32; 6] = [0; 6]
+    let counts: [u32; 7] = [0; 7]
     for e in entries {
         for k in 0..KIND_COUNT { if KINDS[k] == binding_number(e.kind) { counts[k] += 1 } }
     }
@@ -98,7 +100,7 @@ priv fn free_layout(d: Device, move l: Option<LayoutObject>) needs { Vk } {
 // --- Bind groups ------------------------------------------------------------------------------
 
 /// Descriptor sets come from pools of a fixed size. A group goes back to its pool alone.
-priv linear struct SetPool { priv handle: SetPoolHandle, priv sets: u32, priv left: [u32; 6] }
+priv linear struct SetPool { priv handle: SetPoolHandle, priv sets: u32, priv left: [u32; 7] }
 
 priv fn close_set_pool(d: Device, move p: SetPool) needs { Vk } {
     let SetPool { handle, .. } = move p
@@ -110,9 +112,10 @@ priv fn close_set_pool(d: Device, move p: SetPool) needs { Vk } {
 priv enum GroupUse {
     Buffer { buffer: u32, uses: u32 }
     Texture { texture: u32, part: Part, uses: u32, layout: u32 }
+    Rays { scene: u32 }
 }
 
-priv struct GroupState { priv handle: Option<SetHandle> = .None, priv pool: u64 = 0, priv counts: [u32; 6] = [0; 6], priv uses: Vec<GroupUse> = [] }
+priv struct GroupState { priv handle: Option<SetHandle> = .None, priv pool: u64 = 0, priv counts: [u32; 7] = [0; 7], priv uses: Vec<GroupUse> = [] }
 
 priv fn new_group(mut s: State, id: u32, layout: u32, entries: [bgame.BindGroupEntry]) needs { Vk } fails { Refused } {
     reach(mut s.groups, id, { => GroupState {} })
@@ -154,8 +157,11 @@ priv fn fill_group(mut s: State, id: u32, layout: u32, set: SetHandle, entries: 
                 let handle: Option<SamplerHandle> = if s.samplers[sampler.index()] is .Some(x) { .Some(x.handle) } else { .None }
                 Vk.set_image(t, h, set, shape.binding, kind, .None, VK_IMAGE_LAYOUT_UNDEFINED, handle)
             }
-            // Without `limits().rays` none comes.
-            .RayScene(_) => {}
+            .RayScene(world) => {
+                let scene = world.index()
+                if s.rays.scenes[scene] is .Some(x) { Vk.set_ray(t, h, set, shape.binding, x.handle) }
+                s.groups[id].uses.push(.Rays { scene })
+            }
         }
     }
 }
@@ -174,7 +180,7 @@ priv fn buffer_uses(e: bgame.LayoutEntry) -> u32 {
 }
 
 /// A set with room for `counts`, and the place of its pool.
-priv fn take_set(mut s: State, layout: SetLayoutHandle, counts: [u32; 6]) -> (u64, SetHandle) needs { Vk } fails { Refused } {
+priv fn take_set(mut s: State, layout: SetLayoutHandle, counts: [u32; 7]) -> (u64, SetHandle) needs { Vk } fails { Refused } {
     let r: i32 = 0
     for i in 0..s.set_pools.len() {
         if s.set_pools[i].sets == 0 { continue }
@@ -188,7 +194,7 @@ priv fn take_set(mut s: State, layout: SetLayoutHandle, counts: [u32; 6]) -> (u6
         // There is enough in it, but in pieces.
         if r != VK_ERROR_FRAGMENTED_POOL && r != VK_ERROR_OUT_OF_POOL_MEMORY { fail refused(.AllocateDescriptorSets, r) }
     }
-    let sizes = [PoolSize { kind: KINDS[k], count: POOL_KINDS[k] } for k in 0..KIND_COUNT]
+    let sizes = [PoolSize { kind: KINDS[k], count: POOL_KINDS[k] } for k in 0..(if s.heap.addresses { KIND_COUNT } else { KIND_COUNT - 1 })]
     let handle = made(.CreateDescriptorPool, Vk.create_set_pool(s.d.table, s.d.handle, POOL_SETS, sizes, mut r), r)?
     s.set_pools.push(SetPool { handle, sets: POOL_SETS, left: POOL_KINDS })
     let i = s.set_pools.len() - 1
@@ -196,7 +202,7 @@ priv fn take_set(mut s: State, layout: SetLayoutHandle, counts: [u32; 6]) -> (u6
     count_set(mut s.set_pools[i], counts, true)
     (i, set)
 }
-priv fn count_set(mut p: SetPool, counts: [u32; 6], taken: bool) {
+priv fn count_set(mut p: SetPool, counts: [u32; 7], taken: bool) {
     if taken { p.sets -= 1 } else { p.sets += 1 }
     for k in 0..KIND_COUNT { if taken { p.left[k] -= counts[k] } else { p.left[k] += counts[k] } }
 }

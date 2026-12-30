@@ -48,12 +48,11 @@ pub layer Driver(w: Option<view bgame.OpenWindow>, o: Options): bgame.GpuDriver 
     fn destroy_timestamps(id: bgame.TimestampSetId) { st.with { mut s => drop_stamps(mut s, id.index().to_u64()) } }
     fn read_timestamps(id: bgame.TimestampSetId, first: u32, mut out: [u64]) fails { bgame.GpuError } { for i in 0..out.len() { out[i] = st.with { mut s => do_read_timestamp(mut s, id, first + i.to_u32())? } } }
 
-    // `limits().rays` is `false`, so none of these comes.
-    fn create_ray_mesh(id: bgame.RayMeshId, desc: bgame.RayMeshDesc) fails { bgame.GpuError } { fail .Unsupported }
-    fn destroy_ray_mesh(id: bgame.RayMeshId) {}
-    fn create_ray_scene(id: bgame.RaySceneId, desc: bgame.RaySceneDesc) fails { bgame.GpuError } { fail .Unsupported }
-    fn destroy_ray_scene(id: bgame.RaySceneId) {}
-    fn write_ray_scene(id: bgame.RaySceneId, instances: [bgame.RayInstance]) fails { bgame.GpuError } { fail .Unsupported }
+    fn create_ray_mesh(id: bgame.RayMeshId, desc: bgame.RayMeshDesc) fails { bgame.GpuError } { st.with { mut s => do_create_ray_mesh(mut s, id, desc)? } }
+    fn destroy_ray_mesh(id: bgame.RayMeshId) { st.with { mut s => drop_ray_mesh(mut s, id.index().to_u64()) } }
+    fn create_ray_scene(id: bgame.RaySceneId, desc: bgame.RaySceneDesc) fails { bgame.GpuError } { st.with { mut s => do_create_ray_scene(mut s, id, desc)? } }
+    fn destroy_ray_scene(id: bgame.RaySceneId) { st.with { mut s => drop_ray_scene(mut s, id.index().to_u64()) } }
+    fn write_ray_scene(id: bgame.RaySceneId, instances: [bgame.RayInstance]) fails { bgame.GpuError } { st.with { mut s => do_write_ray_scene(mut s, id, instances)? } }
 
     fn submit(list: bgame.CommandList, fence: bgame.Fence) fails { bgame.GpuError } { st.with { mut s => submit_list(mut s, list, fence.number())? } }
     fn completed() -> u64 { st.with { mut s => completed_now(mut s) } }
@@ -88,6 +87,9 @@ priv fn do_destroy_group(mut s: State, id: bgame.BindGroupId) needs { Vk } {
         let _ = told(mut s, r)
     } }
 }
+priv fn do_create_ray_mesh(mut s: State, id: bgame.RayMeshId, desc: bgame.RayMeshDesc) needs { Vk } fails { bgame.GpuError } { try { new_ray_mesh(mut s, id.index(), desc)? } catch { r => fail told(mut s, r) } }
+priv fn do_create_ray_scene(mut s: State, id: bgame.RaySceneId, desc: bgame.RaySceneDesc) needs { Vk } fails { bgame.GpuError } { try { new_ray_scene(mut s, id.index(), desc)? } catch { r => fail told(mut s, r) } }
+priv fn do_write_ray_scene(mut s: State, id: bgame.RaySceneId, instances: [bgame.RayInstance]) needs { Vk } fails { bgame.GpuError } { try { put_instances(mut s, id.index(), instances)? } catch { r => fail told(mut s, r) } }
 priv fn do_create_timestamps(mut s: State, id: bgame.TimestampSetId, count: u32) needs { Vk } fails { bgame.GpuError } { try { new_stamps(mut s, id.index(), count)? } catch { r => fail told(mut s, r) } }
 priv fn do_read_timestamp(mut s: State, id: bgame.TimestampSetId, at: u32) -> u64 needs { Vk } fails { bgame.GpuError } { try { read_stamp(s, id.index(), at)? } catch { r => fail told(mut s, r) } }
 priv fn do_configure(mut s: State, desc: bgame.SurfaceDesc) needs { bgame.VkPlatform, Vk } fails { bgame.GpuError } { try { configure(mut s, desc)? } catch { r => fail told(mut s, r) } }

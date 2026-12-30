@@ -96,14 +96,17 @@ priv fn verify_buffers() needs { bgame.Gpu } {
     let got = read_words(large)
     assert got[99] == 297 && got[100] == 0 && got[1_000_099] == 0 && got[1_000_100] == 3_000_300 && got[count - 1] == (count.to_u32() - 1) * 3
 
-    // As a loading screen does it: more chunks at once than are kept.
+    // As a loading screen does it: more chunks at once than are kept. The second time some of them were given back meanwhile.
     let piece: Vec<u32> = [i.to_u32() for i in 0..1_048_576u64]
-    for turn in 0..20u32 {
-        piece[7] = turn
-        write_words(large, 0, piece)
+    for level in 0..2u32 {
+        for turn in 0..20u32 {
+            piece[7] = level * 100 + turn
+            write_words(large, 0, piece)
+        }
+        assert read_words(large)[7] == level * 100 + 19
+        assert read_words(large)[1_048_575] == 1_048_575
+        for _ in 0..KEPT_FOR + 20 { done(try bgame.Gpu.wait_fence(must(try bgame.Gpu.submit(bgame.Gpu.begin_encoder())))) }
     }
-    assert read_words(large)[7] == 19
-    assert read_words(large)[1_048_575] == 1_048_575
 }
 
 priv fn verify_times() needs { bgame.Gpu } {
