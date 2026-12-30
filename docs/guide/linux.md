@@ -87,7 +87,7 @@ At 60 frames a second that is 3% of a core. A computer with more to do than it h
 
 ## Proving it
 
-`bash pkg/linux/proof/prove.sh` runs everything that needs a screen, speakers or Vulkan, on ones that exist only in memory. A name runs one part: `window`, `sound`, `surface`, `headers`. `BLOOD`, `BLOOD_CC` and `VK_DRIVER_FILES` say what to use.
+`bash pkg/linux/proof/prove.sh` runs everything that needs a screen, speakers or Vulkan, on ones that exist only in memory. A name runs one part: `window`, `sound`, `surface`, `headers`. `BLOOD`, `BLOOD_CC` and `VK_DRIVER_FILES` say what to use. Its servers run with `-noreset`: an X server whose last program leaves starts over, and hangs up on whoever connects meanwhile, which looks as if no server were there. A program that opens a second window after its first has to expect that from a bare `xvfb-run`; on a desktop somebody is always connected.
 
 - Tests for a screen have `@tag("desktop")`, for sound `@tag("sound")`, both with `@target(os: "linux")`. A plain `blood test` on Linux needs `--skip-tag` for each of them and for `measure`.
 - Desktop tests share the server's keyboard, so `hand_open` lets one run at a time.
