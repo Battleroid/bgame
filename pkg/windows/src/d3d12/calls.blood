@@ -63,7 +63,8 @@ priv fn free_if<T>(move o: Option<Own<T>>) needs { Dx12 } {
 
 // --- Structures ------------------------------------------------------------------------------
 
-/// `D3D12_RESOURCE_BARRIER`, as a transition or, with `kind` 2, for writes that have to be over.
+/// `D3D12_RESOURCE_BARRIER`, as a transition or, with `kind` 1, for memory that others had before or, with 2, for
+/// writes that have to be over.
 @repr(C) @derive(Copy)
 pub struct Barrier {
     priv kind: u32

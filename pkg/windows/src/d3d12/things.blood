@@ -26,7 +26,9 @@ priv linear struct BufferSlot {
     priv mapped: Option<Mapped>
     priv state: BufferState
     /// So many bytes of it are to be zeros, and hold anything until the next submission.
-    priv blank: u64
+    priv blank: u64 = 0
+    /// The submission that zeroed it.
+    priv filled: u64 = 0
 }
 
 priv fn free_buffer(move b: BufferSlot) needs { Dx12 } {
@@ -37,8 +39,8 @@ priv fn free_buffer(move b: BufferSlot) needs { Dx12 } {
 priv fn put_buffer(mut c: Card, index: u32, move b: BufferSlot) needs { Dx12 } {
     let before = put_at(mut c.buffers, index, move b)
     if move before is .Some(old) {
-        let BufferSlot { held, .. } = move old
-        let_go(mut c.blocks, move held, c.submitted)
+        let BufferSlot { held, filled, .. } = move old
+        leave(mut c, move held, filled)
     }
 }
 
@@ -54,7 +56,7 @@ priv fn create_buffer(mut c: Card, index: u32, d: bgame.BufferDesc) needs { Dx12
         errdefer free(move own)
         let mapped = map_buffer(mut c.log, own, true)?
         let (memory, address) = (lend(own), Dx12.address(own))
-        put_buffer(mut c, index, BufferSlot { held: Held { own: .Some(own), spot: .None }, memory, address, mapped: .Some(mapped), state: BufferState { fixed: true }, blank: 0 })
+        put_buffer(mut c, index, BufferSlot { held: Held { own: .Some(own), spot: .None }, memory, address, mapped: .Some(mapped), state: BufferState { fixed: true } })
         return
     }
     let (held, unclean) = hold_buffer(mut c.log, c.device, mut c.blocks, size, if d.usage.has(bgame.BUF_STORAGE) { ALLOW_WRITES } else { 0 })?
@@ -69,7 +71,8 @@ priv fn create_buffer(mut c: Card, index: u32, d: bgame.BufferDesc) needs { Dx12
 priv fn destroy_buffer(mut c: Card, index: u32) needs { Dx12 } {
     // What was on its way to it when a submission failed.
     c.uploads.retain { u => !(u is .Buffer { to, .. } && to == index) }
-    put_buffer(mut c, index, BufferSlot { held: nothing_held(), memory: NOWHERE, address: Address {}, mapped: .None, state: BufferState {}, blank: 0 })
+    c.blanks.retain { b => b != index }
+    put_buffer(mut c, index, BufferSlot { held: nothing_held(), memory: NOWHERE, address: Address {}, mapped: .None, state: BufferState {} })
 }
 
 /// The card may be gone and not have said so: then its fence stands at the end, and what is in the memory means nothing.

@@ -144,7 +144,7 @@ ID3D12Resource* bgame_d3d12_buffer(ID3D12Device* device, uint32_t heap, uint64_t
     D3D12_HEAP_PROPERTIES h = {.Type = heap, .CreationNodeMask = 1, .VisibleNodeMask = 1};
     MAKE(ID3D12Device_CreateCommittedResource(device, &h, D3D12_HEAP_FLAG_NONE, &BUFFER(size, flags), state, NULL, &IID_ID3D12Resource, &made));
 }
-// It holds zeros, and only buffers.
+// For buffers only. D3D12 promises zeros in it, and WARP doesn't keep that.
 ID3D12Heap* bgame_d3d12_space(ID3D12Device* device, uint64_t size, int32_t* hr) {
     D3D12_HEAP_DESC h = {.SizeInBytes = size, .Properties = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1}, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
     MAKE(ID3D12Device_CreateHeap(device, &h, &IID_ID3D12Heap, &made));

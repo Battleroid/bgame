@@ -348,6 +348,51 @@ priv fn churn(mut c: Card, frames: u32) needs { Dx12 } fails { bgame.GpuError } 
 @budget(max_heap_allocs: 0)
 priv fn churn_warm(mut c: Card) needs { Dx12 } fails { bgame.GpuError } { churn(mut c, 30)? }
 
+/// What is destroyed while the card fills it stays until that is over: nobody else gets its place, and the driver keeps it.
+priv fn leave_early(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
+    let rays = c.rays.device is .Some(_)
+    for round in 0..3u32 {
+        new_buffer(mut c, 0, 4096)?
+        if rays { create_ray_scene(mut c, 0, bgame.RaySceneDesc { instances: 4 })? }
+        let number = c.submitted + 1
+        let r = begin_submission(mut c, number)?
+        end_submission(mut c, r, number)?
+        let before = c.blocks[0].holes.clone()
+        // Nobody asked how far the card is since then.
+        destroy_buffer(mut c, 0)
+        if rays { destroy_ray_scene(mut c, 0) }
+        assert c.late.len_linear() == if rays { 2 } else { 1 }
+        assert c.blocks[0].holes == before
+        wait_for(mut c, number)?
+        send_nothing(mut c)?
+        assert c.late.len_linear() == 0 && is_empty(c.blocks.view_linear()[0])
+    }
+    // One that no submission saw goes at once, and leaves no trace.
+    for _ in 0..50u32 {
+        new_buffer(mut c, 0, 4096)?
+        destroy_buffer(mut c, 0)
+    }
+    assert c.late.len_linear() == 0 && c.blanks.is_empty() && is_empty(c.blocks.view_linear()[0])
+    // And one that is still there when the card is closed.
+    new_buffer(mut c, 0, 4096)?
+    let number = c.submitted + 1
+    let r = begin_submission(mut c, number)?
+    end_submission(mut c, r, number)?
+    destroy_buffer(mut c, 0)
+    assert c.late.len_linear() == 1
+}
+/// Small blocks that came because the card had no room for larger ones go, too.
+priv fn small_blocks_go(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
+    let kinds: [BlockKind; 2] = [.Buffers, .Rays]
+    for kind in kinds {
+        if kind is .Rays && c.rays.device is .None { continue }
+        for _ in 0..5u32 { c.blocks.push_linear(make_block(mut c.log, c.device, kind, FIRST_BLOCK)?) }
+    }
+    let all = held_bytes(c)
+    for _ in 0..KEPT_FOR + 10 { send_nothing(mut c)? }
+    assert held_bytes(c) == all / 5 * 2
+}
+
 /// A level comes and goes: its memory goes back after a while, what stays keeps only its own block, and rebuilding within what
 /// is there asks the driver for no block.
 priv fn come_and_go(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
@@ -390,10 +435,19 @@ priv fn come_and_go(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
 }
 priv fn verify_blocks(o: Options) needs { Dx12 } fails { bgame.GpuError } {
     let before = close_card(open_card(.None, o)?)
-    let m = open_card(.None, o)?
-    let (right, found) = m.with { mut c => ((try come_and_go(mut c)) is .Ok(_), complaints(c, true)) }
-    assert right && found == []
-    assert close_card(move m) == before
+    for part in 0..3u32 {
+        let m = open_card(.None, o)?
+        let (right, found) = m.with { mut c =>
+            let r = match part {
+                0 => try come_and_go(mut c)
+                1 => try leave_early(mut c)
+                _ => try small_blocks_go(mut c)
+            }
+            (r is .Ok(_), complaints(c, true))
+        }
+        assert right && found == []
+        assert close_card(move m) == before
+    }
 }
 @target(os: "windows")
 test "life: blocks of memory" {

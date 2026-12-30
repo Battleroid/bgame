@@ -4,7 +4,8 @@
 /// A buffer is a resource of its own in a heap that several share, for D3D12 keeps one state for all of a resource. Meshes and
 /// scenes for rays never change theirs, so they are parts of one large buffer.
 ///
-/// Whoever gives a part back has seen that the card is done with it: `Gpu.Hosted` destroys nothing earlier.
+/// `Gpu.Hosted` destroys nothing that the card still uses in a command. It doesn't know what this driver does by itself, zeros and
+/// the first contents of a scene, so for those `leave` waits.
 namespace bgame_windows.d3d12
 
 /// Where buffers in a heap begin.
@@ -166,11 +167,40 @@ priv fn drop_held(move h: Held) needs { Dx12 } {
     if move spot is .Some(s) { let Spot { .. } = move s }
 }
 
-/// The largest block that was empty for long. The small ones that a kind begins with stay.
+/// What is destroyed while the card still fills it.
+priv linear struct Late { priv held: Held, priv until: u64 }
+
+/// Gives back what a thing had, once the card is done with submission `until`.
+priv fn leave(mut c: Card, move h: Held, until: u64) needs { Dx12 } {
+    if until > c.done { c.late.push_linear(Late { held: move h, until }) } else { let_go(mut c.blocks, move h, c.submitted) }
+}
+priv fn sweep_late(mut c: Card) needs { Dx12 } {
+    let i: u64 = 0
+    while i < c.late.len_linear() {
+        if c.late[i].until > c.done {
+            i += 1
+            continue
+        }
+        let gone = try c.late.swap_remove(i)
+        if move gone is .Ok(l) {
+            let Late { held, .. } = move l
+            let_go(mut c.blocks, move held, c.submitted)
+        }
+    }
+}
+
+/// The largest block that was empty for long. The first two small ones of each kind stay: those that it begins with. There are
+/// more when the card had no room for larger ones.
 priv fn spare_block(all: Vec<Block>, now: u64) -> Option<u64> {
     let best: Option<u64> = .None
+    let (buffers, rays) = (0u32, 0u32)
     for i in 0..all.len_linear() {
-        if all[i].size <= FIRST_BLOCK || !is_empty(all.view_linear()[i]) || all[i].empty_at + KEPT_FOR > now { continue }
+        if is_there(all.view_linear()[i]) && all[i].size <= FIRST_BLOCK {
+            let nth = if all[i].kind is .Rays { rays } else { buffers }
+            if all[i].kind is .Rays { rays += 1 } else { buffers += 1 }
+            if nth < 2 { continue }
+        }
+        if !is_there(all.view_linear()[i]) || !is_empty(all.view_linear()[i]) || all[i].empty_at + KEPT_FOR > now { continue }
         if best is .Some(b) && all[b].size >= all[i].size { continue }
         best = .Some(i)
     }
@@ -207,6 +237,8 @@ priv fn hold_buffer(mut l: Log, device: Own<Device>, mut all: Vec<Block>, size: 
 
 /// Memory that is an acceleration structure from its first moment to its last, and where it is.
 priv fn hold_rays(mut l: Log, device: Own<Device>, mut all: Vec<Block>, size: u64) -> (Held, Address) needs { Dx12 } fails { bgame.GpuError } {
+    // What a card says that is gone, before anybody noticed.
+    if size == 0 { fail wrong(mut l, NOT_FAILED, "asking for the size of what rays meet", .DeviceLost) }
     let whole = round_up(size, RAY_STEP)
     if whole > MOST_SHARED {
         let hr = NOT_FAILED
@@ -237,6 +269,7 @@ priv fn begin_buffers(mut c: Card) needs { Dx12 } {
         if size == 0 { continue }
         zero(mut c, b, 0, size)
         c.buffers[b].blank = 0
+        c.buffers[b].filled = c.submitted
         // Nothing orders two copies to one place in a list, and an upload may come next.
         want_buffer(mut c, b, IS_COPY_SRC)
     }

@@ -82,6 +82,7 @@ priv fn begin_submission(mut c: Card, number: u64) -> u32 needs { Dx12 } fails {
     c.submitted = number
     still_there(mut c)?
     sweep_chunks(mut c)
+    sweep_late(mut c)
     sweep_blocks(mut c.blocks, number)
     sweep_views(mut c.views, c.done)
     sweep_rays(mut c.rays, c.done)

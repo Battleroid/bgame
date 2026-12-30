@@ -59,6 +59,8 @@ priv linear struct RaySceneSlot {
     priv flags: u32 = 0
     priv count: u32 = 0
     priv turn: u64 = 0
+    /// The submission that wrote its places last.
+    priv filled: u64 = 0
 }
 
 priv linear struct OldWork { priv memory: Own<Memory>, priv until: u64 }
@@ -229,9 +231,9 @@ priv fn let_go_mesh(mut c: Card, move m: RayMeshSlot) needs { Dx12 } {
     let_go(mut c.blocks, move held, c.submitted)
 }
 priv fn let_go_scene(mut c: Card, move s: RaySceneSlot) needs { Dx12 } {
-    let RaySceneSlot { held, places, .. } = move s
+    let RaySceneSlot { held, places, filled, .. } = move s
     let_go(mut c.blocks, move held, c.submitted)
-    let_go(mut c.blocks, move places, c.submitted)
+    leave(mut c, move places, filled)
 }
 priv fn destroy_ray_mesh(mut c: Card, index: u32) needs { Dx12 } {
     c.rays.wanted -= most_work(c.rays.meshes[index].size)
