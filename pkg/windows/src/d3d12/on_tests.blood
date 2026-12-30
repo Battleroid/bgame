@@ -46,7 +46,12 @@ test "card: formats" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.
 test "warp: formats" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_formats() } } }
 @target(os: "windows")
 @tag("gpu")
+test "card: used memory" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_reuse() } } }
+@target(os: "windows")
+@tag("gpu")
 test "card: buffers" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_CARD), bgame.Gpu.Hosted } { verify_buffers() } } }
+@target(os: "windows")
+test "warp: used memory" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_reuse() } } }
 @target(os: "windows")
 test "warp: buffers" { provide { Dx12 } { provide { NoWindow, Compiler, Driver(.None, ON_WARP), bgame.Gpu.Hosted } { verify_buffers() } } }
 @target(os: "windows")

@@ -25,6 +25,9 @@ namespace bgame_windows.d3d12
 @derive(Copy, Eq) pub struct Commands {}
 /// A buffer or a texture.
 @derive(Copy, Eq) pub struct Memory {}
+/// Memory that several buffers have a part of.
+@derive(Copy, Eq) pub struct Space {}
+/// Of descriptors.
 @derive(Copy, Eq) pub struct Heap {}
 @derive(Copy, Eq) pub struct LayoutBytes {}
 /// A root signature.
@@ -236,6 +239,8 @@ pub shareable extern service Dx12 {
     fn list_close(list: Own<Commands>) -> i32 = "bgame_d3d12_list_close"
 
     fn buffer(device: Own<Device>, heap: u32, size: u64, flags: u32, state: u32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_buffer"
+    fn space(device: Own<Device>, size: u64, mut hr: i32) -> Option<Own<Space>> = "bgame_d3d12_space"
+    fn placed(device: Own<Device>, space: Own<Space>, at: u64, size: u64, flags: u32, state: u32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_placed"
     fn texture(device: Own<Device>, width: u32, height: u32, layers: u32, mips: u32, format: u32, flags: u32, clear_format: u32, clear_depth: f32, mut hr: i32) -> Option<Own<Memory>> = "bgame_d3d12_texture"
     fn address(buffer: Own<Memory>) -> Address = "bgame_d3d12_address"
     fn map(buffer: Own<Memory>, reads: u32, mut hr: i32) -> Option<Mapped> = "bgame_d3d12_map"

@@ -135,6 +135,7 @@ priv fn write_buffer(mut c: Card, index: u32, offset: u64, bytes: [u8]) needs { 
     let .Some(m) = c.chunks[chunk].mapped else { fail .Unsupported }
     Dx12.put(m, from, bytes)
     c.uploads.push(.Buffer { chunk, from, to: index, offset, size: bytes.len() })
+    if offset == 0 && bytes.len() >= c.buffers[index].blank { c.buffers[index].blank = 0 }
 }
 
 priv fn write_texture(mut c: Card, index: u32, at: bgame.TextureOrigin, layout: gpu.RowLayout, bytes: [u8]) needs { Dx12 } fails { bgame.GpuError } {
@@ -153,6 +154,7 @@ priv fn part_index(c: Card, texture: u32, mip: u32, layer: u32) -> u32 { mip + l
 
 /// Records all that waits, in the order it came.
 priv fn copy_uploads(mut c: Card) needs { Dx12 } {
+    begin_buffers(mut c)
     for i in 0..c.uploads.len() {
         match c.uploads[i] {
             .Buffer { to, .. } => want_buffer(mut c, to, IS_COPY_DST)

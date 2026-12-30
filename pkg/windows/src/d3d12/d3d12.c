@@ -138,11 +138,19 @@ int32_t bgame_d3d12_list_close(List* list) { return ID3D12GraphicsCommandList_Cl
 
 // --- Memory ---
 
+#define BUFFER(size, how) (D3D12_RESOURCE_DESC){.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1, \
+    .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = how}
 ID3D12Resource* bgame_d3d12_buffer(ID3D12Device* device, uint32_t heap, uint64_t size, uint32_t flags, uint32_t state, int32_t* hr) {
     D3D12_HEAP_PROPERTIES h = {.Type = heap, .CreationNodeMask = 1, .VisibleNodeMask = 1};
-    D3D12_RESOURCE_DESC d = {.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = size, .Height = 1, .DepthOrArraySize = 1, .MipLevels = 1,
-        .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR, .Flags = flags};
-    MAKE(ID3D12Device_CreateCommittedResource(device, &h, D3D12_HEAP_FLAG_NONE, &d, state, NULL, &IID_ID3D12Resource, &made));
+    MAKE(ID3D12Device_CreateCommittedResource(device, &h, D3D12_HEAP_FLAG_NONE, &BUFFER(size, flags), state, NULL, &IID_ID3D12Resource, &made));
+}
+// It holds zeros, and only buffers.
+ID3D12Heap* bgame_d3d12_space(ID3D12Device* device, uint64_t size, int32_t* hr) {
+    D3D12_HEAP_DESC h = {.SizeInBytes = size, .Properties = {.Type = D3D12_HEAP_TYPE_DEFAULT, .CreationNodeMask = 1, .VisibleNodeMask = 1}, .Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    MAKE(ID3D12Device_CreateHeap(device, &h, &IID_ID3D12Heap, &made));
+}
+ID3D12Resource* bgame_d3d12_placed(ID3D12Device* device, ID3D12Heap* space, uint64_t at, uint64_t size, uint32_t flags, uint32_t state, int32_t* hr) {
+    MAKE(ID3D12Device_CreatePlacedResource(device, space, at, &BUFFER(size, flags), state, NULL, &IID_ID3D12Resource, &made));
 }
 // `clear_format` 0: it is never cleared. The color it is cleared to is 0.
 ID3D12Resource* bgame_d3d12_texture(ID3D12Device* device, uint32_t width, uint32_t height, uint32_t layers, uint32_t mips, uint32_t format, uint32_t flags,
