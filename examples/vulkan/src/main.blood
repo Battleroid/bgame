@@ -65,6 +65,8 @@ priv fn everywhere(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatfo
     // A second time: the first one left nothing behind.
     provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, o.options), bgame.Gpu.Hosted } { r.same("no surface without a window", bgame.Gpu.surface_format(), .None) }
     image_checks(mut r, o.options)?
+    memory_goes(mut r, o.options)?
+    ray_life(mut r, o.options)?
     if Sys.has_headless() == 0 {
         std.sys.Stdio.eprintln("no driver here has a headless surface, so no picture was shown: screen.main does that")
         return
@@ -86,7 +88,11 @@ priv fn at_a_window(mut r: Report, o: Order) needs { bgame.Window, bgame.VkPlatf
         without_window(mut r)?
         with_window(mut r, w, native)?
     }
-    provide { WindowPlatform } { image_checks(mut r, o.options)? }
+    provide { WindowPlatform } {
+        image_checks(mut r, o.options)?
+        memory_goes(mut r, o.options)?
+        ray_life(mut r, o.options)?
+    }
 }
 
 priv fn open_window() -> bgame.OpenWindow needs { bgame.Window } fails { bgame.GpuError } { try { bgame.Window.open(bgame.WindowDesc { title: "bgame_vulkan", width: 240, height: 120 })? } catch { _ => fail .NoSurface } }

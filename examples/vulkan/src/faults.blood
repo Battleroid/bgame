@@ -63,6 +63,7 @@ priv fn a_little_of_everything() -> u32 needs { bgame.Gpu } fails { bgame.GpuErr
     defer bgame.Gpu.destroy_sampler(move sampler)
     let t = bgame.Gpu.create_texture(bgame.TextureDesc { width: 16, height: 16, mips: 2, layers: 2, format: .Rgba8Unorm, usage: bgame.TextureUsage.from_bits(bgame.TEX_RENDER_ATTACHMENT | bgame.TEX_COPY_DST | bgame.TEX_SAMPLED) })?
     defer bgame.Gpu.destroy_texture(move t)
+    if bgame.Gpu.limits().rays { one_look()? }
     let clocks = bgame.Gpu.create_timestamps(2)?
     defer bgame.Gpu.destroy_timestamps(move clocks)
 
@@ -125,6 +126,40 @@ priv fn open_and_close(options: bgame_vulkan.Options) needs { bgame.VkPlatform, 
     provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } {
         let b = buffer(16, bgame.BUF_MAP_READ | bgame.BUF_COPY_DST)?
         bgame.Gpu.destroy_buffer(move b)
+    }
+}
+
+/// What a level needed on its way to the card goes back to the driver, and pictures after that need no more memory.
+priv fn memory_goes(mut r: Report, options: bgame_vulkan.Options) needs { bgame.VkPlatform, bgame_vulkan.Vk, Sys, std.sys.Stdio } fails { bgame.GpuError } {
+    // No call has this number, so none fails.
+    Sys.fail_at(std.u32.MAX, -2)
+    defer Sys.fail_at(0, 0)
+    provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.None, options), bgame.Gpu.Hosted } {
+        let piece = Vec.filled(4_194_304, 1u8)
+        let level = buffer(piece.len(), STORE)?
+        defer bgame.Gpu.destroy_buffer(move level)
+        let frames = bgame.Frames.new(3)
+        // The second time shows that it can go and come back.
+        for _ in 0u32..2 {
+            for _ in 0u32..20 { bgame.Gpu.write_buffer(level, 0, piece)? }
+            uploads(level, piece[0..100_000], mut frames, 1)?
+            let (held, taken) = (Sys.pieces(), Sys.taken())
+            uploads(level, piece[0..100_000], mut frames, 200)?
+            // Of the 80 MB 64 came in chunks of 16 MB, and 8 MB are kept.
+            r.same("chunks for a level went back to the driver", held + Sys.taken() - taken >= Sys.pieces() + 4, true)
+            let before = Sys.taken()
+            uploads(level, piece[0..100_000], mut frames, 1000)?
+            r.same("pieces of memory for a thousand pictures", Sys.taken() - before, 0)
+        }
+    }
+    r.same("things left after that", Sys.live(), 0)
+}
+/// Pictures that only upload something.
+priv fn uploads(to: bgame.Buffer, bytes: [u8], mut frames: bgame.Frames, count: u32) needs { bgame.Gpu } fails { bgame.GpuError } {
+    for _ in 0..count {
+        let _ = frames.begin()?
+        bgame.Gpu.write_buffer(to, 0, bytes)?
+        frames.end(bgame.Gpu.submit(bgame.Gpu.begin_encoder())?)
     }
 }
 

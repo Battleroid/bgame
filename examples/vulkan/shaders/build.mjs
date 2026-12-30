@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const HERE = dirname(fileURLToPath(import.meta.url)), ROOT = resolve(HERE, '../../..');
-const names = ['draw', 'count'];
+const names = ['draw', 'count', 'look'];
 const FORMATS = { rgba8unorm: 'Rgba8Unorm' };
 const DIMENSIONS = { '2d': 'D2', '2d-array': 'D2Array' };
 
@@ -18,6 +18,7 @@ function kind(b) {
     case 'storage': return b.access === 'read' ? '.ReadStorage' : '.Storage';
     case 'texture': return `.Texture { sample: .${b.sample[0].toUpperCase()}${b.sample.slice(1)}, dimension: .${dimension} }`;
     case 'storageTexture': return `.StorageTexture { format: .${FORMATS[b.format]}, dimension: .${dimension} }`;
+    case 'rayScene': return '.RayScene';
     case 'sampler': return `.Sampler(.${b.comparison ? 'Comparison' : 'Filtering'})`;
     default: throw new Error(`no word for ${b.kind}`);
   }

@@ -77,6 +77,14 @@ pub struct CommandsHandle { priv raw: u64 }
 @repr(transparent)
 @derive(Copy)
 pub struct SwapchainHandle { priv raw: u64 }
+/// A mesh or a scene for rays: Vulkan's `VkAccelerationStructureKHR`.
+@repr(transparent)
+@derive(Copy)
+pub struct RayHandle { priv raw: u64 }
+/// Where something is in the card's memory, as the card counts. No call of the program's own reads there. 0: nowhere.
+@repr(transparent)
+@derive(Copy)
+pub struct Address { priv raw: u64 = 0 }
 
 // --- Structs that `vk.c` fills or takes apart -------------------------------------------------
 
@@ -116,6 +124,34 @@ pub struct AdapterFeatures {
     pub rendering: u32 = 0
     pub image_robust: u32 = 0
 }
+
+/// `scratch_align`: where memory to build in may begin.
+@repr(C)
+@derive(Copy)
+pub struct RayInfo { pub structures: u32 = 0, pub queries: u32 = 0, pub addresses: u32 = 0, pub scratch_align: u32 = 0 }
+
+/// A mesh or a scene to build. `data`: corners or instances.
+@repr(C)
+@derive(Copy)
+pub struct RayBuildInfo {
+    pub kind: u32
+    pub flags: u32
+    pub mode: u32 = 0
+    pub count: u32
+    pub index_type: u32 = 0
+    pub max_vertex: u32 = 0
+    pub stride: u64 = 0
+    pub data: Address = Address {}
+    pub indices: Address = Address {}
+    pub scratch: Address = Address {}
+    /// 0: a new build.
+    pub source: RayHandle = RayHandle { raw: 0 }
+    pub to: RayHandle = RayHandle { raw: 0 }
+}
+/// Bytes: of the thing itself, and of the memory to build and to refit it in.
+@repr(C)
+@derive(Copy)
+pub struct RaySizes { pub size: u64 = 0, pub build: u64 = 0, pub refit: u64 = 0 }
 
 @repr(C)
 @derive(Copy)
@@ -289,6 +325,7 @@ pub shareable extern service Vk {
     fn load_debug(t: Table, instance: bgame.VkInstance) -> u32 = "bgame_vk_load_debug"
     fn load_device(t: Table, d: DeviceHandle, begin_rendering: std.ffi.CStr, end_rendering: std.ffi.CStr) -> u32 = "bgame_vk_load_device"
     fn load_swapchain(t: Table, d: DeviceHandle) -> u32 = "bgame_vk_load_swapchain"
+    fn load_rays(t: Table, d: DeviceHandle) -> u32 = "bgame_vk_load_rays"
 
     fn log_new() -> Option<LogHandle> = "bgame_vk_log_new"
     fn log_free(log: LogHandle) = "bgame_vk_log_free"
@@ -309,11 +346,12 @@ pub shareable extern service Vk {
     fn adapter(t: Table, instance: bgame.VkInstance, at: u32, mut result: i32) -> Option<AdapterHandle> = "bgame_vk_adapter"
     fn adapter_info(t: Table, a: AdapterHandle, sizes: u32, mut out: AdapterInfo) = "bgame_vk_adapter_info"
     fn adapter_features(t: Table, a: AdapterHandle, rendering: u32, image_robust: u32, mut out: AdapterFeatures) = "bgame_vk_adapter_features"
+    fn adapter_rays(t: Table, a: AdapterHandle, mut out: RayInfo) = "bgame_vk_adapter_rays"
     fn adapter_extensions(t: Table, a: AdapterHandle, mut count: u32, mut out: [Extension]) -> i32 = "bgame_vk_adapter_extensions"
     fn adapter_memory(t: Table, a: AdapterHandle, mut out: AdapterMemory) = "bgame_vk_adapter_memory"
     fn adapter_families(t: Table, a: AdapterHandle, mut count: u32, mut out: [QueueFamily]) = "bgame_vk_adapter_families"
     fn format_features(t: Table, a: AdapterHandle, format: u32) -> u32 = "bgame_vk_format_features"
-    fn create_device(t: Table, a: AdapterHandle, family: u32, extensions: [u8], int8: u32, mut result: i32) -> Option<DeviceHandle> = "bgame_vk_create_device"
+    fn create_device(t: Table, a: AdapterHandle, family: u32, extensions: [u8], int8: u32, rays: u32, mut result: i32) -> Option<DeviceHandle> = "bgame_vk_create_device"
     fn destroy_device(t: Table, d: DeviceHandle) = "bgame_vk_destroy_device"
     fn wait_idle(t: Table, d: DeviceHandle) -> i32 = "bgame_vk_wait_idle"
     fn queue(t: Table, d: DeviceHandle, family: u32) -> QueueHandle = "bgame_vk_queue"
@@ -324,7 +362,7 @@ pub shareable extern service Vk {
     fn wait_semaphore(t: Table, d: DeviceHandle, s: SemaphoreHandle, value: u64, nanoseconds: u64) -> i32 = "bgame_vk_wait_semaphore"
     fn queue_submit(t: Table, q: QueueHandle, commands: Option<CommandsHandle>, wait: Option<SemaphoreHandle>, wait_stages: u32, signal: Option<SemaphoreHandle>, value: u64) -> i32 = "bgame_vk_queue_submit"
 
-    fn allocate(t: Table, d: DeviceHandle, size: u64, kind: u32, mut result: i32) -> Option<MemoryHandle> = "bgame_vk_allocate"
+    fn allocate(t: Table, d: DeviceHandle, size: u64, kind: u32, addresses: u32, mut result: i32) -> Option<MemoryHandle> = "bgame_vk_allocate"
     fn free(t: Table, d: DeviceHandle, m: MemoryHandle) = "bgame_vk_free"
     fn map(t: Table, d: DeviceHandle, m: MemoryHandle, mut result: i32) -> Option<MappedHandle> = "bgame_vk_map"
     fn put(at: MappedHandle, offset: u64, bytes: [u8]) = "bgame_vk_put"
@@ -344,6 +382,14 @@ pub shareable extern service Vk {
     fn create_sampler(t: Table, d: DeviceHandle, s: SamplerInfo, mut result: i32) -> Option<SamplerHandle> = "bgame_vk_create_sampler"
     fn destroy_sampler(t: Table, d: DeviceHandle, s: SamplerHandle) = "bgame_vk_destroy_sampler"
 
+    fn buffer_address(t: Table, d: DeviceHandle, b: BufferHandle) -> Address = "bgame_vk_buffer_address"
+    fn ray_sizes(t: Table, d: DeviceHandle, b: RayBuildInfo, mut out: RaySizes) = "bgame_vk_ray_sizes"
+    fn create_ray(t: Table, d: DeviceHandle, b: BufferHandle, size: u64, kind: u32, mut result: i32) -> Option<RayHandle> = "bgame_vk_create_ray"
+    fn destroy_ray(t: Table, d: DeviceHandle, r: RayHandle) = "bgame_vk_destroy_ray"
+    fn ray_address(t: Table, d: DeviceHandle, r: RayHandle) -> Address = "bgame_vk_ray_address"
+    /// At most `MAX_BUILDS`, all beside each other.
+    fn cmd_build_rays(t: Table, c: CommandsHandle, builds: [RayBuildInfo]) = "bgame_vk_cmd_build_rays"
+
     fn create_shader(t: Table, d: DeviceHandle, words: [u32], mut result: i32) -> Option<ShaderHandle> = "bgame_vk_create_shader"
     fn destroy_shader(t: Table, d: DeviceHandle, s: ShaderHandle) = "bgame_vk_destroy_shader"
     fn create_set_layout(t: Table, d: DeviceHandle, bindings: [SetBinding], mut result: i32) -> Option<SetLayoutHandle> = "bgame_vk_create_set_layout"
@@ -354,6 +400,8 @@ pub shareable extern service Vk {
     fn free_set(t: Table, d: DeviceHandle, p: SetPoolHandle, s: SetHandle) -> i32 = "bgame_vk_free_set"
     fn set_buffer(t: Table, d: DeviceHandle, s: SetHandle, binding: u32, kind: u32, b: BufferHandle, offset: u64, size: u64) = "bgame_vk_set_buffer"
     fn set_image(t: Table, d: DeviceHandle, s: SetHandle, binding: u32, kind: u32, v: Option<ViewHandle>, layout: u32, sampler: Option<SamplerHandle>) = "bgame_vk_set_image"
+
+    fn set_ray(t: Table, d: DeviceHandle, s: SetHandle, binding: u32, scene: RayHandle) = "bgame_vk_set_ray"
 
     fn create_pipeline_layout(t: Table, d: DeviceHandle, sets: [SetLayoutHandle], mut result: i32) -> Option<PipelineLayoutHandle> = "bgame_vk_create_pipeline_layout"
     fn destroy_pipeline_layout(t: Table, d: DeviceHandle, l: PipelineLayoutHandle) = "bgame_vk_destroy_pipeline_layout"

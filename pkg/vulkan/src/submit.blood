@@ -40,6 +40,7 @@ priv fn submit_list(mut s: State, list: bgame.CommandList, number: u64) needs { 
 priv fn send(mut s: State, list: bgame.CommandList, number: u64) needs { Vk } fails { Refused } {
     let done = finished(s)?
     rest_chunks(mut s, done)
+    sweep_scratch(mut s, done)
     let (slot, c) = take_slot(mut s, done)?
     check(.BeginCommandBuffer, Vk.begin(s.d.table, c))?
     flush_pending(mut s, c)
@@ -101,6 +102,7 @@ priv fn use_group(mut s: State, group: u32, out_of: u32) {
         let u = s.groups[group].uses[i]
         match u {
             .Buffer { buffer, uses } => if uses & out_of != 0 { use_buffer(mut s, buffer, uses & out_of) }
+            .Rays { scene } => if USE_RAY_TRACE & out_of != 0 { use_scene(mut s, scene) }
             .Texture { texture, part, uses, layout } => if uses & out_of != 0 { use_texture(mut s, texture, part, uses & out_of, layout) }
         }
     }
@@ -146,6 +148,8 @@ priv fn record(mut s: State, c: CommandsHandle, list: bgame.CommandList) needs {
     let reads_back = false
     for i in 0..commands.len() {
         let command = commands[i]
+        // Builds in a row are recorded together, so that they run beside each other.
+        if !(command is .BuildRayMesh { .. } | .RefitRayMesh { .. } | .BuildRayScene { .. }) { flush_builds(mut s, c) }
         match command {
             .BeginRender(pass) => {
                 bound = Bound { point: VK_PIPELINE_BIND_POINT_GRAPHICS }
@@ -229,10 +233,12 @@ priv fn record(mut s: State, c: CommandsHandle, list: bgame.CommandList) needs {
                 Vk.cmd_image_to_buffer(t, c, s.texture_states[source.index()].image, a, buffer_at(s, to), to.offset(), row, layout.width(), layout.height())
                 reads_back = true
             }
-            // Without `limits().rays` none of these comes.
-            .BuildRayMesh { .. } | .RefitRayMesh { .. } | .BuildRayScene { .. } => {}
+            .BuildRayMesh { mesh, from: triangles } => build_mesh(mut s, c, mesh.index(), triangles, false)
+            .RefitRayMesh { mesh, from: triangles } => build_mesh(mut s, c, mesh.index(), triangles, true)
+            .BuildRayScene { scene } => build_scene(mut s, c, scene.index())
         }
     }
+    flush_builds(mut s, c)
     if reads_back {
         s.barrier.before |= USE_COPY_TO
         s.barrier.after |= USE_HOST

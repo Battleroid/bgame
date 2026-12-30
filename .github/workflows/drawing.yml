@@ -57,7 +57,7 @@ jobs:
       - run: node tools/shaders/build.mjs --formats spv,glsl --out build/shaders/conformance examples/conformance/shaders/shaders.json
       - run: '"$BLOOD" build conformance.main -o build/conformance'
       - run: build/conformance sim
-      - run: build/conformance vulkan software --save captures
+      - run: build/conformance vulkan software --need-rays --save captures
       # Khronos' own checks, with those for barriers. Ubuntu's layer is too old: it doesn't follow timeline semaphores and
       # reports what isn't wrong.
       - env:
@@ -68,7 +68,7 @@ jobs:
           "$BLOOD" build bgame_vulkan_tests.main -o build/vulkan
           build/vulkan software debug
           for k in memory lost surface date hidden; do build/vulkan software debug $k; done
-          build/conformance vulkan software debug
+          build/conformance vulkan software --need-rays debug
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -136,7 +136,7 @@ jobs:
         # The runner is an administrator, for whom Vulkan's loader leaves VK_DRIVER_FILES aside, so the driver is registered.
         run: |
           MSYS_NO_PATHCONV=1 reg add 'HKLM\SOFTWARE\Khronos\Vulkan\Drivers' /v "$RUNNER_TEMP\mesa\lvp_icd.x86_64.json" /t REG_DWORD /d 0 /f
-          build/conformance.exe vulkan software --save captures
+          build/conformance.exe vulkan software --need-rays --save captures
       # Shows that a wrong shader is noticed. Half a minute.
       - if: ${{ !cancelled() }}
         shell: bash
