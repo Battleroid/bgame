@@ -372,6 +372,8 @@ test "a window manager hears that a window is hidden, and what it is when it com
         bgame.Window.hide(w)
         assert hand_shown(mut h, window, false)
         bgame.Window.show(w)
+        // The server may hear this connection before the window's, which writes the property, too.
+        assert hand_shown(mut h, window, true)
         put_property(mut h.out, window, state, ATOM, [])
         hand_do(mut h)
         assert heard(w, .ModeChanged { mode: FRAMED }) || heard(w, .ModeChanged { mode: FRAMED })
