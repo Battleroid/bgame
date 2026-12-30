@@ -18,6 +18,7 @@ A game that downloads the package also allows its three callbacks, the starts of
 | `native.blood` | the same calls as Blood sees them |
 | `read.blood`, `keys.blood`, `text.blood` | messages to events. Pure, so tested without a window |
 | `desk.blood`, `layers.blood` | what is asked of Windows and when, and the layer |
+| `screens.blood` | the screens, and what each can show |
 | `pads.blood` | the thread for gamepads, and the ring to `poll` |
 | `board.blood`, `say.blood` | the clipboard and sentences for a screen reader, with the threads that wait for other programs |
 | `clock.blood` | `Time` |
@@ -34,7 +35,7 @@ Windows keeps the thread of a window for itself while somebody drags it. So each
 
 - **`poll` calls nothing of Windows.** It empties the rings when it has no event left. Most calls to the window system take a lock that all programs share, and a program that holds it and loses its turn keeps everyone waiting, whatever their priority. Two exceptions post a message: after messages were lost, and for a capture that began while word of a lost focus was on its way. A third starts a thread, in the frame after `ScreenReader.say`.
 - What needs an answer from Windows is asked by the window's thread, in `window.c`: where a key without a place lies, which Shift is up, whether the cursor is still in the middle, whether the window covers its screen.
-- Opening, titles, fullscreen and capture do wait for the window's thread, for the time of a message.
+- Opening, titles, modes and capture do wait for the window's thread, for the time of a message.
 - **When the ring is full,** messages are counted, not kept. Then the program hears `FocusLost` and `AllReleased`, and the window's thread is asked how all is now (`LOOK`): `FocusGained` follows if it has that. So a capture ends, too. A click on the close button may be lost that way.
 - 4096 input events wait for `InputEvents.next` at most. A program that takes none finds an `AllReleased`, the pads that came and went, and what came after.
 - The procedure does by itself what can't wait: the size after a change of scale, keeping to the whole screen, the capture of the mouse while a button is down, the hidden cursor, and giving the cursor back when the focus goes. The last also works while the game hangs.
@@ -67,9 +68,21 @@ The slowest `poll` of `examples/window` at high priority, in runs of 540 frames.
 
 A thread that has no turn is late with everything, so `poll` can still end late when the whole program does.
 
-## Fullscreen
+## Screens and modes
 
-`Filled` says that something else made the window cover its screen without a frame, or gave it a frame. The window's thread looks after each change of place, size or style. After `set_fullscreen` a `MARK` goes through the ring: what lies before it is about the program's own change, and it carries how the window is by then. A window that the program made fullscreen keeps to its screen until something gives it a frame. When somebody else began it, `set_fullscreen(false)` puts it into the middle at the size it was opened with.
+`Window.set_mode` is `change_mode` in `desk.blood`, `Window.screens` is `screens.blood`.
+
+- **`Fullscreen` changes the screen's mode with `CDS_FULLSCREEN`,** the same for every graphics API: the window lies over the screen without a frame, and no API is told. Nothing is written to the registry, and Windows takes the mode back when the program dies, also when it's killed.
+- **The window's thread takes the screen and gives it back** (`see` in `window.c`), so a game that hangs still gives it back. Without the focus the window is minimized, for it would lie over a desktop of another size. `WM_SETFOCUS` and `WM_KILLFOCUS` only post `SEE`, because Windows is in the middle of moving the focus then.
+- **Before anything changes** the screen, the mode and the size are looked at. Then the screen changes, then the window: when Windows refuses the mode, nothing else has happened. The mode has to be in the screen's list, for Windows also takes some that aren't.
+- `WM_DISPLAYCHANGE` brings `ScreensChanged`. If the chosen screen is gone or shows something else than the program wanted, the thread says `LOST`, and that becomes `ModeChanged` with `Borderless`.
+- `ModeChanged` also says that something else made the window cover its screen without a frame, or gave it one. The thread looks after each change of place, size or style. After `set_mode` a `MARK` goes through the ring: what lies before it is about the program's own change, and it carries how the window is by then. When somebody else began it, `Windowed` puts it into the middle at the size it was opened with.
+- **Back with a frame** the window has its place again (`WINDOWPLACEMENT`). It's set twice when a screen with another scale changed the size on the way, and moved to the middle of a screen when its title is on none.
+- A screen's id is made of the path of its socket and make (`EDD_GET_DEVICE_INTERFACE_NAME`), because names such as `\\.\DISPLAY1` may change with the next start. Its name comes from `QueryDisplayConfig`. Rates are whole hertz, as Windows gives them: 59 is mostly 59.94.
+- **Tests change no real screen:** after `Win.rehearse` the thread only acts as if it had. Everything else is as it is.
+- **`examples/modes`** goes through all modes with each graphics API and its own checks on. `modes list` changes nothing, `modes d3d12` covers each screen for a moment, `modes d3d12 take` really changes one, and `modes stay` keeps it for ten seconds, to switch away from it or kill it.
+
+Measured with two screens of 2560 x 1440, one of them taken with 1280 x 720: `set_mode` takes 1.2 to 3.3 s, which is the screen's own time, and 10 ms where no mode changes. After a kill the screen was back in a second. With Vulkan on NVIDIA up to 1.2 s pass without a picture after a change, with the others 20 ms.
 
 D3D11 and D3D12 switch off DXGI's own Alt+Enter.
 

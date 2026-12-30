@@ -27,14 +27,14 @@ pub struct WindowId { priv raw: ObjectId }
 @inline
 pub fn WindowId.index(id: WindowId) -> u32 { id.raw.index }
 
-/// `width` and `height` are pixels at scale 1. A screen with another scale gets more of them.
+/// `width` and `height` are pixels at scale 1. A screen with another scale gets more of them. It opens with a frame: one that
+/// should begin otherwise is opened `hidden`, then comes `Window.set_mode`, then `show`.
 @derive(Copy)
 pub struct WindowDesc {
     pub title: view str
     pub width: u32 = 1280
     pub height: u32 = 720
     pub resizable: bool = true
-    pub fullscreen: bool = false
     /// Off the screen until `Window.show`, for a game that has no picture yet.
     pub hidden: bool = false
 }
@@ -59,9 +59,11 @@ pub enum WindowEvent {
     FocusGained
     /// It ends the capture of the cursor, too, and `InputEvents` says `AllReleased`.
     FocusLost
-    /// Something other than the program made it cover the whole screen, or ended that: the system, a window manager, a
-    /// tool. `WindowState.fullscreen` says the same from here on. `set_fullscreen` brings none.
-    Filled { on: bool }
+    /// Something other than the program changed how it lies: the system, a window manager, a tool, or its screen is gone.
+    /// Never `Fullscreen`. `WindowState.mode` says the same from here on. `set_mode` brings none.
+    ModeChanged { mode: WindowMode }
+    /// A screen came or went, or has another place or mode, also by the program's own doing: `Window.screens` says how it is.
+    ScreensChanged
 }
 
 /// It has to be closed: `Window.close`.
@@ -77,7 +79,8 @@ pub struct WindowState {
     pub height: u32 = 0
     pub scale: f32 = 1.0
     pub focused: bool = false
-    pub fullscreen: bool = false
+    /// `Windowed` without a size. What was asked for last, so `Fullscreen` also while it has no focus and the screen is back.
+    pub mode: WindowMode = .Windowed { size: .None }
     pub captured: bool = false
     /// By `WindowDesc.hidden` or `hide`.
     pub hidden: bool = false
@@ -96,8 +99,19 @@ pub service Window {
     fn poll(w: OpenWindow) -> Option<WindowEvent>
     fn state(w: OpenWindow) -> WindowState
     fn set_title(w: OpenWindow, title: str)
-    /// Over the whole screen the window is on, without a change of its resolution. `Resized` follows.
-    fn set_fullscreen(w: OpenWindow, on: bool) fails { WindowError }
+    /// The screens there are, and which the window is on. It asks the system, which may take longer than a frame: for when a
+    /// menu opens, and after `ScreensChanged`.
+    fn screens(w: OpenWindow) -> Vec<Screen>
+    /// With a frame, over a screen, or with the screen to itself. `Resized` follows if that changes the size. When it fails, all is
+    /// as it was. It may take as long as the screen needs to change.
+    ///
+    /// In `Fullscreen` the screen is given back when the window loses the focus, is minimized, hidden or closed, and when the
+    /// program dies. `FocusLost` and a `Resized` with 0 by 0 say so, and the next focus takes it again by itself. If that doesn't work then,
+    /// or somebody else changes the screen's mode, `ModeChanged` says `Borderless`.
+    ///
+    /// A window that had a frame has its place and size back with the next `Windowed`, or the middle of a screen if that place is on
+    /// none any more.
+    fn set_mode(w: OpenWindow, mode: WindowMode) fails { ModeError }
     /// Hides the cursor and holds it, so that the mouse can move on without end: `InputEvent.Motion`.
     /// Fails `Refused` while the window has no focus or is hidden.
     fn capture_cursor(w: OpenWindow, on: bool) fails { WindowError }
@@ -119,15 +133,17 @@ pub service WindowDriver {
     fn close(id: WindowId)
     /// Never waits. Windows keeps the thread of a window for itself while it is dragged, so there the window
     /// needs a thread of its own. Takes in what the system has, when it has nothing left to give. The first events of a new window
-    /// are `Scaled` and `Resized`, and `FocusGained` when it has that. `Filled` only comes for what `open` and
-    /// `set_fullscreen` didn't do, and only when it is another than before.
+    /// are `Scaled` and `Resized`, and `FocusGained` when it has that. `ModeChanged` only comes for what
+    /// `set_mode` didn't do, and only when it is another than before.
     fn poll(id: WindowId) -> Option<WindowEvent>
     fn set_title(id: WindowId, title: str)
-    fn set_fullscreen(id: WindowId, on: bool) fails { WindowError }
+    fn screens(id: WindowId) -> Vec<Screen>
+    /// A size is never 0. Whether the screen can do it the driver finds out, and changes nothing if not.
+    fn set_mode(id: WindowId, mode: WindowMode) fails { ModeError }
     /// The window has the focus when `on`.
     fn capture_cursor(id: WindowId, on: bool) fails { WindowError }
     /// Ends the capture and hides the window, or shows it again: only when it isn't so already. Waits for nobody. No
-    /// `Filled` comes of it, and `Resized` only for a window that was minimized.
+    /// `ModeChanged` comes of it, and `Resized` only for a window that was minimized.
     fn set_hidden(id: WindowId, on: bool)
     /// Over the inside of the window, and at once if the cursor is there. Waits for nobody.
     fn set_cursor(id: WindowId, shape: CursorShape)
@@ -154,6 +170,9 @@ priv fn window_gone(mut h: WindowHost, id: WindowId) {
     h.clipboard = .Nothing
 }
 
+/// The size of a window with a frame changes without anybody asking the program, so it isn't part of what is remembered.
+priv fn mode_kept(mode: WindowMode) -> WindowMode { if mode is .Windowed { .. } { .Windowed { size: .None } } else { mode } }
+
 priv fn window_now(st: std.sync.Mutex<WindowHost>, id: WindowId) -> WindowState {
     st.with { mut h =>
         window_here(h, id)
@@ -177,7 +196,7 @@ pub layer Window.Hosted: Window, Clipboard, ScreenReader needs { WindowDriver } 
     fn open(desc: WindowDesc) -> OpenWindow fails { WindowError } {
         let id = st.with { mut h =>
             if h.open is .Some(_) { fail .Refused }
-            h.state = WindowState { fullscreen: desc.fullscreen, hidden: desc.hidden }
+            h.state = WindowState { hidden: desc.hidden }
             let id = WindowId { raw: slots_add(mut h.slots, h.scope) }
             h.open = .Some(id)
             id
@@ -207,7 +226,8 @@ pub layer Window.Hosted: Window, Clipboard, ScreenReader needs { WindowDriver } 
                         h.state.height = height
                     }
                     .Scaled(scale) => h.state.scale = scale
-                    .Filled(on) => h.state.fullscreen = on
+                    .ModeChanged(mode) => h.state.mode = mode_kept(mode)
+                    .ScreensChanged => {}
                     .FocusGained => h.state.focused = true
                     .FocusLost => {
                         h.state.focused = false
@@ -223,11 +243,15 @@ pub layer Window.Hosted: Window, Clipboard, ScreenReader needs { WindowDriver } 
         st.with { mut h => window_here(h, w.id) }
         WindowDriver.set_title(w.id, title)
     }
-    fn set_fullscreen(w: OpenWindow, on: bool) fails { WindowError } {
-        let is = window_now(st, w.id)
-        if is.fullscreen == on { return }
-        WindowDriver.set_fullscreen(w.id, on)?
-        st.with { mut h => h.state.fullscreen = on }
+    fn screens(w: OpenWindow) -> Vec<Screen> {
+        st.with { mut h => window_here(h, w.id) }
+        WindowDriver.screens(w.id)
+    }
+    fn set_mode(w: OpenWindow, mode: WindowMode) fails { ModeError } {
+        st.with { mut h => window_here(h, w.id) }
+        if mode is .Windowed(.Some(size)) && (size.width == 0 || size.height == 0) { fail .NoMode }
+        WindowDriver.set_mode(w.id, mode)?
+        st.with { mut h => h.state.mode = mode_kept(mode) }
     }
     fn capture_cursor(w: OpenWindow, on: bool) fails { WindowError } {
         let is = window_now(st, w.id)

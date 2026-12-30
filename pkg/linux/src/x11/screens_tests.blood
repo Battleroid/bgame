@@ -1,0 +1,264 @@
+/// What RandR says, without a server and with one. The screen of `xvfb-run` takes any mode that somebody adds to it.
+namespace bgame_linux
+
+priv const DELL: [u8; 18] = [0, 0, 0, 0xfc, 0, 'D', 'E', 'L', 'L', ' ', 'U', '2', '7', '\n', ' ', ' ', ' ', ' ']
+
+priv fn rand_answer(bytes: u64, numbers: [(u64, u32)]) -> Vec<u8> {
+    let b = Vec.zeroed_u8(bytes)
+    b[0] = 1
+    for (at, v) in numbers { std.bytes.store_u32_le_slice(mut b, at, v) }
+    b
+}
+
+priv fn mode_of(b: [u8]) -> (u32, bgame.ScreenMode) requires fits(b, 0, 32) { mode_in(b, 0) ?? (0, bgame.ScreenMode { size: bgame.SurfaceSize { width: 0, height: 0 }, rate: bgame.RefreshRate.of_millihertz(1) }) }
+
+test "a mode's rate, also of one with two lines for each, and none for one in halves" {
+    // 1920 x 1080 with 2200 x 1125 points at 148.5 MHz.
+    let b = Vec.zeroed_u8(32)
+    std.bytes.store_u32_le_slice(mut b, 0, 77)
+    std.bytes.store_u32_le_slice(mut b, 4, 1920 | 1080 << 16)
+    std.bytes.store_u32_le_slice(mut b, 8, 148_351_648)
+    std.bytes.store_u32_le_slice(mut b, 16, 2200)
+    std.bytes.store_u32_le_slice(mut b, 24, 1125)
+    let (number, m) = mode_of(b)
+    assert number == 77 && m.size == bgame.SurfaceSize { width: 1920, height: 1080 } && "${m.rate}" == "59.94 Hz"
+    std.bytes.store_u32_le_slice(mut b, 28, 0x20)
+    assert mode_of(b).1.rate == bgame.RefreshRate.of_millihertz(29_970)
+    std.bytes.store_u32_le_slice(mut b, 28, 0x10)
+    assert mode_in(b, 0) is .None
+    std.bytes.store_u32_le_slice(mut b, 28, 0)
+    std.bytes.store_u32_le_slice(mut b, 24, 0)
+    assert mode_of(b).1.rate.millihertz() == 0
+}
+
+test "outputs that are off or have no screen are left out, and a screen on its side has its modes so" {
+    // Its CRTC; one CRTC and two modes; no clone and four letters.
+    let on = [(12u64, 5u32), (24, 1 << 16), (28, 2 | 1 << 16), (32, 4 << 16), (36, 5), (40, 70), (44, 71), (48, 0x312D_5044)]
+    let (crtc, modes, name) = output_in(rand_answer(52, on)) ?? (0, [], [])
+    assert crtc == 5 && modes == [70u32, 71] && name == std.bytes.of_str("DP-1")
+    let off = rand_answer(52, on)
+    off[24] = 1
+    assert output_in(off) is .None
+    assert output_in(rand_answer(52, on)[0..51]) is .None
+    assert output_in(rand_answer(52, [(24, 1 << 16)])) is .None
+    let m = bgame.ScreenMode { size: bgame.SurfaceSize { width: 1920, height: 1080 }, rate: bgame.RefreshRate.of_millihertz(60_000) }
+    assert turned(m, 1) == m && turned(m, 4) == m
+    assert turned(m, 2).size == bgame.SurfaceSize { width: 1080, height: 1920 } && turned(m, 8) == turned(m, 2)
+}
+
+test "a screen's name out of what it says about itself" {
+    let e = Vec.zeroed_u8(128)
+    assert edid_name(e) is .None && edid_name([]) is .None && edid_name(e[0..60]) is .None
+    for i in 0..18u64 { e[90 + i] = DELL[i] }
+    assert (edid_name(e) ?? "") == "DELL U27"
+}
+
+test "whatever a server says is read within its bounds" {
+    verify.property(seed: 31, trials: 2000) { mut t =>
+        let b = Vec.zeroed_u8(36 + t.pick(200))
+        // Small numbers get further than any.
+        for i in 0..b.len() { if t.pick(4) == 0 { b[i] = (t.pick(if t.pick(3) == 0 { 256 } else { 12 })).to_u8() } }
+        b[0] = 1
+        b[1] = 0
+        let _ = resources_in(b)
+        let _ = output_in(b)
+        let _ = crtc_in(1, b)
+        let _ = edid_name(b)
+        true
+    }
+}
+
+test "requests for somebody without libxcb have their lengths" {
+    let o = Outbox {}
+    put_ask_way(mut o, 140, Way { crtc: 1, x: -5, y: 6, mode: 7, turn: 1, outputs: [9, 10] }, 0)
+    put_desktop(mut o, 140, 1, (1280, 720), (300, 200))
+    let b = out_whole(o)
+    assert b.len() == 56 && u16_at(b, 2) == 9 && u16_at(b, 38) == 5 && b[36] == 140 && b[37] == 7
+    assert i16_at(b, 16) == -5 && u32_at(b, 20) == 7 && u32_at(b, 32) == 10
+}
+
+// --- With a server ---------------------------------------------------------------------------
+
+/// Adds a mode to the only screen, unless it has it.
+priv fn hand_mode(mut h: Hand, width: u32, height: u32) needs { X11 } {
+    let rand = find_rand(mut h.link, mut h.out)
+    let s = hand_screen(mut h)
+    for m in s.screen.modes { if m.size.width == width && m.size.height == height { return } }
+    // The server never forgets a name.
+    let name = "${width}x$height-${link_id(h.link)}"
+    out_begin(mut h.out, rand.code, 16)
+    // 60 pictures a second of just these points.
+    out_u32s(mut h.out, [h.link.screen.root, 0, width | height << 16, width * height * 60, 0, width, 0, height | name.len().to_u32() << 16, 0])
+    h.out.bytes.push_str(name)
+    out_end(mut h.out, .None)
+    assert link_wait(mut h.link, mut h.out)
+    put(mut h.out, rand.code, 18, [s.output, u32_at(link_said(h.link), 8)])
+    hand_do(mut h)
+}
+/// Makes the screen that large, and the desktop with it. The one of `xvfb-run` is never larger than at its start.
+priv fn hand_shows(mut h: Hand, width: u32, height: u32) needs { X11 } {
+    let (rand, s) = (find_rand(mut h.link, mut h.out), hand_screen(mut h))
+    let mode: u32 = 0
+    for (number, m) in s.modes { if m.size.width == width && m.size.height == height { mode = number } }
+    let smaller = width < s.rect.width
+    if !smaller { put_desktop(mut h.out, rand.code, h.link.screen.root, (width, height), (300, 200)) }
+    put_ask_way(mut h.out, rand.code, Way { mode, ..s.way.clone() }, 0)
+    assert link_wait(mut h.link, mut h.out) && link_said(h.link)[1] == 0
+    if smaller { put_desktop(mut h.out, rand.code, h.link.screen.root, (width, height), (300, 200)) }
+    hand_do(mut h)
+}
+/// It starts with 800 x 600, and could show less and more.
+priv fn hand_begins(mut h: Hand) needs { X11 } {
+    hand_mode(mut h, 800, 600)
+    hand_mode(mut h, 700, 400)
+    hand_shows(mut h, 800, 600)
+}
+priv fn hand_screen(mut h: Hand) -> Seen needs { X11 } {
+    let rand = find_rand(mut h.link, mut h.out)
+    look_screens(mut h.link, mut h.out, rand, Atoms {}, Rect { x: 0, y: 0, width: 1, height: 1 })[0].clone()
+}
+/// Whether the screen comes to show that, while the game goes on, and how large the desktop is then.
+priv fn hand_screen_is(mut h: Hand, w: Option<view bgame.OpenWindow>, width: u32, height: u32) -> bool needs { X11, Kernel, bgame.Window } {
+    for _ in 0..200 {
+        if w is .Some(w) { while bgame.Window.poll(w) is .Some(_) {} }
+        let r = hand_screen(mut h).rect
+        if r.width == width && r.height == height { return true }
+        let _ = Kernel.sleep_until(Kernel.now() + 5_000_000)
+    }
+    false
+}
+priv fn hand_desktop(mut h: Hand) -> (u32, u32) needs { X11 } {
+    put_ask(mut h.out, 14, 0, [h.link.screen.root], .None)
+    assert link_wait(mut h.link, mut h.out)
+    (u16_at(link_said(h.link), 16), u16_at(link_said(h.link), 18))
+}
+priv fn mode_like(all: [bgame.Screen], width: u32, height: u32) -> bgame.WindowMode {
+    for m in all[0].modes { if m.size.width == width && m.size.height == height { return .Fullscreen { screen: .Some(all[0].id), mode: m } } }
+    assert false
+    FRAMED
+}
+
+@target(os: "linux") @tag("desktop")
+test "the screen is taken with the focus, and given back without it, when hidden and when closed" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        hand_begins(mut h)
+        defer hand_shows(mut h, 1280, 720)
+        let other = link_id(h.link)
+        put_create_window(mut h.out, other, h.link.screen.root, 10, 10, 0)
+        put_map(mut h.out, other)
+        hand_do(mut h)
+        {
+            let w = bgame.Window.open(small("a"))?
+            defer bgame.Window.close(move w)
+            assert heard(w, .FocusGained)
+            let all = bgame.Window.screens(w)
+            assert all.len() == 1 && all[0].main && all[0].here && all[0].now.size == bgame.SurfaceSize { width: 800, height: 600 }
+            assert all[0].modes[0].size.width == 1280 && all[0].now.rate == bgame.RefreshRate.of_millihertz(60_000)
+
+            for (width, height) in [(700u32, 400u32), (1280, 720)] {
+                let full = mode_like(all, width, height)
+                bgame.Window.set_mode(w, full)?
+                assert hand_screen(mut h).rect == Rect { x: 0, y: 0, width, height }
+                assert heard(w, .Resized { width, height })
+                assert bgame.Window.state(w).mode == full && bgame.Window.screens(w)[0].now.size.width == width
+                assert bgame.Window.screens(w)[0].own == all[0].now
+                put_focus(mut h.out, other)
+                hand_do(mut h)
+                assert hand_screen_is(mut h, .Some(w), 800, 600) && hand_desktop(mut h) == (800, 600)
+                assert bgame.Window.state(w).mode == full && !bgame.Window.state(w).focused
+                let window = hand_window(mut h)
+                put_focus(mut h.out, window)
+                hand_do(mut h)
+                assert hand_screen_is(mut h, .Some(w), width, height)
+                bgame.Window.hide(w)
+                assert hand_screen_is(mut h, .Some(w), 800, 600)
+                bgame.Window.show(w)
+                assert hand_screen_is(mut h, .Some(w), width, height)
+                // What can't be changes nothing.
+                let odd = bgame.ScreenMode { size: bgame.SurfaceSize { width: 321, height: 200 }, rate: all[0].now.rate }
+                assert (try bgame.Window.set_mode(w, .Fullscreen { screen: .None, mode: odd })) == .Err(.NoMode)
+                assert (try bgame.Window.set_mode(w, .Borderless { screen: bgame.ScreenId.from_text("1") })) == .Err(.NoScreen)
+                assert (try bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 801, height: 400 }) })) == .Err(.NoMode)
+                assert hand_screen(mut h).rect.width == width && bgame.Window.state(w).mode == full
+                bgame.Window.set_mode(w, OVER)?
+                assert hand_screen(mut h).rect.width == 800 && hand_desktop(mut h) == (800, 600)
+                assert heard(w, .Resized { width: 800, height: 600 })
+            }
+            bgame.Window.set_mode(w, mode_like(all, 700, 400))?
+            bgame.Window.set_mode(w, FRAMED)?
+            assert heard(w, .Resized { width: 640, height: 480 }) && hand_screen(mut h).rect.width == 800
+            bgame.Window.set_mode(w, mode_like(all, 700, 400))?
+        }
+        assert hand_screen(mut h).rect.width == 800
+    }
+}
+
+@target(os: "linux") @tag("desktop")
+test "somebody else changes the screen, and a program that ends without a word" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        hand_begins(mut h)
+        defer hand_shows(mut h, 1280, 720)
+        let rand = find_rand(mut h.link, mut h.out)
+        let before = hand_screen(mut h)
+        {
+            let w = bgame.Window.open(small("a"))?
+            defer bgame.Window.close(move w)
+            assert heard(w, .FocusGained)
+            let full = mode_like(bgame.Window.screens(w), 700, 400)
+            bgame.Window.set_mode(w, full)?
+            assert heard(w, .ScreensChanged)
+            put_ask_way(mut h.out, rand.code, before.way, 0)
+            assert link_wait(mut h.link, mut h.out) && link_said(h.link)[1] == 0
+            assert heard(w, .ModeChanged { mode: OVER })
+            assert bgame.Window.state(w).mode == OVER && hand_screen(mut h).rect.width == 800
+            // The server ends the connection, as when the program dies: only the guard is left to put it right.
+            for mode in [full, mode_like(bgame.Window.screens(w), 1280, 720)] { bgame.Window.set_mode(w, mode)? }
+            assert hand_desktop(mut h) == (1280, 720)
+            put(mut h.out, 113, 0, [hand_window(mut h)])
+            hand_do(mut h)
+            assert heard(w, .CloseAsked)
+            assert hand_screen(mut h).rect.width == 1280
+        }
+        assert hand_screen(mut h).rect.width == 800 && hand_desktop(mut h) == (800, 600)
+    }
+}
+
+@target(os: "linux") @tag("desktop")
+test "a size in pixels, and a place that is on no screen any more" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        for resizable in [true, false] {
+            let w = bgame.Window.open(bgame.WindowDesc { resizable, ..small("a") })?
+            defer bgame.Window.close(move w)
+            assert heard(w, .FocusGained)
+            let window = hand_window(mut h)
+            for before in [FRAMED, OVER] {
+                bgame.Window.set_mode(w, before)?
+                bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 500, height: 300 }) })?
+                assert heard(w, .Resized { width: 500, height: 300 })
+                bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 1280, height: 720 }) })?
+                assert heard(w, .Resized { width: 1280, height: 720 })
+                assert hand_place(mut h, window) == Rect { x: 0, y: 0, width: 1280, height: 720 }
+            }
+            put_place(mut h.out, window, 5000, 40, 400, 200)
+            hand_do(mut h)
+            assert heard(w, .Resized { width: 400, height: 200 })
+            bgame.Window.set_mode(w, OVER)?
+            bgame.Window.set_mode(w, FRAMED)?
+            let _ = settle(w)
+            assert hand_place(mut h, window) == Rect { x: 440, y: 260, width: 400, height: 200 }
+        }
+    }
+}
+priv fn hand_place(mut h: Hand, window: u32) -> Rect needs { X11 } {
+    hand_do(mut h)
+    put_ask(mut h.out, 14, 0, [window], .None)
+    assert link_wait(mut h.link, mut h.out)
+    let b = link_said(h.link)
+    Rect { x: i16_at(b, 12), y: i16_at(b, 14), width: u16_at(b, 16), height: u16_at(b, 18) }
+}

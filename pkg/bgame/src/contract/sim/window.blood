@@ -1,6 +1,6 @@
 /// `Window.Sim`: a window that nobody sees. A test plays the person at it with `WindowTape`, and the
 /// platform's promises are kept: keys only with the focus, motion only with a captured cursor, no key
-/// down twice.
+/// down twice. It has two screens, side by side, and both can do several modes.
 namespace bgame
 
 pub bundle Window.Sim = { WindowDriver.Sim, Window.Hosted }
@@ -11,6 +11,16 @@ pub service WindowTape {
     /// The person does something. What no platform would tell the program is left out: a key without the
     /// focus, a motion without a capture.
     fn act(event: InputEvent)
+    /// Other screens than the two it begins with, of which one is `main`. Before `open`.
+    fn set_screens(all: Vec<Screen>)
+    /// Somebody pulls the plug. Never the last one.
+    fn unplug(id: ScreenId)
+    /// Somebody else changes what it shows.
+    fn change_screen(id: ScreenId, to: ScreenMode)
+    /// What it shows, also when no window is open.
+    fn showing(id: ScreenId) -> Option<ScreenMode>
+    /// The next `Window.set_mode` fails.
+    fn fail_mode(error: ModeError)
     /// The next `open` fails.
     fn fail_open(error: WindowError)
     /// Whether a window is open.
@@ -38,7 +48,18 @@ priv struct SimDesk {
     priv title: str = ""
     priv fault: Option<WindowError> = .None
     priv size: (u32, u32)
-    priv full: bool = false
+    priv screens: Vec<Screen>
+    /// Which of them the window is on.
+    priv on: u64 = 0
+    priv mode: WindowMode = .Windowed { size: .None }
+    /// As the program knows it.
+    priv told: WindowMode = .Windowed { size: .None }
+    /// As large as it is with its frame.
+    priv framed: (u32, u32)
+    priv minimized: bool = false
+    /// What the screen it is on showed before the window took it.
+    priv before: Option<ScreenMode> = .None
+    priv mode_fault: Option<ModeError> = .None
     priv hidden: bool = false
     priv focused: bool = true
     priv captured: bool = false
@@ -60,7 +81,7 @@ priv struct SimDesk {
 priv fn first<T>(mut line: Vec<T>) -> Option<T> { (try line.remove(0)).ok() }
 
 priv fn desk_new() -> std.sync.Mutex<SimDesk> {
-    std.sync.Mutex.new(SimDesk { size: (0, 0) })
+    std.sync.Mutex.new(SimDesk { size: (0, 0), framed: (0, 0), screens: sim_screens() })
 }
 priv fn desk_close(st: std.sync.Mutex<SimDesk>) { st.with { mut d => assert d.open is .None } }
 
@@ -134,6 +155,7 @@ priv fn desk_poll(mut d: SimDesk) -> Option<WindowEvent> {
                     .FocusGained => {
                         if d.focused || d.hidden { continue }
                         d.focused = true
+                        desk_back(mut d)
                     }
                     .FocusLost => {
                         if !d.focused { continue }
@@ -141,16 +163,19 @@ priv fn desk_poll(mut d: SimDesk) -> Option<WindowEvent> {
                         d.captured = false
                         d.held.clear()
                         d.input.push(.AllReleased)
+                        desk_away(mut d)
                     }
                     .Resized { width, height } => {
                         if d.size == (width, height) { continue }
                         d.size = (width, height)
                     }
-                    .Filled(on) => {
-                        if d.full == on { continue }
-                        d.full = on
+                    .ModeChanged(mode) => {
+                        if same_kind(d.told, mode) { continue }
+                        d.told = mode
+                        d.mode = mode
+                        desk_give(mut d)
                     }
-                    .Scaled(_) | .CloseAsked => {}
+                    .Scaled(_) | .CloseAsked | .ScreensChanged => {}
                 }
                 return .Some(e)
             }
@@ -174,7 +199,11 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
             d.title = desc.title.to_owned()
             d.focused = false
             d.captured = false
-            d.full = desc.fullscreen
+            d.mode = .Windowed { size: .None }
+            d.told = d.mode
+            d.minimized = false
+            for i in 0..d.screens.len() { if d.screens[i].main { d.on = i } }
+            d.framed = (desc.width, desc.height)
             d.hidden = desc.hidden
             d.size = (0, 0)
             d.cursor = .Arrow
@@ -185,12 +214,17 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
             d.input.clear()
             d.queue.clear()
             d.queue.push(.Window(.Scaled { scale: 1.0 }))
-            let (width, height) = if desc.fullscreen { (1920u32, 1080u32) } else { (desc.width, desc.height) }
-            d.queue.push(.Window(.Resized { width, height }))
+            d.queue.push(.Window(.Resized { width: desc.width, height: desc.height }))
             d.queue.push(.Window(.FocusGained))
         }
     }
-    fn close(id: WindowId) { st.with { mut d => assert d.open == .Some(id); d.open = .None } }
+    fn close(id: WindowId) { 
+        st.with { mut d =>
+            assert d.open == .Some(id)
+            desk_give(mut d)
+            d.open = .None
+        }
+    }
     fn poll(id: WindowId) -> Option<WindowEvent> {
         st.with { mut d =>
             if d.clipboard_coming is .Some(_) { d.clipboard_there = std.mem.replace(mut d.clipboard_coming, .None) }
@@ -198,20 +232,14 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
         }
     }
     fn set_title(id: WindowId, title: str) { st.with { mut d => d.title = title.clone() } }
-    fn set_fullscreen(id: WindowId, on: bool) fails { WindowError } {
-        let (width, height) = if on { (1920u32, 1080u32) } else { (1280u32, 720u32) }
-        st.with { mut d =>
-            d.full = on
-            // It is as the program wants it, whatever happened before.
-            d.queue.retain { h => !(h is .Window(.Filled { .. })) }
-            d.queue.push(.Window(.Resized { width, height }))
-        }
-    }
+    fn screens(id: WindowId) -> Vec<Screen> { st.with { mut d => desk_screens(d) } }
+    fn set_mode(id: WindowId, mode: WindowMode) fails { ModeError } { st.with { mut d => desk_mode(mut d, mode)? } }
     fn capture_cursor(id: WindowId, on: bool) fails { WindowError } { st.with { mut d => d.captured = on } }
     fn set_hidden(id: WindowId, on: bool) {
         st.with { mut d =>
             d.hidden = on
             d.captured = false
+            if on { desk_give(mut d) }
             d.queue.push(.Window(if on { .FocusLost } else { .FocusGained }))
         }
     }
@@ -245,6 +273,16 @@ pub layer WindowDriver.Sim: WindowDriver, InputEvents, VkPlatform, Win32Platform
     // --- WindowTape ---
     fn happen(event: WindowEvent) { st.with { mut d => d.queue.push(.Window(event)) } }
     fn act(event: InputEvent) { st.with { mut d => d.queue.push(.Input(event)) } }
+    fn set_screens(all: Vec<Screen>) { st.with { mut d => d.screens = all.clone() } }
+    fn unplug(id: ScreenId) { st.with { mut d => desk_unplug(mut d, id) } }
+    fn change_screen(id: ScreenId, to: ScreenMode) { st.with { mut d => desk_other_mode(mut d, id, to) } }
+    fn showing(id: ScreenId) -> Option<ScreenMode> {
+        st.with { mut d =>
+            for s in d.screens { if s.id == id { return .Some(s.now) } }
+            .None
+        }
+    }
+    fn fail_mode(error: ModeError) { st.with { mut d => d.mode_fault = .Some(error) } }
     fn fail_open(error: WindowError) { st.with { mut d => d.fault = .Some(error) } }
     fn is_open() -> bool { st.with { mut d => d.open is .Some(_) } }
     fn is_hidden() -> bool { st.with { mut d => d.hidden } }

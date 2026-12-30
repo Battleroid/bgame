@@ -36,6 +36,8 @@ priv struct Reader {
     priv number: u32 = 0
     /// Whether it covers its screen, as the program knows it.
     priv full: bool = false
+    /// The program said which screen that is, or took it for itself.
+    priv named: bool = false
     /// What the window's thread says about that is about the program's own change until this `MARK` comes,
     /// and after messages were lost, too. 0: none is due.
     priv mark: u32 = 0
@@ -264,7 +266,21 @@ priv fn filled(mut r: Reader, on: bool) {
     if r.full == on { return }
     r.full = on
     r.chores.filled = .Some(on)
-    r.events.push_back(.Filled { on })
+    r.named = false
+    r.events.push_back(.ModeChanged { mode: if on { .Borderless { screen: .None } } else { .Windowed { size: .None } } })
+}
+
+/// The screen the program had chosen is gone, or shows something else: the window lies over whatever is there.
+priv fn wish_lost(mut r: Reader) {
+    if !r.named { return }
+    r.named = false
+    r.events.push_back(.ModeChanged { mode: .Borderless { screen: .None } })
+}
+
+/// One is enough until somebody takes it.
+priv fn screens_changed(mut r: Reader) {
+    for i in 0..r.events.len() { if r.events.get(i) is .Some(e) && e is .ScreensChanged { return } }
+    r.events.push_back(.ScreensChanged)
 }
 
 priv fn read(mut r: Reader, m: Message) {
@@ -328,7 +344,9 @@ priv fn read_one(mut r: Reader, m: Message) {
         SCREENS => {
             r.main = Point { x: signed(low(m.w)), y: signed(high_half(m.w)) }
             r.all = Point { x: signed(low(l)), y: signed(high_half(l)) }
+            screens_changed(mut r)
         }
+        LOST => if r.mark == 0 { wish_lost(mut r) }
         MARK => if r.mark != 0 && m.w == r.mark.to_u64() {
             r.mark = 0
             // How it is now. Minimized it doesn't say, and does later.

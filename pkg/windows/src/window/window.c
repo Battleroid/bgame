@@ -13,11 +13,13 @@
 #include <string.h>
 
 // The messages of our own: `desk.blood` has them too.
-enum { ROOM = 8192, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, TURN, END, NO_FOCUS = -1 };
+enum { ROOM = 8192, HOLD = WM_APP, LET_GO, COVER, FILLED, SCREENS, LOOK, MARK, TURN, END, WANT, SEE, LOST, NO_FOCUS = -1 };
 
 enum { GONE, FRONT, QUIET, LARGE, UNSAID };
 
 typedef struct { uint32_t id, time; uint64_t w; int64_t l; } Message;
+// A screen, by the name Windows calls with, and what it should show. `width` 0: as it is.
+typedef struct { wchar_t device[32]; uint32_t width, height, rate; } Wish;
 
 typedef struct {
     // Written by the window's thread before `ready`, and never again.
@@ -38,6 +40,13 @@ typedef struct {
     // How the program wants it: `GONE`, `FRONT`, `LARGE` for maximized, or `QUIET`, which takes the focus from nobody,
     // or `UNSAID`. And the last capture that is over by that, and how the cursor looks. `TURN` makes it so.
     uint32_t shown, ended, shape;
+    // The window's thread alone: the screen it lies over, if the program named one, whether it wants that to change its mode, and
+    // whether it has done so. The screen is given back by this thread and not by the program, which may hang.
+    Wish wish;
+    BOOL focus, wants, has;
+    // For tests: no screen is changed, and `stage` is what it seems to show.
+    BOOL rehearses;
+    Wish stage;
     // The ring: `head` is written by the window's thread, `tail` by the one that takes.
     _Alignas(64) uint32_t head;
     _Alignas(64) uint32_t tail;
@@ -51,6 +60,32 @@ static void push(Window* w, uint32_t id, uint64_t wp, int64_t lp) {
     w->ring[head % ROOM] = (Message){ id, (uint32_t)GetMessageTime(), wp, lp };
     __atomic_store_n(&w->head, head + 1, __ATOMIC_RELEASE);
 }
+static DEVMODEW as_mode(const Wish* n) {
+    return (DEVMODEW){ .dmSize = sizeof(DEVMODEW), .dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | (n->rate > 1 ? DM_DISPLAYFREQUENCY : 0),
+                       .dmPelsWidth = n->width, .dmPelsHeight = n->height, .dmBitsPerPel = 32, .dmDisplayFrequency = n->rate };
+}
+// CDS_FULLSCREEN: nothing is written down, and Windows takes it back itself when the program dies.
+static LONG change(Window* w, const Wish* n) {
+    if (w->rehearses) { w->stage = *n; return 0; }
+    DEVMODEW m = as_mode(n);
+    return ChangeDisplaySettingsExW(n->device, &m, NULL, CDS_FULLSCREEN, NULL);
+}
+static void change_back(Window* w) {
+    w->has = FALSE;
+    if (w->rehearses) w->stage = (Wish){ 0 };
+    else ChangeDisplaySettingsExW(w->wish.device, NULL, NULL, CDS_FULLSCREEN, NULL);
+}
+static BOOL shows(Window* w, const wchar_t* device, Wish* out) {
+    DEVMODEW m = { .dmSize = sizeof m };
+    if (w->rehearses && w->stage.device[0]) { *out = w->stage; return w->stage.width != 0; }
+    if (!EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &m)) return FALSE;
+    *out = (Wish){ .width = m.dmPelsWidth, .height = m.dmPelsHeight, .rate = m.dmDisplayFrequency };
+    return m.dmPelsWidth != 0;
+}
+// The program's wish is over, and it's told.
+static void lose(Window* w) { w->has = w->wants = FALSE; w->wish = (Wish){ 0 }; push(w, LOST, 0, 0); }
+static void drop(Window* w) { if (w->has) change_back(w); w->wants = FALSE; w->wish = (Wish){ 0 }; }
+
 // With the time in ticks: what a pad said is compared with it.
 static void push_focus(Window* w) { LARGE_INTEGER now; QueryPerformanceCounter(&now); push(w, WM_SETFOCUS, 0, now.QuadPart); }
 
@@ -96,7 +131,7 @@ static int is_full(Window* w, HWND h) {
     MONITORINFO m = { .cbSize = sizeof m };
     if (IsIconic(h) || !GetWindowRect(h, &r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)) return -1;
     BOOL framed = (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
-    if (framed) w->fills = FALSE;
+    if (framed) { w->fills = FALSE; drop(w); }
     return !framed && EqualRect(&r, &m.rcMonitor);
 }
 static void look_full(Window* w, HWND h) {
@@ -105,6 +140,45 @@ static void look_full(Window* w, HWND h) {
 }
 // With how it is now, so that nothing that happened before the mark is missed.
 static void mark(Window* w, HWND h, WPARAM number) { w->full = is_full(w, h); push(w, MARK, number, w->full); }
+
+// Takes the screen when the window has the focus, and gives it back when not. Without it the window would lie over a desktop
+// that is larger or smaller, so it is minimized.
+static void see(Window* w, HWND h) {
+    BOOL there = IsWindowVisible(h) && !IsIconic(h), should = w->wants && w->focus && there;
+    if (should == w->has) return;
+    if (!should) {
+        change_back(w);
+        if (there) ShowWindow(h, SW_SHOWMINNOACTIVE);
+    } else if (change(w, &w->wish)) lose(w);
+    else w->has = TRUE;
+    if (w->fills) cover(h);
+}
+// The screen is gone, or somebody else changed its mode. Windows may round a rate.
+static void look_wish(Window* w) {
+    Wish now;
+    if (!w->wish.device[0]) return;
+    BOOL there = shows(w, w->wish.device, &now);
+    if (there && !w->has) return;
+    if (!there || now.width != w->wish.width || now.height != w->wish.height || (w->wish.rate > 1 && now.rate + 1 - w->wish.rate > 2)) lose(w);
+}
+// Answers what `ChangeDisplaySettingsEx` says, and unless that is 0 all stays as it is.
+static LONG want(Window* w, HWND h, const Wish* n) {
+    BOOL wants = n->width != 0, now = wants && w->focus && IsWindowVisible(h) && !IsIconic(h), had = w->has;
+    Wish before = w->wish;
+    // What Windows tells of meanwhile is about this.
+    w->has = FALSE;
+    LONG said = now ? change(w, n) : 0;
+    if (said) { w->has = had; return said; }
+    if (had && (!now || wcscmp(before.device, n->device))) {
+        Wish stage = w->stage;
+        change_back(w);
+        if (now) w->stage = stage;
+    }
+    w->wish = *n;
+    w->wants = wants;
+    w->has = now;
+    return 0;
+}
 
 static void push_screens(Window* w) {
     push(w, SCREENS, MAKELONG(GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)), MAKELONG(GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN)));
@@ -127,7 +201,7 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
     Window* w = (Window*)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (!w) return DefWindowProcW(h, id, wp, lp);
     switch (id) {
-    case WM_SETFOCUS: push_focus(w); break;
+    case WM_SETFOCUS: push_focus(w); w->focus = TRUE; PostMessageW(h, SEE, 0, 0); break;
     case WM_MOUSEACTIVATE: case WM_CHAR:
         push(w, id, wp, lp);
         break;
@@ -140,7 +214,8 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         break;
     case WM_SIZE: case WM_MOVE: case WM_STYLECHANGED: case WM_DISPLAYCHANGE:
         if (id == WM_SIZE) push(w, id, wp, lp);
-        if (id == WM_DISPLAYCHANGE) push_screens(w);
+        if (id == WM_DISPLAYCHANGE) { push_screens(w); look_wish(w); }
+        if (id == WM_SIZE && w->wants) PostMessageW(h, SEE, 0, 0);
         if (w->held) hold(w, h);
         if (w->fills) cover(h);
         look_full(w, h);
@@ -172,6 +247,9 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
     case WM_KILLFOCUS:
         push(w, id, wp, w->held);
         if (w->held) let_go(w);
+        w->focus = FALSE;
+        // Not at once: Windows is in the middle of giving the focus to another window.
+        PostMessageW(h, SEE, 0, 0);
         break;
     case WM_SETCURSOR:
         if (LOWORD(lp) != HTCLIENT) break;
@@ -184,6 +262,8 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
             push(w, id, raw.data.mouse.usFlags, (int64_t)(((uint64_t)(uint32_t)raw.data.mouse.lLastY << 32) | (uint32_t)raw.data.mouse.lLastX));
         break;
     }
+    // No limit for a window that is as large inside as its screen.
+    case WM_GETMINMAXINFO: ((MINMAXINFO*)lp)->ptMaxTrackSize = (POINT){ 32767, 32767 }; return 0;
     case WM_DPICHANGED: {
         const RECT* r = (const RECT*)lp;
         push(w, id, wp, 0);
@@ -234,14 +314,17 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         // The mouse need not move for the cursor to change.
         if (!w->held && GetCursorPos(&p) && WindowFromPoint(p) == h && DefWindowProcW(h, WM_NCHITTEST, 0, MAKELPARAM(p.x, p.y)) == HTCLIENT) SetCursor(shape_of(w));
         if (shown == UNSAID || (shown != GONE) == (IsWindowVisible(h) != 0)) return 0;
-        if (shown == GONE) ShowWindow(h, SW_HIDE);
+        if (shown == GONE) { if (w->has) change_back(w); ShowWindow(h, SW_HIDE); }
         else if (shown == LARGE) ShowWindow(h, SW_MAXIMIZE);
         else if (IsIconic(h)) ShowWindow(h, shown == QUIET ? SW_SHOWNOACTIVATE : SW_RESTORE);
         else SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | (shown == QUIET ? SWP_NOACTIVATE | SWP_NOZORDER : 0));
         return 0;
     }
+    case WANT: return want(w, h, (const Wish*)lp);
+    case SEE: see(w, h); return 0;
     case END: DestroyWindow(h); return 0;
     case WM_DESTROY:
+        drop(w);
         if (w->held) give_back(w);
         PostQuitMessage(0);
         return 0;
@@ -320,6 +403,62 @@ void bgame_win_restore(Window* w) { ShowWindow(w->hwnd, SW_RESTORE); }
 uint32_t bgame_win_set_title(Window* w, const wchar_t* title) { return failed(SetWindowTextW(w->hwnd, title)); }
 uint32_t bgame_win_send(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return (uint32_t)SendMessageW(w->hwnd, id, wp, lp); }
 bool bgame_win_send_for(Window* w, uint32_t id, uint32_t ms) { DWORD_PTR said; return SendMessageTimeoutW(w->hwnd, id, 0, 0, SMTO_NORMAL, ms, &said) != 0; }
+// Shows and wants: 0, or a negative number of ChangeDisplaySettingsEx.
+int32_t bgame_win_want(Window* w, const Wish* wish) { return (int32_t)SendMessageW(w->hwnd, WANT, 0, (LPARAM)wish); }
+// The three are for tests.
+bool bgame_win_has(Window* w) { return w->has; }
+void bgame_win_rehearse(Window* w) { w->rehearses = TRUE; }
+void bgame_win_stage(Window* w, uint32_t width, uint32_t height) {
+    memcpy(w->stage.device, w->wish.device, sizeof w->wish.device);
+    w->stage.width = width;
+    w->stage.height = height;
+    SendMessageW(w->hwnd, WM_DISPLAYCHANGE, 32, MAKELPARAM(width, height));
+}
+
+// --- Screens
+bool bgame_win_adapter(uint32_t i, wchar_t device[32], uint32_t* flags) {
+    DISPLAY_DEVICEW d = { .cb = sizeof d };
+    if (!EnumDisplayDevicesW(NULL, i, &d, 0)) return false;
+    memcpy(device, d.DeviceName, sizeof d.DeviceName);
+    *flags = d.StateFlags;
+    return true;
+}
+// Which screen hangs at which socket, as a path.
+bool bgame_win_socket(const wchar_t* device, wchar_t path[128]) {
+    DISPLAY_DEVICEW d = { .cb = sizeof d };
+    if (!EnumDisplayDevicesW(device, 0, &d, EDD_GET_DEVICE_INTERFACE_NAME)) return false;
+    memcpy(path, d.DeviceID, sizeof d.DeviceID);
+    return true;
+}
+typedef struct { int32_t x, y; uint32_t width, height, rate, bits, flags; } Shown;
+// Its mode `n`, or ENUM_CURRENT_SETTINGS, or ENUM_REGISTRY_SETTINGS for what it goes back to.
+bool bgame_win_shown(const wchar_t* device, uint32_t n, Shown* out) {
+    DEVMODEW m = { .dmSize = sizeof m };
+    if (!EnumDisplaySettingsExW(device, n, &m, 0)) return false;
+    *out = (Shown){ m.dmPosition.x, m.dmPosition.y, m.dmPelsWidth, m.dmPelsHeight, m.dmDisplayFrequency, m.dmBitsPerPel, m.dmDisplayFlags };
+    return true;
+}
+// The screens that are on, as Windows' newer functions know them, for their names. How many.
+uint32_t bgame_win_paths(DISPLAYCONFIG_PATH_INFO* out, size_t room) {
+    DISPLAYCONFIG_MODE_INFO modes[64];
+    UINT32 n = (UINT32)room, m = 64;
+    return QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &n, out, &m, modes, NULL) ? 0 : n;
+}
+bool bgame_win_path_name(const DISPLAYCONFIG_PATH_INFO* p, wchar_t path[128], wchar_t name[64]) {
+    DISPLAYCONFIG_TARGET_DEVICE_NAME t = { .header = { DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, sizeof t, p->targetInfo.adapterId, p->targetInfo.id } };
+    if (DisplayConfigGetDeviceInfo(&t.header)) return false;
+    memcpy(path, t.monitorDevicePath, sizeof t.monitorDevicePath);
+    memcpy(name, t.monitorFriendlyDeviceName, sizeof t.monitorFriendlyDeviceName);
+    return true;
+}
+bool bgame_win_device(Window* w, wchar_t device[32]) {
+    MONITORINFOEXW m = { .cbSize = sizeof m };
+    if (!GetMonitorInfoW(MonitorFromWindow(w->hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO*)&m)) return false;
+    memcpy(device, m.szDevice, sizeof m.szDevice);
+    return true;
+}
+bool bgame_win_on_screen(const RECT* r) { return MonitorFromRect(r, MONITOR_DEFAULTTONULL) != NULL; }
+
 uint32_t bgame_win_post(Window* w, uint32_t id, uint64_t wp, int64_t lp) { return failed(PostMessageW(w->hwnd, id, wp, lp)); }
 
 bool bgame_win_turn(Window* w, uint32_t shown, uint32_t ended) {

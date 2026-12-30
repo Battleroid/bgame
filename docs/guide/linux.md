@@ -12,6 +12,7 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 |---|---|
 | `c/` | one short function for each call into a library or the kernel, and the tables of the opened libraries. A new one goes into `symbols` in `package.blood`, too |
 | `src/x11/wire.blood`, `front.blood` | bytes to and from the server, and what they mean for the game. Pure, tested without a server |
+| `src/x11/screens.blood` | screens and their modes |
 | `src/x11/board.blood` | the clipboard. Pure, too |
 | `src/x11/link.blood`, `desk.blood`, `text.blood` | the connection, the window, and characters from keys |
 | `src/folder.blood` | `Program`: the program's own folder, from `/proc/self/exe`. Through a link it is the folder of the real file |
@@ -27,13 +28,22 @@ provide { bgame_linux.System, std.sys.Threads.Live } {
 - **Text needs libxkbcommon and libxkbcommon-x11.** Without them, keys work and `Typed` never comes. Accents that wait for the next letter work; input methods, as for Chinese or Japanese, don't.
 - **The server sends raw motion twice** while the pointer is held. `Twins` drops the second copy.
 - **The click that brings the focus** isn't told to the game.
-- **Fullscreen** asks the window manager, or fills the screen itself where there is none. When a window manager changes it by itself, `_NET_WM_STATE` says so and the game gets `Filled`. For a second after `set_fullscreen` nothing is said about it, for no answer names the wish it belongs to. If the property then differs from what the game asked for, that is a `Filled`, too: the window manager didn't do it, or somebody else changed it. One that can't do it makes `open` with `fullscreen` and `set_fullscreen` fail `Unsupported`.
+- **Covering a screen** is asked of the window manager, or done by the window itself where there is none. When a window manager changes it by itself, `_NET_WM_STATE` says so and the game gets `ModeChanged`. For a second after `set_mode` nothing is said about it, for no answer names the wish it belongs to. If the property then differs from what the game asked for, that is a `ModeChanged`, too: the window manager didn't do it, or somebody else changed it. With one that can't do it `set_mode` fails `Unsupported`.
 - **`hide` withdraws the window** as the ICCCM wants it: unmapped, and a made-up `UnmapNotify` to the root, or a window manager that had minimized it would keep its button. The window manager then forgets its state, so `show` writes `_NET_WM_STATE` again, as for a new window, and asks for fullscreen once more when the window is there: a slow one may have cleared the property in between. Neither waits for an answer. Only a window manager played by the test has seen it.
 - **The clipboard is a selection:** the window owns `CLIPBOARD` and hands its text to whoever asks, so the text is gone when the window is closed, unless the desktop has a program that keeps it. The window gives and takes `UTF8_STRING` only; a program that has nothing but Latin-1 counts as one without text. Long texts come in pieces (`INCR`), and go whole, for they are shorter than the longest request. Another program has 1.5 s for its answer, of which a frame counts 0.1 s at most. `MULTIPLE`, which the ICCCM wants of every owner, is refused. Tried against a second connection in the test, never against a real program.
 - **Shapes of the cursor:** the arrow is the desktop's own. Hand and text come from the font of cursors that every server has, so they don't follow the desktop's theme. That would take libxcb-cursor.
 - **A game that takes no input** for 4096 events gets `AllReleased` instead, and events whose other half is gone are dropped. Moves of a stick are put together, those of a trigger aren't.
 - **Scale** is `Xft.dpi` divided by 96.
 - **Gamepads** are read from `/dev/input/event*` where the person may, and found when plugged in. X and Y are swapped for all but Sony's and Nintendo's, since the kernel's names for them don't agree with where they lie. Only made-up events have tested this, never a real gamepad.
+
+## Screens and modes
+
+- **RandR 1.3, spoken by Blood** (`src/x11/screens.blood`). Without it there is one screen without modes. Two outputs that show the same count as one.
+- **`Fullscreen` sets the mode of the screen's CRTC,** and makes the desktop larger where the mode needs it. Other screens stay where they are, so a mode larger than the usual one may show a part of its neighbor.
+- **The game's own `poll` takes the screen and gives it back.** Without the focus that happens after 0.2 s, for a window manager takes the focus for moments, and the window is minimized. A game that hangs keeps the screen until it ends.
+- **The X server doesn't give a screen back when a program dies.** So with the first `Fullscreen` a second process starts, `bgame-screen` (`wait_for_the_end` in `c/linux.c`): it has a connection of its own and the bytes that put everything right, and sends them when the socket to the game closes. If it can't start, the game has its screen all the same. As a copy of a program with threads it may only make system calls.
+- To cover another screen than the one it's on the window is moved there first, since a window manager covers the one a window is on. `_NET_FRAME_EXTENTS` is taken off its place.
+- Tried on `xvfb-run`'s one screen, without a window manager, with modes that the tests add. Not tried: a window manager, two screens, one that is unplugged, Xwayland. Killed by hand with three signals, and the screen was back each time.
 
 ## Messages without a window
 

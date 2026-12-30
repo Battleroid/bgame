@@ -36,21 +36,25 @@ priv struct Atoms {
     priv timestamp: u32 = 0
     priv incr: u32 = 0
     priv board_now: u32 = 0
+    priv edges: u32 = 0
+    priv change_state: u32 = 0
+    priv edid: u32 = 0
     /// Taken in turn, so that a text which was given up in the middle doesn't get into the next three.
     priv paste: [u32; 4] = [0; 4]
 }
-priv const ATOM_NAMES: [str; 21] = [
+priv const ATOM_NAMES: [str; 24] = [
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_STATE", "_NET_WM_STATE_HIDDEN", "_NET_WM_STATE_FULLSCREEN",
     "_NET_WM_NAME", "UTF8_STRING", "_NET_SUPPORTING_WM_CHECK", "_NET_SUPPORTED", "_NET_WM_PID", "_BGAME_NOW",
     "CLIPBOARD", "TARGETS", "TIMESTAMP", "INCR", "_BGAME_BOARD_NOW",
     "_BGAME_PASTE_0", "_BGAME_PASTE_1", "_BGAME_PASTE_2", "_BGAME_PASTE_3",
+    "_NET_FRAME_EXTENTS", "WM_CHANGE_STATE", "EDID",
 ]
-priv fn atoms_of(a: [u32; 21]) -> Atoms {
+priv fn atoms_of(a: [u32; 24]) -> Atoms {
     Atoms {
         protocols: a[0], delete: a[1], ping: a[2], state: a[3], hidden: a[4], fullscreen: a[5]
         name: a[6], utf8: a[7], check: a[8], supported: a[9], pid: a[10], stamp: a[11]
         clipboard: a[12], targets: a[13], timestamp: a[14], incr: a[15], board_now: a[16]
-        paste: [a[17], a[18], a[19], a[20]]
+        paste: [a[17], a[18], a[19], a[20]], edges: a[21], change_state: a[22], edid: a[23]
     }
 }
 
@@ -74,6 +78,10 @@ priv struct Front {
     priv xi: u8
     /// What tells that a keyboard or its layout is another one now. 0, an error's number, where there is no such event.
     priv xkb: u8 = 0
+    /// The first event of RandR, or 0.
+    priv rand: u8 = 0
+    /// A screen isn't as it was, and `desk.blood` hasn't looked yet.
+    priv screens_new: bool = false
     /// Whether there is a window manager.
     priv managed: bool
     priv atoms: Atoms
@@ -211,13 +219,18 @@ priv fn front_filled(mut f: Front, on: bool) {
     if f.asked || !f.managed || on == f.full { return }
     f.full = on
     f.refilled = true
-    f.events.items.push(.Filled { on })
+    f.events.items.push(.ModeChanged { mode: if on { .Borderless { screen: .None } } else { .Windowed { size: .None } } })
 }
 /// Nobody needs to hear any more what was to be told about it.
 priv fn front_forget_filled(mut f: Front) {
     let rest: Vec<bgame.WindowEvent> = []
-    while line_next(mut f.events) is .Some(e) { if !(e is .Filled { .. }) { rest.push(e) } }
+    while line_next(mut f.events) is .Some(e) { if !(e is .ModeChanged { .. }) { rest.push(e) } }
     f.events.items = move rest
+}
+/// One is enough until somebody takes it.
+priv fn front_screens(mut f: Front) {
+    for i in f.events.at..f.events.items.len() { if f.events.items[i] is .ScreensChanged { return } }
+    f.events.items.push(.ScreensChanged)
 }
 /// The window manager had its time to do what the game asked for.
 priv fn front_answered(mut f: Front) {
@@ -315,7 +328,7 @@ priv fn front_take(mut f: Front, b: [u8], mut out: Outbox) -> Option<Press> requ
         }
         MAPPING_NOTIFY => f.relearn = true
         GENERIC_EVENT => if b[1] == f.xi { return front_xi(mut f, b, mut out) }
-        other => if other == f.xkb { f.relearn = true }
+        other => if other == f.xkb { f.relearn = true } else if f.rand != 0 && (other == f.rand || other == f.rand + 1) { f.screens_new = true }
     }
     .None
 }

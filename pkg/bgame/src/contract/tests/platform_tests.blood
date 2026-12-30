@@ -31,9 +31,9 @@ test "a window: opened, resized, unfocused, closed" {
         assert InputEvents.next() == .None
         assert !Window.state(w).captured
         assert (try Window.capture_cursor(w, true)) == .Err(.Refused)
-        Window.set_fullscreen(w, true)?
+        Window.set_mode(w, .Borderless { screen: .None })?
         assert Window.poll(w) == .Some(.Resized { width: 1920, height: 1080 })
-        assert Window.state(w).fullscreen
+        assert Window.state(w).mode == .Borderless { screen: .None }
     }
 }
 
@@ -42,17 +42,18 @@ test "somebody else makes the window cover the screen, and it's said once" {
         let w = Window.open(WindowDesc { title: "a" })?
         defer Window.close(move w)
         while Window.poll(w) is .Some(_) {}
-        for on in [true, true, false] { WindowTape.happen(.Filled { on }) }
-        assert Window.poll(w) == .Some(.Filled { on: true })
-        assert Window.state(w).fullscreen
-        assert Window.poll(w) == .Some(.Filled { on: false })
+        let (over, framed) = (WindowMode.Borderless { screen: .None }, WindowMode.Windowed { size: .None })
+        for mode in [over, over, framed] { WindowTape.happen(.ModeChanged { mode }) }
+        assert Window.poll(w) == .Some(.ModeChanged { mode: over })
+        assert Window.state(w).mode == over
+        assert Window.poll(w) == .Some(.ModeChanged { mode: framed })
         assert Window.poll(w) == .None
-        assert !Window.state(w).fullscreen
+        assert Window.state(w).mode == framed
         // What the program does itself is no news, and what happened before it isn't any more.
-        WindowTape.happen(.Filled { on: true })
-        WindowTape.happen(.Filled { on: false })
-        Window.set_fullscreen(w, true)?
-        WindowTape.happen(.Filled { on: true })
+        WindowTape.happen(.ModeChanged { mode: over })
+        WindowTape.happen(.ModeChanged { mode: framed })
+        Window.set_mode(w, over)?
+        WindowTape.happen(.ModeChanged { mode: over })
         assert Window.poll(w) is .Some(.Resized { .. })
         assert Window.poll(w) == .None
     }

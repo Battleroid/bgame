@@ -53,6 +53,7 @@ int xcb_connection_has_error(xcb_connection_t* c);
 const xcb_setup_t* xcb_get_setup(xcb_connection_t* c);
 uint32_t xcb_generate_id(xcb_connection_t* c);
 int xcb_flush(xcb_connection_t* c);
+int xcb_get_file_descriptor(xcb_connection_t* c);
 unsigned int xcb_send_request(xcb_connection_t* c, int flags, struct iovec* vector, const xcb_protocol_request_t* request);
 void* xcb_wait_for_reply(xcb_connection_t* c, unsigned int request, xcb_generic_error_t** error);
 int xcb_poll_for_reply(xcb_connection_t* c, unsigned int request, void** reply, xcb_generic_error_t** error);

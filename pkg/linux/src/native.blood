@@ -45,6 +45,7 @@ pub extern service X11 {
     priv fn connect(x: Xcb, display: Option<std.ffi.CStr>, mut screen: i32) -> Server = "bgame_x11_connect"
     priv fn disconnect(x: Xcb, c: Server) = "bgame_x11_disconnect"
     priv fn broken(x: Xcb, c: Server) -> i32 = "bgame_x11_broken"
+    priv fn file(x: Xcb, c: Server) -> i32 = "bgame_x11_file"
     priv fn setup(x: Xcb, c: Server) -> Message = "bgame_x11_setup"
     priv fn new_id(x: Xcb, c: Server) -> u32 = "bgame_x11_new_id"
     priv fn flush(x: Xcb, c: Server) -> i32 = "bgame_x11_flush"
@@ -134,6 +135,12 @@ pub shareable extern service Kernel {
     priv fn bell_ring(bell: i32) -> i32 = "bgame_linux_bell_ring"
     priv fn bell_wait(bell: i32, timeout_ms: i32) -> i32 = "bgame_linux_bell_wait"
     priv fn bell_clear(bell: i32) -> i32 = "bgame_linux_bell_clear"
+
+    /// A process that sends `server` the last it was told once this one has ended. Gives what to tell it by, or -1.
+    priv fn guard(server: i32, mut child: i32) -> i32 = "bgame_linux_guard"
+    priv fn guard_tell(guard: i32, bytes: [u8]) -> bool = "bgame_linux_guard_tell"
+    /// It sends that then, too.
+    priv fn guard_end(guard: i32, child: i32) = "bgame_linux_guard_end"
 
     priv fn vulkan(file: std.ffi.CStr) -> Option<bgame.VkLoader> = "bgame_linux_vulkan"
     priv fn vulkan_surface(loader: bgame.VkLoader, instance: bgame.VkInstance, c: Server, window: u32, mut result: i32) -> Option<bgame.VkSurface> = "bgame_linux_vulkan_surface"

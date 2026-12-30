@@ -19,6 +19,8 @@ priv const LOOK: u32 = 0x8005
 priv const MARK: u32 = 0x8006
 /// Makes it as `Win.turn` said last, if it isn't yet.
 priv const TURN: u32 = 0x8007
+/// Comes from the window's thread: what the program wanted of a screen is over.
+priv const LOST: u32 = 0x800B
 /// For `Win.turn`: hidden, in front, shown without taking the focus from anybody, or maximized.
 priv const GONE: u32 = 0
 priv const FRONT: u32 = 1
@@ -73,6 +75,8 @@ priv struct Kept {
     priv hidden: bool = false
     /// Maximized, once it's shown again.
     priv large: bool = false
+    /// It takes a screen for itself.
+    priv takes: bool = false
     /// `Win.turn` was called. Until then nobody said how it should be.
     priv turned: bool = false
     /// The last `MARK`.
@@ -105,6 +109,8 @@ priv enum Doing {
     Another
     Title
     Say
+    Change(i32)
+    Size
 }
 
 priv fn doing_words(d: Doing) -> str {
@@ -132,6 +138,8 @@ priv fn doing_words(d: Doing) -> str {
         .Another => "another window is open"
         .Title => "changing the title"
         .Say => "starting the thread for a sentence"
+        .Change(said) => "changing the screen: ${change_words(said)}"
+        .Size => "the window can't be that large or small"
     }
 }
 
@@ -200,10 +208,12 @@ priv fn pixels(n: u32, dpi: u32) -> i32 {
     (std.num.clamp<u32>(n, 1, 32767).to_u64() * dpi.to_u64() / 96).to_i32()
 }
 
-/// Over the whole screen, without a frame.
-priv fn cover(w: Native, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+/// Over the whole of a screen, without a frame.
+priv fn cover(w: Native, on: Rect, mut f: Fault) needs { Win } fails { bgame.WindowError } {
     let was = Win.style(w)
     must(mut f, .FrameOff, Win.set_style(w, POPUP | CLIPS | (was & VISIBLE)))?
+    // Which screen it covers goes by where it is. A minimized one stays there until it's shown.
+    let _ = went(mut f, .Place, Win.place(w, on, NO_ORDER | NO_FOCUS | NEW_FRAME))
     let error = Win.send(w, COVER, 0, 0)
     if error != 0 {
         let _ = went(mut f, .FrameBack, Win.set_style(w, was))
@@ -217,7 +227,52 @@ priv fn uncover(w: Native, style: u32, before: Placement, mut f: Fault) needs { 
     must(mut f, .FrameBack, Win.set_style(w, style | (Win.style(w) & VISIBLE)))?
     must(mut f, .PlaceBack, Win.set_placement(w, before))?
     must(mut f, .FrameDraw, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | NO_ORDER | NO_FOCUS | NEW_FRAME))?
+    // On the way from a screen with another scale Windows made it larger or smaller.
+    let now = placement_of(w, mut f)?
+    if now.normal != before.normal { must(mut f, .PlaceBack, Win.set_placement(w, before))? }
+    if !reachable(before.normal) { must(mut f, .Place, Win.place(w, middle_of(screen_of(w, mut f)?.work, before.normal), NO_ORDER | NO_FOCUS))? }
 }
+
+/// Whether so much of its title is on some screen that a person can take hold of it.
+priv fn reachable(r: Rect) -> bool needs { Win } {
+    let edge = std.num.min<i32>(GRIP, wide(r) / 4)
+    Win.on_screen(Rect { left: r.left + edge, top: r.top, right: r.right - edge, bottom: r.top + GRIP })
+}
+priv const GRIP: i32 = 40
+
+/// As large as `r`, but no larger than there is room.
+priv fn middle_of(room: Rect, r: Rect) -> Rect {
+    let (width, height) = (std.num.min<i32>(wide(r), wide(room)), std.num.min<i32>(high(r), high(room)))
+    let (left, top) = (room.left + (wide(room) - width) / 2, room.top + (high(room) - height) / 2)
+    Rect { left, top, right: left + width, bottom: top + height }
+}
+
+/// Moved no further than it has to be for all of it to be on the screen, or at least its title and left edge.
+priv fn moved_in(room: Rect, r: Rect) -> Rect {
+    let left = std.num.max<i32>(room.left, std.num.min<i32>(r.left, room.right - wide(r)))
+    let top = std.num.max<i32>(room.top, std.num.min<i32>(r.top, room.bottom - high(r)))
+    Rect { left, top, right: left + wide(r), bottom: top + high(r) }
+}
+
+/// Gives a window with a frame so many pixels inside, about where it is. If Windows makes it another size all is as before.
+priv fn fit(v: Live, k: Kept, size: bgame.SurfaceSize, mut f: Fault) needs { Win } fails { bgame.ModeError } {
+    let before = placed(try placement_of(v.w, mut f))?
+    // SW_SHOWMAXIMIZED: out of that first, and as it is on the screen when nobody should see it.
+    if before.show == 3 { placed(try must(mut f, .Place, Win.set_placement(v.w, Placement { show: if k.hidden { 0 } else { 4 }, ..before })))? }
+    let r = Rect { right: size.width.to_i32(), bottom: size.height.to_i32() }
+    placed(try must(mut f, .Measure, Win.outside(mut r, v.style, Win.dpi(v.w))))?
+    let at = placed(try placement_of(v.w, mut f))?.normal
+    let room = placed(try screen_of(v.w, mut f))?.work
+    let to = moved_in(room, Rect { left: at.left, top: at.top, right: at.left + wide(r), bottom: at.top + high(r) })
+    placed(try must(mut f, .Place, Win.place(v.w, to, NO_ORDER | NO_FOCUS)))?
+    let inside = Rect {}
+    placed(try must(mut f, .AskSize, Win.inside(v.w, mut inside)))?
+    if wide(inside).to_u32() == size.width && high(inside).to_u32() == size.height { return }
+    let _ = went(mut f, .PlaceBack, Win.set_placement(v.w, before))
+    f = Fault { what: .Size }
+    fail .NoMode
+}
+priv fn placed<T>(move r: Result<T, bgame.WindowError>) -> T fails { bgame.ModeError } { match move r { .Ok(x) => x, .Err(_) => fail .Refused } }
 
 priv fn placement_of(w: Native, mut f: Fault) -> Placement needs { Win } fails { bgame.WindowError } {
     let p = Placement {}
@@ -269,17 +324,12 @@ priv fn open_live(id: bgame.WindowId, desc: bgame.WindowDesc, showing: Showing, 
     let size = (desc.width, desc.height)
     put_in_middle(w, style, size, mut f)?
     k = Kept { hidden: desc.hidden }
-    if desc.fullscreen {
-        k.whole = .Ours(placement_of(w, mut f)?)
-        cover(w, mut f)?
-    }
     reader_again(mut r)
     screens(mut r)
     // The sizes on the way here are nobody's business.
     let batch: [Message; 64] = [Message {}; 64]
     while Win.take(w, mut batch) > 0 {}
     look(w, mut r, mut f)
-    r.full = desc.fullscreen
     if !desc.hidden { must(mut f, .Show, Win.place(w, Rect {}, NO_MOVE | NO_SIZE | SHOW | if showing == .Behind { NO_FOCUS | NO_ORDER } else { 0 }))? }
     let pads = pads_for(showing, mut f)?
     Live { id, w, style, size, showing, pads }
@@ -331,6 +381,7 @@ priv fn take_in(v: Live, mut k: Kept, mut r: Reader, mut f: Fault) needs { Win }
     }
     if c.let_go { let _ = went(mut f, .LetGo, Win.post(v.w, LET_GO, r.number.to_u64(), 0)) }
     if c.filled is .Some(on) { k.whole = if on { .Theirs } else { .No } }
+    if !r.named { k.takes = false }
 }
 
 priv fn next_mark(mut k: Kept, mut r: Reader) {
@@ -346,25 +397,97 @@ priv fn still_hidden(mut k: Kept, p: Placement) -> Placement {
     Placement { show: 0, ..p }
 }
 
-priv fn whole_screen(v: Live, mut k: Kept, mut r: Reader, on: bool, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+/// The largest a window can be on the screen it's on, once that shows again what it does without the program.
+priv fn room_for(all: [Seen], had: bool) -> (u32, u32) {
+    for s in all {
+        if !s.screen.here { continue }
+        let m = if had { s.screen.own } else { s.screen.now }
+        return (m.size.width, m.size.height)
+    }
+    (32_767, 32_767)
+}
+
+/// A frame with a title has buttons that need their room. SM_CXMINTRACK and SM_CYMINTRACK.
+priv fn too_small(v: Live, size: bgame.SurfaceSize) -> bool needs { Win } {
+    let r = Rect { right: size.width.to_i32(), bottom: size.height.to_i32() }
+    let _ = Win.outside(mut r, v.style, Win.dpi(v.w))
+    wide(r) < Win.metric(34) || high(r) < Win.metric(35)
+}
+
+priv fn change_mode(v: Live, mut k: Kept, mut r: Reader, mode: bgame.WindowMode, mut f: Fault) needs { Win } fails { bgame.ModeError } {
     // What somebody else did until now counts.
     take_in(v, mut k, mut r, mut f)
     // It may still be on its way.
     if k.turned { let _ = Win.send(v.w, TURN, 0, 0) }
+    let all = look_screens(v.w, false)
+    // Whatever can't be is found out before anything changes.
+    let wish = match mode {
+        .Windowed { size } => {
+            let most = room_for(all, k.takes)
+            if size is .Some(s) && (s.width > most.0 || s.height > most.1 || too_small(v, s)) {
+                f = Fault { what: .Size }
+                fail .NoMode
+            }
+            Wish {}
+        }
+        .Borderless { screen } => wish_of(all, screen, .None)?
+        .Fullscreen { screen, mode } => wish_of(all, screen, .Some(mode))?
+    }
+    if mode is .Fullscreen { .. } && !can_show(wish) {
+        f = Fault { what: .Change(-2) }
+        fail .NoMode
+    }
+    // In front, and out of the taskbar, before the screen may be taken.
     if Win.minimized(v.w) && !k.hidden { Win.restore(v.w) }
+    let said = Win.want(v.w, wish)
+    if said != 0 {
+        f = Fault { what: .Change(said) }
+        fail if said == -2 || said == -5 { bgame.ModeError.NoMode } else { bgame.ModeError.Refused }
+    }
+    k.takes = mode is .Fullscreen { .. }
+    let on = !(mode is .Windowed { .. })
+    let done = if on { try lie_over(v, mut k, wish.device, mut f) } else { try lie_framed(v, mut k, mut f) }
+    if done is .Err(_) {
+        // Without its window the screen is of no use.
+        if on && k.whole is .No { let _ = Win.want(v.w, Wish {}) }
+        k.takes = false
+        fail .Refused
+    }
+    let size: Option<bgame.SurfaceSize> = match mode { .Windowed { size } => size, _ => .None }
+    let fits: Result<(), bgame.ModeError> = if size is .Some(s) { try fit(v, k, s, mut f) } else { .Ok(()) }
+    r.full = on
+    r.named = match mode { .Windowed { .. } => false, .Borderless { screen } => screen is .Some(_), .Fullscreen { .. } => true }
+    // It is as the program wants it, whatever was still to be told about before.
+    for _ in 0..r.events.len() { if r.events.pop_front() is .Some(e) && !(e is .ModeChanged { .. }) { r.events.push_back(e) } }
+    // What the window's thread says until this comes back is about this.
+    next_mark(mut k, mut r)
+    let _ = Win.send(v.w, MARK, r.mark.to_u64(), 0)
+    match fits { .Ok(_) => {}, .Err(e) => fail e }
+}
+
+priv fn lie_over(v: Live, mut k: Kept, device: Device, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+    let rect = screen_rect(device) ?? screen_of(v.w, mut f)?.all
     match k.whole {
-        .No => if on {
+        .No => {
             let before = placement_of(v.w, mut f)?
             if k.large { before.show = 3 }
-            cover(v.w, mut f)?
+            cover(v.w, rect, mut f)?
             k.whole = .Ours(before)
             k.large = false
         }
-        .Ours(before) => if !on {
+        // Somebody else may have covered the screen, and still nobody knows where it was.
+        .Ours(_) | .Theirs => cover(v.w, rect, mut f)?
+    }
+}
+
+priv fn lie_framed(v: Live, mut k: Kept, mut f: Fault) needs { Win } fails { bgame.WindowError } {
+    match k.whole {
+        .No => {}
+        .Ours(before) => {
             uncover(v.w, v.style, still_hidden(mut k, before), mut f)?
             k.whole = .No
         }
-        .Theirs => if !on {
+        .Theirs => {
             // Nobody knows where it was, so it goes to where it began.
             let now = placement_of(v.w, mut f)?
             uncover(v.w, v.style, still_hidden(mut k, Placement { show: if now.show == 3 { 4 } else { now.show }, ..now }), mut f)?
@@ -372,12 +495,6 @@ priv fn whole_screen(v: Live, mut k: Kept, mut r: Reader, on: bool, mut f: Fault
             k.whole = .No
         }
     }
-    r.full = on
-    // It is as the program wants it, whatever was still to be told about before.
-    for _ in 0..r.events.len() { if r.events.pop_front() is .Some(e) && !(e is .Filled { .. }) { r.events.push_back(e) } }
-    // What the window's thread says until this comes back is about this.
-    next_mark(mut k, mut r)
-    let _ = Win.send(v.w, MARK, r.mark.to_u64(), 0)
 }
 
 priv fn desk_new() -> std.sync.Mutex<Desk> needs { Win } { std.sync.Mutex.new(Desk { r: reader_new() }) }
@@ -435,8 +552,12 @@ priv fn desk_title(mut d: Desk, id: bgame.WindowId, title: str) needs { Win } {
     if d.live is .Some(v) && v.id == id { let _ = went(mut d.fault, .Title, Win.set_title(v.w, wide_text(title))) }
 }
 
-priv fn desk_fullscreen(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } fails { bgame.WindowError } {
-    if d.live is .Some(v) && v.id == id { whole_screen(v, mut d.kept, mut d.r, on, mut d.fault)? }
+priv fn desk_mode(mut d: Desk, id: bgame.WindowId, mode: bgame.WindowMode) needs { Win } fails { bgame.ModeError } {
+    if d.live is .Some(v) && v.id == id { change_mode(v, mut d.kept, mut d.r, mode, mut d.fault)? }
+}
+
+priv fn desk_screens(d: Desk, id: bgame.WindowId) -> Vec<bgame.Screen> needs { Win } {
+    if d.live is .Some(v) && v.id == id { [s.screen.clone() for s in look_screens(v.w, true)] } else { [] }
 }
 
 priv fn desk_capture(mut d: Desk, id: bgame.WindowId, on: bool) needs { Win } fails { bgame.WindowError } {
