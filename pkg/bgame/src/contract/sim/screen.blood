@@ -1,0 +1,147 @@
+/// The screens of `Window.Sim`, and how its window lies on them.
+namespace bgame
+
+priv fn sim_mode(width: u32, height: u32, hertz: u32) -> ScreenMode { ScreenMode { size: SurfaceSize { width, height }, rate: RefreshRate.of_millihertz(hertz * 1000) } }
+
+priv fn sim_screens() -> Vec<Screen> {
+    let first: Vec<ScreenMode> = [sim_mode(1920, 1080, 60), sim_mode(1920, 1080, 50), sim_mode(1280, 720, 60), sim_mode(1024, 768, 75), sim_mode(640, 480, 60)]
+    let second: Vec<ScreenMode> = [sim_mode(2560, 1440, 144), sim_mode(2560, 1440, 60), sim_mode(1920, 1080, 144), sim_mode(1920, 1080, 60)]
+    [
+        Screen { id: ScreenId.of_name(b"sim 1"), name: "Simulated 1", place: ScreenPlace { x: 0, y: 0 }, now: first[0], own: first[0], modes: first, main: true, here: false }
+        Screen { id: ScreenId.of_name(b"sim 2"), name: "Simulated 2", place: ScreenPlace { x: 1920, y: 0 }, now: second[0], own: second[0], modes: second, main: false, here: false }
+    ]
+}
+
+priv fn desk_screens(d: SimDesk) -> Vec<Screen> {
+    let all = d.screens.clone()
+    for i in 0..all.len() { all[i].here = i == d.on }
+    all
+}
+
+priv fn same_kind(a: WindowMode, b: WindowMode) -> bool {
+    match (a, b) {
+        (.Windowed { .. }, .Windowed { .. }) | (.Borderless { .. }, .Borderless { .. }) | (.Fullscreen { .. }, .Fullscreen { .. }) => true
+        _ => false
+    }
+}
+
+/// Happens before all that still waits.
+priv fn desk_soon(mut d: SimDesk, events: [WindowEvent]) {
+    let line: Vec<SimHappened> = [.Window(e) for e in events]
+    for h in d.queue { line.push(h) }
+    d.queue = move line
+}
+
+/// Gives the screen back, if the window has it.
+priv fn desk_give(mut d: SimDesk) {
+    if d.before is .Some(mode) {
+        if d.screens[d.on].now != mode { desk_soon(mut d, [.ScreensChanged]) }
+        d.screens[d.on].now = mode
+        d.before = .None
+    }
+}
+
+/// How large the window is now, with the screen as `Fullscreen` wants it if it may have that.
+priv fn desk_lie(mut d: SimDesk) -> WindowEvent {
+    if d.mode is .Fullscreen { mode, .. } && d.focused && !d.hidden {
+        let now = d.screens[d.on].now
+        if d.before is .None { d.before = .Some(now) }
+        if now != mode { desk_soon(mut d, [.ScreensChanged]) }
+        d.screens[d.on].now = mode
+    }
+    let size = if d.mode is .Windowed { .. } { d.framed } else { (d.screens[d.on].now.size.width, d.screens[d.on].now.size.height) }
+    .Resized { width: size.0, height: size.1 }
+}
+
+/// The focus is gone.
+priv fn desk_away(mut d: SimDesk) {
+    if d.mode is .Fullscreen { .. } && !d.hidden {
+        desk_give(mut d)
+        d.minimized = true
+        desk_soon(mut d, [.Resized { width: 0, height: 0 }])
+    }
+}
+/// It is back.
+priv fn desk_back(mut d: SimDesk) {
+    if !d.minimized && !(d.mode is .Fullscreen { .. }) { return }
+    d.minimized = false
+    let e = desk_lie(mut d)
+    desk_soon(mut d, [e])
+}
+
+priv fn desk_mode(mut d: SimDesk, mode: WindowMode) fails { ModeError } {
+    if d.mode_fault is .Some(e) {
+        d.mode_fault = .None
+        fail e
+    }
+    let all = desk_screens(d)
+    let to = match mode {
+        .Windowed { .. } => d.on
+        .Borderless { screen } => screen_wanted(all, screen)?
+        .Fullscreen { screen, mode } => {
+            let i = screen_wanted(all, screen)?
+            if !all[i].modes.contains(mode) { fail .NoMode }
+            i
+        }
+    }
+    if mode is .Windowed(.Some(size)) {
+        let room = d.before ?? d.screens[d.on].now
+        if size.width > room.size.width || size.height > room.size.height { fail .NoMode }
+        d.framed = (size.width, size.height)
+    } else if d.mode is .Windowed { .. } && !d.minimized && d.size != (0, 0) {
+        d.framed = d.size
+    }
+    if to != d.on || !(mode is .Fullscreen { .. }) { desk_give(mut d) }
+    d.on = to
+    d.mode = mode
+    d.told = mode
+    d.minimized = false
+    // It is as the program wants it, whatever happened before.
+    d.queue.retain { h => !(h is .Window(.ModeChanged { .. })) }
+    let e = desk_lie(mut d)
+    d.queue.push(.Window(e))
+}
+
+/// Its own wish is over: the window lies over whatever screen it is on.
+priv fn desk_only_borderless(mut d: SimDesk) {
+    d.mode = .Borderless { screen: .None }
+    let events: Vec<WindowEvent> = [.ScreensChanged, .ModeChanged { mode: d.mode }]
+    if !d.minimized { events.push(desk_lie(mut d)) }
+    for e in events { d.queue.push(.Window(e)) }
+}
+
+priv fn desk_unplug(mut d: SimDesk, id: ScreenId) requires d.screens.len() > 1 {
+    let .Ok(i) = (try screen_wanted(d.screens, .Some(id))) else { return }
+    let here = i == d.on
+    let _ = try d.screens.remove(i)
+    let any = false
+    for s in d.screens { any = any || s.main }
+    if !any { d.screens[0].main = true }
+    if here {
+        d.before = .None
+        for k in 0..d.screens.len() { if d.screens[k].main { d.on = k } }
+    } else if d.on > i {
+        d.on -= 1
+    }
+    if d.open is .Some(_) && here && !(d.mode is .Windowed { .. }) { desk_only_borderless(mut d) } else { d.queue.push(.Window(.ScreensChanged)) }
+}
+
+priv fn desk_other_mode(mut d: SimDesk, id: ScreenId, to: ScreenMode) {
+    let .Ok(i) = (try screen_wanted(d.screens, .Some(id))) else { return }
+    d.screens[i].now = to
+    d.screens[i].own = to
+    if i != d.on || d.open is .None || d.mode is .Windowed { .. } {
+        d.queue.push(.Window(.ScreensChanged))
+        return
+    }
+    if d.before is .Some(_) {
+        d.before = .None
+        desk_only_borderless(mut d)
+        return
+    }
+    d.queue.push(.Window(.ScreensChanged))
+    if !d.minimized {
+        let e = desk_lie(mut d)
+        d.queue.push(.Window(e))
+    }
+}

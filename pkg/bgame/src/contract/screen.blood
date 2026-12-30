@@ -1,0 +1,106 @@
+/// Screens, what they can show, and how a window lies on them. For a game's settings:
+///
+///     for s in Window.screens(w) { for m in s.modes { list(s.name, "${m.size.width} x ${m.size.height}, ${m.rate}") } }
+///     match try Window.set_mode(w, .Fullscreen { screen: .Some(chosen.id), mode }) { .Ok(_) => save(chosen.id.text(), mode), .Err(e) => tell(e) }
+namespace bgame
+
+/// A screen, by what the system knows it by for as long as it hangs at the same socket. Another start of the game finds it
+/// again.
+@derive(Copy, Eq, Hash, Show)
+pub struct ScreenId { priv raw: u64 }
+
+/// For a game's settings.
+pub fn ScreenId.text(id: ScreenId) -> str { "${id.raw}" }
+/// One from the settings. Whether it is there `Window.screens` says.
+pub fn ScreenId.from_text(text: str) -> Option<ScreenId> {
+    let raw: Option<u64> = try std.num.parse_u64(text)
+    if raw is .Some(raw) { .Some(ScreenId { raw }) } else { .None }
+}
+/// For a platform: the system's own name for the screen and its socket.
+pub fn ScreenId.of_name(name: [u8]) -> ScreenId {
+    // FNV-1a
+    let raw: u64 = 0xCBF2_9CE4_8422_2325
+    for b in name { raw = (raw ^ b.to_u64()).wrapping_mul(0x100_0000_01B3) }
+    ScreenId { raw }
+}
+
+/// How often a screen shows a new picture.
+@derive(Copy, Eq, Ord, Hash)
+pub struct RefreshRate { priv thousandths: u32 }
+/// Pictures in a thousand seconds: 59,940 for 59.94 Hz.
+pub fn RefreshRate.of_millihertz(n: u32) -> RefreshRate { RefreshRate { thousandths: n } }
+pub fn RefreshRate.millihertz(r: RefreshRate) -> u32 { r.thousandths }
+/// As a person reads it: `60 Hz`, `59.94 Hz`.
+impl std.Show for RefreshRate {
+    fn show(x: RefreshRate, mut s: str) {
+        let hundredths = x.thousandths / 10 + if x.thousandths % 10 >= 5 { 1 } else { 0 }
+        let (whole, rest) = (hundredths / 100, hundredths % 100)
+        s.push(if rest == 0 { "$whole Hz" } else if rest % 10 == 0 { "$whole.${rest / 10} Hz" } else if rest < 10 { "$whole.0$rest Hz" } else { "$whole.$rest Hz" })
+    }
+}
+
+/// What a screen shows: so many pixels, so often.
+@derive(Copy, Eq, Show)
+pub struct ScreenMode { pub size: SurfaceSize, pub rate: RefreshRate }
+
+/// Pixels of the whole desktop, right and down from the corner of its main screen. Other screens may lie left of it or above.
+@derive(Copy, Eq, Show)
+pub struct ScreenPlace { pub x: i32, pub y: i32 }
+
+@derive(Eq, Show)
+pub struct Screen {
+    pub id: ScreenId
+    /// For the person to choose by. Two of the same make have the same.
+    pub name: str
+    pub place: ScreenPlace
+    /// As it is at the moment, also when a window in `Fullscreen` made it so.
+    pub now: ScreenMode
+    /// The desktop's, which it has when no `Fullscreen` changes it. That need be neither the largest of `modes` nor among them.
+    pub own: ScreenMode
+    /// What `Fullscreen` can choose from: the largest first, then the fastest, none of them twice. Empty when the system lets
+    /// nobody choose.
+    pub modes: Vec<ScreenMode>
+    /// The desktop's main one.
+    pub main: bool
+    /// Most of the window is on it, or was before it was minimized. A hidden window has a place, too.
+    pub here: bool
+}
+
+/// How the window lies on the desktop.
+@derive(Copy, Eq, Show)
+pub enum WindowMode {
+    /// With its frame. A size is that of the drawable area, in pixels of the screen. `None`: as large as it was, where it was.
+    Windowed { size: Option<SurfaceSize> }
+    /// Over a whole screen, which stays as it is. `None`: the one it is on.
+    Borderless { screen: Option<ScreenId> }
+    /// Over a whole screen that shows this mode for as long as the window has the focus. Without the focus the screen is as it
+    /// was before and the window minimized.
+    Fullscreen { screen: Option<ScreenId>, mode: ScreenMode }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ModeError {
+    /// That screen isn't there.
+    NoScreen
+    /// The screen can't show that, or the size is none that a window on it can have.
+    NoMode
+    /// The system said no. `Window.message()` has its words.
+    Refused
+    /// This system can't do it.
+    Unsupported
+}
+
+/// For a platform: in the order of `Screen.modes`, each once.
+pub fn screen_modes(move all: Vec<ScreenMode>) -> Vec<ScreenMode> {
+    all.sort_by { a, b => mode_order(b).cmp(mode_order(a)) }
+    let out: Vec<ScreenMode> = []
+    for m in all { if out.is_empty() || out[out.len() - 1] != m { out.push(m) } }
+    out
+}
+priv fn mode_order(m: ScreenMode) -> (u64, u32, u32) { (m.size.width.to_u64() * m.size.height.to_u64(), m.size.width, m.rate.thousandths) }
+
+/// For a platform: which of them that is, or why there is none. `None` is the one the window is on.
+pub fn screen_wanted(all: [Screen], wanted: Option<ScreenId>) -> u64 fails { ModeError } {
+    for i in 0..all.len() { if (if wanted is .Some(id) { all[i].id == id } else { all[i].here }) { return i } }
+    fail .NoScreen
+}

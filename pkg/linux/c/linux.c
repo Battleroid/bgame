@@ -6,6 +6,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +17,9 @@
 #include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -72,6 +77,38 @@ int32_t bgame_linux_bell(void) { return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); 
 int32_t bgame_linux_bell_ring(int32_t bell) { return eventfd_write(bell, 1); }
 int32_t bgame_linux_bell_wait(int32_t bell, int32_t timeout_ms) { return poll(&(struct pollfd){.fd = bell, .events = POLLIN}, 1, timeout_ms); }
 int32_t bgame_linux_bell_clear(int32_t bell) { return eventfd_read(bell, &(eventfd_t){0}); }
+
+// --- The way back ----------------------------------------------------------------------------
+
+// The X server keeps a mode when the program that chose it dies. So a shell waits for that end, however it comes, and then
+// sends the server the words that `printf` makes of `$1`. A line on its input says that nothing is to be done.
+// It isn't a copy of the game, which would hold its memory. Between fork and exec only system calls are allowed.
+int32_t bgame_linux_guard(int32_t server, const char* words, int32_t* child) {
+  const char* const line[] = {"bgame-screen", "-c", "read -r done && exit; printf \"$1\"; sleep 1", "bgame-screen", words, NULL};
+  int ends[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return -1;
+  *child = fork();
+  if (*child == 0) {
+    // What ends the game from a terminal doesn't end this one.
+    setsid();
+    signal(SIGHUP, SIG_IGN), signal(SIGINT, SIG_IGN), signal(SIGQUIT, SIG_IGN), signal(SIGTERM, SIG_IGN), signal(SIGPIPE, SIG_IGN);
+    int told = fcntl(ends[1], F_DUPFD, 10), to = fcntl(server, F_DUPFD, 10);
+    if (told < 0 || to < 0 || dup2(told, 0) < 0 || dup2(to, 1) < 0) _exit(1);
+    if (syscall(SYS_close_range, 3, ~0u, 0)) for (int f = 3; f < 65536; f++) close(f);
+    execve("/bin/sh", (char* const*)line, environ);
+    _exit(1);
+  }
+  close(ends[1]);
+  if (*child > 0) return ends[0];
+  close(ends[0]);
+  return -1;
+}
+// Without `undo` it is told that nothing is to be done.
+void bgame_linux_guard_end(int32_t told, int32_t child, bool undo) {
+  if (!undo) (void)!send(told, "\n", 1, MSG_NOSIGNAL);
+  close(told);
+  waitpid(child, NULL, 0);
+}
 
 // --- Vulkan ----------------------------------------------------------------------------------
 

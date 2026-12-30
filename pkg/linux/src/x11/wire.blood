@@ -279,7 +279,7 @@ priv fn whole_len(head: [u8; 32]) -> u64 {
 }
 
 @derive(Copy, Eq, Show)
-priv struct Screen { priv root: u32, priv width: u32, priv height: u32 }
+priv struct Screen { priv root: u32, priv width: u32, priv height: u32, priv wide_mm: u32 = 0, priv high_mm: u32 = 0 }
 
 /// Screen `number` in what the server says when somebody connects.
 priv fn screen_in(b: [u8], number: u64) -> Option<Screen> {
@@ -289,7 +289,7 @@ priv fn screen_in(b: [u8], number: u64) -> Option<Screen> {
     if number >= b[28].to_u64() { return .None }
     for i in 0..=number {
         if !fits(b, at, 40) { return .None }
-        if i == number { return .Some(Screen { root: u32_at(b, at), width: u16_at(b, at + 20), height: u16_at(b, at + 22) }) }
+        if i == number { return .Some(Screen { root: u32_at(b, at), width: u16_at(b, at + 20), height: u16_at(b, at + 22), wide_mm: u16_at(b, at + 24), high_mm: u16_at(b, at + 26) }) }
         let depths = b[at + 39]
         at += 40
         for _ in 0..depths {

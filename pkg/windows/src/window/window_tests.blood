@@ -19,6 +19,12 @@ priv service Hand {
     /// Waits until the window is as the program wants it.
     fn turned()
     fn maximize()
+    /// From here on no real screen is changed.
+    fn rehearse()
+    /// Somebody else changes the screen that it only seems to have changed. 0 by 0: it's pulled out.
+    fn stage(width: u32, height: u32)
+    /// Whether it comes to have the screen for itself, or not.
+    fn takes(want: bool) -> bool
     fn is_maximized() -> bool
 }
 
@@ -67,7 +73,8 @@ priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, H
     fn close(id: bgame.WindowId) { st.with { mut d => desk_close(mut d, id) } }
     fn poll(id: bgame.WindowId) -> Option<bgame.WindowEvent> { st.with { mut d => desk_poll(mut d, id) } }
     fn set_title(id: bgame.WindowId, title: str) { st.with { mut d => desk_title(mut d, id, title) } }
-    fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_fullscreen(mut d, id, on)? } }
+    fn screens(id: bgame.WindowId) -> Vec<bgame.Screen> { st.with { mut d => desk_screens(d, id) } }
+    fn set_mode(id: bgame.WindowId, mode: bgame.WindowMode) fails { bgame.ModeError } { st.with { mut d => desk_mode(mut d, id, mode)? } }
     fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } { st.with { mut d => desk_capture(mut d, id, on)? } }
     fn set_hidden(id: bgame.WindowId, on: bool) { st.with { mut d => desk_hide(mut d, id, on) } }
     fn set_cursor(id: bgame.WindowId, shape: bgame.CursorShape) { st.with { mut d => desk_shape(d, id, shape) } }
@@ -105,6 +112,13 @@ priv layer Unseen: bgame.WindowDriver, bgame.InputEvents, bgame.Win32Platform, H
         } }
     }
     fn turned() { st.with { mut d => if d.live is .Some(v) { let _ = Win.send(v.w, TURN, 0, 0) } } }
+    fn rehearse() { st.with { mut d => if d.live is .Some(v) { Win.rehearse(v.w) } } }
+    fn stage(width: u32, height: u32) { st.with { mut d => if d.live is .Some(v) { Win.stage(v.w, width, height) } } }
+    fn takes(want: bool) -> bool {
+        let since = Win.milliseconds()
+        while Win.milliseconds() - since < 5000 { if st.with({ mut d => if d.live is .Some(v) { Win.has(v.w) } else { false } }) == want { return true } }
+        false
+    }
     // SW_SHOWMAXIMIZED
     fn maximize() { st.with { mut d => if d.live is .Some(v) { show_as(v.w, 3) } } }
     // WS_MAXIMIZE
@@ -127,6 +141,8 @@ priv fn typed_in() -> Vec<bgame.InputEvent> needs { bgame.InputEvents } {
     while bgame.InputEvents.next() is .Some(e) { out.push(e) }
     out
 }
+priv const OVER: bgame.WindowMode = .Borderless { screen: .None }
+priv const FRAMED: bgame.WindowMode = .Windowed { size: .None }
 priv fn small() -> bgame.WindowDesc { bgame.WindowDesc { title: "bgame: a test", width: 320, height: 200 } }
 
 @target(os: "windows")
@@ -176,20 +192,25 @@ test "over the whole screen and back to where it was" {
     provide { Win } {
         provide { Unseen, bgame.Window.Hosted } {
             for at_once in [false, true] {
-                let w = bgame.Window.open(bgame.WindowDesc { fullscreen: at_once, ..small() })?
+                let w = bgame.Window.open(bgame.WindowDesc { hidden: at_once, ..small() })?
                 defer bgame.Window.close(move w)
+                if at_once {
+                    bgame.Window.set_mode(w, OVER)?
+                    bgame.Window.show(w)
+                    Hand.turned()
+                }
                 let _ = polled(w)
                 let (before, style) = (Hand.outside(), Hand.style())
                 let screen = Hand.screen()
                 if !at_once {
-                    bgame.Window.set_fullscreen(w, true)?
+                    bgame.Window.set_mode(w, OVER)?
                     let _ = polled(w)
                 }
                 let s = bgame.Window.state(w)
-                assert s.fullscreen
+                assert s.mode == OVER
                 assert s.width == wide(screen).to_u32() && s.height == high(screen).to_u32()
                 assert Hand.style() & POPUP != 0
-                bgame.Window.set_fullscreen(w, false)?
+                bgame.Window.set_mode(w, FRAMED)?
                 assert polled(w).len() == 1
                 assert Hand.style() & OVERLAPPED == OVERLAPPED
                 if !at_once {
@@ -212,47 +233,47 @@ test "somebody else makes it cover the screen, and ends that" {
             let (style, screen) = (Hand.style(), Hand.screen())
             let small_one = Rect { left: 10, top: 10, right: 410, bottom: 310 }
             Hand.tamper(POPUP | CLIPS | VISIBLE, screen)
-            assert polled(w).contains(.Filled { on: true })
-            assert bgame.Window.state(w).fullscreen
+            assert polled(w).contains(.ModeChanged { mode: OVER })
+            assert bgame.Window.state(w).mode == OVER
             Hand.tamper(style, small_one)
-            assert polled(w).contains(.Filled { on: false })
-            assert !bgame.Window.state(w).fullscreen
+            assert polled(w).contains(.ModeChanged { mode: FRAMED })
+            assert bgame.Window.state(w).mode == FRAMED
 
             // The program ends what somebody else began.
             Hand.tamper(POPUP | CLIPS | VISIBLE, screen)
             let _ = polled(w)
-            bgame.Window.set_fullscreen(w, false)?
+            bgame.Window.set_mode(w, FRAMED)?
             let e = polled(w)
             assert e.len() == 1 && e[0] is .Resized { .. }
             assert Hand.style() == style
             assert bgame.Window.state(w).width == pixels(320, (bgame.Window.state(w).scale * 96.0).to_u32()).to_u32()
 
             // Somebody else ends what the program began. What it did itself is no news.
-            bgame.Window.set_fullscreen(w, true)?
+            bgame.Window.set_mode(w, OVER)?
             assert polled(w).len() == 1
             // Without a frame it keeps to its screen.
             Hand.resize(500, 400)
-            assert !polled(w).contains(.Filled { on: false })
+            assert !polled(w).contains(.ModeChanged { mode: FRAMED })
             assert bgame.Window.state(w).width == wide(screen).to_u32()
             Hand.tamper(style, small_one)
-            assert polled(w).contains(.Filled { on: false })
-            bgame.Window.set_fullscreen(w, true)?
+            assert polled(w).contains(.ModeChanged { mode: FRAMED })
+            bgame.Window.set_mode(w, OVER)?
             let _ = polled(w)
-            assert bgame.Window.state(w).fullscreen && bgame.Window.state(w).width == wide(screen).to_u32()
+            assert bgame.Window.state(w).mode == OVER && bgame.Window.state(w).width == wide(screen).to_u32()
 
             // What wasn't taken yet is older than what the program wants, but where the window goes back to isn't lost.
-            bgame.Window.set_fullscreen(w, false)?
+            bgame.Window.set_mode(w, FRAMED)?
             let _ = polled(w)
             Hand.tamper(POPUP | CLIPS | VISIBLE, screen)
-            bgame.Window.set_fullscreen(w, true)?
-            assert !polled(w).contains(.Filled { on: true })
-            assert bgame.Window.state(w).fullscreen
-            bgame.Window.set_fullscreen(w, false)?
+            bgame.Window.set_mode(w, OVER)?
+            assert !polled(w).contains(.ModeChanged { mode: OVER })
+            assert bgame.Window.state(w).mode == OVER
+            bgame.Window.set_mode(w, FRAMED)?
             let _ = polled(w)
-            assert !bgame.Window.state(w).fullscreen && bgame.Window.state(w).width < wide(screen).to_u32()
+            assert bgame.Window.state(w).mode == FRAMED && bgame.Window.state(w).width < wide(screen).to_u32()
 
             // Messages are lost, the window gets its frame back and is minimized: told once it's there again.
-            bgame.Window.set_fullscreen(w, true)?
+            bgame.Window.set_mode(w, OVER)?
             let _ = polled(w)
             for _ in 0..9000 { Hand.send(Message { id: 0x200 }) }
             Hand.tamper(style, small_one)
@@ -262,8 +283,8 @@ test "somebody else makes it cover the screen, and ends that" {
             let since = Win.milliseconds()
             while bgame.Window.state(w).width != 0 && Win.milliseconds() - since < 5000 { let _ = polled(w) }
             Hand.unminimize()
-            assert polled(w).contains(.Filled { on: false })
-            assert !bgame.Window.state(w).fullscreen
+            assert polled(w).contains(.ModeChanged { mode: FRAMED })
+            assert bgame.Window.state(w).mode == FRAMED
         }
     }
 }
@@ -279,10 +300,11 @@ priv fn seen_is(want: bool) -> bool needs { Hand, Win } {
 test "hidden from the start, shown, hidden, shown" {
     provide { Win } {
         provide { Unseen, bgame.Window.Hosted } {
-            for fullscreen in [false, true] {
-                let w = bgame.Window.open(bgame.WindowDesc { hidden: true, fullscreen, ..small() })?
+            for over in [false, true] {
+                let w = bgame.Window.open(bgame.WindowDesc { hidden: true, ..small() })?
                 defer bgame.Window.close(move w)
-                assert polled(w).len() == 2
+                if over { bgame.Window.set_mode(w, OVER)? }
+                assert polled(w).len() == if over { 3 } else { 2 }
                 let s = bgame.Window.state(w)
                 let place = Hand.outside()
                 assert Hand.style() & VISIBLE == 0 && s.hidden && s.width > 0
@@ -321,33 +343,33 @@ test "hidden while it covers the screen, or is minimized, and fullscreen while i
             defer bgame.Window.close(move w)
             let _ = polled(w)
             let (place, screen) = (Hand.outside(), Hand.screen())
-            bgame.Window.set_fullscreen(w, true)?
+            bgame.Window.set_mode(w, OVER)?
             bgame.Window.hide(w)
             assert seen_is(false)
             // Back to its frame, and nobody sees it.
-            bgame.Window.set_fullscreen(w, false)?
+            bgame.Window.set_mode(w, FRAMED)?
             assert Hand.style() & VISIBLE == 0 && Hand.outside() == place
-            bgame.Window.set_fullscreen(w, true)?
+            bgame.Window.set_mode(w, OVER)?
             assert Hand.style() & VISIBLE == 0 && Hand.outside() == screen
             bgame.Window.show(w)
             assert seen_is(true) && Hand.outside() == screen
             for e in polled(w) { assert e is .Resized { .. } }
-            bgame.Window.set_fullscreen(w, false)?
+            bgame.Window.set_mode(w, FRAMED)?
             let _ = polled(w)
 
             Hand.minimize()
             bgame.Window.hide(w)
             assert seen_is(false)
             assert polled(w) == [.Resized { width: 0, height: 0 }]
-            bgame.Window.set_fullscreen(w, true)?
+            bgame.Window.set_mode(w, OVER)?
             assert Hand.style() & VISIBLE == 0
             // It comes back as large as the program wants it by then.
             bgame.Window.show(w)
             Hand.turned()
             assert Hand.style() & VISIBLE != 0 && Hand.outside() == screen
             let _ = polled(w)
-            assert bgame.Window.state(w).fullscreen && bgame.Window.state(w).width == wide(screen).to_u32()
-            bgame.Window.set_fullscreen(w, false)?
+            assert bgame.Window.state(w).mode == OVER && bgame.Window.state(w).width == wide(screen).to_u32()
+            bgame.Window.set_mode(w, FRAMED)?
             let _ = polled(w)
             assert Hand.outside() == place
 
@@ -360,9 +382,9 @@ test "hidden while it covers the screen, or is minimized, and fullscreen while i
             assert Hand.outside() == place && bgame.Window.state(w).width > 0
 
             Hand.maximize()
-            bgame.Window.set_fullscreen(w, true)?
+            bgame.Window.set_mode(w, OVER)?
             bgame.Window.hide(w)
-            bgame.Window.set_fullscreen(w, false)?
+            bgame.Window.set_mode(w, FRAMED)?
             assert Hand.style() & VISIBLE == 0
             bgame.Window.show(w)
             Hand.turned()
@@ -379,10 +401,162 @@ test "shown or hidden, and fullscreen before that is done" {
             defer bgame.Window.close(move w)
             for i in 0..200u32 {
                 if i % 2 == 0 { bgame.Window.show(w) } else { bgame.Window.hide(w) }
-                bgame.Window.set_fullscreen(w, i % 4 < 2)?
+                bgame.Window.set_mode(w, if i % 4 < 2 { OVER } else { FRAMED })?
                 Hand.turned()
                 assert (Hand.style() & VISIBLE == 0) == bgame.Window.state(w).hidden
                 let _ = polled(w)
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+test "the screens of this PC, with what they can show" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            let all = bgame.Window.screens(w)
+            assert !all.is_empty()
+            let (mains, heres) = (0u32, 0u32)
+            for s in all {
+                if s.main {
+                    mains += 1
+                    assert s.place == bgame.ScreenPlace { x: 0, y: 0 }
+                }
+                if s.here { heres += 1 }
+                assert !s.name.is_empty() && s.now.size.width > 0
+                for i in 1..s.modes.len() { assert s.modes[i - 1] != s.modes[i] && s.modes[i - 1].size.width.to_u64() * s.modes[i - 1].size.height.to_u64() >= s.modes[i].size.width.to_u64() * s.modes[i].size.height.to_u64() }
+            }
+            assert mains == 1 && heres == 1
+            assert bgame.Window.screens(w) == all
+        }
+    }
+}
+
+/// The largest mode that isn't the one it has.
+priv fn other_mode(s: bgame.Screen) -> Option<bgame.ScreenMode> {
+    for m in s.modes { if m.size != s.now.size { return .Some(m) } }
+    .None
+}
+
+@target(os: "windows")
+test "the screen is taken with the focus and given back without it, only rehearsed" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            let w = bgame.Window.open(small())?
+            defer bgame.Window.close(move w)
+            Hand.rehearse()
+            let _ = polled(w)
+            let here = bgame.Window.screens(w)[0]
+            // A PC in a rack may have a screen that shows one thing alone.
+            let .Some(mode) = other_mode(here) else { return }
+            let full = bgame.WindowMode.Fullscreen { screen: .Some(here.id), mode }
+            let over = bgame.WindowEvent.ModeChanged { mode: OVER }
+            bgame.Window.set_mode(w, full)?
+            assert Hand.takes(false) && bgame.Window.state(w).mode == full
+            Hand.send(plain(0x7))
+            assert Hand.takes(true)
+            // What can't be changes nothing.
+            let _ = polled(w)
+            let (s, outside) = (bgame.Window.state(w), Hand.outside())
+            let odd = bgame.ScreenMode { size: bgame.SurfaceSize { width: 321, height: 123 }, rate: mode.rate }
+            assert (try bgame.Window.set_mode(w, .Fullscreen { screen: .None, mode: odd })) == .Err(.NoMode)
+            assert bgame.Window.message().starts_with("changing the screen: ")
+            assert (try bgame.Window.set_mode(w, .Borderless { screen: bgame.ScreenId.from_text("1") })) == .Err(.NoScreen)
+            assert (try bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 1, height: 1 }) })) == .Err(.NoMode)
+            assert Hand.takes(true) && polled(w) == [] && bgame.Window.state(w) == s && Hand.outside() == outside
+
+            let endless = bgame.ScreenMode { size: mode.size, rate: bgame.RefreshRate.of_millihertz(0xFFFF_FFFF) }
+            assert (try bgame.Window.set_mode(w, .Fullscreen { screen: .None, mode: endless })) == .Err(.NoMode)
+
+            Hand.send(plain(0x8))
+            assert Hand.takes(false)
+            Hand.turned()
+            assert (try bgame.Window.set_mode(w, .Fullscreen { screen: .None, mode: odd })) == .Err(.NoMode)
+            let e = polled(w)
+            assert e.contains(.FocusLost) && e.contains(.Resized { width: 0, height: 0 }) && !e.contains(over)
+            assert bgame.Window.state(w).mode == full
+            Hand.unminimize()
+            Hand.send(plain(0x7))
+            assert Hand.takes(true)
+            assert !polled(w).contains(over) && bgame.Window.state(w).width > 0
+
+            // The game is over: first the screen, then the window.
+            bgame.Window.hide(w)
+            assert Hand.takes(false)
+            bgame.Window.show(w)
+            assert Hand.takes(true)
+            Hand.minimize()
+            assert Hand.takes(false)
+            Hand.unminimize()
+            assert Hand.takes(true)
+
+            for (width, height) in [(mode.size.width + 8, mode.size.height), (0u32, 0u32)] {
+                let _ = polled(w)
+                Hand.stage(width, height)
+                assert Hand.takes(false)
+                let e = polled(w)
+                assert e.contains(.ScreensChanged) && e.contains(over)
+                assert bgame.Window.state(w).mode == OVER
+                bgame.Window.set_mode(w, full)?
+                assert Hand.takes(true)
+            }
+            // A frame from somebody else.
+            Hand.tamper(OVERLAPPED | CLIPS | VISIBLE, Rect { left: 10, top: 10, right: 410, bottom: 310 })
+            assert Hand.takes(false) && polled(w).contains(.ModeChanged { mode: FRAMED })
+            bgame.Window.set_mode(w, full)?
+            assert Hand.takes(true)
+            bgame.Window.set_mode(w, OVER)?
+            assert Hand.takes(false)
+            bgame.Window.set_mode(w, full)?
+            bgame.Window.set_mode(w, FRAMED)?
+            assert Hand.takes(false) && wide(Hand.outside()) == 400
+        }
+    }
+}
+
+@target(os: "windows")
+test "a size in pixels, and a place that is on no screen any more" {
+    provide { Win } {
+        provide { Unseen, bgame.Window.Hosted } {
+            for resizable in [true, false] {
+                let w = bgame.Window.open(bgame.WindowDesc { resizable, ..small() })?
+                defer bgame.Window.close(move w)
+                let screen = Hand.screen()
+                let all = bgame.SurfaceSize { width: wide(screen).to_u32(), height: high(screen).to_u32() }
+                for size in [bgame.SurfaceSize { width: 501, height: 303 }, all, bgame.SurfaceSize { width: 640, height: 360 }] {
+                    for before in [FRAMED, OVER] {
+                        bgame.Window.set_mode(w, before)?
+                        bgame.Window.set_mode(w, .Windowed { size: .Some(size) })?
+                        let _ = polled(w)
+                        let s = bgame.Window.state(w)
+                        assert s.width == size.width && s.height == size.height && s.mode == FRAMED
+                        let r = Hand.outside()
+                        assert r.top >= screen.top && r.left >= screen.left
+                    }
+                }
+                let r = Hand.outside()
+                assert (try bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: all.width + 1, height: 300 }) })) == .Err(.NoMode)
+                assert Hand.outside() == r
+                Hand.maximize()
+                bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 640, height: 360 }) })?
+                let _ = polled(w)
+                assert !Hand.is_maximized() && bgame.Window.state(w).width == 640
+                Hand.maximize()
+                bgame.Window.set_mode(w, OVER)?
+                bgame.Window.hide(w)
+                bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 600, height: 360 }) })?
+                bgame.Window.show(w)
+                Hand.turned()
+                let _ = polled(w)
+                assert !Hand.is_maximized() && bgame.Window.state(w).width == 600
+
+                Hand.tamper(Hand.style(), Rect { left: -30000, top: -30000, right: -29500, bottom: -29700 })
+                bgame.Window.set_mode(w, OVER)?
+                bgame.Window.set_mode(w, FRAMED)?
+                let back = Hand.outside()
+                assert reachable(back) && wide(back) == 500 && high(back) == 300
             }
         }
     }

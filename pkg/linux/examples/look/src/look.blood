@@ -66,7 +66,7 @@ priv fn surface_of(id: bgame.WindowId, gone: bgame.WindowId) -> bool needs { bga
     good && refused && width == 320 && height == 200
 }
 
-/// Says what happens at a window. F is fullscreen, C holds the cursor, Escape ends.
+/// Says what happens at a window. F covers the screen, C holds the cursor, Escape ends.
 priv fn window(seconds: u64) -> bool needs { bgame.Window, bgame.InputEvents, bgame.Clock, std.sys.Stdio } {
     match move try bgame.Window.open(bgame.WindowDesc { title: "bgame on Linux – Größe 窓" }) {
         .Ok(w) => {
@@ -92,7 +92,10 @@ priv fn window_runs(w: bgame.OpenWindow, until: u64) needs { bgame.Window, bgame
             let state = bgame.Window.state(w)
             let done = match e {
                 .KeyDown { key: .Escape, .. } => return
-                .KeyDown { key: .F, repeat: false } => try bgame.Window.set_fullscreen(w, !state.fullscreen)
+                .KeyDown { key: .F, repeat: false } => {
+                    if (try bgame.Window.set_mode(w, covers(state.mode is .Windowed { .. }))) is .Err(why) { say("$why: ${bgame.Window.message()}") }
+                    std.Result<(), bgame.WindowError>.Ok(())
+                }
                 .KeyDown { key: .C, repeat: false } => try bgame.Window.capture_cursor(w, !state.captured)
                 _ => std.Result<(), bgame.WindowError>.Ok(())
             }
@@ -103,14 +106,16 @@ priv fn window_runs(w: bgame.OpenWindow, until: u64) needs { bgame.Window, bgame
     }
 }
 
-/// Fullscreen and back, then the cursor held and let go, by itself: for a desktop with a window manager.
+priv fn covers(on: bool) -> bgame.WindowMode { if on { .Borderless { screen: .None } } else { .Windowed { size: .None } } }
+
+/// Over the screen and back, then the cursor held and let go, by itself: for a desktop with a window manager.
 priv fn tour() -> bool needs { bgame.Window, bgame.Clock, std.sys.Stdio } {
     match move try bgame.Window.open(bgame.WindowDesc { title: "bgame: tour", width: 640, height: 480 }) {
         .Ok(w) => {
             let good = tour_step(w, "open")
             for on in [true, false] {
-                if (try bgame.Window.set_fullscreen(w, on)) is .Err(e) { say("$e: ${bgame.Window.message()}"); good = false }
-                good = tour_step(w, "fullscreen $on") && good && (bgame.Window.state(w).width != 640) == on
+                if (try bgame.Window.set_mode(w, covers(on))) is .Err(e) { say("$e: ${bgame.Window.message()}"); good = false }
+                good = tour_step(w, "covers the screen: $on") && good && (bgame.Window.state(w).width != 640) == on
             }
             for on in [true, false] {
                 if (try bgame.Window.capture_cursor(w, on)) is .Err(e) { say("$e: ${bgame.Window.message()}"); good = false }
@@ -136,7 +141,7 @@ priv fn tour_step(w: bgame.OpenWindow, what: str) -> bool needs { bgame.Window, 
         bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + 10_000_000 })
     }
     let s = bgame.Window.state(w)
-    say("${s.width} by ${s.height}, fullscreen ${s.fullscreen}, captured ${s.captured}, focused ${s.focused}")
+    say("${s.width} by ${s.height}, ${s.mode}, captured ${s.captured}, focused ${s.focused}")
     true
 }
 

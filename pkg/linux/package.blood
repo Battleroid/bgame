@@ -6,6 +6,7 @@ Package {
     src: "src"
     caps: [.Scheduler]
     deps: [Dep { name: "bgame", caps: [] }]
+    test_deps: [Dep { name: "verify", source: .Blood, caps: [] }]
     test_caps: [.Scheduler, .Clock, .Env, .Fs]
     ffi: Ffi {
         symbols: [
@@ -16,6 +17,7 @@ Package {
             "bgame_x11_connect",
             "bgame_x11_disconnect",
             "bgame_x11_broken",
+            "bgame_x11_file",
             "bgame_x11_setup",
             "bgame_x11_new_id",
             "bgame_x11_flush",
@@ -76,6 +78,8 @@ Package {
             "bgame_linux_process",
             "bgame_linux_program",
             "bgame_linux_machine",
+            "bgame_linux_guard",
+            "bgame_linux_guard_end",
             "bgame_linux_now",
             "bgame_linux_sleep_until",
             "bgame_linux_slack",

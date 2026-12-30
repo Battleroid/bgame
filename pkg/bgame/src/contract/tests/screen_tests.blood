@@ -1,0 +1,127 @@
+namespace bgame
+
+priv fn drain(w: OpenWindow) -> Vec<WindowEvent> needs { Window } {
+    let all: Vec<WindowEvent> = []
+    while Window.poll(w) is .Some(e) { all.push(e) }
+    all
+}
+priv fn last(all: [WindowEvent]) -> Option<WindowEvent> { if all.is_empty() { .None } else { .Some(all[all.len() - 1]) } }
+priv fn resized(width: u32, height: u32) -> WindowEvent { .Resized { width, height } }
+
+test "a rate reads as people know it, and modes are in order and once each" {
+    for (n, text) in [(60_000u32, "60 Hz"), (59_940, "59.94 Hz"), (59_951, "59.95 Hz"), (119_880, "119.88 Hz"), (74_997, "75 Hz"), (23_500, "23.5 Hz"), (30_010, "30.01 Hz"), (0, "0 Hz")] {
+        assert "${RefreshRate.of_millihertz(n)}" == text
+    }
+    let (a, b, c, d) = (sim_mode(800, 600, 60), sim_mode(1920, 1080, 50), sim_mode(1920, 1080, 60), sim_mode(1080, 1920, 60))
+    assert screen_modes([a, b, c, a, d, b]) == [c, b, d, a]
+    let none: Vec<ScreenMode> = []
+    assert screen_modes([]) == none
+}
+
+test "a screen is known again from the settings" {
+    let id = ScreenId.of_name(b"DELL at the second socket")
+    assert ScreenId.from_text(id.text()) == .Some(id)
+    assert ScreenId.of_name(b"DELL at the third socket") != id
+    for bad in ["", "DELL", "-1", "99999999999999999999999"] { assert ScreenId.from_text(bad) is .None }
+}
+
+test "windowed, borderless and fullscreen, on both screens, and what the screen shows" {
+    provide { Window.Sim } {
+        let one = {
+            let w = Window.open(WindowDesc { title: "a", width: 800, height: 600 })?
+            defer Window.close(move w)
+            let before = drain(w)
+            assert before.contains(.FocusGained)
+            let all = Window.screens(w)
+            let (one, two) = (all[0].id, all[1].id)
+            assert all[0].here && all[0].main && !all[1].here
+            let small = sim_mode(1280, 720, 60)
+
+            Window.set_mode(w, .Fullscreen { screen: .None, mode: small })?
+            assert WindowTape.showing(one) == .Some(small)
+            assert drain(w) == [.ScreensChanged, resized(1280, 720)]
+            // Another mode and then the other screen.
+            Window.set_mode(w, .Fullscreen { screen: .Some(one), mode: sim_mode(640, 480, 60) })?
+            Window.set_mode(w, .Fullscreen { screen: .Some(two), mode: sim_mode(1920, 1080, 144) })?
+            assert WindowTape.showing(one) == .Some(all[0].now) && WindowTape.showing(two) == .Some(sim_mode(1920, 1080, 144))
+            assert last(drain(w)) == .Some(resized(1920, 1080))
+            assert Window.screens(w)[1].here
+            // What can't be changes nothing.
+            let is = Window.state(w)
+            for (mode, why) in [
+                (WindowMode.Fullscreen { screen: .None, mode: sim_mode(1921, 1080, 60) }, ModeError.NoMode)
+                (.Fullscreen { screen: .Some(one), mode: sim_mode(2560, 1440, 144) }, .NoMode)
+                (.Borderless { screen: .Some(ScreenId.of_name(b"gone")) }, .NoScreen)
+                (.Windowed { size: .Some(SurfaceSize { width: 0, height: 5 }) }, .NoMode)
+                (.Windowed { size: .Some(SurfaceSize { width: 5000, height: 5 }) }, .NoMode)
+            ] { assert (try Window.set_mode(w, mode)) == .Err(why) }
+            WindowTape.fail_mode(.Refused)
+            assert (try Window.set_mode(w, .Borderless { screen: .None })) == .Err(.Refused)
+            assert drain(w).is_empty() && Window.state(w) == is && WindowTape.showing(two) == .Some(sim_mode(1920, 1080, 144))
+
+            Window.set_mode(w, .Borderless { screen: .None })?
+            assert WindowTape.showing(two) == .Some(all[1].now)
+            assert last(drain(w)) == .Some(resized(2560, 1440))
+            Window.set_mode(w, .Windowed { size: .None })?
+            assert drain(w) == [resized(800, 600)]
+            Window.set_mode(w, .Windowed { size: .Some(SurfaceSize { width: 1024, height: 768 }) })?
+            assert drain(w) == [resized(1024, 768)] && Window.state(w).mode == .Windowed { size: .None }
+
+            Window.set_mode(w, .Fullscreen { screen: .Some(one), mode: small })?
+            one
+        }
+        assert WindowTape.showing(one) == .Some(sim_mode(1920, 1080, 60))
+    }
+}
+
+test "without the focus, hidden or minimized the screen is as before, and it comes back" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a", hidden: true })?
+        defer Window.close(move w)
+        let _ = drain(w)
+        let (one, small) = (Window.screens(w)[0].id, sim_mode(1280, 720, 60))
+        let full = WindowMode.Fullscreen { screen: .None, mode: small }
+        // Nobody sees it yet, so the screen isn't taken.
+        Window.set_mode(w, full)?
+        assert WindowTape.showing(one) == .Some(sim_mode(1920, 1080, 60))
+        Window.show(w)
+        let _ = drain(w)
+        assert WindowTape.showing(one) == .Some(small) && Window.state(w).width == 1280
+        WindowTape.happen(.FocusLost)
+        assert drain(w) == [.FocusLost, resized(0, 0), .ScreensChanged]
+        assert WindowTape.showing(one) == .Some(sim_mode(1920, 1080, 60)) && Window.state(w).mode == full
+        WindowTape.happen(.FocusGained)
+        assert drain(w).contains(resized(1280, 720)) && WindowTape.showing(one) == .Some(small)
+        Window.hide(w)
+        assert WindowTape.showing(one) == .Some(sim_mode(1920, 1080, 60))
+        let _ = drain(w)
+        assert Window.state(w).width == 1280
+    }
+}
+
+test "a screen that is pulled out, or changed by somebody else" {
+    provide { Window.Sim } {
+        let w = Window.open(WindowDesc { title: "a" })?
+        defer Window.close(move w)
+        let _ = drain(w)
+        let all = Window.screens(w)
+        let (one, two) = (all[0].id, all[1].id)
+        WindowTape.change_screen(two, sim_mode(1920, 1080, 60))
+        assert drain(w) == [.ScreensChanged]
+        // Its own mode, changed under it.
+        Window.set_mode(w, .Fullscreen { screen: .Some(two), mode: sim_mode(2560, 1440, 60) })?
+        let _ = drain(w)
+        assert Window.screens(w)[1].now == sim_mode(2560, 1440, 60) && Window.screens(w)[1].own == sim_mode(1920, 1080, 60)
+        WindowTape.change_screen(two, sim_mode(1920, 1080, 144))
+        assert Window.screens(w)[1].own == sim_mode(1920, 1080, 144)
+        assert drain(w) == [.ScreensChanged, .ModeChanged { mode: .Borderless { screen: .None } }, resized(1920, 1080)]
+        assert WindowTape.showing(two) == .Some(sim_mode(1920, 1080, 144))
+        Window.set_mode(w, .Fullscreen { screen: .Some(two), mode: sim_mode(2560, 1440, 60) })?
+        let _ = drain(w)
+        WindowTape.unplug(two)
+        let said = drain(w)
+        assert said.contains(.ScreensChanged) && said.contains(.ModeChanged { mode: .Borderless { screen: .None } })
+        assert Window.state(w).width == 1920 && Window.screens(w).len() == 1 && WindowTape.showing(one) == .Some(all[0].now)
+        assert (try Window.set_mode(w, .Borderless { screen: .Some(two) })) == .Err(.NoScreen)
+    }
+}

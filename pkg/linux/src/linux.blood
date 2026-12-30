@@ -26,10 +26,17 @@ priv fn room_fails(mut r: Room, move t: Trouble) -> bgame.WindowError {
     error
 }
 
-priv fn room_fill(mut r: Room, on: bool) needs { X11, Kernel } fails { bgame.WindowError } {
+priv fn room_mode(mut r: Room, mode: bgame.WindowMode) needs { X11, Kernel } fails { bgame.ModeError } {
     r.words = ""
     if r.desks.is_empty() { return }
-    match try desk_fill(mut r.desks[0], on) { .Ok(_) => {}, .Err(t) => fail room_fails(mut r, move t) }
+    match move try desk_mode(mut r.desks[0], mode) {
+        .Ok(_) => {}
+        .Err(t) => {
+            let NoWay { error, words } = move t
+            r.words = move words
+            fail error
+        }
+    }
 }
 priv fn room_capture(mut r: Room, on: bool) needs { X11, Kernel } fails { bgame.WindowError } {
     r.words = ""
@@ -61,8 +68,11 @@ pub layer Desktop: bgame.WindowDriver, bgame.InputEvents, bgame.VkPlatform needs
             if !r.desks.is_empty() { desk_name(mut r.desks[0], title) }
         }
     }
-    fn set_fullscreen(id: bgame.WindowId, on: bool) fails { bgame.WindowError } {
-        st.with { mut r => room_fill(mut r, on)? }
+    fn screens(id: bgame.WindowId) -> Vec<bgame.Screen> {
+        st.with { mut r => if r.desks.is_empty() { [] } else { desk_screens(mut r.desks[0]) } }
+    }
+    fn set_mode(id: bgame.WindowId, mode: bgame.WindowMode) fails { bgame.ModeError } {
+        st.with { mut r => room_mode(mut r, mode)? }
     }
     fn capture_cursor(id: bgame.WindowId, on: bool) fails { bgame.WindowError } {
         st.with { mut r => room_capture(mut r, on)? }

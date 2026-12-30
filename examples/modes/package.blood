@@ -1,0 +1,12 @@
+/// Draws while its window goes through all that `Window.set_mode` knows, with one graphics backend after the other.
+Package {
+    name: "modes"
+    entry: "modes.main"
+    caps: [.Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "bgame", caps: [] }
+        Dep { name: "bgame_linux", caps: [.Scheduler], allow_ffi: true }
+        Dep { name: "bgame_vulkan", caps: [], allow_ffi: true }
+        Dep { name: "bgame_windows", caps: [], allow_ffi: true }
+    ]
+}
