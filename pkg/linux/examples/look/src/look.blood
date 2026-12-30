@@ -34,7 +34,10 @@ priv fn surface() -> bool needs { bgame.Window, bgame.VkPlatform, Vulkan, std.sy
             gone = .Some(w.id())
             bgame.Window.close(move w)
         }
-        .Err(_) => {}
+        .Err(e) => {
+            say("no first window: $e. ${bgame.Window.message()}")
+            return false
+        }
     }
     match move try bgame.Window.open(desc) {
         .Ok(w) => {

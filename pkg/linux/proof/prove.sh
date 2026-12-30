@@ -15,7 +15,8 @@ trap 'rm -rf "$folder"' EXIT
 export BLOOD_NO_VERDICT_CACHE=1
 
 # Each looks for a free number from its own on. From the same one, two that start together can land on one screen, which goes when the first of them ends.
-screen() { local from=$1; shift; xvfb-run -n "$from" -a -s '-screen 0 1280x720x24' "$@"; }
+# -noreset: when its last program leaves, a server otherwise starts over, and hangs up on whoever connects meanwhile.
+screen() { local from=$1; shift; xvfb-run -n "$from" -a -s '-screen 0 1280x720x24 -noreset' "$@"; }
 
 # The locale has accents that wait for the next letter.
 window() { BGAME_OWN_SERVER=1 LC_ALL=en_US.UTF-8 screen 100 "$blood" --db "$folder/window" test --tag desktop --timeout 60; }

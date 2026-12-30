@@ -109,6 +109,42 @@ priv fn verify_buffers() needs { bgame.Gpu } {
     }
 }
 
+/// New things have zeros also where others were before them, whatever those left, and neighbors don't see each other.
+priv fn verify_reuse() needs { bgame.Gpu } {
+    let chance = bgame.Rng.new(3)
+    let bits = bgame.BUF_COPY_DST | bgame.BUF_COPY_SRC | bgame.BUF_STORAGE
+    let held: Vec<bgame.Buffer> = Vec.new_linear()
+    let marks: Vec<u32> = []
+    for turn in 1..60u32 {
+        // Of several sizes, some past one step of the heap.
+        let count = [16u64, 1000, 16_384, 20_000, 60_000][chance.below(5)]
+        let b = buffer(count * 4, bits)
+        let how = turn % 4
+        // All of it, the middle, or nothing is written before anybody looks.
+        if how == 0 { write_words(b, 0, Vec.filled(count, turn)) }
+        else if how == 1 { write_words(b, 16, [turn, turn]) }
+        let got = read_words(b)
+        for i in 0..count { assert got[i] == if how == 0 || how == 1 && (i == 4 || i == 5) { turn } else { 0 } }
+        // Whoever comes next finds this.
+        write_words(b, 0, Vec.filled(count, turn))
+        held.push_linear(move b)
+        marks.push(turn)
+        if turn % 3 != 0 { continue }
+        let k = chance.below(marks.len().to_u32()).to_u64()
+        let old = try held.swap_remove(k)
+        match move old {
+            .Ok(b) => bgame.Gpu.destroy_buffer(move b)
+            .Err(_) => assert false
+        }
+        let _ = marks.swap_remove(k) ?? 0
+        for i in 0..marks.len() {
+            let got = read_words(held.view_linear()[i])
+            assert got[0] == marks[i] && got[got.len() - 1] == marks[i]
+        }
+    }
+    held.drain_with { move b => bgame.Gpu.destroy_buffer(move b) }
+}
+
 priv fn verify_times() needs { bgame.Gpu } {
     assert bgame.Gpu.limits().timestamps
     let set = must(try bgame.Gpu.create_timestamps(6))

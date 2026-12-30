@@ -222,6 +222,8 @@ Package {
             "bgame_d3d12_list_reset",
             "bgame_d3d12_list_close",
             "bgame_d3d12_buffer",
+            "bgame_d3d12_space",
+            "bgame_d3d12_placed",
             "bgame_d3d12_texture",
             "bgame_d3d12_address",
             "bgame_d3d12_map",

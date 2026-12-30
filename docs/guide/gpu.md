@@ -167,7 +167,7 @@ What to use, not how to write it. "Staging" is memory of the backend's own that 
 
 | `GpuDriver` | Vulkan 1.2 | D3D12 | D3D11.1 | OpenGL 4.6 |
 |---|---|---|---|---|
-| `create_buffer` | `vkCreateBuffer`, device memory, `vkCmdFillBuffer` 0 | `CreateCommittedResource`, zeroed by itself | `CreateBuffer`, `DEFAULT`, first contents 0 | `glNamedBufferStorage` with zeros |
+| `create_buffer` | `vkCreateBuffer`, device memory, `vkCmdFillBuffer` 0 | `CreatePlacedResource` in shared heaps up to 512 KB, zeroed before its first use; above that and for `BUF_MAP_READ` `CreateCommittedResource`, zeroed by itself | `CreateBuffer`, `DEFAULT`, first contents 0 | `glNamedBufferStorage` with zeros |
 | ... with `BUF_STORAGE` | `STORAGE_BUFFER` | `ALLOW_UNORDERED_ACCESS`, raw views | `SHADER_RESOURCE`, `UNORDERED_ACCESS`, `ALLOW_RAW_VIEWS` | `GL_SHADER_STORAGE_BUFFER` |
 | ... with `BUF_UNIFORM` | `UNIFORM_BUFFER` | size rounded up to 256 | `CONSTANT_BUFFER`, size rounded up to 256 | `GL_UNIFORM_BUFFER` |
 | ... with `BUF_MAP_READ` | host visible and cached, stays mapped | `READBACK` heap | `STAGING`, see below | persistent map |

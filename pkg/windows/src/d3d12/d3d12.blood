@@ -135,8 +135,10 @@ priv fn create_sampler(mut c: Card, index: u32, d: bgame.SamplerDesc) fails { bg
     alive(c)?
     let _ = put_at(mut c.sampler_states, index, .Some(sampler_state(d)))
 }
-priv fn create_layout(mut c: Card, index: u32, entries: [bgame.LayoutEntry]) fails { bgame.GpuError } {
+priv fn create_layout(mut c: Card, index: u32, entries: [bgame.LayoutEntry]) needs { Dx12 } fails { bgame.GpuError } {
     alive(c)?
+    // The first sign that this program has rays, and still while it loads.
+    if entries.any({ e => e.kind is .RayScene }) { wake_rays(mut c) }
     let _ = put_at(mut c.layouts, index, entries.to_vec())
 }
 

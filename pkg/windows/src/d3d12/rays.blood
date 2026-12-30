@@ -36,7 +36,7 @@ priv const MOST_WORK: u64 = 16_777_216
 priv struct RaySize { priv result: u64 = 0, priv build: u64 = 0, priv refit: u64 = 0 }
 
 priv linear struct RayMeshSlot {
-    priv own: Option<Own<Memory>>
+    priv held: Held
     /// The same from its making to its end, however often it is built.
     priv address: Address = Address {}
     priv size: RaySize = RaySize {}
@@ -48,9 +48,9 @@ priv linear struct RayMeshSlot {
 }
 
 priv linear struct RaySceneSlot {
-    priv own: Option<Own<Memory>>
+    priv held: Held
     /// Where each mesh stands, for the card to build from. It stays for later builds.
-    priv places: Option<Own<Memory>>
+    priv places: Held
     priv address: Address = Address {}
     priv from: Ref<Memory> = NOWHERE
     priv from_at: Address = Address {}
@@ -59,6 +59,8 @@ priv linear struct RaySceneSlot {
     priv flags: u32 = 0
     priv count: u32 = 0
     priv turn: u64 = 0
+    /// The submission that wrote its places last.
+    priv filled: u64 = 0
 }
 
 priv linear struct OldWork { priv memory: Own<Memory>, priv until: u64 }
@@ -139,7 +141,7 @@ priv fn after_rays() -> Barrier { Barrier { kind: 2, memory: NOWHERE } }
 
 /// Asks for what rays need, and goes without if it isn't all there.
 priv fn open_rays(device: Own<Device>, list: Own<Commands>) -> Rays needs { Dx12 } {
-    let r = Rays { device: .None, list: .None, work: .None, work_at: Address {}, work_size: 0, wanted: 0, old: Vec.new_linear(), order: RayOrder {}, meshes: Vec.new_linear(), nobody: RayMeshSlot { own: .None }, scenes: Vec.new_linear(), bytes: [] }
+    let r = Rays { device: .None, list: .None, work: .None, work_at: Address {}, work_size: 0, wanted: 0, old: Vec.new_linear(), order: RayOrder {}, meshes: Vec.new_linear(), nobody: RayMeshSlot { held: nothing_held() }, scenes: Vec.new_linear(), bytes: [] }
     if Dx12.ray_tier(device) < RAYS_FROM_SHADERS || Dx12.shader_model(device, RAY_SHADERS) < RAY_SHADERS { return r }
     let hr = NOT_FAILED
     let .Some(later) = Dx12.device5(device, mut hr) else { return r }
@@ -163,13 +165,13 @@ priv fn close_rays(move r: Rays) needs { Dx12 } {
     free_if(move device)
 }
 priv fn free_ray_mesh(move m: RayMeshSlot) needs { Dx12 } {
-    let RayMeshSlot { own, .. } = move m
-    free_if(move own)
+    let RayMeshSlot { held, .. } = move m
+    drop_held(move held)
 }
 priv fn free_ray_scene(move s: RaySceneSlot) needs { Dx12 } {
-    let RaySceneSlot { own, places, .. } = move s
-    free_if(move own)
-    free_if(move places)
+    let RaySceneSlot { held, places, .. } = move s
+    drop_held(move held)
+    drop_held(move places)
 }
 priv fn free_work(move o: OldWork) needs { Dx12 } {
     let OldWork { memory, .. } = move o
@@ -186,13 +188,6 @@ priv fn sweep_rays(mut r: Rays, done: u64) needs { Dx12 } {
 }
 
 // --- Meshes and scenes -----------------------------------------------------------------------
-
-/// Memory that is an acceleration structure from its first moment to its last.
-priv fn make_ray_memory(mut l: Log, device: Own<Device>, size: u64) -> Own<Memory> needs { Dx12 } fails { bgame.GpuError } {
-    let hr = NOT_FAILED
-    let .Some(m) = Dx12.buffer(device, HEAP_DEFAULT, round_up(size, RAY_STEP), ALLOW_WRITES, IS_RAYS, mut hr) else { fail wrong(mut l, hr, "CreateCommittedResource", .OutOfMemory) }
-    m
-}
 
 /// Sees to it that a build of `one` has room, and that all can run beside each other within reason. Not in `submit`, which
 /// can't fail for that any more.
@@ -226,25 +221,41 @@ priv fn create_ray_mesh(mut c: Card, index: u32, d: bgame.RayMeshDesc) needs { D
     let size = RaySize {}
     if c.rays.device is .Some(later) { size = ray_mesh_size(later, d.corners, d.triangles, format, flags) } else { fail .Unsupported }
     grow_work(mut c, most_work(size))?
-    let own = make_ray_memory(mut c.log, c.device, size.result)?
-    let address = Dx12.address(own)
+    let (held, address) = hold_rays(mut c.log, c.device, mut c.blocks, size.result)?
     c.rays.wanted += most_work(size)
-    let before = put_at(mut c.rays.meshes, index, RayMeshSlot { own: .Some(own), address, size, flags, format })
-    if move before is .Some(m) { free_ray_mesh(move m) }
+    let before = put_at(mut c.rays.meshes, index, RayMeshSlot { held: move held, address, size, flags, format })
+    if move before is .Some(m) { let_go_mesh(mut c, move m) }
+}
+priv fn let_go_mesh(mut c: Card, move m: RayMeshSlot) needs { Dx12 } {
+    let RayMeshSlot { held, .. } = move m
+    let_go(mut c.blocks, move held, c.submitted)
+}
+priv fn let_go_scene(mut c: Card, move s: RaySceneSlot) needs { Dx12 } {
+    let RaySceneSlot { held, places, filled, .. } = move s
+    let_go(mut c.blocks, move held, c.submitted)
+    leave(mut c, move places, filled)
 }
 priv fn destroy_ray_mesh(mut c: Card, index: u32) needs { Dx12 } {
     c.rays.wanted -= most_work(c.rays.meshes[index].size)
-    free_ray_mesh(std.mem.replace(mut c.rays.meshes[index], RayMeshSlot { own: .None }))
+    let before = std.mem.replace(mut c.rays.meshes[index], RayMeshSlot { held: nothing_held() })
+    let_go_mesh(mut c, move before)
 }
 
+/// NVIDIA's driver loads what it has for rays when it is first asked for a size. That takes 57 ms, 21 MB of the card and 100 MB
+/// of the process, so only programs with a shader for rays pay it, and when they load that: not when the first mesh comes.
+priv fn wake_rays(mut c: Card) needs { Dx12 } {
+    if c.rays.nobody.size.result == 0 && c.rays.device is .Some(d) { c.rays.nobody.size = ray_mesh_size(d, 3, 1, NO_INDEX, 0) }
+}
+
+/// The point that scenes without anything in them have.
 priv fn make_nobody(mut c: Card) needs { Dx12 } fails { bgame.GpuError } {
-    if c.rays.nobody.own is .Some(_) { return }
-    let size = RaySize {}
-    if c.rays.device is .Some(d) { size = ray_mesh_size(d, 3, 1, NO_INDEX, 0) }
+    if c.rays.nobody.address != (Address {}) { return }
+    wake_rays(mut c)
+    let size = c.rays.nobody.size
     grow_work(mut c, most_work(size))?
-    let own = make_ray_memory(mut c.log, c.device, size.result)?
-    let address = Dx12.address(own)
-    free_ray_mesh(std.mem.replace(mut c.rays.nobody, RayMeshSlot { own: .Some(own), address, size }))
+    let (held, address) = hold_rays(mut c.log, c.device, mut c.blocks, size.result)?
+    let before = std.mem.replace(mut c.rays.nobody, RayMeshSlot { held: move held, address, size })
+    let_go_mesh(mut c, move before)
 }
 
 priv fn create_ray_scene(mut c: Card, index: u32, d: bgame.RaySceneDesc) needs { Dx12 } fails { bgame.GpuError } {
@@ -261,7 +272,7 @@ priv fn create_ray_scene(mut c: Card, index: u32, d: bgame.RaySceneDesc) needs {
     let made = make_ray_scene(mut c, count, size, flags)?
     c.rays.wanted += most_work(size)
     let before = put_at(mut c.rays.scenes, index, move made)
-    if move before is .Some(s) { free_ray_scene(move s) }
+    if move before is .Some(s) { let_go_scene(mut c, move s) }
     // Until somebody says what is in it.
     if (try write_ray_scene(mut c, index, [])) is .Err(e) {
         destroy_ray_scene(mut c, index)
@@ -269,16 +280,26 @@ priv fn create_ray_scene(mut c: Card, index: u32, d: bgame.RaySceneDesc) needs {
     }
 }
 priv fn make_ray_scene(mut c: Card, count: u32, size: RaySize, flags: u32) -> RaySceneSlot needs { Dx12 } fails { bgame.GpuError } {
-    let own = make_ray_memory(mut c.log, c.device, size.result)?
-    errdefer free(move own)
-    let places = make_buffer(mut c.log, c.device, HEAP_DEFAULT, count.to_u64() * bgame.RAY_INSTANCE_SIZE, 0)?
-    let (address, from, from_at) = (Dx12.address(own), lend(places), Dx12.address(places))
-    RaySceneSlot { own: .Some(own), places: .Some(places), address, from, from_at, state: BufferState { reads: IS_READ }, size, flags }
+    // All of its places are written before they are read, so it needs no zeros.
+    let (places, unclean) = hold_buffer(mut c.log, c.device, mut c.blocks, count.to_u64() * bgame.RAY_INSTANCE_SIZE, 0)?
+    if unclean { c.shared = true }
+    let made = try hold_rays(mut c.log, c.device, mut c.blocks, size.result)
+    match move made {
+        .Ok((held, address)) => {
+            let (from, from_at) = if places.own is .Some(m) { (lend(m), Dx12.address(m)) } else { (NOWHERE, Address {}) }
+            RaySceneSlot { held: move held, places: move places, address, from, from_at, state: BufferState { reads: IS_READ }, size, flags }
+        }
+        .Err(e) => {
+            let_go(mut c.blocks, move places, c.submitted)
+            fail e
+        }
+    }
 }
 priv fn destroy_ray_scene(mut c: Card, index: u32) needs { Dx12 } {
     c.uploads.retain { u => !(u is .Places { to, .. } && to == index) }
     c.rays.wanted -= most_work(c.rays.scenes[index].size)
-    free_ray_scene(std.mem.replace(mut c.rays.scenes[index], RaySceneSlot { own: .None, places: .None }))
+    let before = std.mem.replace(mut c.rays.scenes[index], RaySceneSlot { held: nothing_held(), places: nothing_held() })
+    let_go_scene(mut c, move before)
 }
 
 /// Counts from the next submission on, and stays for all builds after that.
