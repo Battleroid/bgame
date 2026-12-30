@@ -20,6 +20,8 @@ priv linear struct Desk {
     priv can_fill: bool
     /// Its place and size from before it filled a screen, as far as the game made it do that.
     priv before: Option<Rect>
+    /// How much of a frame there was left of that and above.
+    priv edges: (i32, i32)
     /// The window manager took it for another place than that one.
     priv moved: bool = false
     priv rand: Rand
@@ -37,7 +39,7 @@ priv linear struct Desk {
 priv struct Want { priv output: u32 = 0, priv mode: u32 = 0 }
 /// A screen that shows what the game wants, how it was before, and the desktop's size if that had to grow.
 priv struct Taken { priv output: u32, priv mode: u32, priv before: Way, priv rect: Rect, priv desktop: Option<(u32, u32)> }
-/// The process that gives the screen back when this one dies, and its connection.
+/// The process that gives the screen back when this one dies, and its connection. There is one while the screen is taken.
 @derive(Copy)
 priv struct Guard { priv lib: Xcb, priv server: Server, priv told: i32, priv child: i32 }
 
@@ -80,7 +82,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
     if !link_wait(mut link, mut out) { fail refused("the X server refused the window") }
     put_xi_events(mut out, xi, window, [XI_DEVICE_CHANGED, XI_KEY_PRESS, XI_KEY_RELEASE, XI_BUTTON_PRESS, XI_BUTTON_RELEASE, XI_MOTION, XI_ENTER])
     put_words(mut out, window, atoms, desc.title)
-    put_limits(mut out, window, size, !desc.resizable)
+    put_limits(mut out, window, size, !desc.resizable, false)
     let no_cursor = link_id(link)
     put_no_cursor(mut out, root, (no_cursor, link_id(link), link_id(link)))
     if !desc.hidden { put_map(mut out, window) }
@@ -100,7 +102,7 @@ priv fn desk_open(at: Places, id: bgame.WindowId, desc: bgame.WindowDesc) -> Des
     }
     Desk {
         id, front: move front, out: move out, text: move text, pads: pads_open(at.pads), no_cursor, shapes: .None, board_left: 0, board_seen: 0
-        fixed: if desc.resizable { .None } else { .Some(size) }, can_fill, before: .None, rand
+        fixed: if desc.resizable { .None } else { .Some(size) }, can_fill, before: .None, edges: (0, 0), rand
         link: move link, asked_until: Kernel.now() + FILL_NS
     }
 }
@@ -120,8 +122,8 @@ priv fn find_xinput(mut link: Link, mut out: Outbox) -> u8 needs { X11 } fails {
 }
 
 priv fn find_atoms(mut link: Link, mut out: Outbox) -> Atoms needs { X11 } fails { Trouble } {
-    let found: [u32; 24] = [0; 24]
-    for i in 0..24u64 {
+    let found: [u32; 26] = [0; 26]
+    for i in 0..26u64 {
         put_ask_atom(mut out, ATOM_NAMES[i])
         if !link_wait(mut link, mut out) { fail refused("the X server refused a name") }
         found[i] = u32_at(link_said(link), 8)
@@ -165,18 +167,18 @@ priv fn put_title(mut out: Outbox, window: u32, atoms: Atoms, title: str) {
     put_text(mut out, window, atoms.name, atoms.utf8, some)
     put_text(mut out, window, WM_NAME, atoms.utf8, some)
 }
-/// The size as the smallest and largest there may be, or no limit.
-priv fn put_limits(mut out: Outbox, window: u32, size: (u32, u32), fixed: bool) {
+/// The size as the smallest and largest there may be, or no limit. `placed`: a new window stays where it is, instead of where the
+/// window manager would put it.
+priv fn put_limits(mut out: Outbox, window: u32, size: (u32, u32), fixed: bool, placed: bool) {
     let (w, h) = size
-    put_property(mut out, window, WM_NORMAL_HINTS, WM_SIZE_HINTS, if fixed { [0x30, 0, 0, 0, 0, w, h, w, h, 0, 0, 0, 0, 0, 0, 0, 0, 0] } else { [0; 18] })
+    let place: u32 = if placed { 1 } else { 0 }
+    put_property(mut out, window, WM_NORMAL_HINTS, WM_SIZE_HINTS, if fixed { [0x30 | place, 0, 0, 0, 0, w, h, w, h, 0, 0, 0, 0, 0, 0, 0, 0, 0] } else { [place, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] })
 }
 
 priv fn desk_close(move d: Desk) needs { X11, Kernel } {
     desk_give(mut d)
-    if d.guard is .Some(g) {
-        Kernel.guard_end(g.told, g.child)
-        X11.disconnect(g.lib, g.server)
-    }
+    // It's still there when the connection was lost.
+    desk_unguard(mut d, true)
     front_free_pointer(mut d.front, mut d.out)
     // The answer says that the server has seen all of it.
     put(mut d.out, 43, 0, [])
@@ -192,7 +194,8 @@ priv fn desk_send(mut d: Desk) needs { X11 } {
     link_flush(d.link)
 }
 
-/// Takes in what the system has. It never waits, except for the new layout after the person changed it.
+/// Takes in what the system has. It never waits, except for the new layout after the person changed it, and for the screens
+/// after one changed or while `Fullscreen` takes one or gives it back.
 priv fn desk_pump(mut d: Desk) needs { X11, Kernel } {
     while link_event(mut d.link) is .Some((len, number)) {
         while link_answered(mut d.link, .Some(number)) is .Some(ask) { front_answer(mut d.front, ask, link_said(d.link)) }
@@ -226,8 +229,15 @@ priv fn desk_pump(mut d: Desk) needs { X11, Kernel } {
     if d.front.asked && Kernel.now() >= d.asked_until { front_answered(mut d.front) }
     if d.front.refilled {
         d.front.refilled = false
+        if !d.front.full {
+            // Somebody gave it a frame, and it is where they want it.
+            desk_give(mut d)
+            d.want = Want {}
+            d.before = .None
+            d.moved = false
+        }
         if d.fixed is .Some(size) {
-            put_limits(mut d.out, d.front.window, size, !d.front.full)
+            put_limits(mut d.out, d.front.window, size, !d.front.full, false)
             link_send(mut d.link, mut d.out)
         }
     }
@@ -286,8 +296,8 @@ priv fn own_mode(s: Seen, t: Taken) -> bgame.ScreenMode {
 }
 priv fn desk_screens(mut d: Desk) -> Vec<bgame.Screen> needs { X11 } { [s.screen.clone() for s in desk_seen(mut d)] }
 
-/// Puts the drawable area there. A window manager takes the place for that of its frame.
-priv fn desk_place(mut d: Desk, r: Rect) needs { X11 } {
+/// How much of a frame the window manager put left of it and above. Some say 0 while it covers a screen.
+priv fn desk_edges(mut d: Desk) -> (i32, i32) needs { X11 } {
     let (left, top) = (0i32, 0i32)
     if d.front.managed && !d.front.away {
         put_ask_property(mut d.out, d.front.window, d.front.atoms.edges, CARDINAL, 4, .None)
@@ -296,13 +306,20 @@ priv fn desk_place(mut d: Desk, r: Rect) needs { X11 } {
             top = (u32_at(link_said(d.link), 40) & 0x7FFF).to_i32()
         }
     }
+    (left, top)
+}
+/// Puts the drawable area there. A window manager takes the place for that of its frame.
+priv fn desk_place(mut d: Desk, r: Rect, edges: (i32, i32)) needs { X11 } {
+    // One that is hidden isn't in its hands.
+    let (left, top) = if d.front.managed && !d.front.away { edges } else { (0i32, 0i32) }
     put_place(mut d.out, d.front.window, r.x - left, r.y - top, r.width, r.height)
 }
 
 /// Asks the window manager, or remembers it for when the window is shown.
 priv fn desk_ask_fill(mut d: Desk, on: bool) needs { X11, Kernel } {
     // Some refuse to make a window larger that says it can't be.
-    if d.fixed is .Some(size) { put_limits(mut d.out, d.front.window, size, !on) }
+    if d.front.managed && d.front.away { put_limits(mut d.out, d.front.window, d.fixed ?? (0, 0), !on && d.fixed is .Some(_), true) }
+    else if d.fixed is .Some(size) { put_limits(mut d.out, d.front.window, size, !on, false) }
     if d.front.managed && !d.front.away {
         let data: [u32; 5] = [if on { 1 } else { 0 }, d.front.atoms.fullscreen, 0, 1, 0]
         put_message(mut d.out, d.front.screen.root, SUBSTRUCTURE_BOTH, d.front.window, d.front.atoms.state, data)
@@ -326,7 +343,7 @@ priv fn desk_mode(mut d: Desk, mode: bgame.WindowMode) needs { X11, Kernel } fai
     match mode {
         .Windowed { size } => {
             if size is .Some(s) {
-                let room = screen_here(all)
+                let room = if d.before is .Some(b) { screen_under(all, b) } else { screen_here(all) }
                 let most = if d.taken is .Some(t) && t.output == room.output { t.rect } else { room.rect }
                 if s.width > most.width || s.height > most.height { fail no_way(.NoMode, "the screen is smaller than that") }
             }
@@ -340,6 +357,20 @@ priv fn desk_mode(mut d: Desk, mode: bgame.WindowMode) needs { X11, Kernel } fai
 priv fn screen_here(all: [Seen]) -> Seen requires !all.is_empty() {
     for s in all { if s.screen.here { return s.clone() } }
     all[0].clone()
+}
+
+/// The one it was on, or is on now if that is gone.
+priv fn screen_under(all: [Seen], r: Rect) -> Seen requires !all.is_empty() {
+    let best: Option<u64> = .None
+    let most = 0i64
+    for i in 0..all.len() {
+        let common = shared(all[i].rect, r)
+        if common > most {
+            most = common
+            best = .Some(i)
+        }
+    }
+    if best is .Some(i) && i < all.len() { all[i].clone() } else { screen_here(all) }
 }
 
 priv fn desk_over(mut d: Desk, all: [Seen], screen: Option<bgame.ScreenId>, mode: Option<bgame.ScreenMode>) needs { X11, Kernel } fails { NoWay } {
@@ -362,6 +393,7 @@ priv fn desk_over(mut d: Desk, all: [Seen], screen: Option<bgame.ScreenId>, mode
     // Where the window manager had put it over the screen by itself nobody knows where it was.
     if !d.front.full {
         d.before = .Some(was)
+        d.edges = desk_edges(mut d)
         d.moved = false
     }
     if !d.front.managed { put_place(mut d.out, d.front.window, r.x, r.y, r.width, r.height) }
@@ -369,7 +401,7 @@ priv fn desk_over(mut d: Desk, all: [Seen], screen: Option<bgame.ScreenId>, mode
         // It goes over the screen it is on.
         if d.front.full { desk_ask_fill(mut d, false) }
         let b = d.before ?? was
-        desk_place(mut d, middle_of(r, std.num.min<u32>(b.width, r.width), std.num.min<u32>(b.height, r.height)))
+        desk_place(mut d, middle_of(r, std.num.min<u32>(b.width, r.width), std.num.min<u32>(b.height, r.height)), d.edges)
         d.moved = true
     }
     desk_ask_fill(mut d, true)
@@ -386,6 +418,7 @@ priv fn desk_frame(mut d: Desk, size: Option<bgame.SurfaceSize>) needs { X11, Ke
     d.want = Want {}
     let full = d.front.full
     let was = d.before ?? desk_rect(mut d)
+    let edges = if d.before is .Some(_) { d.edges } else { desk_edges(mut d) }
     let r = was
     if size is .Some(s) {
         r.width = s.width
@@ -395,17 +428,18 @@ priv fn desk_frame(mut d: Desk, size: Option<bgame.SurfaceSize>) needs { X11, Ke
         r.width = f.0
         r.height = f.1
     }
-    if full { desk_ask_fill(mut d, false) } else if d.fixed is .Some(f) { put_limits(mut d.out, d.front.window, f, true) }
+    if full { desk_ask_fill(mut d, false) } else if d.fixed is .Some(f) { put_limits(mut d.out, d.front.window, f, true, d.front.away) }
+    if size is .Some(_) && d.front.managed && !d.front.away {
+        // A maximized one would keep its size.
+        put_message(mut d.out, d.front.screen.root, SUBSTRUCTURE_BOTH, d.front.window, d.front.atoms.state, [0, d.front.atoms.high, d.front.atoms.broad, 1, 0])
+    }
     let all = desk_seen(mut d)
     let lost = !reachable(all, r)
     if lost { r = middle_of(screen_here(all).rect, r.width, r.height) } else if size is .Some(_) {
-        for s in all { if shared(s.rect, was) > 0 && (s.screen.here || d.before is .Some(_)) {
-            r = moved_in(s.rect, r)
-            break
-        } }
+        r = moved_in(screen_under(all, was).rect, r)
     }
     // A window manager puts it back by itself, unless that isn't where it was.
-    if lost || size is .Some(_) || (full && (d.moved || !d.front.managed || d.front.away)) { desk_place(mut d, r) }
+    if lost || size is .Some(_) || (full && (d.moved || !d.front.managed || d.front.away)) { desk_place(mut d, r, edges) }
     d.before = .None
     d.moved = false
 }
@@ -424,30 +458,32 @@ priv fn desk_take(mut d: Desk, s: Seen, mode: u32) -> bool needs { X11, Kernel }
     if !link_wait(mut d.link, mut d.out) { return false }
     let desktop = (u16_at(link_said(d.link), 16), u16_at(link_said(d.link), 18))
     // The first time counts.
-    let small: Option<(u32, u32)> = .None
-    let (before, rect, old) = if d.taken is .Some(t) && t.output == s.output { (t.before.clone(), t.rect, t.desktop) } else { (s.way.clone(), s.rect, small) }
+    // The desktop may have grown for another screen before.
+    let first: Option<(u32, u32)> = if d.taken is .Some(t) { t.desktop } else { .None }
+    let (before, rect, old) = if d.taken is .Some(t) && t.output == s.output { (t.before.clone(), t.rect, first) } else { (s.way.clone(), s.rect, first) }
     let least = ((s.way.x + size.width.to_i32()).to_u32(), (s.way.y + size.height.to_i32()).to_u32())
     let needs = (std.num.max<u32>(desktop.0, least.0), std.num.max<u32>(desktop.1, least.1))
     let grown = if needs != desktop && old is .None { Option.Some(desktop) } else { old }
     let t = Taken { output: s.output, mode, before: move before, rect, desktop: grown }
     // Before it's done, for the program may die in between.
-    let back = desk_way_back(d, t)
-    if d.taken is .Some(other) && other.output != t.output { back.push_bytes(desk_way_back(d, other)) }
-    desk_tell_guard(mut d, back)
+    let back: Vec<u8> = []
+    if d.taken is .Some(other) && other.output != t.output { back.push_bytes(desk_way_back(d, Taken { desktop: .None, ..other.clone() })) }
+    back.push_bytes(desk_way_back(d, t))
+    let guards = desk_guard(back)
     put_ask_resources(mut d.out, d.rand.code, root)
     let stamp = if link_wait(mut d.link, mut d.out) { resources_in(link_said(d.link)).stamp } else { 0 }
     if needs != desktop { put_desktop(mut d.out, d.rand.code, root, needs, millimeters(d.front.screen, needs)) }
     put_ask_way(mut d.out, d.rand.code, Way { mode, ..s.way.clone() }, stamp)
     if link_wait(mut d.link, mut d.out) && link_said(d.link)[1] == 0 {
         // Only now the one it had before.
-        if d.taken is .Some(other) && other.output != t.output { desk_put_back(mut d, other) }
-        desk_tell_guard(mut d, desk_way_back(d, t))
+        if d.taken is .Some(other) && other.output != t.output { desk_put_back(mut d, Taken { desktop: .None, ..other.clone() }) }
+        desk_unguard(mut d, false)
+        d.guard = guards
         d.taken = .Some(move t)
         return true
     }
     if needs != desktop { put_desktop(mut d.out, d.rand.code, root, desktop, millimeters(d.front.screen, desktop)) }
-    let still: Vec<u8> = if d.taken is .Some(t) { desk_way_back(d, t) } else { [0] }
-    desk_tell_guard(mut d, still)
+    if guards is .Some(g) { guard_end(g, false) }
     false
 }
 priv fn millimeters(s: Screen, size: (u32, u32)) -> (u32, u32) {
@@ -477,32 +513,36 @@ priv fn desk_give(mut d: Desk) needs { X11, Kernel } {
     let .Some(t) = std.mem.replace(mut d.taken, .None) else { return }
     link_send(mut d.link, mut d.out)
     desk_put_back(mut d, t)
-    desk_tell_guard(mut d, [0])
+    desk_unguard(mut d, false)
     d.alone_since = 0
 }
 
-/// What it has to send when this program ends. One byte: nothing.
-priv fn desk_tell_guard(mut d: Desk, bytes: [u8]) needs { X11, Kernel } {
-    if d.guard is .None {
-        if bytes.len() == 1 { return }
-        // Without one the game still has its screen, and the person has to put it right if the game dies.
-        match move try link_open(places()) {
-            .Ok(link) => {
-                let Link { lib, server, .. } = move link
-                let child: i32 = 0
-                let told = Kernel.guard(X11.file(lib, server), mut child)
-                if told < 0 { X11.disconnect(lib, server) } else { d.guard = .Some(Guard { lib, server, told, child }) }
-            }
-            .Err(_) => {}
+/// Somebody who sends that when this program ends. Without one the game still has its screen, and the person has to put it right
+/// if the game dies.
+priv fn desk_guard(back: [u8]) -> Option<Guard> needs { X11, Kernel } {
+    match move try link_open(places()) {
+        .Ok(link) => {
+            let Link { lib, server, .. } = move link
+            let child: i32 = 0
+            let told = Kernel.guard(X11.file(lib, server), printf_words(back), mut child)
+            if told >= 0 { return .Some(Guard { lib, server, told, child }) }
+            X11.disconnect(lib, server)
+            .None
         }
+        .Err(_) => .None
     }
-    if d.guard is .Some(g) { let _ = Kernel.guard_tell(g.told, bytes) }
 }
+/// With `undo` it does it now.
+priv fn guard_end(g: Guard, undo: bool) needs { X11, Kernel } {
+    Kernel.guard_end(g.told, g.child, undo)
+    X11.disconnect(g.lib, g.server)
+}
+priv fn desk_unguard(mut d: Desk, undo: bool) needs { X11, Kernel } { if std.mem.replace(mut d.guard, .None) is .Some(g) { guard_end(g, undo) } }
 
 /// The program's wish is over, and it's told.
 priv fn desk_lose(mut d: Desk) needs { X11, Kernel } {
     d.taken = .None
-    desk_tell_guard(mut d, [0])
+    desk_unguard(mut d, false)
     d.want = Want {}
     d.front.events.items.push(.ModeChanged { mode: .Borderless { screen: .None } })
 }

@@ -80,38 +80,35 @@ int32_t bgame_linux_bell_clear(int32_t bell) { return eventfd_read(bell, &(event
 
 // --- The way back ----------------------------------------------------------------------------
 
-// The X server keeps a mode when the program that chose it dies. So a process of its own waits for that end, however it
-// comes, and then sends the server what it was told last. It is a copy of a program with threads, so between fork and
-// _exit it may only make system calls. This is the one thing here that is more than a call.
-static void wait_for_the_end(int told, int server) {
-  char last[1024], answer[64];
-  ssize_t have = 0, got;
-  setsid();
-  prctl(PR_SET_NAME, "bgame-screen");
-  for (int s = 1; s < 32; s++) signal(s, SIG_IGN);
-  // Nothing else of the game may stay open because of this: only 0 and 1 are left.
-  told = fcntl(told, F_DUPFD, 10), server = fcntl(server, F_DUPFD, 10);
-  if (told < 0 || server < 0 || dup2(told, 0) < 0 || dup2(server, 1) < 0) _exit(1);
-  if (syscall(SYS_close_range, 2, ~0u, 0)) for (int f = 2; f < 65536; f++) close(f);
-  // A message of one byte: nothing is to be done.
-  while ((got = read(0, last, sizeof last)) > 0 || (got < 0 && errno == EINTR)) if (got > 0) have = got;
-  if (have > 1 && write(1, last, (size_t)have) == have && poll(&(struct pollfd){.fd = 1, .events = POLLIN}, 1, 2000) > 0)
-    (void)!read(1, answer, sizeof answer);
-  _exit(0);
-}
-// Gives the socket to tell it by, or -1. `server` is a connection that nobody else uses.
-int32_t bgame_linux_guard(int32_t server, int32_t* child) {
+// The X server keeps a mode when the program that chose it dies. So a shell waits for that end, however it comes, and then
+// sends the server the words that `printf` makes of `$1`. A line on its input says that nothing is to be done.
+// It isn't a copy of the game, which would hold its memory. Between fork and exec only system calls are allowed.
+int32_t bgame_linux_guard(int32_t server, const char* words, int32_t* child) {
+  const char* const line[] = {"bgame-screen", "-c", "read -r done && exit; printf \"$1\"; sleep 1", "bgame-screen", words, NULL};
   int ends[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends)) return -1;
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ends)) return -1;
   *child = fork();
-  if (*child == 0) wait_for_the_end(ends[1], server);
+  if (*child == 0) {
+    // What ends the game from a terminal doesn't end this one.
+    setsid();
+    signal(SIGHUP, SIG_IGN), signal(SIGINT, SIG_IGN), signal(SIGQUIT, SIG_IGN), signal(SIGTERM, SIG_IGN), signal(SIGPIPE, SIG_IGN);
+    int told = fcntl(ends[1], F_DUPFD, 10), to = fcntl(server, F_DUPFD, 10);
+    if (told < 0 || to < 0 || dup2(told, 0) < 0 || dup2(to, 1) < 0) _exit(1);
+    if (syscall(SYS_close_range, 3, ~0u, 0)) for (int f = 3; f < 65536; f++) close(f);
+    execve("/bin/sh", (char* const*)line, environ);
+    _exit(1);
+  }
   close(ends[1]);
   if (*child > 0) return ends[0];
   close(ends[0]);
   return -1;
 }
-bool bgame_linux_guard_tell(int32_t told, const uint8_t* bytes, size_t len) { return send(told, bytes, len, MSG_NOSIGNAL) == (ssize_t)len; }
-void bgame_linux_guard_end(int32_t told, int32_t child) { close(told); waitpid(child, NULL, 0); }
+// Without `undo` it is told that nothing is to be done.
+void bgame_linux_guard_end(int32_t told, int32_t child, bool undo) {
+  if (!undo) (void)!send(told, "\n", 1, MSG_NOSIGNAL);
+  close(told);
+  waitpid(child, NULL, 0);
+}
 
 // --- Vulkan ----------------------------------------------------------------------------------
 

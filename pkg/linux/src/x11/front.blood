@@ -39,22 +39,24 @@ priv struct Atoms {
     priv edges: u32 = 0
     priv change_state: u32 = 0
     priv edid: u32 = 0
+    priv high: u32 = 0
+    priv broad: u32 = 0
     /// Taken in turn, so that a text which was given up in the middle doesn't get into the next three.
     priv paste: [u32; 4] = [0; 4]
 }
-priv const ATOM_NAMES: [str; 24] = [
+priv const ATOM_NAMES: [str; 26] = [
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_PING", "_NET_WM_STATE", "_NET_WM_STATE_HIDDEN", "_NET_WM_STATE_FULLSCREEN",
     "_NET_WM_NAME", "UTF8_STRING", "_NET_SUPPORTING_WM_CHECK", "_NET_SUPPORTED", "_NET_WM_PID", "_BGAME_NOW",
     "CLIPBOARD", "TARGETS", "TIMESTAMP", "INCR", "_BGAME_BOARD_NOW",
     "_BGAME_PASTE_0", "_BGAME_PASTE_1", "_BGAME_PASTE_2", "_BGAME_PASTE_3",
-    "_NET_FRAME_EXTENTS", "WM_CHANGE_STATE", "EDID",
+    "_NET_FRAME_EXTENTS", "WM_CHANGE_STATE", "EDID", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ",
 ]
-priv fn atoms_of(a: [u32; 24]) -> Atoms {
+priv fn atoms_of(a: [u32; 26]) -> Atoms {
     Atoms {
         protocols: a[0], delete: a[1], ping: a[2], state: a[3], hidden: a[4], fullscreen: a[5]
         name: a[6], utf8: a[7], check: a[8], supported: a[9], pid: a[10], stamp: a[11]
         clipboard: a[12], targets: a[13], timestamp: a[14], incr: a[15], board_now: a[16]
-        paste: [a[17], a[18], a[19], a[20]], edges: a[21], change_state: a[22], edid: a[23]
+        paste: [a[17], a[18], a[19], a[20]], edges: a[21], change_state: a[22], edid: a[23], high: a[24], broad: a[25]
     }
 }
 

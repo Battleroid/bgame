@@ -77,6 +77,8 @@ test "requests for somebody without libxcb have their lengths" {
     assert i16_at(b, 16) == -5 && u32_at(b, 20) == 7 && u32_at(b, 32) == 10
 }
 
+test "bytes as words for printf" { assert printf_words([0, 7, 65, 255])[..] == b"\\000\\007\\101\\377\0" }
+
 // --- With a server ---------------------------------------------------------------------------
 
 /// Adds a mode to the only screen, unless it has it.
@@ -253,6 +255,32 @@ test "a size in pixels, and a place that is on no screen any more" {
             let _ = settle(w)
             assert hand_place(mut h, window) == Rect { x: 440, y: 260, width: 400, height: 200 }
         }
+    }
+}
+
+@target(os: "linux") @tag("desktop")
+test "a window manager gave it a frame and another place, and there it stays" {
+    provide { System, Desktop, bgame.Window.Hosted } {
+        let h = hand_open()?
+        defer hand_close(move h)
+        let _ = hand_manages(mut h, true)
+        let w = bgame.Window.open(small("a"))?
+        defer bgame.Window.close(move w)
+        assert heard(w, .Resized { width: 640, height: 480 })
+        let window = hand_window(mut h)
+        let (state, full) = (hand_atom(mut h, "_NET_WM_STATE"), hand_atom(mut h, "_NET_WM_STATE_FULLSCREEN"))
+        bgame.Window.set_mode(w, OVER)?
+        put_property(mut h.out, window, state, ATOM, [full])
+        hand_do(mut h)
+        let until = Kernel.now() + 1_200_000_000
+        while Kernel.now() < until { let _ = settle(w) }
+        put_property(mut h.out, window, state, ATOM, [])
+        put_place(mut h.out, window, 200, 100, 640, 480)
+        hand_do(mut h)
+        assert heard(w, .ModeChanged { mode: FRAMED })
+        bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 500, height: 300 }) })?
+        assert heard(w, .Resized { width: 500, height: 300 })
+        assert hand_place(mut h, window) == Rect { x: 200, y: 100, width: 500, height: 300 }
     }
 }
 priv fn hand_place(mut h: Hand, window: u32) -> Rect needs { X11 } {

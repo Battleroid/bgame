@@ -44,6 +44,8 @@ typedef struct {
     // whether it has done so. The screen is given back by this thread and not by the program, which may hang.
     Wish wish;
     BOOL focus, wants, has;
+    // The program is on its way from one mode to another, until its MARK: a frame now says nothing.
+    BOOL turning;
     // For tests: no screen is changed, and `stage` is what it seems to show.
     BOOL rehearses;
     Wish stage;
@@ -116,11 +118,15 @@ static BOOL hold(Window* w, HWND h) {
         && GetCursorPos(&w->middle);
 }
 
-// Fits a window without a frame to its screen.
-static uint32_t cover(HWND h) {
+// Fits a window without a frame to the screen the program chose, or else to the one it's on.
+static uint32_t cover(Window* w, HWND h) {
     MONITORINFO m = { .cbSize = sizeof m };
     if (IsIconic(h) || !(GetWindowLongPtrW(h, GWL_STYLE) & WS_POPUP)) return 0;
-    return GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)
+    DEVMODEW s = { .dmSize = sizeof s };
+    POINT p;
+    BOOL chosen = w->wish.device[0] && EnumDisplaySettingsW(w->wish.device, ENUM_CURRENT_SETTINGS, &s) && s.dmPelsWidth;
+    if (chosen) p = (POINT){ s.dmPosition.x, s.dmPosition.y };
+    return GetMonitorInfoW(chosen ? MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST) : MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)
         && SetWindowPos(h, NULL, m.rcMonitor.left, m.rcMonitor.top, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) ? 0 : GetLastError();
 }
@@ -131,15 +137,19 @@ static int is_full(Window* w, HWND h) {
     MONITORINFO m = { .cbSize = sizeof m };
     if (IsIconic(h) || !GetWindowRect(h, &r) || !GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &m)) return -1;
     BOOL framed = (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
-    if (framed) { w->fills = FALSE; drop(w); }
+    if (framed) { w->fills = FALSE; if (!w->turning) drop(w); }
     return !framed && EqualRect(&r, &m.rcMonitor);
 }
 static void look_full(Window* w, HWND h) {
     int full = is_full(w, h);
     if (full >= 0 && full != w->full) { w->full = full; push(w, FILLED, full, 0); }
 }
-// With how it is now, so that nothing that happened before the mark is missed.
-static void mark(Window* w, HWND h, WPARAM number) { w->full = is_full(w, h); push(w, MARK, number, w->full); }
+// With how it is now, so that nothing that happened before the mark is missed. Above the number: no screen is chosen.
+static void mark(Window* w, HWND h, WPARAM number) {
+    w->turning = FALSE;
+    w->full = is_full(w, h);
+    push(w, MARK, number | (uint64_t)!w->wish.device[0] << 32, w->full);
+}
 
 // Takes the screen when the window has the focus, and gives it back when not. Without it the window would lie over a desktop
 // that is larger or smaller, so it is minimized.
@@ -151,7 +161,7 @@ static void see(Window* w, HWND h) {
         if (there) ShowWindow(h, SW_SHOWMINNOACTIVE);
     } else if (change(w, &w->wish)) lose(w);
     else w->has = TRUE;
-    if (w->fills) cover(h);
+    if (w->fills) cover(w, h);
 }
 // The screen is gone, or somebody else changed its mode. Windows may round a rate.
 static void look_wish(Window* w) {
@@ -177,6 +187,7 @@ static LONG want(Window* w, HWND h, const Wish* n) {
     w->wish = *n;
     w->wants = wants;
     w->has = now;
+    w->turning = n->device[0] != 0;
     return 0;
 }
 
@@ -217,7 +228,7 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         if (id == WM_DISPLAYCHANGE) { push_screens(w); look_wish(w); }
         if (id == WM_SIZE && w->wants) PostMessageW(h, SEE, 0, 0);
         if (w->held) hold(w, h);
-        if (w->fills) cover(h);
+        if (w->fills) cover(w, h);
         look_full(w, h);
         break;
     // The second button that goes down moves the capture from this window to itself.
@@ -289,7 +300,7 @@ static LRESULT CALLBACK proc(HWND h, UINT id, WPARAM wp, LPARAM lp) {
         give_back(w);
         return TRUE;
     case COVER: {
-        uint32_t error = cover(h);
+        uint32_t error = cover(w, h);
         w->fills = !error;
         return error;
     }

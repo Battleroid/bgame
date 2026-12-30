@@ -74,7 +74,7 @@ priv fn wish_of(all: [Seen], wanted: Option<bgame.ScreenId>, mode: Option<bgame.
     let device = all[bgame.screen_wanted([s.screen.clone() for s in all], wanted)?].device
     let .Some(m) = mode else { return Wish { device } }
     if m.size.width == 0 || m.size.height == 0 { fail .NoMode }
-    Wish { device, width: m.size.width, height: m.size.height, rate: (m.rate.millihertz() + 500) / 1000 }
+    Wish { device, width: m.size.width, height: m.size.height, rate: ((m.rate.millihertz().to_u64() + 500) / 1000).to_u32() }
 }
 
 /// Whether the screen has that among its modes. Windows itself also takes some that the driver then stretches.

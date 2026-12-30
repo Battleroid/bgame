@@ -105,6 +105,9 @@ pub service Window {
     /// With a frame, over a screen, or with the screen to itself. `Resized` follows if that changes the size. When it fails, all is
     /// as it was. It may take as long as the screen needs to change.
     ///
+    /// A `Windowed` size is refused with `NoMode` when it is larger than the screen, or too small for a frame. The frame comes on
+    /// top, so with a size just below the screen's a part of it lies outside. `Resized` has the last word on the size.
+    ///
     /// In `Fullscreen` the screen is given back when the window loses the focus, is minimized, hidden or closed, and when the
     /// program dies. `FocusLost` and a `Resized` with 0 by 0 say so, and the next focus takes it again by itself. If that doesn't work then,
     /// or somebody else changes the screen's mode, `ModeChanged` says `Borderless`.
@@ -131,7 +134,7 @@ pub service WindowDriver {
     fn message() -> str
     fn open(id: WindowId, desc: WindowDesc) fails { WindowError }
     fn close(id: WindowId)
-    /// Never waits. Windows keeps the thread of a window for itself while it is dragged, so there the window
+    /// Never waits, but where nobody else can take or give back a screen for `Fullscreen` it does while that changes. Windows keeps the thread of a window for itself while it is dragged, so there the window
     /// needs a thread of its own. Takes in what the system has, when it has nothing left to give. The first events of a new window
     /// are `Scaled` and `Resized`, and `FocusGained` when it has that. `ModeChanged` only comes for what
     /// `set_mode` didn't do, and only when it is another than before.

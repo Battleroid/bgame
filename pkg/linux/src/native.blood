@@ -136,11 +136,11 @@ pub shareable extern service Kernel {
     priv fn bell_wait(bell: i32, timeout_ms: i32) -> i32 = "bgame_linux_bell_wait"
     priv fn bell_clear(bell: i32) -> i32 = "bgame_linux_bell_clear"
 
-    /// A process that sends `server` the last it was told once this one has ended. Gives what to tell it by, or -1.
-    priv fn guard(server: i32, mut child: i32) -> i32 = "bgame_linux_guard"
-    priv fn guard_tell(guard: i32, bytes: [u8]) -> bool = "bgame_linux_guard_tell"
-    /// It sends that then, too.
-    priv fn guard_end(guard: i32, child: i32) = "bgame_linux_guard_end"
+    /// A process that sends `server` what `printf` makes of the words, which end with a 0, once this one has ended. Gives what to
+    /// tell it by, or -1.
+    priv fn guard(server: i32, @ptr words: [u8], mut child: i32) -> i32 = "bgame_linux_guard"
+    /// With `undo` it sends that now.
+    priv fn guard_end(guard: i32, child: i32, undo: bool) = "bgame_linux_guard_end"
 
     priv fn vulkan(file: std.ffi.CStr) -> Option<bgame.VkLoader> = "bgame_linux_vulkan"
     priv fn vulkan_surface(loader: bgame.VkLoader, instance: bgame.VkInstance, c: Server, window: u32, mut result: i32) -> Option<bgame.VkSurface> = "bgame_linux_vulkan_surface"

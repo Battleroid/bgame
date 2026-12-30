@@ -206,6 +206,16 @@ priv fn put_ask_way(mut o: Outbox, code: u8, w: Way, stamp: u32) {
 priv fn put_desktop(mut o: Outbox, code: u8, root: u32, size: (u32, u32), length: (u32, u32)) {
     put(mut o, code, 7, [root, size.0 | size.1 << 16, length.0, length.1])
 }
+/// As words for `printf`, with a 0 at the end.
+priv fn printf_words(all: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in all {
+        out.push('\\')
+        for place in [6u8, 3, 0] { out.push('0' + ((b >> place) & 7)) }
+    }
+    out.push(0)
+    out
+}
 /// The requests in `o` as they go over the line, for somebody who sends them without libxcb, which would write the lengths.
 priv fn out_whole(o: Outbox) -> Vec<u8> {
     let all = o.bytes.clone()

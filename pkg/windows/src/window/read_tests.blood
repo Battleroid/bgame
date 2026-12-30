@@ -341,3 +341,19 @@ test "the capture that the window's thread ended isn't ended again, a newer one 
     read(mut r, Message { id: 0x8, l: 3 })
     assert !r.captured && r.chores.let_go
 }
+
+test "a chosen screen that is lost is told once, also when the word of it came before the mark or got lost" {
+    let r = reader_new()
+    r.full = true
+    r.named = true
+    r.mark = 3
+    read(mut r, Message { id: LOST })
+    read(mut r, Message { id: MARK, w: 3 | 1u64 << 32, l: 1 })
+    read(mut r, Message { id: LOST })
+    assert events(mut r) == [.ModeChanged { mode: OVER }]
+    // With a frame it's only that.
+    r.named = true
+    r.mark = 4
+    read(mut r, Message { id: MARK, w: 4 | 1u64 << 32, l: 0 })
+    assert events(mut r) == [.ModeChanged { mode: FRAMED }]
+}

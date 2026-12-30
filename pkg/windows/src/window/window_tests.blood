@@ -467,9 +467,13 @@ test "the screen is taken with the focus and given back without it, only rehears
             assert (try bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 1, height: 1 }) })) == .Err(.NoMode)
             assert Hand.takes(true) && polled(w) == [] && bgame.Window.state(w) == s && Hand.outside() == outside
 
+            let endless = bgame.ScreenMode { size: mode.size, rate: bgame.RefreshRate.of_millihertz(0xFFFF_FFFF) }
+            assert (try bgame.Window.set_mode(w, .Fullscreen { screen: .None, mode: endless })) == .Err(.NoMode)
+
             Hand.send(plain(0x8))
             assert Hand.takes(false)
             Hand.turned()
+            assert (try bgame.Window.set_mode(w, .Fullscreen { screen: .None, mode: odd })) == .Err(.NoMode)
             let e = polled(w)
             assert e.contains(.FocusLost) && e.contains(.Resized { width: 0, height: 0 }) && !e.contains(over)
             assert bgame.Window.state(w).mode == full
@@ -539,6 +543,14 @@ test "a size in pixels, and a place that is on no screen any more" {
                 bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 640, height: 360 }) })?
                 let _ = polled(w)
                 assert !Hand.is_maximized() && bgame.Window.state(w).width == 640
+                Hand.maximize()
+                bgame.Window.set_mode(w, OVER)?
+                bgame.Window.hide(w)
+                bgame.Window.set_mode(w, .Windowed { size: .Some(bgame.SurfaceSize { width: 600, height: 360 }) })?
+                bgame.Window.show(w)
+                Hand.turned()
+                let _ = polled(w)
+                assert !Hand.is_maximized() && bgame.Window.state(w).width == 600
 
                 Hand.tamper(Hand.style(), Rect { left: -30000, top: -30000, right: -29500, bottom: -29700 })
                 bgame.Window.set_mode(w, OVER)?

@@ -230,7 +230,13 @@ priv fn uncover(w: Native, style: u32, before: Placement, mut f: Fault) needs { 
     // On the way from a screen with another scale Windows made it larger or smaller.
     let now = placement_of(w, mut f)?
     if now.normal != before.normal { must(mut f, .PlaceBack, Win.set_placement(w, before))? }
-    if !reachable(before.normal) { must(mut f, .Place, Win.place(w, middle_of(screen_of(w, mut f)?.work, before.normal), NO_ORDER | NO_FOCUS))? }
+    if !reachable(on_desktop(before.normal, screen_of(w, mut f)?)) { must(mut f, .Place, Win.place(w, middle_of(screen_of(w, mut f)?.work, before.normal), NO_ORDER | NO_FOCUS))? }
+}
+
+/// The place in a `Placement` counts from the corner that the taskbar leaves free.
+priv fn on_desktop(r: Rect, s: Screen) -> Rect {
+    let (x, y) = (s.work.left - s.all.left, s.work.top - s.all.top)
+    Rect { left: r.left + x, top: r.top + y, right: r.right + x, bottom: r.bottom + y }
 }
 
 /// Whether so much of its title is on some screen that a person can take hold of it.
@@ -261,9 +267,9 @@ priv fn fit(v: Live, k: Kept, size: bgame.SurfaceSize, mut f: Fault) needs { Win
     if before.show == 3 { placed(try must(mut f, .Place, Win.set_placement(v.w, Placement { show: if k.hidden { 0 } else { 4 }, ..before })))? }
     let r = Rect { right: size.width.to_i32(), bottom: size.height.to_i32() }
     placed(try must(mut f, .Measure, Win.outside(mut r, v.style, Win.dpi(v.w))))?
-    let at = placed(try placement_of(v.w, mut f))?.normal
-    let room = placed(try screen_of(v.w, mut f))?.work
-    let to = moved_in(room, Rect { left: at.left, top: at.top, right: at.left + wide(r), bottom: at.top + high(r) })
+    let screen = placed(try screen_of(v.w, mut f))?
+    let at = on_desktop(placed(try placement_of(v.w, mut f))?.normal, screen)
+    let to = moved_in(screen.work, Rect { left: at.left, top: at.top, right: at.left + wide(r), bottom: at.top + high(r) })
     placed(try must(mut f, .Place, Win.place(v.w, to, NO_ORDER | NO_FOCUS)))?
     let inside = Rect {}
     placed(try must(mut f, .AskSize, Win.inside(v.w, mut inside)))?
@@ -397,14 +403,27 @@ priv fn still_hidden(mut k: Kept, p: Placement) -> Placement {
     Placement { show: 0, ..p }
 }
 
-/// The largest a window can be on the screen it's on, once that shows again what it does without the program.
-priv fn room_for(all: [Seen], had: bool) -> (u32, u32) {
+/// The largest it can be with a frame on the screen where it was with one, once that shows again what it does without the program.
+priv fn room_for(all: [Seen], whole: Whole, had: bool) -> (u32, u32) {
+    let (out, most) = ((32_767u32, 32_767u32), 0i64)
     for s in all {
-        if !s.screen.here { continue }
         let m = if had { s.screen.own } else { s.screen.now }
-        return (m.size.width, m.size.height)
+        let common = match whole {
+            .Ours(p) => {
+                let at = s.screen.place
+                let x = std.num.min<i32>(p.normal.right, at.x + s.screen.now.size.width.to_i32()) - std.num.max<i32>(p.normal.left, at.x)
+                let y = std.num.min<i32>(p.normal.bottom, at.y + s.screen.now.size.height.to_i32()) - std.num.max<i32>(p.normal.top, at.y)
+                if x > 0 && y > 0 { 1 + x.to_i64() * y.to_i64() } else { 0i64 }
+            }
+            _ => 0
+        }
+        // Where it was on none that is left, it's the one it's on.
+        if std.num.max<i64>(common, if s.screen.here { 1 } else { 0 }) > most {
+            most = std.num.max<i64>(common, 1)
+            out = (m.size.width, m.size.height)
+        }
     }
-    (32_767, 32_767)
+    out
 }
 
 /// A frame with a title has buttons that need their room. SM_CXMINTRACK and SM_CYMINTRACK.
@@ -423,7 +442,7 @@ priv fn change_mode(v: Live, mut k: Kept, mut r: Reader, mode: bgame.WindowMode,
     // Whatever can't be is found out before anything changes.
     let wish = match mode {
         .Windowed { size } => {
-            let most = room_for(all, k.takes)
+            let most = room_for(all, k.whole, k.takes)
             if size is .Some(s) && (s.width > most.0 || s.height > most.1 || too_small(v, s)) {
                 f = Fault { what: .Size }
                 fail .NoMode
@@ -437,24 +456,29 @@ priv fn change_mode(v: Live, mut k: Kept, mut r: Reader, mode: bgame.WindowMode,
         f = Fault { what: .Change(-2) }
         fail .NoMode
     }
-    // In front, and out of the taskbar, before the screen may be taken.
-    if Win.minimized(v.w) && !k.hidden { Win.restore(v.w) }
     let said = Win.want(v.w, wish)
     if said != 0 {
         f = Fault { what: .Change(said) }
         fail if said == -2 || said == -5 { bgame.ModeError.NoMode } else { bgame.ModeError.Refused }
     }
+    // Only now, for a refusal leaves it in the taskbar. A minimized one takes its screen when it has the focus.
+    if Win.minimized(v.w) && !k.hidden { Win.restore(v.w) }
+    let over = !(k.whole is .No)
     k.takes = mode is .Fullscreen { .. }
     let on = !(mode is .Windowed { .. })
     let done = if on { try lie_over(v, mut k, wish.device, mut f) } else { try lie_framed(v, mut k, mut f) }
     if done is .Err(_) {
-        // Without its window the screen is of no use.
-        if on && k.whole is .No { let _ = Win.want(v.w, Wish {}) }
+        // Without its window the screen is of no use. The program hears what came of its last wish.
+        let _ = Win.want(v.w, Wish {})
         k.takes = false
+        next_mark(mut k, mut r)
+        let _ = Win.send(v.w, MARK, r.mark.to_u64(), 0)
         fail .Refused
     }
     let size: Option<bgame.SurfaceSize> = match mode { .Windowed { size } => size, _ => .None }
     let fits: Result<(), bgame.ModeError> = if size is .Some(s) { try fit(v, k, s, mut f) } else { .Ok(()) }
+    // Seen again it isn't maximized either.
+    if size is .Some(_) && fits is .Ok(_) { k.large = false }
     r.full = on
     r.named = match mode { .Windowed { .. } => false, .Borderless { screen } => screen is .Some(_), .Fullscreen { .. } => true }
     // It is as the program wants it, whatever was still to be told about before.
@@ -462,6 +486,8 @@ priv fn change_mode(v: Live, mut k: Kept, mut r: Reader, mode: bgame.WindowMode,
     // What the window's thread says until this comes back is about this.
     next_mark(mut k, mut r)
     let _ = Win.send(v.w, MARK, r.mark.to_u64(), 0)
+    // It has its frame again, and on a screen with another scale Windows may not make it that small: `Resized` says what it is.
+    if over { return }
     match fits { .Ok(_) => {}, .Err(e) => fail e }
 }
 

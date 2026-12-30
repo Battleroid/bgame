@@ -79,7 +79,6 @@ Package {
             "bgame_linux_program",
             "bgame_linux_machine",
             "bgame_linux_guard",
-            "bgame_linux_guard_tell",
             "bgame_linux_guard_end",
             "bgame_linux_now",
             "bgame_linux_sleep_until",

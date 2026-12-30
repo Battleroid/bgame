@@ -347,10 +347,11 @@ priv fn read_one(mut r: Reader, m: Message) {
             screens_changed(mut r)
         }
         LOST => if r.mark == 0 { wish_lost(mut r) }
-        MARK => if r.mark != 0 && m.w == r.mark.to_u64() {
+        MARK => if r.mark != 0 && m.w & 0xFFFF_FFFF == r.mark.to_u64() {
             r.mark = 0
             // How it is now. Minimized it doesn't say, and does later.
             if m.l >= 0 { filled(mut r, m.l == 1) }
+            if m.w >> 32 != 0 { wish_lost(mut r) }
         }
         _ => {}
     }
