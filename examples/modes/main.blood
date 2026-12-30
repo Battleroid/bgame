@@ -1,0 +1,238 @@
+/// Whether each graphics backend follows the window through every mode, with the API's own checks on:
+///
+///     modes list                                the screens, and nothing else
+///     modes <backend ...> [software] [take]     vulkan, d3d12, d3d11, opengl
+///     modes stay                                takes the screen with a smaller mode for ten seconds, and draws nothing
+///
+/// Without `take` no screen changes its mode, so `Fullscreen` is left out. With it the screen that isn't the main one, or the only
+/// one, is taken as it is and then with a smaller mode for half a second each. Prints a line for each step, and ends with 1
+/// if one went wrong. `stay` is for looking at what happens to the screen when the window loses the focus, is minimized, or
+/// its program is killed.
+namespace modes
+
+@derive(Copy, Eq)
+enum Api { Vulkan, D3d12, D3d11, OpenGl }
+
+@derive(Copy)
+struct Order { software: bool = false, take: bool = false }
+
+struct Tally { wrong: u32 = 0 }
+
+fn line(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$s\n") }
+fn wrong(mut t: Tally, s: str) needs { std.sys.Stdio } {
+    t.wrong += 1
+    line("WRONG   $s")
+}
+
+/// So long a step may take until the window is as it should be, and so long it's then drawn to.
+const PATIENCE_NS: u64 = 5_000_000_000
+const SHOW_NS: u64 = 500_000_000
+
+/// What the window should come to: a size, or whatever it is.
+@derive(Copy)
+struct Step { what: view str, mode: bgame.WindowMode, size: Option<bgame.SurfaceSize> }
+
+fn steps(w: bgame.OpenWindow, take: bool) -> Vec<Step> needs { bgame.Window } {
+    let all = bgame.Window.screens(w)
+    let framed = bgame.SurfaceSize { width: 640, height: 360 }
+    let out = [Step { what: "windowed", mode: .Windowed { size: .Some(framed) }, size: .Some(framed) }]
+    for s in all { out.push(Step { what: "borderless", mode: .Borderless { screen: .Some(s.id) }, size: .Some(s.now.size) }) }
+    out.push(Step { what: "back", mode: .Windowed { size: .None }, size: .Some(framed) })
+    if take && !all.is_empty() {
+        let on: u64 = 0
+        for i in 0..all.len() { if !all[i].main { on = i } }
+        let s = all[on]
+        out.push(Step { what: "fullscreen as it is", mode: .Fullscreen { screen: .Some(s.id), mode: s.now }, size: .Some(s.now.size) })
+        // Large enough that every screen has it, and another size in any case.
+        for m in s.modes {
+            if m.size.width == 1280 && m.size.height == 720 && m.size != s.now.size {
+                out.push(Step { what: "fullscreen, smaller", mode: .Fullscreen { screen: .Some(s.id), mode: m }, size: .Some(m.size) })
+                break
+            }
+        }
+        out.push(Step { what: "back", mode: .Windowed { size: .None }, size: .Some(framed) })
+    }
+    out
+}
+
+/// Draws one picture if the surface is as large as the window. False: there is none to draw.
+fn draw(mut has: bgame.SurfaceSize, is: bgame.WindowState) -> bool needs { bgame.Gpu } fails { bgame.GpuError } {
+    if is.width == 0 { return false }
+    if has.width != is.width || has.height != is.height {
+        bgame.Gpu.configure_surface(bgame.SurfaceDesc { width: is.width, height: is.height })?
+        has = bgame.SurfaceSize { width: is.width, height: is.height }
+    }
+    let .Some(f) = bgame.Gpu.acquire()? else {
+        // It says so when it no longer fits: the window's word is on its way.
+        has = bgame.SurfaceSize { width: 0, height: 0 }
+        return false
+    }
+    let green = bgame.LoadColor.Clear { color: bgame.ClearColor { r: 0.05, g: 0.2, b: 0.1, a: 1.0 } }
+    let sent = try bgame.Gpu.submit(bgame.Gpu.begin_encoder().begin_render(bgame.RenderPassDesc { colors: [bgame.ColorAttachment { view: f.view(), load: green }] }).end())
+    if sent is .Err(e) {
+        bgame.Gpu.discard_frame(move f)
+        fail e
+    }
+    bgame.Gpu.present(move f)?
+    true
+}
+
+/// The system decides whether a new window has it, or the person does with a click.
+fn focused(w: bgame.OpenWindow) -> bool needs { bgame.Window, bgame.Clock } {
+    let from = bgame.Clock.now().ns
+    while !bgame.Window.state(w).focused && bgame.Clock.now().ns - from < PATIENCE_NS {
+        while bgame.Window.poll(w) is .Some(_) {}
+        bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + 5_000_000 })
+    }
+    bgame.Window.state(w).focused
+}
+
+fn walk(w: bgame.OpenWindow, o: Order, mut t: Tally) needs { bgame.Window, bgame.Gpu, bgame.Clock, std.sys.Stdio } fails { bgame.GpuError } {
+    let has = bgame.SurfaceSize { width: 0, height: 0 }
+    let before = bgame.Window.screens(w)
+    if o.take && !focused(w) { wrong(mut t, "the window never had the focus, without which no screen is taken: click it") }
+    for s in steps(w, o.take) {
+        let from = bgame.Clock.now().ns
+        if (try bgame.Window.set_mode(w, s.mode)) is .Err(e) {
+            wrong(mut t, "${s.what}: $e, ${bgame.Window.message()}")
+            continue
+        }
+        let done = bgame.Clock.now().ns
+        let asked = (done - from) / 1_000_000
+        let (pictures, fits): (u32, Option<u64>) = (0, .None)
+        let (last, still) = (done, 0u64)
+        loop {
+            let now = bgame.Clock.now().ns
+            if now - done > PATIENCE_NS { break }
+            if fits is .Some(at) && now - at > SHOW_NS && pictures > 3 { break }
+            while bgame.Window.poll(w) is .Some(e) { if e is .ModeChanged(mode) { wrong(mut t, "${s.what}: somebody else made it $mode") } }
+            let drawn = draw(mut has, bgame.Window.state(w))?
+            if drawn && (if s.size is .Some(want) { want == has } else { true }) {
+                if fits is .None { fits = .Some(now) }
+                pictures += 1
+                still = std.num.max<u64>(still, now - last)
+                last = now
+            }
+            // A window that nobody sees may not wait for its screen.
+            bgame.Clock.wait_until(std.time.Instant { ns: now + 4_000_000 })
+        }
+        if fits is .Some(at) && pictures > 3 {
+            line("ok      ${s.what}: ${has.width} x ${has.height}, set_mode took $asked ms, first picture after ${(at - from) / 1_000_000} ms, $pictures pictures, ${still / 1_000_000} ms without one at most")
+        } else {
+            wrong(mut t, "${s.what}: ${bgame.Window.state(w)}, $pictures pictures")
+        }
+    }
+    let after = bgame.Window.screens(w)
+    if after.len() != before.len() { wrong(mut t, "there are other screens than before") }
+    for i in 0..std.num.min<u64>(before.len(), after.len()) { if before[i].now != after[i].now || before[i].place != after[i].place { wrong(mut t, "a screen isn't as before: ${after[i].now}") } }
+}
+
+fn stay(w: bgame.OpenWindow, mut t: Tally) needs { bgame.Window, bgame.Clock, std.sys.Stdio } {
+    for s in steps(w, true) {
+        if s.what != "fullscreen, smaller" { continue }
+        if (try bgame.Window.set_mode(w, s.mode)) is .Err(e) { wrong(mut t, "$e, ${bgame.Window.message()}") }
+        let from = bgame.Clock.now().ns
+        while bgame.Clock.now().ns - from < 10_000_000_000 {
+            while bgame.Window.poll(w) is .Some(e) { line("${(bgame.Clock.now().ns - from) / 1_000_000} ms: $e") }
+            bgame.Clock.wait_until(std.time.Instant { ns: bgame.Clock.now().ns + 5_000_000 })
+        }
+        return
+    }
+    wrong(mut t, "the screen has no 1280 x 720")
+}
+
+fn list(w: bgame.OpenWindow) needs { bgame.Window, std.sys.Stdio } {
+    for s in bgame.Window.screens(w) {
+        line("${s.name} (${s.id.text()}) at ${s.place.x}, ${s.place.y}${if s.main { ", main" } else { "" }}${if s.here { ", here" } else { "" }}: ${s.now.size.width} x ${s.now.size.height}, ${s.now.rate}${if s.own != s.now { ", its own ${s.own.size.width} x ${s.own.size.height}, ${s.own.rate}" } else { "" }}")
+        for m in s.modes { line("    ${m.size.width} x ${m.size.height}, ${m.rate}") }
+    }
+}
+
+fn order(args: [str]) -> Option<(Vec<Api>, Order)> {
+    let (apis, o): (Vec<Api>, Order) = ([], Order {})
+    for a in args {
+        if a == "vulkan" { apis.push(.Vulkan) } else if a == "d3d12" { apis.push(.D3d12) } else if a == "d3d11" { apis.push(.D3d11) } else if a == "opengl" { apis.push(.OpenGl) }
+        else if a == "software" { o.software = true } else if a == "take" { o.take = true } else { return .None }
+    }
+    if apis.is_empty() { .None } else { .Some((apis, o)) }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let listing = args.len() == 1 && args[0] == "list"
+    let desc = bgame.WindowDesc { title: "bgame: modes", width: 640, height: 360, hidden: listing }
+    let staying = args.len() == 1 && args[0] == "stay"
+    let nothing: Option<(Vec<Api>, Order)> = .Some(([], Order {}))
+    let got = if listing || staying { nothing } else { order(args) }
+    let .Some((apis, o)) = got else {
+        std.sys.Stdio.eprintln("modes list\nmodes stay\nmodes <vulkan | d3d12 | d3d11 | opengl ...> [software] [take]")
+        return 64
+    }
+    let t = Tally {}
+    try {
+        if std.os.target() is .Windows {
+            provide { bgame_windows.window.Win, bgame_windows.window.Ticks } { provide { bgame_windows.window.Driver, bgame_windows.window.Time, bgame.Window.Hosted } {
+                if listing {
+                    let w = bgame.Window.open(desc)?
+                    defer bgame.Window.close(move w)
+                    list(w)
+                }
+                if staying {
+                    let w = bgame.Window.open(desc)?
+                    defer bgame.Window.close(move w)
+                    stay(w, mut t)
+                }
+                for api in apis {
+                    let w = bgame.Window.open(desc)?
+                    defer bgame.Window.close(move w)
+                    match api {
+                        .Vulkan => {
+                            line("Vulkan")
+                            provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: true }), bgame.Gpu.Hosted } { walk(w, o, mut t)? } }
+                        }
+                        .D3d12 => {
+                            line("D3D12")
+                            provide { bgame_windows.d3d12.Dx12 } { provide { bgame_windows.d3d12.Compiler, bgame_windows.d3d12.Driver(.Some(w), bgame_windows.d3d12.Options { renderer: if o.software { .Software } else { .Card }, debug: true }), bgame.Gpu.Hosted } {
+                                walk(w, o, mut t)?
+                                for words in bgame_windows.d3d12.Complaints.taken() { wrong(mut t, "D3D12 says: $words") }
+                            } }
+                        }
+                        .D3d11 => {
+                            line("D3D11")
+                            provide { bgame_windows.d3d11.D3d11 } { provide { bgame_windows.d3d11.Driver(.Some(w), bgame_windows.d3d11.Options { renderer: if o.software { .Software } else { .Card }, debug: true }), bgame.Gpu.Hosted } { walk(w, o, mut t)? } }
+                        }
+                        .OpenGl => {
+                            line("OpenGL")
+                            provide { bgame_windows.gl.Gl } { provide { bgame_windows.gl.Driver(.Some(w), bgame_windows.gl.Options { debug: true }), bgame.Gpu.Hosted } {
+                                walk(w, o, mut t)?
+                                while bgame_windows.gl.DebugLog.next_message() is .Some(m) { if m.severity == .High { wrong(mut t, "OpenGL says: ${m.text}") } }
+                            } }
+                        }
+                    }
+                }
+            } }
+        } else if std.os.target() is .Linux {
+            provide { bgame_linux.X11, bgame_linux.Kernel } { provide { bgame_linux.Desktop, bgame_linux.Time, bgame.Window.Hosted } {
+                let w = bgame.Window.open(desc)?
+                defer bgame.Window.close(move w)
+                if listing { list(w) }
+                if staying { stay(w, mut t) }
+                for api in apis {
+                    if api != .Vulkan { fail bgame.GpuError.NoDevice }
+                    line("Vulkan")
+                    provide { bgame_vulkan.Vk } { provide { bgame_vulkan.Compiler, bgame_vulkan.Driver(.Some(w), bgame_vulkan.Options { renderer: if o.software { .Software } else { .Card }, debug: true }), bgame.Gpu.Hosted } { walk(w, o, mut t)? } }
+                }
+            } }
+        } else { fail bgame.GpuError.NoDevice }
+        if t.wrong > 0 { 1 } else { 0 }
+    } catch {
+        bgame.WindowError.NoDisplay => gave_up("no screen")
+        bgame.WindowError.Refused => gave_up("no window")
+        bgame.WindowError.Unsupported => gave_up("no window here")
+        e => gave_up("the backend didn't go on: $e")
+    }
+}
+fn gave_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(why)
+    1
+}

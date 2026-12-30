@@ -10,6 +10,8 @@
 #include <X11/extensions/XI2proto.h>
 #include <X11/extensions/XKB.h>
 #include <X11/extensions/XKBproto.h>
+#include <X11/extensions/randr.h>
+#include <X11/extensions/randrproto.h>
 #include <linux/input.h>
 #include <sys/inotify.h>
 
@@ -93,6 +95,22 @@ AT(xXIDeviceChangedEvent, num_classes, 16); IS(sizeof(xXIDeviceChangedEvent), 32
 IS(XIValuatorClass, 2); IS(XIScrollClass, 3); IS(XIScrollTypeHorizontal, 2); IS(XIModeAbsolute, 1);
 AT(xXIValuatorInfo, number, 6); AT(xXIValuatorInfo, min, 12); AT(xXIValuatorInfo, max, 20); AT(xXIValuatorInfo, value, 28); AT(xXIValuatorInfo, mode, 40); IS(sizeof(xXIValuatorInfo), 44);
 AT(xXIScrollInfo, number, 6); AT(xXIScrollInfo, scroll_type, 8); AT(xXIScrollInfo, increment, 16); IS(sizeof(xXIScrollInfo), 24);
+
+// Screens.
+IS(X_TranslateCoords, 40); IS(X_RRQueryVersion, 0); IS(X_RRSelectInput, 4); IS(X_RRSetScreenSize, 7); IS(X_RRGetOutputInfo, 9);
+IS(X_RRGetOutputProperty, 15); IS(X_RRGetCrtcInfo, 20); IS(X_RRSetCrtcConfig, 21); IS(X_RRGetScreenResourcesCurrent, 25); IS(X_RRGetOutputPrimary, 31);
+IS(RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask, 7); IS(RRScreenChangeNotify, 0); IS(RRNotify, 1);
+IS(RR_Interlace, 0x10); IS(RR_DoubleScan, 0x20); IS(RR_Rotate_90 | RR_Rotate_270, 0xa); IS(RR_Disconnected, 1); IS(RRSetConfigSuccess, 0);
+AT(xWindowRoot, windowId, 0); AT(xWindowRoot, mmWidth, 24); AT(xWindowRoot, mmHeight, 26); AT(xTranslateCoordsReply, dstX, 12); AT(xTranslateCoordsReply, dstY, 14);
+AT(xRRQueryVersionReply, majorVersion, 8); AT(xRRQueryVersionReply, minorVersion, 12); AT(xRRGetOutputPrimaryReply, output, 8);
+AT(xRRGetScreenResourcesReply, configTimestamp, 12); AT(xRRGetScreenResourcesReply, nCrtcs, 16); AT(xRRGetScreenResourcesReply, nOutputs, 18); AT(xRRGetScreenResourcesReply, nModes, 20);
+AT(xRRModeInfo, width, 4); AT(xRRModeInfo, height, 6); AT(xRRModeInfo, dotClock, 8); AT(xRRModeInfo, hTotal, 16); AT(xRRModeInfo, vTotal, 24); AT(xRRModeInfo, modeFlags, 28); IS(sizeof(xRRModeInfo), 32);
+AT(xRRGetOutputInfoReply, crtc, 12); AT(xRRGetOutputInfoReply, connection, 24); AT(xRRGetOutputInfoReply, nCrtcs, 26); AT(xRRGetOutputInfoReply, nModes, 28);
+AT(xRRGetOutputInfoReply, nClones, 32); AT(xRRGetOutputInfoReply, nameLength, 34); IS(sizeof(xRRGetOutputInfoReply), 36);
+AT(xRRGetCrtcInfoReply, x, 12); AT(xRRGetCrtcInfoReply, width, 16); AT(xRRGetCrtcInfoReply, mode, 20); AT(xRRGetCrtcInfoReply, rotation, 24); AT(xRRGetCrtcInfoReply, nOutput, 28); IS(sizeof(xRRGetCrtcInfoReply), 32);
+AT(xRRSetCrtcConfigReq, crtc, 4); AT(xRRSetCrtcConfigReq, configTimestamp, 12); AT(xRRSetCrtcConfigReq, x, 16); AT(xRRSetCrtcConfigReq, mode, 20); AT(xRRSetCrtcConfigReq, rotation, 24); IS(sizeof(xRRSetCrtcConfigReq), 28);
+AT(xRRSetScreenSizeReq, width, 8); AT(xRRSetScreenSizeReq, widthInMillimeters, 12); IS(sizeof(xRRSetScreenSizeReq), 20); IS(sizeof(xRRSelectInputReq), 12);
+AT(xRRGetOutputPropertyReq, longLength, 20); IS(sizeof(xRRGetOutputPropertyReq), 28);
 
 // Gamepads.
 IS(EV_KEY, 1); IS(EV_ABS, 3); IS(SYN_REPORT, 0); IS(SYN_DROPPED, 3); IS(BTN_SOUTH, 0x130); IS(BTN_EAST, 0x131); IS(BTN_X, 0x133); IS(BTN_NORTH, 0x133);

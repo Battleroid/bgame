@@ -310,23 +310,23 @@ test "any messages in any order keep what the contract promises" (seed: u64, mut
 test "whether somebody else made it cover the screen is said once, and nothing that the program did itself" {
     let r = ready()
     for m in [covers(false), covers(true), covers(true), covers(false)] { read(mut r, m) }
-    assert events(mut r) == [.Filled { on: true }, .Filled { on: false }]
+    assert events(mut r) == [.ModeChanged { mode: OVER }, .ModeChanged { mode: FRAMED }]
     // The program's own, with what the window went through on the way. An older mark isn't the one.
     r.full = true
     r.mark = 7
     for m in [covers(true), Message { id: MARK, w: 6 }, covers(false)] { read(mut r, m) }
     assert events(mut r) == []
     for m in [Message { id: MARK, w: 7, l: 1 }, covers(true), covers(false)] { read(mut r, m) }
-    assert events(mut r) == [.Filled { on: false }]
+    assert events(mut r) == [.ModeChanged { mode: FRAMED }]
     // The mark says how it ended, when somebody was faster than it. A minimized window tells later.
     r.mark = 8
     for m in [covers(false), Message { id: MARK, w: 8, l: 1 }] { read(mut r, m) }
-    assert events(mut r) == [.Filled { on: true }]
+    assert events(mut r) == [.ModeChanged { mode: OVER }]
     r.mark = 9
     read(mut r, Message { id: MARK, w: 9, l: -1 })
     assert events(mut r) == []
     read(mut r, covers(false))
-    assert events(mut r) == [.Filled { on: false }]
+    assert events(mut r) == [.ModeChanged { mode: FRAMED }]
 }
 
 test "the capture that the window's thread ended isn't ended again, a newer one is" {
@@ -340,4 +340,20 @@ test "the capture that the window's thread ended isn't ended again, a newer one 
     r.number = 4
     read(mut r, Message { id: 0x8, l: 3 })
     assert !r.captured && r.chores.let_go
+}
+
+test "a chosen screen that is lost is told once, also when the word of it came before the mark or got lost" {
+    let r = reader_new()
+    r.full = true
+    r.named = true
+    r.mark = 3
+    read(mut r, Message { id: LOST })
+    read(mut r, Message { id: MARK, w: 3 | 1u64 << 32, l: 1 })
+    read(mut r, Message { id: LOST })
+    assert events(mut r) == [.ModeChanged { mode: OVER }]
+    // With a frame it's only that.
+    r.named = true
+    r.mark = 4
+    read(mut r, Message { id: MARK, w: 4 | 1u64 << 32, l: 0 })
+    assert events(mut r) == [.ModeChanged { mode: FRAMED }]
 }

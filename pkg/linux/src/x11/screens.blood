@@ -1,0 +1,224 @@
+/// The screens as RandR has them: what an answer says, and what to write to change one. An output is a socket with a
+/// screen, a CRTC reads the part of the desktop that it shows.
+namespace bgame_linux
+
+/// What requests to RandR begin with, and its first event. 0: the server has none that is new enough.
+@derive(Copy)
+priv struct Rand { priv code: u8 = 0, priv event: u8 = 0 }
+
+/// An output that shows something.
+priv struct Seen {
+    priv output: u32
+    priv way: Way
+    priv modes: Vec<(u32, bgame.ScreenMode)>
+    priv screen: bgame.Screen
+    /// The whole of it in pixels of the desktop.
+    priv rect: Rect
+}
+/// How a CRTC is set.
+priv struct Way { priv crtc: u32, priv x: i32, priv y: i32, priv mode: u32, priv turn: u32, priv outputs: Vec<u32> }
+
+@derive(Copy, Eq, Show)
+priv struct Rect { priv x: i32, priv y: i32, priv width: u32, priv height: u32 }
+priv fn right(r: Rect) -> i32 { r.x + r.width.to_i32() }
+priv fn bottom(r: Rect) -> i32 { r.y + r.height.to_i32() }
+/// So many pixels two of them have in common.
+priv fn shared(a: Rect, b: Rect) -> i64 {
+    let wide = std.num.min<i32>(right(a), right(b)) - std.num.max<i32>(a.x, b.x)
+    let high = std.num.min<i32>(bottom(a), bottom(b)) - std.num.max<i32>(a.y, b.y)
+    if wide <= 0 || high <= 0 { 0 } else { wide.to_i64() * high.to_i64() }
+}
+/// In the middle of `room`, or from its corner on when it is larger.
+priv fn middle_of(room: Rect, width: u32, height: u32) -> Rect {
+    let left = std.num.max<i32>(room.width.to_i32() - width.to_i32(), 0) / 2
+    let top = std.num.max<i32>(room.height.to_i32() - height.to_i32(), 0) / 2
+    Rect { x: room.x + left, y: room.y + top, width, height }
+}
+/// Whether a person can take hold of its upper edge on one of the screens.
+priv fn reachable(all: [Seen], r: Rect) -> bool {
+    let edge = std.num.min<u32>(r.width / 4, 40)
+    let grip = Rect { x: r.x + edge.to_i32(), y: r.y, width: r.width - 2 * edge, height: std.num.min<u32>(r.height, 40) }
+    for s in all { if shared(s.rect, grip) > 0 { return true } }
+    false
+}
+/// Moved no further than it has to be for all of it to be on the screen, or at least its upper left corner.
+priv fn moved_in(room: Rect, r: Rect) -> Rect {
+    let x = std.num.max<i32>(room.x, std.num.min<i32>(r.x, right(room) - r.width.to_i32()))
+    let y = std.num.max<i32>(room.y, std.num.min<i32>(r.y, bottom(room) - r.height.to_i32()))
+    Rect { x, y, ..r }
+}
+
+// --- What an answer says ---------------------------------------------------------------------
+
+/// All that the server knows of, in the answer to `put_ask_resources`: the outputs, and each mode with its number.
+priv struct Resources { priv stamp: u32 = 0, priv outputs: Vec<u32> = [], priv modes: Vec<(u32, bgame.ScreenMode)> = [] }
+priv fn resources_in(b: [u8]) -> Resources {
+    let r = Resources {}
+    if !fits(b, 0, 32) || b[0] != 1 { return r }
+    let (crtcs, outputs, modes) = (u16_at(b, 16).to_u64(), u16_at(b, 18).to_u64(), u16_at(b, 20).to_u64())
+    r.stamp = u32_at(b, 12)
+    let at = 32 + crtcs * 4
+    if !fits(b, at, outputs * 4 + modes * 32) { return r }
+    for i in 0..outputs { r.outputs.push(u32_at(b, at + i * 4)) }
+    at += outputs * 4
+    for i in 0..modes { if mode_in(b, at + i * 32) is .Some(m) { r.modes.push(m) } }
+    r
+}
+/// `None` for one that is drawn in two halves.
+priv fn mode_in(b: [u8], at: u64) -> Option<(u32, bgame.ScreenMode)> requires fits(b, at, 32) {
+    let flags = u32_at(b, at + 28)
+    if flags & 0x10 != 0 { return .None }
+    // Each line twice.
+    let points = u16_at(b, at + 16).to_u64() * u16_at(b, at + 24).to_u64() * (if flags & 0x20 != 0 { 2 } else { 1 })
+    let rate = if points == 0 { 0u64 } else { (u32_at(b, at + 8).to_u64() * 1000 + points / 2) / points }
+    .Some((u32_at(b, at), bgame.ScreenMode {
+        size: bgame.SurfaceSize { width: u16_at(b, at + 4), height: u16_at(b, at + 6) }
+        rate: bgame.RefreshRate.of_millihertz(std.num.min<u64>(rate, 10_000_000).to_u32())
+    }))
+}
+
+/// An output with a screen that is on: its CRTC, the numbers of its modes, and the name of the socket.
+priv fn output_in(b: [u8]) -> Option<(u32, Vec<u32>, Vec<u8>)> {
+    if !fits(b, 0, 36) || b[0] != 1 || b[1] != 0 || b[24] == 1 || u32_at(b, 12) == 0 { return .None }
+    let (crtcs, modes, clones, name) = (u16_at(b, 26).to_u64(), u16_at(b, 28).to_u64(), u16_at(b, 32).to_u64(), u16_at(b, 34).to_u64())
+    let at = 36 + crtcs * 4
+    if !fits(b, at, modes * 4 + clones * 4 + name) { return .None }
+    let last = at + modes * 4 + clones * 4
+    .Some((u32_at(b, 12), [u32_at(b, at + i * 4) for i in 0..modes], b[last..last + name].to_vec()))
+}
+
+/// How a CRTC is set, and how large what it shows is.
+priv fn crtc_in(crtc: u32, b: [u8]) -> Option<(Way, Rect)> {
+    if !fits(b, 0, 32) || b[0] != 1 || b[1] != 0 || u32_at(b, 20) == 0 { return .None }
+    let outputs = u16_at(b, 28).to_u64()
+    if !fits(b, 32, outputs * 4) { return .None }
+    let (x, y) = (i16_at(b, 12), i16_at(b, 14))
+    .Some((Way { crtc, x, y, mode: u32_at(b, 20), turn: u16_at(b, 24), outputs: [u32_at(b, 32 + i * 4) for i in 0..outputs] },
+        Rect { x, y, width: u16_at(b, 16), height: u16_at(b, 18) }))
+}
+/// A screen on its side has its modes on their side.
+priv fn turned(m: bgame.ScreenMode, turn: u32) -> bgame.ScreenMode {
+    if turn & 0xa == 0 { m } else { bgame.ScreenMode { size: bgame.SurfaceSize { width: m.size.height, height: m.size.width }, rate: m.rate } }
+}
+
+/// What a screen says about itself: its name for people, and the bytes that hold its maker, make and number.
+priv fn edid_name(e: [u8]) -> Option<str> {
+    for block in 0..4u64 {
+        let at = 54 + block * 18
+        if !fits(e, at, 18) { return .None }
+        if u32_at(e, at) != 0xfc00_0000 { continue }
+        let end = at + 5
+        while end < at + 18 && e[end] != '\n' && e[end] != 0 { end += 1 }
+        let name = std.text.from_utf8_lossy(e[at + 5..end]).trim().clone()
+        if !name.is_empty() { return .Some(name) }
+    }
+    .None
+}
+
+// --- What is asked ---------------------------------------------------------------------------
+
+priv fn find_rand(mut link: Link, mut out: Outbox) -> Rand needs { X11 } {
+    put_ask_extension(mut out, "RANDR")
+    if !link_wait(mut link, mut out) || link_said(link)[8] == 0 { return Rand {} }
+    let r = Rand { code: link_said(link)[9], event: link_said(link)[10] }
+    put(mut out, r.code, 0, [1, 3])
+    if !link_wait(mut link, mut out) || (u32_at(link_said(link), 8), u32_at(link_said(link), 12)) < (1, 3) { return Rand {} }
+    r
+}
+
+/// The screens that are on, and `here` is where most of `window` is. One of a server without RandR has no modes.
+priv fn look_screens(mut link: Link, mut out: Outbox, r: Rand, atoms: Atoms, window: Rect) -> Vec<Seen> needs { X11 } {
+    let all: Vec<Seen> = []
+    let root = link.screen.root
+    if r.code != 0 {
+        put_ask_resources(mut out, r.code, root)
+        let has = if link_wait(mut link, mut out) { resources_in(link_said(link)) } else { Resources {} }
+        put_ask_primary(mut out, r.code, root)
+        let main = if link_wait(mut link, mut out) { u32_at(link_said(link), 8) } else { 0 }
+        for output in has.outputs {
+            put_ask_output(mut out, r.code, output, has.stamp)
+            if !link_wait(mut link, mut out) { continue }
+            let .Some((crtc, numbers, socket)) = output_in(link_said(link)) else { continue }
+            put_ask_crtc(mut out, r.code, crtc, has.stamp)
+            if !link_wait(mut link, mut out) { continue }
+            let .Some((way, rect)) = crtc_in(crtc, link_said(link)) else { continue }
+            // Two that show the same are one for a game.
+            if way.outputs.is_empty() || way.outputs[0] != output { continue }
+            put_ask_output_property(mut out, r.code, output, atoms.edid)
+            let edid: Vec<u8> = if link_wait(mut link, mut out) { link_said(link)[32..32 + property_len(link_said(link), 8)].to_vec() } else { [] }
+            let id = socket.clone()
+            if edid.len() >= 16 { id.push_bytes(edid[8..16]) }
+            let modes: Vec<(u32, bgame.ScreenMode)> = []
+            let now = bgame.ScreenMode { size: bgame.SurfaceSize { width: rect.width, height: rect.height }, rate: bgame.RefreshRate.of_millihertz(0) }
+            for (number, mode) in has.modes {
+                if number == way.mode { now.rate = mode.rate }
+                if numbers.contains(number) { modes.push((number, turned(mode, way.turn))) }
+            }
+            let screen = bgame.Screen {
+                id: bgame.ScreenId.of_name(id), name: edid_name(edid) ?? std.text.from_utf8_lossy(socket)
+                place: bgame.ScreenPlace { x: rect.x, y: rect.y }, now, own: now, modes: bgame.screen_modes([m for (_, m) in modes]), main: output == main, here: false
+            }
+            all.push(Seen { output, way: move way, modes: move modes, screen: move screen, rect })
+        }
+    }
+    if all.is_empty() {
+        put_ask(mut out, 14, 0, [root], .None)
+        let known = link_wait(mut link, mut out)
+        let (width, height) = if known { (u16_at(link_said(link), 16), u16_at(link_said(link), 18)) } else { (link.screen.width, link.screen.height) }
+        let now = bgame.ScreenMode { size: bgame.SurfaceSize { width, height }, rate: bgame.RefreshRate.of_millihertz(0) }
+        let screen = bgame.Screen { id: bgame.ScreenId.of_name(std.bytes.of_str("X")), name: "Screen", place: bgame.ScreenPlace { x: 0, y: 0 }, now, own: now, modes: [], main: true, here: false }
+        all.push(Seen { output: 0, way: Way { crtc: 0, x: 0, y: 0, mode: 0, turn: 1, outputs: [] }, modes: [], screen: move screen, rect: Rect { x: 0, y: 0, width, height } })
+    }
+    mark_screens(mut all, window)
+    all
+}
+/// Which is the main one, where nobody chose one, and which the window is on.
+priv fn mark_screens(mut all: Vec<Seen>, window: Rect) requires !all.is_empty() {
+    let (main, here): (Option<u64>, u64) = (.None, 0)
+    for i in 0..all.len() {
+        if all[i].screen.main { main = .Some(i) }
+        if shared(all[i].rect, window) > shared(all[here].rect, window) { here = i }
+    }
+    if main is .None { all[0].screen.main = true }
+    if shared(all[here].rect, window) == 0 { here = main ?? 0 }
+    all[here].screen.here = true
+}
+
+// --- What is written -------------------------------------------------------------------------
+
+priv fn put_ask_resources(mut o: Outbox, code: u8, root: u32) { put(mut o, code, 25, [root]) }
+priv fn put_ask_primary(mut o: Outbox, code: u8, root: u32) { put(mut o, code, 31, [root]) }
+priv fn put_ask_output(mut o: Outbox, code: u8, output: u32, stamp: u32) { put(mut o, code, 9, [output, stamp]) }
+priv fn put_ask_crtc(mut o: Outbox, code: u8, crtc: u32, stamp: u32) { put(mut o, code, 20, [crtc, stamp]) }
+priv fn put_ask_output_property(mut o: Outbox, code: u8, output: u32, name: u32) { put(mut o, code, 15, [output, name, 0, 0, 128, 0]) }
+/// Another screen, another mode, another place.
+priv fn put_rand_events(mut o: Outbox, code: u8, root: u32) { put(mut o, code, 4, [root, 7]) }
+/// The answer's second byte is 0 when that worked.
+priv fn put_ask_way(mut o: Outbox, code: u8, w: Way, stamp: u32) {
+    out_begin(mut o, code, 21)
+    out_u32s(mut o, [w.crtc, 0, stamp])
+    out_i16s(mut o, [w.x, w.y])
+    out_u32s(mut o, [w.mode, w.turn])
+    out_u32s(mut o, w.outputs)
+    out_end(mut o, .None)
+}
+/// How large the desktop is as a whole, in pixels and in millimeters.
+priv fn put_desktop(mut o: Outbox, code: u8, root: u32, size: (u32, u32), length: (u32, u32)) {
+    put(mut o, code, 7, [root, size.0 | size.1 << 16, length.0, length.1])
+}
+/// As words for `printf`, with a 0 at the end.
+priv fn printf_words(all: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in all {
+        out.push('\\')
+        for place in [6u8, 3, 0] { out.push('0' + ((b >> place) & 7)) }
+    }
+    out.push(0)
+    out
+}
+/// The requests in `o` as they go over the line, for somebody who sends them without libxcb, which would write the lengths.
+priv fn out_whole(o: Outbox) -> Vec<u8> {
+    let all = o.bytes.clone()
+    for r in o.requests { std.bytes.store_u16_le_slice(mut all, r.from + 2, ((r.to - r.from) / 4).to_u16()) }
+    all
+}

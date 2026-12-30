@@ -233,7 +233,7 @@ priv fn drop_ray_scene(mut s: State, id: u64) needs { Vk } {
 priv fn put_instances(mut s: State, id: u32, instances: [bgame.RayInstance]) needs { Vk } fails { Refused } {
     if instances.len() > 0 {
         let size = instances.len() * bgame.RAY_INSTANCE_SIZE
-        let to = stage(mut s, size)?
+        let to = stage(mut s, size, BUFFER_STEP)?
         let bytes: [u8; 64] = [0; 64]
         for i in 0..instances.len() {
             instances[i].put(mut bytes, 0, s.rays.mesh_states[instances[i].mesh.index()].address.raw)

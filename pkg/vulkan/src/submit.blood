@@ -16,12 +16,18 @@ priv fn take_slot(mut s: State, done: u64) -> (u64, CommandsHandle) needs { Vk }
         check(.ResetCommandPool, Vk.reset_command_pool(s.d.table, s.d.handle, s.slots[i].pool))?
         return (i, s.slots[i].commands)
     }
+    // The first time, those for all pictures that may be on their way at once.
+    let at = s.slots.len()
+    new_slot(mut s)?
+    while s.slots.len() < BEHIND { new_slot(mut s)? }
+    (at, s.slots[at].commands)
+}
+priv fn new_slot(mut s: State) needs { Vk } fails { Refused } {
     let r: i32 = 0
     let pool = made(.CreateCommandPool, Vk.create_command_pool(s.d.table, s.d.handle, s.family, mut r), r)?
     errdefer Vk.destroy_command_pool(s.d.table, s.d.handle, pool)
     let commands = made(.AllocateCommandBuffers, Vk.allocate_commands(s.d.table, s.d.handle, pool, mut r), r)?
     s.slots.push(Slot { pool, commands })
-    (s.slots.len() - 1, commands)
 }
 
 /// Pipelines were made before, so none can be turned down here. Whatever fails leaves the card in a state that nobody

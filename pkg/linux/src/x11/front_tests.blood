@@ -219,8 +219,8 @@ priv fn state_of(atoms: [u32]) -> Vec<u8> {
 test "the window manager fills the screen by itself: said once, and not what the game asked for" {
     let f = focused()
     for state in [state_of([99, 107]), state_of([107]), state_of([]), state_of([99])] { front_answer(mut f, .State, state) }
-    assert line_next(mut f.events) == .Some(.Filled { on: true })
-    assert line_next(mut f.events) == .Some(.Filled { on: false })
+    assert line_next(mut f.events) == .Some(.ModeChanged { mode: OVER })
+    assert line_next(mut f.events) == .Some(.ModeChanged { mode: FRAMED })
     assert line_next(mut f.events) == .None
     // The game asks for it, for the other and for it again, and each is answered.
     f.full = true
@@ -233,7 +233,7 @@ test "the window manager fills the screen by itself: said once, and not what the
     front_answer(mut f, .State, state_of([]))
     assert line_next(mut f.events) == .None
     front_answered(mut f)
-    assert line_next(mut f.events) == .Some(.Filled { on: false })
+    assert line_next(mut f.events) == .Some(.ModeChanged { mode: FRAMED })
 }
 
 test "of several sizes only the last is told" {

@@ -7,11 +7,11 @@ enum { OUT_OF_MEMORY = -2, LOST = -4, SURFACE_LOST = -1000000000, OUT_OF_DATE = 
 enum { MEMORY = 1, DEVICE = 2, SURFACE = 4, DATE = 8 };
 
 static Loader real_loader, real_device;
-static uint32_t calls, wanted, hit, late, pieces, taken;
+static uint32_t calls, wanted, hit, late, pieces, taken, made;
 static int32_t error, live;
 static const char* where = "";
 
-void faults_reset(uint32_t at, int32_t e) { calls = 0; wanted = at; hit = 0; late = 0; error = e; live = 0; pieces = 0; taken = 0; where = ""; }
+void faults_reset(uint32_t at, int32_t e) { calls = 0; wanted = at; hit = 0; late = 0; error = e; live = 0; pieces = 0; taken = 0; made = 0; where = ""; }
 uint32_t bgame_vkt_failed(void) { return hit; }
 // Lists begun for a card that had said it is lost. A submission without one is fine: it frees a semaphore.
 uint32_t bgame_vkt_late(void) { return late; }
@@ -19,6 +19,8 @@ int32_t bgame_vkt_live(void) { return live; }
 // Pieces of the card's memory that are held, and all that were ever asked for.
 uint32_t bgame_vkt_pieces(void) { return pieces; }
 uint32_t bgame_vkt_taken(void) { return taken; }
+// Everything that was ever made.
+uint32_t bgame_vkt_made(void) { return made; }
 void bgame_vkt_fault_name(char* out, size_t n) { size_t k = strlen(where); memcpy(out, where, k < n ? k : n); }
 
 static int fails(const char* name, int can) {
@@ -55,7 +57,6 @@ typedef uint64_t U;
     X(QueueSubmit, (P a, uint32_t b, P c, P d), (a, b, c, d), MEMORY | DEVICE, 0) \
     X(DeviceWaitIdle, (P a), (a), MEMORY | DEVICE, 1) \
     X(WaitSemaphores, (P a, P b, U c), (a, b, c), MEMORY | DEVICE, 0) \
-    X(GetSemaphoreCounterValue, (P a, P b, P c), (a, b, c), MEMORY | DEVICE, 1) \
     X(GetQueryPoolResults, (P a, P b, uint32_t c, uint32_t d, size_t e, P f, U g, uint32_t h), (a, b, c, d, e, f, g, h), MEMORY | DEVICE, 1) \
     X(EnumeratePhysicalDevices, (P a, P b, P c), (a, b, c), MEMORY, 0) \
     X(EnumerateDeviceExtensionProperties, (P a, P b, P c, P d), (a, b, c, d), MEMORY, 0) \
@@ -72,6 +73,7 @@ typedef uint64_t U;
         if (fails(#name, MEMORY more)) return error; \
         int32_t r = real_##name(a, b, c, out); \
         live += r == 0; \
+        made += r == 0; \
         if (r == 0 && strcmp(#name, "AllocateMemory") == 0) { pieces++; taken++; } \
         return r; }
 #define DESTROY(name) \
@@ -137,6 +139,22 @@ static void CALL my_GetPhysicalDeviceFeatures2(P a, P b) {
     if (structures && no_rays) structures->on = 0;
 }
 
+// A card that stands still: from the first look on it never comes further, for whoever asks. It works
+// on all the same, so waiting for it ends.
+static uint32_t still, looked;
+static uint64_t stood;
+void bgame_vkt_stand_still(uint32_t on) { still = on; looked = 0; }
+static int32_t(CALL* real_GetSemaphoreCounterValue)(P, P, P);
+static int32_t CALL my_GetSemaphoreCounterValue(P a, P b, P c) {
+    int no = fails("GetSemaphoreCounterValue", MEMORY | DEVICE);
+    int32_t r = real_GetSemaphoreCounterValue(a, b, c);
+    if (r == 0 && still) {
+        if (!looked) { looked = 1; stood = *(uint64_t*)c; }
+        *(uint64_t*)c = stood;
+    }
+    return no ? error : r;
+}
+
 // A window that nobody can see: the screen gives no picture back, however long one waits. Adds up those nanoseconds.
 static uint32_t hidden;
 static uint64_t waited;
@@ -154,7 +172,7 @@ static Any CALL device_call(void* device, const char* name);
 static Any mine(const char* asked, Any real) {
     if (!real) return NULL;
     if (strcmp(asked, "vkGetDeviceProcAddr") == 0) { real_device = (Loader)real; return (Any)device_call; }
-    MAKES(ONE) DESTROYS(ONE) ENDS(ONE) PIPELINES(ONE) OTHERS(ONE) ONE(CreateInstance) ONE(CreateDevice) ONE(GetPhysicalDeviceFeatures2) ONE(AcquireNextImageKHR)
+    MAKES(ONE) DESTROYS(ONE) ENDS(ONE) PIPELINES(ONE) OTHERS(ONE) ONE(CreateInstance) ONE(CreateDevice) ONE(GetPhysicalDeviceFeatures2) ONE(AcquireNextImageKHR) ONE(GetSemaphoreCounterValue)
     return real;
 }
 static Any CALL device_call(void* device, const char* name) { return mine(name, real_device(device, name)); }

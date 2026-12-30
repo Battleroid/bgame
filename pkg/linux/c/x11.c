@@ -8,7 +8,7 @@
 
 #define XCB(F) \
   F(xcb_connect) F(xcb_disconnect) F(xcb_connection_has_error) F(xcb_get_setup) F(xcb_generate_id) F(xcb_flush) \
-  F(xcb_send_request) F(xcb_wait_for_reply) F(xcb_poll_for_reply) F(xcb_poll_for_event)
+  F(xcb_send_request) F(xcb_wait_for_reply) F(xcb_poll_for_reply) F(xcb_poll_for_event) F(xcb_get_file_descriptor)
 #define XKB(F) \
   F(xkb_context_new) F(xkb_context_unref) F(xkb_context_set_log_level) F(xkb_keymap_unref) F(xkb_state_new) \
   F(xkb_state_unref) F(xkb_state_update_mask) F(xkb_state_key_get_one_sym) F(xkb_state_key_get_utf32) \
@@ -47,6 +47,7 @@ const XkbX11* bgame_x11_xkb_x11_load(const char* file) {
 
 // Never NULL, also when it failed: bgame_x11_broken says so. It has to be disconnected either way.
 xcb_connection_t* bgame_x11_connect(const Xcb* x, const char* display, int32_t* screen) { return x->xcb_connect(display, screen); }
+int32_t bgame_x11_file(const Xcb* x, xcb_connection_t* c) { return x->xcb_get_file_descriptor(c); }
 void bgame_x11_disconnect(const Xcb* x, xcb_connection_t* c) { x->xcb_disconnect(c); }
 int32_t bgame_x11_broken(const Xcb* x, xcb_connection_t* c) { return x->xcb_connection_has_error(c); }
 const void* bgame_x11_setup(const Xcb* x, xcb_connection_t* c) { return x->xcb_get_setup(c); }

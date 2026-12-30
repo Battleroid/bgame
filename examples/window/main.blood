@@ -77,9 +77,9 @@ fn act(w: bgame.OpenWindow, e: bgame.InputEvent) needs { bgame.Window, bgame.Cli
         .X => asked("put", try bgame.Clipboard.put("bgame: Größe,\n日本語, 😀"))?
         .V => asked("get", try bgame.Clipboard.get())?
         .R => say("The letter R")?
-        .F11 => match try bgame.Window.set_fullscreen(w, !bgame.Window.state(w).fullscreen) {
+        .F11 => match try bgame.Window.set_mode(w, if bgame.Window.state(w).mode is .Windowed { .. } { .Borderless { screen: .None } } else { .Windowed { size: .None } }) {
             .Ok(_) => {}
-            .Err(why) => line("fullscreen: $why, ${bgame.Window.message()}")?
+            .Err(why) => line("borderless: $why, ${bgame.Window.message()}")?
         }
         _ => {}
     }

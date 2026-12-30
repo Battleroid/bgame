@@ -70,6 +70,33 @@ priv struct Point { priv x: i32 = 0, priv y: i32 = 0 }
 @derive(Copy)
 priv struct Screen { priv size: u32 = 0, priv all: Rect = Rect {}, priv work: Rect = Rect {}, priv flags: u32 = 0 }
 
+/// `DISPLAY_DEVICE.DeviceName`: what Windows calls a screen in its functions. It may be another one after the next start.
+@repr(C)
+@derive(Copy, Eq)
+priv struct Device { priv name: [u16; 32] = [0; 32] }
+/// Which make of screen hangs at which socket.
+@repr(C)
+@derive(Copy)
+priv struct SocketPath { priv text: [u16; 128] = [0; 128] }
+@repr(C)
+@derive(Copy)
+priv struct ScreenName { priv text: [u16; 64] = [0; 64] }
+/// `DISPLAYCONFIG_PATH_INFO`, of which only C reads anything.
+@repr(C)
+@derive(Copy)
+priv struct DisplayPath { priv raw: [u32; 18] = [0; 18] }
+/// Of `DEVMODE`. The place is only there for `NOW`.
+@repr(C)
+@derive(Copy)
+priv struct ScreenShows { priv x: i32 = 0, priv y: i32 = 0, priv width: u32 = 0, priv height: u32 = 0, priv rate: u32 = 0, priv bits: u32 = 0, priv flags: u32 = 0 }
+/// ENUM_CURRENT_SETTINGS, and ENUM_REGISTRY_SETTINGS: what it shows when no program changed it for itself.
+priv const NOW: u32 = 0xFFFF_FFFF
+priv const USUALLY: u32 = 0xFFFF_FFFE
+/// The screen a window lies over, and what it should show. `width` 0: whatever it does.
+@repr(C)
+@derive(Copy)
+priv struct Wish { priv device: Device = Device {}, priv width: u32 = 0, priv height: u32 = 0, priv rate: u32 = 0 }
+
 /// `WINDOWPLACEMENT`
 @repr(C)
 @derive(Copy)
@@ -125,6 +152,23 @@ pub extern service Win {
     priv fn send(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_send"
     /// The same for so many milliseconds at most. False: it isn't done yet.
     priv fn send_for(w: Native, id: u32, ms: u32) -> bool = "bgame_win_send_for"
+    /// 0, or what `ChangeDisplaySettingsEx` says against it, and then nothing changed.
+    priv fn want(w: Native, wish: Wish) -> i32 = "bgame_win_want"
+    /// For tests: whether it has its screen for itself.
+    priv fn has(w: Native) -> bool = "bgame_win_has"
+    /// Also for tests, for a window that never changes a real screen: from here on, and what its screen shows after somebody else changed it.
+    priv fn rehearse(w: Native) = "bgame_win_rehearse"
+    priv fn stage(w: Native, width: u32, height: u32) = "bgame_win_stage"
+    /// False: there is no such one. Bit 0 of the flags: it belongs to the desktop. Bit 2: it's the main one.
+    priv fn adapter(i: u32, mut device: Device, mut flags: u32) -> bool = "bgame_win_adapter"
+    priv fn socket(device: Device, mut path: SocketPath) -> bool = "bgame_win_socket"
+    /// What it can show, by a number from 0 on, or `NOW`, or `USUALLY`. False: there is no such one.
+    priv fn shown(device: Device, n: u32, mut out: ScreenShows) -> bool = "bgame_win_shown"
+    priv fn paths(mut out: [DisplayPath]) -> u32 = "bgame_win_paths"
+    priv fn path_name(p: DisplayPath, mut path: SocketPath, mut name: ScreenName) -> bool = "bgame_win_path_name"
+    /// The one it's on.
+    priv fn device(w: Native, mut device: Device) -> bool = "bgame_win_device"
+    priv fn on_screen(r: Rect) -> bool = "bgame_win_on_screen"
     priv fn post(w: Native, id: u32, wp: u64, lp: i64) -> u32 = "bgame_win_post"
     /// Says how the window should be, from `GONE` to `LARGE`, and which capture is over, and has another thread post `TURN`.
     priv fn turn(w: Native, shown: u32, ended: u32) -> bool = "bgame_win_turn"

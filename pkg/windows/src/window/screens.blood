@@ -1,0 +1,101 @@
+/// The screens there are and what each can show, and which of that a window wants.
+namespace bgame_windows.window
+
+/// A screen, with what Windows calls it.
+priv struct Seen { priv device: Device, priv screen: bgame.Screen }
+
+/// More modes than any screen has, and more screens than Windows takes.
+priv const MODES_MOST: u32 = 4096
+priv const ADAPTERS_MOST: u32 = 128
+priv const PATHS_MOST: u64 = 32
+
+/// All that show a part of the desktop. The names and modes take the most time, so they are only asked for on `whole`.
+priv fn look_screens(w: Native, whole: bool) -> Vec<Seen> needs { Win } {
+    let out: Vec<Seen> = []
+    let here = Device {}
+    let known = Win.device(w, mut here)
+    let names: Vec<(Vec<u8>, str)> = if whole { screen_names() } else { [] }
+    for i in 0..ADAPTERS_MOST {
+        let (device, flags) = (Device {}, 0u32)
+        if !Win.adapter(i, mut device, mut flags) { break }
+        let now = ScreenShows {}
+        if flags & 1 == 0 || !Win.shown(device, NOW, mut now) || now.width == 0 { continue }
+        let socket = SocketPath {}
+        let usual = ScreenShows {}
+        if !Win.shown(device, USUALLY, mut usual) || usual.width == 0 { usual = now }
+        // One without a screen that says who it is, as in a virtual machine or over the network.
+        let path = if Win.socket(device, mut socket) && socket.text[0] != 0 { utf8_of(socket.text) } else { utf8_of(device.name) }
+        let name = ""
+        for (at, said) in names { if at.eq(path) { name = said.clone() } }
+        if name.is_empty() { name = "Screen ${out.len() + 1}" }
+        let modes: Vec<bgame.ScreenMode> = []
+        if whole {
+            for n in 0..MODES_MOST {
+                let m = ScreenShows {}
+                if !Win.shown(device, n, mut m) { break }
+                // DM_INTERLACED. Fewer colors than the desktop has are for programs of long ago.
+                if m.bits == 32 && m.flags & 2 == 0 { modes.push(mode_of(m)) }
+            }
+        }
+        let screen = bgame.Screen {
+            id: bgame.ScreenId.of_name(path), name, place: bgame.ScreenPlace { x: now.x, y: now.y }, now: mode_of(now), own: mode_of(usual)
+            modes: bgame.screen_modes(move modes), main: flags & 4 != 0, here: known && device == here
+        }
+        out.push(Seen { device, screen })
+    }
+    out
+}
+
+priv fn mode_of(m: ScreenShows) -> bgame.ScreenMode {
+    bgame.ScreenMode { size: bgame.SurfaceSize { width: m.width, height: m.height }, rate: bgame.RefreshRate.of_millihertz(std.num.min<u32>(m.rate, 1_000_000) * 1000) }
+}
+
+/// What each says it is called, by its socket.
+priv fn screen_names() -> Vec<(Vec<u8>, str)> needs { Win } {
+    let paths = [DisplayPath {} for _ in 0..PATHS_MOST]
+    let n = Win.paths(mut paths).to_u64()
+    let out: Vec<(Vec<u8>, str)> = []
+    for p in paths[0..n] {
+        let (path, name) = (SocketPath {}, ScreenName {})
+        if Win.path_name(p, mut path, mut name) { out.push((utf8_of(path.text), std.bytes.to_str(utf8_of(name.text)) ?? "")) }
+    }
+    out
+}
+
+/// The rectangle of a screen as it is now.
+priv fn screen_rect(device: Device) -> Option<Rect> needs { Win } {
+    let now = ScreenShows {}
+    if !Win.shown(device, NOW, mut now) || now.width == 0 { return .None }
+    .Some(Rect { left: now.x, top: now.y, right: now.x + now.width.to_i32(), bottom: now.y + now.height.to_i32() })
+}
+
+/// What `Win.want` gets for that mode, on one of these screens.
+priv fn wish_of(all: [Seen], wanted: Option<bgame.ScreenId>, mode: Option<bgame.ScreenMode>) -> Wish fails { bgame.ModeError } {
+    let device = all[bgame.screen_wanted([s.screen.clone() for s in all], wanted)?].device
+    let .Some(m) = mode else { return Wish { device } }
+    if m.size.width == 0 || m.size.height == 0 { fail .NoMode }
+    Wish { device, width: m.size.width, height: m.size.height, rate: ((m.rate.millihertz().to_u64() + 500) / 1000).to_u32() }
+}
+
+/// Whether the screen has that among its modes. Windows itself also takes some that the driver then stretches.
+priv fn can_show(wish: Wish) -> bool needs { Win } {
+    for n in 0..MODES_MOST {
+        let m = ScreenShows {}
+        if !Win.shown(wish.device, n, mut m) { break }
+        if m.width == wish.width && m.height == wish.height && m.rate == wish.rate && m.bits == 32 && m.flags & 2 == 0 { return true }
+    }
+    false
+}
+
+/// Where Windows is asked for its words these have none. The numbers are those of `ChangeDisplaySettingsEx`.
+priv fn change_words(said: i32) -> str {
+    match said {
+        1 => "the screen would need a new start of the PC"
+        -1 => "the driver of the screen failed"
+        -2 => "the screen can't show that"
+        -3 => "it couldn't be written down"
+        -4 | -5 => "Windows takes no such mode"
+        -6 => "Windows doesn't change it while the desktop is over two cards"
+        _ => "ChangeDisplaySettingsEx answered $said"
+    }
+}

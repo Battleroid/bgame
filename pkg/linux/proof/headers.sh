@@ -14,7 +14,7 @@ check() { # FILE HEADER ...
   "$cc" -fsyntax-only -Wall -Werror -Wno-unused-function -DBGAME_SYSTEM_HEADERS "$file"
   echo "the same: $file"
 }
-check proof/wire.c X11/Xproto.h X11/extensions/XI2proto.h X11/extensions/XKBproto.h linux/input.h
+check proof/wire.c X11/Xproto.h X11/extensions/XI2proto.h X11/extensions/XKBproto.h X11/extensions/randrproto.h linux/input.h
 check c/x11.c xcb/xcbext.h xkbcommon/xkbcommon-compose.h
 [ -z "$(echo '#include <xkbcommon/xkbcommon-x11.h>' | "$cc" -fsyntax-only -xc - 2>&1)" ] || { echo "not compared: three functions of xkbcommon-x11.h"; missing=1; }
 check c/linux.c xcb/xcb.h vulkan/vulkan_core.h
