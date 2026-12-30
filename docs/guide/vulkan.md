@@ -48,6 +48,7 @@ A card says `limits().rays` with `VK_KHR_acceleration_structure`, `VK_KHR_ray_qu
 - **Memory to build in** is one buffer for everything. It grows at `create_ray_mesh` and `create_ray_scene`, never in a frame, until all that is there could be built at once, but for that only up to 16 MB. It never shrinks. The one before is freed at a `submit` or at the next growth, once the card is done with all that was submitted. When there is no memory to grow, that fails only if what is there is too little for the largest.
 - **Instances** go with the next `submit` like every other upload, into a buffer of the scene's own. A second `write_ray_scene` before that takes the place of the first.
 - **What a build reads is `SHADER_READ`** at the stage `ACCELERATION_STRUCTURE_BUILD`: corners, indices and instances. Meshes and scenes themselves are `ACCELERATION_STRUCTURE_READ` and `WRITE`.
+- **NVIDIA's driver takes about 31 MB of the system's memory and some 40 MB of the card's** as soon as a device has the extensions, whether a game uses rays or not. A game's level, ten seconds in, two runs each, RTX 4090, driver 610.88: 81 to 83 MB shared and 550 to 622 on the card with the extensions, 50 to 52 and 516 to 556 without. Leaving out the features or the flag for addresses changed nothing, so it isn't bgame's memory.
 - **A pool of sets has scenes only where the card has rays.** Another driver doesn't know that kind of descriptor.
 
 ## Test it
