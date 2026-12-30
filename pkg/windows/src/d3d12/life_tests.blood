@@ -187,7 +187,12 @@ test "life: memory of uploads goes when nothing wants it, the largest first, and
         let Chunk { own, .. } = std.mem.replace(mut chunks[i], no_chunk())
         no_object(move own)
     }
-    assert went == [16, 16, 8, 4, 2, 1, 1]
+    // Without the 4 there would be less than 8 in small ones. The large one that is being filled doesn't count.
+    assert went == [16, 16, 8]
+    // As many small ones as there are pictures on their way stay, however much is in them.
+    chunks[3].size = 7 * mb
+    chunks[2].size = 7 * mb
+    assert spare_chunk(chunks, 10, 10 + KEPT_FOR) == .None
     // One huge upload doesn't stay, though little is left without it.
     chunks[7].until = 10
     chunks[7].size = 200 * mb
@@ -197,6 +202,72 @@ test "life: memory of uploads goes when nothing wants it, the largest first, and
         no_object(move own)
     }
 }
+
+/// Lets the card wait, so that it is as far behind as a test wants.
+priv extern service Hold {
+    fn wait(queue: Own<Queue>, until: Own<Timeline>, value: u64) -> i32 = "bgame_d3d12_queue_wait"
+    fn go_on(until: Own<Timeline>, value: u64) -> i32 = "bgame_d3d12_fence_set"
+}
+
+priv fn send_bytes(mut c: Card, bytes: [u8]) needs { Dx12 } fails { bgame.GpuError } {
+    write_buffer(mut c, 0, 0, bytes)?
+    let number = c.submitted + 1
+    let r = begin_submission(mut c, number)?
+    end_submission(mut c, r, number)?
+}
+/// How many chunks and allocators there are.
+priv fn made_so_far(c: Card) -> (u64, u64) {
+    let count: u64 = 0
+    for i in 0..c.chunks.len_linear() { if c.chunks[i].own is .Some(_) { count += 1 } }
+    (count, c.recorders.len_linear())
+}
+/// Four pictures while the card stands still.
+priv fn fall_behind(mut c: Card, gate: Own<Timeline>, turn: u64, bytes: [u8]) needs { Dx12, Hold } fails { bgame.GpuError } {
+    let before = c.submitted
+    assert Hold.wait(c.queue, gate, turn) >= 0
+    for _ in 0..BEHIND { send_bytes(mut c, bytes)? }
+    look(mut c)
+    // It really stood still.
+    assert c.done == before
+    assert Hold.go_on(gate, turn) >= 0
+    wait_for(mut c, c.submitted)?
+}
+
+priv fn verify_behind(o: Options) needs { Dx12, Hold } fails { bgame.GpuError } {
+    let before = close_card(open_card(.None, o)?)
+    let m = open_card(.None, o)?
+    let r = m.with { mut c => try stand_still(mut c) }
+    assert r is .Ok(_)
+    assert close_card(move m) == before
+}
+priv fn stand_still(mut c: Card) needs { Dx12, Hold } fails { bgame.GpuError } {
+    let hr = NOT_FAILED
+    let .Some(gate) = Dx12.fence(c.device, mut hr) else { fail .Unsupported }
+    defer free(move gate)
+    create_buffer(mut c, 0, bgame.BufferDesc { size: 8_388_608, usage: bgame.BufferUsage.from_bits(bgame.BUF_COPY_DST) })?
+    let bytes: Vec<u8> = Vec.zeroed_u8(7_340_032)
+    let small = bytes[0..900_000]
+    // The card keeps up, until it doesn't.
+    send_bytes(mut c, small)?
+    wait_for(mut c, c.submitted)?
+    let there = made_so_far(c)
+    fall_behind(mut c, gate, 1, small)?
+    assert made_so_far(c) == there
+    // And long after something large came through.
+    send_bytes(mut c, bytes)?
+    for _ in 0..KEPT_FOR * 2 {
+        send_bytes(mut c, small)?
+        wait_for(mut c, c.submitted)?
+    }
+    let there = made_so_far(c)
+    fall_behind(mut c, gate, 2, small)?
+    assert made_so_far(c) == there
+}
+@target(os: "windows")
+test "life: nothing is made when the card falls behind" { provide { Dx12, Hold } { verify_behind(ON_WARP)? } }
+@target(os: "windows")
+@tag("gpu")
+test "life: nothing is made when the card falls behind, on the card" { provide { Dx12, Hold } { verify_behind(ON_CARD)? } }
 
 test "life: runs of descriptors never overlap" (seed: u64, mut t: std.Tape) {
     let room = room_new(256)

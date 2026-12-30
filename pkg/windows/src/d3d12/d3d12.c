@@ -121,6 +121,8 @@ ID3D12Fence* bgame_d3d12_fence(ID3D12Device* device, int32_t* hr) {
 }
 uint64_t bgame_d3d12_fence_value(ID3D12Fence* fence) { return ID3D12Fence_GetCompletedValue(fence); }
 // Without an event the call itself waits.
+int32_t bgame_d3d12_fence_set(ID3D12Fence* fence, uint64_t value) { return ID3D12Fence_Signal(fence, value); }
+int32_t bgame_d3d12_queue_wait(ID3D12CommandQueue* queue, ID3D12Fence* fence, uint64_t value) { return ID3D12CommandQueue_Wait(queue, fence, value); }
 int32_t bgame_d3d12_fence_wait(ID3D12Fence* fence, uint64_t value) { return ID3D12Fence_SetEventOnCompletion(fence, value, NULL); }
 
 ID3D12CommandAllocator* bgame_d3d12_allocator(ID3D12Device* device, int32_t* hr) {
